@@ -960,8 +960,9 @@ client = 30
 
 `server` limits `moqui test`, `client` `moqui test-client`, and `proofs`, when a component has the line,
 `moqui test-client --proofs`. A run warns when a component's feature time goes over its
-budget, and fails over 1.5 times it, or when one spec takes over 15 seconds. The margin keeps a slower machine from
-failing a run; the warning keeps the growth visible. A new app adds its own budget. A budget is raised only with the
+budget, and fails over 1.5 times it, or when one spec takes over 15 seconds. A component whose specs each load a
+large data set may set its own spec limit with a `spec = 60` line, with the user's agreement. The margin keeps a slower
+machine from failing a run; the warning keeps the growth visible. A new app adds its own budget. A budget is raised only with the
 user's agreement, like any other performance regression; cut duplicates or move scenarios to acceptance instead.
 
 ### Rendering screens in tests

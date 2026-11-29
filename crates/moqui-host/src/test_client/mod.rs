@@ -333,8 +333,9 @@ pub fn run(args: &ClientArgs, print: &mut dyn FnMut(&str)) -> Result<(), Error> 
     // the acceptance suite
     if !args.acceptance {
         let key = if args.proofs { "proofs" } else { "client" };
-        let (text, over) = report::budget_check(&results, &|name| {
-            crate::test_cmd::component_dir_named(&runtime, name).and_then(|dir| report::read_budget(&dir, key))
+        let (text, over) = report::budget_check(&results, &|name, part| {
+            let part = if part == "spec" { "spec" } else { key };
+            crate::test_cmd::component_dir_named(&runtime, name).and_then(|dir| report::read_budget(&dir, part))
         });
         for line in text
             .trim_start_matches('\n')

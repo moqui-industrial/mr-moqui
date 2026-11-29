@@ -1213,8 +1213,9 @@ fn finish_report(
     // the fixture run of a served suite
     if !args.acceptance && args.results_json.is_none() && args.serve.is_none() {
         let runtime = crate::runtime_framework_dirs().0;
-        let (text, over) = report::budget_check(results, &|name| {
-            component_dir_named(&runtime, name).and_then(|dir| report::read_budget(&dir, "server"))
+        let (text, over) = report::budget_check(results, &|name, part| {
+            let part = if part == "spec" { "spec" } else { "server" };
+            component_dir_named(&runtime, name).and_then(|dir| report::read_budget(&dir, part))
         });
         print!("{text}");
         failed += over;

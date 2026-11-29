@@ -87,7 +87,8 @@ fn indent(text: &str) -> String {
 }
 
 /// A regression spec that runs longer than this fails the run (docs/Build-Test.md, "The regression budget"): it belongs
-/// in the acceptance suite, or is deleted. An acceptance spec has no limit.
+/// in the acceptance suite, or is deleted. A component's `test/budget` may set its own limit with a `spec` line. An
+/// acceptance spec has no limit.
 pub(crate) const SPEC_LIMIT: Duration = Duration::from_secs(15);
 
 /// A component over its budget by more than this share fails the run; over the budget alone, it is a warning.
@@ -109,23 +110,35 @@ pub fn read_budget(component_dir: &Path, key: &str) -> Option<f64> {
         .and_then(|(_, value)| value.trim().parse::<f64>().ok())
 }
 
-/// The budget check of a run of the regression suite: each regression spec over [`SPEC_LIMIT`] fails, and each
-/// component's feature time (the serial sum of its cases, so workers do not hide growth) is set against its budget,
-/// with a warning over it and a failure over [`BUDGET_MARGIN`] times it. `budget` gives a component's budget, if it
-/// has one. Returns the text for the end of the run and the failures. Acceptance results are left out.
-pub fn budget_check(specs: &[ComponentSpec], budget: &dyn Fn(&str) -> Option<f64>) -> (String, usize) {
+/// The budget check of a run of the regression suite: each regression spec over its component's spec limit (the
+/// `spec` line of its `test/budget`, else [`SPEC_LIMIT`]) fails, and each component's feature time (the serial sum of
+/// its cases, so workers do not hide growth) is set against its budget, with a warning over it and a failure over
+/// [`BUDGET_MARGIN`] times it. `budget` gives a component's value for a key (`spec`, or the suite's own), if it has
+/// one. Returns the text for the end of the run and the failures. Acceptance results are left out.
+pub fn budget_check(specs: &[ComponentSpec], budget: &dyn Fn(&str, &str) -> Option<f64>) -> (String, usize) {
     let mut out = String::new();
     let mut failures = 0;
-    let mut slow: Vec<&ComponentSpec> = specs
+    let limit_of = |component: &str| {
+        budget(component, "spec").map(Duration::from_secs_f64).unwrap_or(SPEC_LIMIT)
+    };
+    let mut slow: Vec<(&ComponentSpec, Duration)> = specs
         .iter()
-        .filter(|spec| !acceptance_result(spec) && spec.result.duration > SPEC_LIMIT)
+        .filter(|spec| !acceptance_result(spec))
+        .map(|spec| (spec, limit_of(&spec.component)))
+        .filter(|(spec, limit)| spec.result.duration > *limit)
         .collect();
     if !slow.is_empty() {
-        slow.sort_by_key(|spec| std::cmp::Reverse(spec.result.duration));
-        out.push_str("\nFAILED: regression specs over 15 seconds (move each to test/acceptance/ or delete it):\n");
-        for spec in slow {
+        slow.sort_by_key(|(spec, _)| std::cmp::Reverse(spec.result.duration));
+        out.push_str("\nFAILED: regression specs over their limit (move each to test/acceptance/ or delete it):\n");
+        for (spec, limit) in slow {
             failures += 1;
-            let _ = writeln!(out, "  {} ({})", spec.result.display, seconds(spec.result.duration));
+            let _ = writeln!(
+                out,
+                "  {} ({}, limit {})",
+                spec.result.display,
+                seconds(spec.result.duration),
+                seconds(limit)
+            );
         }
     }
     let mut components: Vec<(&str, f64)> = Vec::new();
@@ -138,7 +151,7 @@ pub fn budget_check(specs: &[ComponentSpec], budget: &dyn Fn(&str) -> Option<f64
     }
     let mut lines = String::new();
     for (name, time) in &components {
-        match budget(name) {
+        match budget(name, "suite") {
             Some(limit) if *time > limit * BUDGET_MARGIN => {
                 failures += 1;
                 let _ = writeln!(
@@ -405,32 +418,37 @@ mod tests {
         accepted.result.name = "Walk".to_string();
         accepted.result.display = "comp-a/test/acceptance/Walk.spec.js".to_string();
         accepted.result.duration = Duration::from_secs(50);
-        let (text, failures) = budget_check(&[long, accepted], &|_| None);
+        let (text, failures) = budget_check(&[long, accepted], &|_, _| None);
         assert_eq!(failures, 1, "{text}");
         assert!(
-            text.contains("FAILED: regression specs over 15 seconds (move each to test/acceptance/ or delete it):\n  comp-a/test/OrderFlow.spec.js (16.00s)\n"),
+            text.contains("FAILED: regression specs over their limit (move each to test/acceptance/ or delete it):\n  comp-a/test/OrderFlow.spec.js (16.00s, limit 15.00s)\n"),
             "{text}"
         );
         assert!(!text.contains("Walk.spec.js"), "{text}");
         assert!(text.contains("  comp-a: 1.3s (no test/budget)"), "{text}");
+        // a component's own spec limit
+        let mut long = sample();
+        long.result.duration = Duration::from_secs(16);
+        let (own, failures) = budget_check(&[long], &|_, key| (key == "spec").then_some(60.0));
+        assert_eq!(failures, 0, "{own}");
         // within, over (a warning) and over 1.5 times (a failure)
         let spec = || vec![sample()];
         assert_eq!(
-            budget_check(&spec(), &|_| Some(2.0)),
+            budget_check(&spec(), &|_, key| (key == "suite").then_some(2.0)),
             (
                 "\nFeature time by component (serial):\n  comp-a: 1.3s of 2s\n".to_string(),
                 0
             )
         );
-        let (over, failures) = budget_check(&spec(), &|_| Some(1.0));
+        let (over, failures) = budget_check(&spec(), &|_, key| (key == "suite").then_some(1.0));
         assert!(over.contains("over its budget of 1s") && failures == 0, "{over}");
-        let (far, failures) = budget_check(&spec(), &|_| Some(0.5));
+        let (far, failures) = budget_check(&spec(), &|_, key| (key == "suite").then_some(0.5));
         assert!(
             far.contains("FAILED: over 1.5 times its budget of 0.5s") && failures == 1,
             "{far}"
         );
         // a budget with a fraction shows as written, as it is compared
-        let (fraction, _) = budget_check(&spec(), &|_| Some(2.5));
+        let (fraction, _) = budget_check(&spec(), &|_, key| (key == "suite").then_some(2.5));
         assert!(fraction.contains("comp-a: 1.3s of 2.5s"), "{fraction}");
     }
 

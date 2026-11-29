@@ -440,8 +440,9 @@ run in the order they load, and a spec runs after the specs its dependsOn names,
 dependsOn cycle is an error). --spec adds the specs named in dependsOn, and their components. Each
 spec runs in its own execution context on one database. Any failed feature exits 1. A component's
 test/MoquiConf.xml merges after its MoquiConf.xml, in test runs only. A dependsOn name that the
-spec's component lacks is found in the other components. A regression spec over 15 seconds is
-named at the end of the run: move it to test/acceptance/ or delete it. A run with no --spec leaves out
+spec's component lacks is found in the other components. A regression spec over 15 seconds (or
+the spec line of its test/budget) is named at the end of the run: move it to test/acceptance/ or
+delete it. A run with no --spec leaves out
 the fixture specs a served client suite of their component names (test/client/suite.js server.specs)
 unless a spec that runs depends on them: the served run makes them.
 
