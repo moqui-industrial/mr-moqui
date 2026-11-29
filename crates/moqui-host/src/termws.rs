@@ -67,7 +67,7 @@ const PIPE: usize = 1 << 20;
 
 /// What the upgrade request says about where it came from, for a command or host session
 /// (plans/archive/Terminal-Fancy.md §8.2), and the listener it came over (`OnListener`), which a session of its own
-/// says its calls came over (plans/Runtime-Config.md §3.6).
+/// says its calls came over (plans/archive/Runtime-Config.md §3.6).
 pub(crate) struct UpgradeFacts(Facts, Option<&'static str>);
 
 impl FromRequestParts<Arc<HttpState>> for UpgradeFacts {
@@ -241,10 +241,10 @@ struct Opened {
     key_hash: Option<String>,
     /// A ticket of a recent sign-in, from `confirm#TerminalUser`.
     ticket: String,
-    /// `observe=1`: to watch the session, not type in it (plans/Terminal-Fancy2.md §4.4).
+    /// `observe=1`: to watch the session, not type in it (plans/archive/Terminal-Fancy2.md §4.4).
     observe: bool,
     /// The listener the upgrade request came over (`OnListener`), which a session of its own says its calls came over
-    /// (plans/Runtime-Config.md §3.6).
+    /// (plans/archive/Runtime-Config.md §3.6).
     listener: Option<&'static str>,
 }
 
@@ -319,7 +319,7 @@ struct Attach<'a> {
     by_key: bool,
     ticket: &'a str,
     username: &'a str,
-    /// The window only watches (plans/Terminal-Fancy2.md §4.4).
+    /// The window only watches (plans/archive/Terminal-Fancy2.md §4.4).
     viewer: bool,
 }
 
@@ -387,7 +387,7 @@ fn parse_attach(text: &str) -> Option<AttachAsk> {
     })
 }
 
-/// An attach: the page's size and what it drew; for a thread terminal (plans/Terminal-Fancy2.md §4.7) whether to start
+/// An attach: the page's size and what it drew; for a thread terminal (plans/archive/Terminal-Fancy2.md §4.7) whether to start
 /// an ended one again, and the most history it wants replayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AttachAsk {
@@ -550,7 +550,7 @@ async fn run_attached(mut socket: WebSocket, opened: Opened, mut shutdown: tokio
     #[cfg(not(all(feature = "devtools", unix)))]
     let _ = restart;
     // its calls came over this page's listener from now on, until another page that types attaches (a window that only
-    // watches makes no calls of the session's, plans/Terminal-Fancy2.md §4.4)
+    // watches makes no calls of the session's, plans/archive/Terminal-Fancy2.md §4.4)
     if !viewer {
         kept.origin.set(listener);
     }

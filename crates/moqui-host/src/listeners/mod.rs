@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The listener registry (plans/Runtime-Config.md §3.1, §8.1): one entry for each listener, in a fixed order, and one
+//! The listener registry (plans/archive/Runtime-Config.md §3.1, §8.1): one entry for each listener, in a fixed order, and one
 //! reconcile that compares what the running conf wants of each with what runs and starts, stops, binds again or applies
 //! in place to match. The boot runs it in four staged passes ([`Stage`]); after the start a conf reload, a single
 //! setting, a signal or a person asks for a pass through [`Registry::request`], which the `moqui-listeners` thread runs
@@ -25,13 +25,39 @@
 //! its `moqui_core::listeners` slot ([`control`]).
 
 mod cluster;
-mod comms;
 pub(crate) mod control;
+#[cfg(feature = "edge")]
+mod edge;
 mod entry;
+#[cfg(feature = "rtc")]
+mod media;
+#[cfg(not(feature = "rtc"))]
+#[path = "media_off.rs"]
+mod media;
+#[cfg(feature = "sip")]
+mod sip;
+#[cfg(not(feature = "sip"))]
+#[path = "sip_off.rs"]
+mod sip;
+#[cfg(feature = "inbound-smtp")]
+mod smtp;
+#[cfg(not(feature = "inbound-smtp"))]
+#[path = "smtp_off.rs"]
+mod smtp;
 #[cfg(feature = "ssh")]
 mod ssh;
+#[cfg(feature = "rtc")]
+mod turn;
+#[cfg(not(feature = "rtc"))]
+#[path = "turn_off.rs"]
+mod turn;
 mod web;
 pub(crate) mod worker;
+#[cfg(feature = "xmpp")]
+mod xmpp;
+#[cfg(not(feature = "xmpp"))]
+#[path = "xmpp_off.rs"]
+mod xmpp;
 
 use std::fmt::Debug;
 use std::net::SocketAddr;
@@ -55,8 +81,12 @@ use entry::{Entry, Slot, Stopping};
 pub(crate) use web::{HTTP, HTTPS};
 
 /// How long a listener turned off while the server runs gives the requests in flight before its connections end; the
-/// process stop keeps `web-protection/connections@shutdown-timeout` (plans/Runtime-Config.md §6).
+/// process stop keeps `web-protection/connections@shutdown-timeout` (plans/archive/Runtime-Config.md §6).
 pub(crate) const LIVE_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a stop waits past its grace, by default, for the listener to report it finished; one still not finished is
+/// dropped, which ends what is left ([`Listener::stop_margin`]).
+pub(crate) const STOP_MARGIN: Duration = Duration::from_secs(2);
 
 /// How often a pass runs again while a live listener is Failed or was Skipped for a busy port, so a port let go is
 /// taken without another change to ask for a pass (as the edge tunnels retry theirs).
@@ -65,18 +95,74 @@ const RETRY_EVERY: Duration = Duration::from_secs(30);
 /// The cause of the pass [`RETRY_EVERY`] runs.
 const RETRY: &str = "retry";
 
+/// The cause of the one pass a pass asks for at once when an entry of it let go of what it held and it leaves an entry
+/// failing ([`follow_up`]): a port the failing one could not take may be free now (plans/archive/Runtime-Config.md RC11-c).
+const FOLLOW_UP: &str = "follow-up";
+
 /// What ends a stopping listener's connections now, also once its stop has begun with a grace
 /// ([`Running::end_now`]).
 pub(crate) type EndNow = Arc<dyn Fn() + Send + Sync>;
 
-/// The boot pass a listener starts in: other boot work sits between them (plans/Runtime-Config.md §3.1).
+/// How long a stop the registry begins gives the connections: none for the process stop and "end connections now",
+/// as before the registry, a live stop its grace.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "ssh",
+        feature = "inbound-smtp",
+        feature = "edge",
+        feature = "xmpp",
+        feature = "rtc"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn grace_of(how: StopHow) -> Option<Duration> {
+    match how {
+        StopHow::Process | StopHow::Now => None,
+        StopHow::Grace(grace) => Some(grace),
+    }
+}
+
+/// Whether a bind of `new` (a host and port) would collide with `old` while it is bound: the same port, not one of the
+/// kernel's choosing, on the same host or with either on every address; a host that is a name is taken to collide.
+#[cfg_attr(
+    not(any(test, feature = "ssh", feature = "inbound-smtp", feature = "xmpp", feature = "rtc")),
+    allow(dead_code)
+)]
+pub(crate) fn host_overlaps(old: (&str, u16), new: (&str, u16)) -> bool {
+    if old.1 != new.1 || old.1 == 0 {
+        return false;
+    }
+    match (old.0.parse::<std::net::IpAddr>(), new.0.parse::<std::net::IpAddr>()) {
+        (Ok(old), Ok(new)) => old == new || old.is_unspecified() || new.is_unspecified(),
+        _ => true,
+    }
+}
+
+/// Whether each of `needed` (a port for each listener, one port twice for two transports) is in `busy`, the ports the
+/// start check found busy, each counted once: a listener of several ports is left out at boot only when all are.
+#[cfg_attr(not(any(test, feature = "rtc")), allow(dead_code))]
+pub(crate) fn all_busy(needed: &[u16], busy: &[u16]) -> bool {
+    let mut left = busy.to_vec();
+    needed
+        .iter()
+        .all(|port| match left.iter().position(|busy| busy == port) {
+            Some(at) => {
+                left.swap_remove(at);
+                true
+            }
+            None => false,
+        })
+}
+
+/// The boot pass a listener starts in: other boot work sits between them (plans/archive/Runtime-Config.md §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Before the cluster starts: SSH, whose address and fingerprint this member's row carries.
     BeforeCluster,
     /// After `cluster::start`: the cluster port.
     ClusterPort,
-    /// Call media, SIP, XMPP and SMTP, after the cluster so they register under its instance id.
+    /// Call media, TURN, SIP, XMPP and SMTP, after the cluster so they register under its instance id.
     Comms,
     /// HTTP, HTTPS and gRPC, once `http::listen` has built the router.
     Web,
@@ -88,7 +174,8 @@ pub(crate) enum Stage {
 pub(crate) enum StopPhase {
     /// HTTP, HTTPS and gRPC, before the axum runtime stops.
     Web,
-    /// XMPP, SIP and call media (its last act deregisters the node).
+    /// XMPP, SIP, call media and TURN (call media's and SIP's last acts deregister their nodes and end their calls,
+    /// through the services).
     BeforeFactory,
     /// SMTP, SSH and the cluster port, after the factory stops.
     AfterFactory,
@@ -130,6 +217,13 @@ pub(crate) enum Wanted<B, P> {
     On { bind: B, in_place: P },
     /// Off, with the setting that keeps it off.
     Off(String),
+    /// On, but missing or wrong in something it needs (plans/archive/Runtime-Config.md §3.2: SMTP with no allowed addresses,
+    /// XMPP with no domain, SIP or TURN with call media off): nothing runs, and its row is Failed naming it.
+    #[cfg_attr(
+        not(any(test, feature = "inbound-smtp", feature = "xmpp", feature = "rtc")),
+        allow(dead_code)
+    )]
+    Failed(String),
     /// Configured but not tried: its port was busy at the start check. RC0's wrapped starts record it themselves.
     #[cfg_attr(not(test), allow(dead_code))]
     Skipped(String),
@@ -137,7 +231,7 @@ pub(crate) enum Wanted<B, P> {
     NotYet,
 }
 
-/// A listener the registry starts and stops (plans/Runtime-Config.md §8.1). Its settings are split into what needs a
+/// A listener the registry starts and stops (plans/archive/Runtime-Config.md §8.1). Its settings are split into what needs a
 /// new bind ([`Listener::Bind`]: address, port, TLS files, protocol) and what applies in place ([`Listener::InPlace`]:
 /// limits, access policy), each one comparable value.
 pub(crate) trait Listener: Send + 'static {
@@ -155,19 +249,19 @@ pub(crate) trait Listener: Send + 'static {
         false
     }
     /// Whether its failed start at boot stops the boot: HTTP on an address its caller named; none of the others since
-    /// the cluster port became optional (plans/Runtime-Config.md §6, RC6).
+    /// the cluster port became optional (plans/archive/Runtime-Config.md §6, RC6).
     fn fatal_at_boot(&self) -> bool {
         false
     }
     /// Its turn within its stop phase: a lower rank finishes stopping before a higher rank begins, and the listeners
-    /// of one rank stop together, in the order they were added. Today's order is XMPP, SIP, then call media (SIP's
-    /// legs are in call media) before the factory, and SMTP, SSH, then the cluster port after it; the web listeners
+    /// of one rank stop together, in the order they were added. Today's order is XMPP, SIP, call media (SIP's legs are
+    /// in call media), then TURN before the factory, and SMTP, SSH, then the cluster port after it; the web listeners
     /// stop together.
     fn stop_rank(&self) -> u8 {
         0
     }
-    /// The startup report rows its own start records beside its row (call media records `TURN`): a stop records them
-    /// off with its own, and each change sets their cause.
+    /// The startup report rows its own start records beside its row (call media recorded `TURN` before RC8 split it
+    /// out; none does now): a stop records them off with its own, and each change sets their cause.
     fn extra_rows(&self) -> &'static [&'static str] {
         &[]
     }
@@ -182,10 +276,27 @@ pub(crate) trait Listener: Send + 'static {
     /// Whether `new` would collide with `old` while both are bound (the same port, a wildcard and a specific address),
     /// so the old must stop before the new binds.
     fn overlaps(&self, old: &Self::Bind, new: &Self::Bind) -> bool;
+    /// Begin to stop `run` before `next` binds where they overlap ([`Listener::overlaps`]): all of it by default. A
+    /// listener of several ports stops only those `next` collides with, and its start takes over the rest (the edge
+    /// tunnels).
+    fn stop_for(&self, run: &mut Self::Run, how: StopHow, _next: &Self::Bind) {
+        run.begin_stop(how);
+    }
     /// What depends on it while it runs (the edge SSH tunnel, the cluster's SSH transport): turned off, it ends them
     /// too, which a pass after the start logs.
     fn dependents(&self, _ctx: &Ctx) -> Vec<String> {
         Vec::new()
+    }
+    /// The listeners it runs on (SIP and TURN on call media): "end connections now" asked of one of them ends its
+    /// connections at once too, as they are carried by it, also while its stop drains ([`Draining`]).
+    fn depends_on(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// How long its stop may take past its grace before the registry gives up waiting and drops it ([`STOP_MARGIN`] by
+    /// default): longer for one whose stop does its own work after the grace (call media ends its calls, the SIP engine
+    /// hangs its calls up), so a stop that runs as it should is not logged as one that did not finish.
+    fn stop_margin(&self) -> Duration {
+        STOP_MARGIN
     }
     /// The port `bind` takes, for the pre-check of a change and to name a pending bind.
     fn target(&self, bind: &Self::Bind) -> Option<Target>;
@@ -231,6 +342,12 @@ pub(crate) trait Running<P>: Send {
     fn connections(&self) -> Option<usize> {
         None
     }
+    /// What of its bind did not open, when it runs with part of it (the edge tunnels, a port each): the registry keeps
+    /// it as its last error, and a later pass starts it again with the same bind, which takes over what runs and opens
+    /// the rest. None when all of it runs.
+    fn incomplete(&self) -> Option<String> {
+        None
+    }
     /// Whether it records its own startup report row as its state changes (HTTPS standing by, which binds and closes
     /// as ACME wants it): the registry then sets only the row's cause and never records [`Running::state`] over it.
     fn records_own_row(&self) -> bool {
@@ -238,23 +355,13 @@ pub(crate) trait Running<P>: Send {
     }
 }
 
-/// A listener of today wrapped for the registry (RC0, plans/Runtime-Config.md §8.1): the handle its start returned,
-/// whose drop stops it as it did before the registry, the state its row says, and the address it bound. Its stop
-/// begins and finishes in that drop, so the registry's phase stop drops it in its turn.
+/// The run type of a listener this build does not have (its off stub, as `xmpp_off.rs`): its start records the row as
+/// not built and answers none, so none is ever made. RC0 wrapped today's starts in it; none is wrapped now.
+#[allow(dead_code, reason = "the off stubs' run type, which their start never makes")]
 pub(crate) struct Wrapped<T: Send> {
     _handle: T,
     state: State,
     address: Option<SocketAddr>,
-}
-
-impl<T: Send> Wrapped<T> {
-    pub(crate) fn new(handle: T, state: State, address: Option<SocketAddr>) -> Self {
-        Self {
-            _handle: handle,
-            state,
-            address,
-        }
-    }
 }
 
 impl<T: Send, P> Running<P> for Wrapped<T> {
@@ -273,45 +380,36 @@ impl<T: Send, P> Running<P> for Wrapped<T> {
     }
 }
 
-/// The entries the boot starts through the registry, in their fixed order: SSH, the cluster port, call media (with
-/// TURN), SIP, XMPP and SMTP in the order they started before the registry, then HTTP, HTTPS and gRPC. The edge conf
-/// tunnels stay inside `edge_link::start` until RC8. HTTP on an address the caller named (`start_server`,
-/// `moqui test --serve`) stops the start when it does not bind, as that caller asked for that port.
+/// The entries the boot starts through the registry, in their fixed order: SSH, the cluster port, call media, TURN and
+/// SIP (each of the last two after call media, which it needs, so a pass that turns call media on or off starts or
+/// stops them in the same pass), XMPP and SMTP, then on a node that takes edge links its conf tunnel ports (RC8), HTTP,
+/// HTTPS and gRPC. HTTP on an address the caller named (`start_server`, `moqui test --serve`) stops the start when it
+/// does not bind, as that caller asked for that port.
 pub(crate) fn add_boot_entries(registry: &Registry) {
     let named = matches!(registry.0.boot.bind, ListenBind::Address(_));
     #[cfg(feature = "ssh")]
     registry.add(ssh::Ssh);
     registry.add(cluster::Cluster);
-    registry.add(comms::CallMedia);
-    registry.add(comms::Sip);
-    registry.add(comms::Xmpp);
-    registry.add(comms::Smtp);
+    registry.add(media::CallMedia::new());
+    registry.add(turn::Turn::new());
+    registry.add(sip::Sip::new());
+    registry.add(xmpp::Xmpp::new());
+    registry.add(smtp::Smtp::new());
+    // the edge node's own ports, which only a node that takes links has (plans/Edge-Node2.md §4.3), by the role the
+    // edge link starts with (`edge_link::start`); first in the web stage, so a link HTTPS takes is told of them
+    #[cfg(feature = "edge")]
+    if moqui_core::edge::node_role_kind().takes_links() {
+        registry.add(edge::EdgeTunnels::default());
+    }
     registry.add(web::Http { named });
     registry.add(web::Https);
     #[cfg(feature = "grpc")]
     registry.add(web::Grpc::default());
 }
 
-/// What a wrapped start of today left on `name`'s row: the state the registry records for it once it runs, so the
-/// row reads as it did before the registry.
-fn recorded_state(factory: &ExecutionContextFactory, name: &str) -> State {
-    let row = moqui_core::startup::report(factory)
-        .entries()
-        .into_iter()
-        .find(|row| row.section == Section::Listener && row.name == name);
-    match row {
-        Some(row) => row.state,
-        None => {
-            // each wrapped start records its row before it answers; one that did not is a bug in it
-            tracing::error!("The {name} listener started but its start recorded no startup report row");
-            State::on("")
-        }
-    }
-}
-
 /// The address each listener of a factory's registry is bound to now, by its row's name, as the registry last published
 /// it: what `Server::address`, `https_address` and `listener_address` read, since a listener binds again, stops and
-/// starts while the server runs (plans/Runtime-Config.md §8.3). A factory extension.
+/// starts while the server runs (plans/archive/Runtime-Config.md §8.3). A factory extension.
 #[derive(Default)]
 pub(crate) struct Addresses(Mutex<std::collections::HashMap<&'static str, SocketAddr>>);
 
@@ -367,6 +465,9 @@ pub(crate) struct Pass<'a> {
     may_start: bool,
     /// The listeners whose connections end at once when they stop.
     end_now: &'a [String],
+    /// A person asked for it (`Cause::Request`): it tries again a bind an overlapping rebind could not take
+    /// ([`entry`]), which another pass leaves alone so as not to close the bind kept in its place.
+    asked: bool,
     /// The text recorded as each changed row's cause: the pass's causes, joined.
     cause: String,
 }
@@ -380,7 +481,7 @@ struct Published {
 
 /// The listeners draining now, by name, with what ends their connections now: outside the entries' lock, so a request
 /// to end a listener's connections now acts at once on a stop a pass has begun and is waiting for
-/// (plans/Runtime-Config.md §3.1). The names such a request asked for are kept until the worker takes its job into a
+/// (plans/archive/Runtime-Config.md §3.1). The names such a request asked for are kept until the worker takes its job into a
 /// pass: a pass already running when it came may begin that listener's stop after it, which then ends at once.
 #[derive(Default)]
 pub(crate) struct Draining {
@@ -390,20 +491,30 @@ pub(crate) struct Draining {
 
 #[derive(Default)]
 struct DrainingNow {
-    stops: Vec<(u64, &'static str, EndNow)>,
+    /// Each stop draining, with the names that end it now: its listener's, and those of the listeners it runs on
+    /// ([`Listener::depends_on`]).
+    stops: Vec<(u64, Vec<&'static str>, EndNow)>,
     /// The names of the requests to end now whose jobs no pass has taken yet, once for each.
     asked: Vec<String>,
 }
 
 impl Draining {
-    /// Keep `end_now` for `name` until the returned guard drops, when its stop has finished; a request waiting to end
-    /// `name` now ends it at once.
-    pub(crate) fn add(self: &Arc<Self>, name: &'static str, end_now: EndNow) -> DrainGuard {
+    /// Keep `end_now` for a stop of listener `name`, which runs on `depends_on`, until the returned guard drops, when
+    /// its stop has finished; a request waiting to end any of those names now ends it at once (SIP and TURN when call
+    /// media is ended now).
+    pub(crate) fn add(
+        self: &Arc<Self>,
+        name: &'static str,
+        depends_on: &[&'static str],
+        end_now: EndNow,
+    ) -> DrainGuard {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let names: Vec<&'static str> = std::iter::once(name).chain(depends_on.iter().copied()).collect();
         let asked = {
             let mut now = lock(&self.stops);
-            now.stops.push((id, name, Arc::clone(&end_now)));
-            now.asked.iter().any(|asked| asked == name)
+            let asked = now.asked.iter().any(|asked| names.iter().any(|named| named == asked));
+            now.stops.push((id, names, Arc::clone(&end_now)));
+            asked
         };
         if asked {
             end_now();
@@ -422,7 +533,7 @@ impl Draining {
             now.asked.extend(names.iter().cloned());
             now.stops
                 .iter()
-                .filter(|(_, name, _)| names.iter().any(|named| named == name))
+                .filter(|(_, ends, _)| ends.iter().any(|end| names.iter().any(|named| named == end)))
                 .map(|(_, _, end_now)| Arc::clone(end_now))
                 .collect()
         };
@@ -477,6 +588,8 @@ struct Inner {
     draining: Arc<Draining>,
     /// A pass to try a Failed or busy listener again is waiting ([`RETRY_EVERY`]).
     retrying: AtomicBool,
+    /// The last pass asks for one more at once ([`follow_up`]).
+    follow_up: AtomicBool,
 }
 
 impl Registry {
@@ -492,6 +605,7 @@ impl Registry {
             web: Mutex::new(None),
             draining: Arc::default(),
             retrying: AtomicBool::new(false),
+            follow_up: AtomicBool::new(false),
         }))
     }
 
@@ -534,7 +648,7 @@ impl Registry {
             .0
             .pass(&mut entries, scope, std::slice::from_ref(&cause), &[], boot);
         drop(entries);
-        retry_if_failing(&self.0);
+        after_pass(&self.0);
         outcomes
     }
 
@@ -568,6 +682,7 @@ impl Registry {
             boot: false,
             may_start: false,
             end_now: &[],
+            asked: false,
             cause: cause.to_string(),
         };
         let mut ranked: Vec<(u8, usize)> = entries
@@ -703,6 +818,7 @@ impl Inner {
             boot,
             may_start: !self.shutting_down.load(Ordering::SeqCst),
             end_now,
+            asked: causes.iter().any(|cause| matches!(cause, Cause::Request { .. })),
             cause: cause_text(causes),
         };
         let web = self.web();
@@ -716,6 +832,12 @@ impl Inner {
         let mut fatal = None;
         let mut started = Vec::new();
         let mut stopping: Vec<Stopping> = Vec::new();
+        // an entry that let go of what it held (in either order with one that failed on it, since stops finish only
+        // at the pass's end): one more pass at once if an entry is left failing, never for a boot pass (its stages start
+        // what nothing held) nor for a pass asked only as a follow-up, so two entries that take a port from each other
+        // ask for one pass each time, never a loop; a follow-up merged with another request may ask, as that request
+        let may_follow_up = !boot && !causes.iter().all(|cause| *cause == Cause::Signal(FOLLOW_UP));
+        let mut let_go = false;
         for (index, entry) in entries.iter_mut().enumerate() {
             if !scope.covers(entry.stage()) {
                 continue;
@@ -779,6 +901,7 @@ impl Inner {
                 started.push(index);
             }
             self.publish(index, entry.as_ref(), &ctx);
+            let_go |= may_follow_up && acts && lets_go(outcome.action);
             outcomes.push(outcome);
             if fatal.is_some() {
                 // the boot stops here, as its `?` did before the registry: no later entry of the stage starts
@@ -789,7 +912,15 @@ impl Inner {
         for stop in stopping {
             stop.finish();
         }
+        // what depends on each listener may have started or stopped later in the pass (SIP after call media), which the
+        // services' dependents guard reads from the rows (plans/archive/Runtime-Config.md §3.6)
+        self.refresh_dependents(entries, &ctx);
         let Some(err) = fatal else {
+            // decided once the pass is over, every stop of it finished, so what they held is let go; only set here, and
+            // taken by `after_pass`, so a pass between this one and its `after_pass` neither hides nor takes it
+            if let_go && self.any_failing() {
+                self.follow_up.store(true, Ordering::SeqCst);
+            }
             return Ok(outcomes);
         };
         // what this pass started stops again before the boot's error goes back (HTTP when HTTPS then failed)
@@ -812,6 +943,21 @@ impl Inner {
         Err(err)
     }
 
+    /// Whether an entry, as last published, is failing: live and Failed, Skipped, or running with a last error (a part
+    /// of its bind that did not open, a new bind it could not take).
+    fn any_failing(&self) -> bool {
+        lock(&self.published).iter().any(|published| failing(&published.info))
+    }
+
+    /// Each entry's published dependents as they are now.
+    fn refresh_dependents(&self, entries: &[Box<dyn Entry>], ctx: &Ctx) {
+        let now: Vec<Vec<String>> = entries.iter().map(|entry| entry.dependents(ctx)).collect();
+        let mut published = lock(&self.published);
+        for (slot, dependents) in published.iter_mut().zip(now) {
+            slot.info.dependents = dependents;
+        }
+    }
+
     fn publish(&self, index: usize, entry: &dyn Entry, ctx: &Ctx) {
         entry.tell(ctx);
         let published = Published {
@@ -827,16 +973,51 @@ impl Inner {
     }
 }
 
+/// Whether a listener as published is failing: live and Failed or busy, or kept on its old settings because the new ones
+/// did not bind, or running with part of its bind (`last_error` while it runs).
+fn failing(info: &ListenerInfo) -> bool {
+    info.live && (matches!(info.state, State::Failed(_) | State::Skipped(_)) || info.last_error.is_some())
+}
+
+/// Whether an entry's action let go of what it held: it stopped, or bound again (the old bind's stop lets go of what the
+/// new one does not take over, a port the edge tunnels leave to XMPP).
+fn lets_go(action: Action) -> bool {
+    matches!(action, Action::Stopped | Action::Rebound)
+}
+
+/// After a pass: the one more pass it asked for at once ([`follow_up`]), else the retry while a listener fails. The
+/// follow-up's own end asks for the retry if it still does.
+fn after_pass(inner: &Arc<Inner>) {
+    if !follow_up(inner) {
+        retry_if_failing(inner);
+    }
+}
+
+/// Ask for the pass the last one asked for at once (plans/archive/Runtime-Config.md RC11-c): an entry of it let go of what it held
+/// and it left an entry failing, which may take now what it could not, rather than at the 30-second retry (an
+/// all-in-one node's XMPP port the edge tunnels held until their turn in the same pass, or the tunnels' port XMPP let go
+/// as it was turned off). Merged with what else waits, as any request; not while the registry stops, and the worker drops
+/// it once the process stop has begun ([`worker::join`]). Whether it was asked.
+fn follow_up(inner: &Arc<Inner>) -> bool {
+    if !inner.follow_up.swap(false, Ordering::SeqCst) || inner.shutting_down.load(Ordering::SeqCst) {
+        return false;
+    }
+    // nobody waits for the answer: the pass records each row
+    drop(worker::submit(
+        inner,
+        ReconcileRequest::new(Cause::Signal(FOLLOW_UP)),
+        Duration::ZERO,
+    ));
+    true
+}
+
 /// Ask for a pass after [`RETRY_EVERY`] while a live listener is Failed, was Skipped for a busy port or was kept on its
 /// old settings, unless one is waiting already: the port may have been let go since.
 fn retry_if_failing(inner: &Arc<Inner>) {
-    // Failed or busy, or kept on its old settings because the new ones did not bind (`last_error` while it runs)
-    let failing = lock(&inner.published).iter().any(|published| {
-        published.info.live
-            && (matches!(published.info.state, State::Failed(_) | State::Skipped(_))
-                || published.info.last_error.is_some())
-    });
-    if failing && !inner.shutting_down.load(Ordering::SeqCst) && !inner.retrying.swap(true, Ordering::SeqCst) {
+    if inner.any_failing()
+        && !inner.shutting_down.load(Ordering::SeqCst)
+        && !inner.retrying.swap(true, Ordering::SeqCst)
+    {
         // nobody waits for the answer: the pass records each row
         drop(worker::submit(
             inner,
@@ -849,7 +1030,7 @@ fn retry_if_failing(inner: &Arc<Inner>) {
 /// How long a boot pass that failed waits for what it started to stop: nothing has taken a connection yet.
 const FAILED_BOOT_WAIT: Duration = Duration::from_secs(5);
 
-/// What a pass or stop asserts of its thread (plans/Runtime-Config.md §8.1).
+/// What a pass or stop asserts of its thread (plans/archive/Runtime-Config.md §8.1).
 const PLAIN_THREAD: &str =
     "a listener pass or stop runs on a plain thread, and this one has an ExecutionContext entered";
 

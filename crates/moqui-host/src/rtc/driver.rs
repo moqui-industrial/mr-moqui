@@ -185,19 +185,26 @@ const SFU_GAUGES: [&str; 6] = [
     "moqui.rtc.sfu.peer_polls",
 ];
 
+/// The factory's [`SfuGauges`], registered on its telemetry once: a media node started again while the server runs
+/// (plans/archive/Runtime-Config.md RC8) copies into the same counters rather than register gauges again.
+struct SfuGaugesOf(Arc<SfuGauges>);
+
 impl SfuGauges {
-    /// Gauges reading these counters, on the factory's telemetry.
+    /// The factory's gauges reading these counters, on its telemetry, registered the first time.
     fn register(factory: &ExecutionContextFactory) -> Arc<Self> {
-        let gauges = Arc::new(Self::default());
-        let telemetry = moqui_core::telemetry::for_factory(factory);
-        for (index, name) in SFU_GAUGES.iter().enumerate() {
-            let weak = Arc::downgrade(&gauges);
-            telemetry.observe_gauge(name, move || {
-                let gauges = weak.upgrade()?;
-                Some(gauges.0[index].load(Ordering::Relaxed) as f64)
-            });
-        }
-        gauges
+        let slot = factory.extension(|factory| {
+            let gauges = Arc::new(Self::default());
+            let telemetry = moqui_core::telemetry::for_factory(factory);
+            for (index, name) in SFU_GAUGES.iter().enumerate() {
+                let weak = Arc::downgrade(&gauges);
+                telemetry.observe_gauge(name, move || {
+                    let gauges = weak.upgrade()?;
+                    Some(gauges.0[index].load(Ordering::Relaxed) as f64)
+                });
+            }
+            SfuGaugesOf(gauges)
+        });
+        Arc::clone(&slot.0)
     }
 
     fn copy(&self, stats: &moqui_rtc::SfuStats) {
@@ -215,20 +222,19 @@ impl SfuGauges {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The driver's loop until `stop` or [`Command::Stop`]. ICE-TCP comes as a command ([`Command::Tcp`]), as its port
+/// opens, which may be after the start.
 pub(super) fn run(
     factory: &Arc<ExecutionContextFactory>,
     socket: UdpSocket,
     public: SocketAddr,
     own: String,
     commands: Receiver<Command>,
-    tcp: Option<(SocketAddr, Streams)>,
     revoke: Option<Revoke>,
     stop: &AtomicBool,
 ) {
     let config = SfuConfig {
         udp_candidates: vec![public],
-        tcp_candidates: tcp.as_ref().map(|(addr, _)| vec![*addr]).unwrap_or_default(),
         ..SfuConfig::default()
     };
     let mut driver = Driver {
@@ -236,7 +242,7 @@ pub(super) fn run(
         own,
         sfu: Sfu::new(config),
         routes: HashMap::new(),
-        tcp,
+        tcp: None,
         revoke,
         media: Media::default(),
         notices: RoomNotices::default(),
@@ -295,6 +301,8 @@ pub(super) fn run(
             Err(_) => tracing::error!("call media driver turn panicked; going on"),
         }
     }
+    // the gauges outlive this driver (one set a factory): they read nothing while no media node runs
+    gauges.copy(&moqui_rtc::SfuStats::default());
     tracing::info!("Call media stopped");
 }
 
@@ -423,6 +431,10 @@ impl Driver<'_> {
                     let addr = *addr;
                     self.sfu.handle_receive(Instant::now(), Proto::Tcp, from, addr, &data);
                 }
+            }
+            Command::Tcp { addr, streams } => {
+                self.sfu.set_tcp_candidates(vec![addr]);
+                self.tcp = Some((addr, streams));
             }
             Command::CloseLeg { room, leg } => {
                 if let Some(revoke) = &self.revoke {

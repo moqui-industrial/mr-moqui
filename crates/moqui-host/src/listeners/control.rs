@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The registry behind core's `moqui_core::listeners` slot (plans/Runtime-Config.md §8.1), so the services in core and
+//! The registry behind core's `moqui_core::listeners` slot (plans/archive/Runtime-Config.md §8.1), so the services in core and
 //! devkit read and reconcile the listeners without depending on the host. A service runs with an ExecutionContext
 //! entered, so a reconcile asked here only enqueues to the worker and waits for its answer; it never runs a pass on the
 //! service's thread. The conf's `listeners` group hook (§3.2, §8.2) only enqueues too: a conf reload or a setting set
@@ -105,9 +105,11 @@ impl ListenerControl for HostControl {
     }
 }
 
-/// Where the listener `name` binds by the running conf while it is not bound: SSH's and SMTP's host (127.0.0.1 when
-/// empty); a web listener's address as its pass takes it (gRPC's own `grpc-listen-bind`, else `http-bind`, every
-/// address when empty); any other on every address, which a port held on any one address fails.
+/// Where the listener `name` binds by the running conf while it is not bound: SSH's, SMTP's, call media's and SIP's host
+/// (127.0.0.1 when empty), TURN's (call media's when empty); XMPP's `xmpp-server@host`, the STARTTLS port's (every
+/// address when empty); a web listener's address as its
+/// pass takes it (gRPC's own `grpc-listen-bind`, else `http-bind`, every address when empty); any other on every
+/// address, which a port held on any one address fails.
 fn conf_host(factory: &ExecutionContextFactory, bind: &ListenBind, name: &str) -> Result<String, String> {
     let setting = |selector: &str| {
         factory
@@ -125,6 +127,17 @@ fn conf_host(factory: &ExecutionContextFactory, bind: &ListenBind, name: &str) -
     match name {
         "SSH" => Ok(local(setting("ssh-server@host"))),
         "SMTP" => Ok(local(setting("smtp-server@listen-host"))),
+        "XMPP" => Ok(match setting("xmpp-server@host") {
+            host if host.is_empty() => "0.0.0.0".to_string(),
+            host => host,
+        }),
+        "Call media" => Ok(local(setting("media-server@host"))),
+        "SIP" => Ok(local(setting("sip-server@host"))),
+        // TURN binds call media's address while its own host is empty
+        "TURN" => Ok(match setting("media-server/turn-server@host") {
+            host if host.is_empty() => local(setting("media-server@host")),
+            host => host,
+        }),
         "HTTP" | "HTTPS" | "gRPC" => {
             let own = if name == "gRPC" {
                 setting("webapp-list/webapp[webroot]@grpc-listen-bind")

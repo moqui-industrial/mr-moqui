@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! Approvals (plans/LLM-A2A-Assist.md 4.8, D3 and D4): every write an agent makes is an `AgentApproval` the server
+//! Approvals (plans/archive/LLM-A2A-Assist.md 4.8, D3 and D4): every write an agent makes is an `AgentApproval` the server
 //! issues, bound to the user, the agent, the tool and the canonical hash of exactly what runs, single use and
 //! expiring, and decided only by its user in an interactive session.
 //!
@@ -72,10 +72,13 @@ pub enum ApprovalStatus {
     /// It began (Executing) and the step running it stopped before it recorded what the write came to: it may have
     /// taken effect, and it never runs again.
     UnknownOutcome,
+    /// It ran (Executed) and was undone afterwards: an application's undo of what it changed, such as a skill
+    /// change put back to its earlier version (`revertedDate`).
+    Reverted,
 }
 
 impl ApprovalStatus {
-    pub const ALL: [ApprovalStatus; 10] = [
+    pub const ALL: [ApprovalStatus; 11] = [
         ApprovalStatus::Pending,
         ApprovalStatus::Approved,
         ApprovalStatus::Executing,
@@ -86,6 +89,7 @@ impl ApprovalStatus {
         ApprovalStatus::Conflict,
         ApprovalStatus::HandedOff,
         ApprovalStatus::UnknownOutcome,
+        ApprovalStatus::Reverted,
     ];
 
     pub fn status_id(self) -> &'static str {
@@ -100,6 +104,7 @@ impl ApprovalStatus {
             ApprovalStatus::Conflict => "AgaConflict",
             ApprovalStatus::HandedOff => "AgaHandedOff",
             ApprovalStatus::UnknownOutcome => "AgaUnknownOutcome",
+            ApprovalStatus::Reverted => "AgaReverted",
         }
     }
 
@@ -116,6 +121,7 @@ impl ApprovalStatus {
             ApprovalStatus::Conflict => "conflict",
             ApprovalStatus::HandedOff => "handed-off",
             ApprovalStatus::UnknownOutcome => "unknown-outcome",
+            ApprovalStatus::Reverted => "reverted",
         }
     }
 
@@ -130,7 +136,8 @@ impl ApprovalStatus {
 
 /// Every allowed move, the `StatusFlowTransition` rows of `data/AgentTypeData.xml` (a test compares the two). Approved
 /// goes to Failed when the arguments about to run do not hash to the approved ones, and to Expired when its run ends
-/// before it runs; Executing goes to UnknownOutcome when the step running it stopped before it recorded the result.
+/// before it runs; Executing goes to UnknownOutcome when the step running it stopped before it recorded the result;
+/// Executed goes to Reverted when an application undoes what it ran.
 pub const TRANSITIONS: &[(ApprovalStatus, ApprovalStatus)] = &[
     (ApprovalStatus::Pending, ApprovalStatus::Approved),
     (ApprovalStatus::Pending, ApprovalStatus::Rejected),
@@ -146,6 +153,7 @@ pub const TRANSITIONS: &[(ApprovalStatus, ApprovalStatus)] = &[
     (ApprovalStatus::Executing, ApprovalStatus::UnknownOutcome),
     (ApprovalStatus::HandedOff, ApprovalStatus::Executed),
     (ApprovalStatus::HandedOff, ApprovalStatus::Expired),
+    (ApprovalStatus::Executed, ApprovalStatus::Reverted),
 ];
 
 /// What an approval runs (`targetKind`).
@@ -672,7 +680,7 @@ pub fn load_for_owner(facade: &EntityFacade, approval_id: &str, user_id: &str) -
 }
 
 /// Whether the run being made has an executed approval of `target_name`: a grant that covers the rest of the run, as
-/// the dev tools' `terminal` tool's first read of a session covers its later ones (plans/Terminal-Fancy2.md D4). False
+/// the dev tools' `terminal` tool's first read of a session covers its later ones (plans/archive/Terminal-Fancy2.md D4). False
 /// with no run, and when the rows cannot be read.
 #[must_use]
 pub fn executed_in_run(ctx: &TurnContext<'_>, target_name: &str) -> bool {
@@ -777,7 +785,8 @@ pub fn resumed(view: &ApprovalView) -> Result<Resumed, Error> {
         | ApprovalStatus::Executed
         | ApprovalStatus::Failed
         | ApprovalStatus::HandedOff
-        | ApprovalStatus::UnknownOutcome => Resumed::Done(format!(
+        | ApprovalStatus::UnknownOutcome
+        | ApprovalStatus::Reverted => Resumed::Done(format!(
             "This approval is {} already, so it was not run again.",
             view.status.as_str()
         )),

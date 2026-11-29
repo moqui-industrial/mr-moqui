@@ -9,8 +9,27 @@ Most browsers reach a call's media node on its UDP media port ([WebRTC](WebRTC.m
   [plans/archive/Comms-Framework.md](../../plans/archive/Comms-Framework.md) §6.5.
 
 Both need the `rtc` feature and a media node (`media-server@enabled`). The embedded TURN server runs while
-`media-server/turn-server@enabled` is true, on each of its ports that is not empty; ICE-TCP while `media-server@tcp-port`
-is set.
+`media-server/turn-server@enabled` is true and call media runs, on each of its ports that is not empty; ICE-TCP while
+`media-server@tcp-port` is set.
+
+Both apply while the server runs ([Runtime-Config](../../plans/archive/Runtime-Config.md) RC8). TURN is a listener of its own
+(its row on System Home and in Services and ports): turned on while call media is off it is Failed, naming call media,
+and it starts in the same pass that turns call media on, since its relay peer is the media node's port and only the
+media node registers and advertises its URLs. A change of `port`, `tls-port`, `tls443-host`, `host`, `public-host`,
+`relay-ports` or `auth-secret` starts a new TURN server. When none of its ports collides with the old one's (a new
+`port`, say), it starts beside the old one and the media node registers its URLs at once, so a browser asking for ICE
+servers gets the new ones, while the old server's relays end 5 seconds later. When they collide (the same `port` with
+a new `tls-port`, `public-host`, `relay-ports` or secret), the old server stops first: its URLs go at once, its relays
+end 5 seconds later, and the new one starts then, so for about those 5 seconds this server gives browsers no TURN URL.
+"End connections now", for TURN or for call media, ends the old relays at once, also while they drain.
+`public-host` is compared as written; a name is looked up as a server starts (call media's public address when it does
+not resolve), so a name that resolves elsewhere later starts no new server. `allowed-peers`, `max-allocations` and
+`max-kbps` apply to the running server, for new permissions and allocations; `credential-hours` and `external-urls` are
+read each time ICE servers are asked for. Each listener opens on its own: one that does not bind is named on the row and
+opened on the same server by the 30-second retry, its relays undisturbed. ICE-TCP is call media's: a change of
+`media-server@tcp-port` starts call media again, ending its calls, and an ICE-TCP port that does not bind is named on
+call media's row and opened on the running media node by the 30-second retry, its calls undisturbed; the legs that
+join from then on are offered it, and those already in a call keep what they were offered.
 
 ## Settings
 
@@ -81,15 +100,19 @@ the legs their credentials, and the edge node's TURN checks them. Each pairing h
 fingerprint and when it paired, with the edge node's `media-server/turn-server@auth-secret`, which only the edge node holds; a node paired
 again under the same id gets a new secret, and the credentials from before are refused. A node id may not hold `@`. The edge node tells a local node its pairing's secret in the answer
 to the link's Hello, on an up connection whose keys both ends pinned (never in a Hello, which a check before pairing
-also gets). The local node keeps it in memory, never logged, stored or shown, replaced by each new link and forgotten
+also gets), and again with every Ping answer on that connection that tells the edge node's Hello again: any change
+to its media, TURN, SIP, mail or XMPP, a media or TURN restart, or the first Ping after a Hello whose pairing realm or
+TURN salt could not be read; only while the pairing is active with that connection's key, and never as an empty value
+for a secret that could not be read. The local node keeps it in memory, never logged, stored or shown, replaced by each new link and each such answer and forgotten
 at unpairing, and `make#IceServers` signs the edge node's TURN URLs with it (`mediaNodeId`), with a username that
 names the pairing: `<expiry>:<callLegId>@<pairing>` (the id the local node paired as; read so only on a node that
 takes links, so an `@` in a leg elsewhere, an XMPP user's, is no pairing). `media-server/turn-server@external-urls`
 get a second entry signed with the local node's own secret and the plain username. The edge node's TURN checks a
 username that names a pairing with that pairing's secret, and takes it only while the pairing is active (it reads the
 active pairings every second); a leg of a pairing is never an XMPP user's own, so it relays only to the media
-ports. Changing the edge node's secret takes effect for the local nodes at their next link; credentials signed with the
-old one stop working on the edge node at once.
+ports. Changing the edge node's secret restarts its TURN, and a local node linked already is told its pairing's new
+secret within a Ping (15 s), in the Ping's answer on the same up connection (as TURN turned on or off is); credentials
+signed with the old one stop working on the edge node at once.
 
 The Edge Node wizard checks this end to end (Apply and Test, plans/archive/Edge-Node.md §5.7): Apply says whether the link
 handed the secret over; Test has `make#IceServers` sign the edge node's URLs for a probe leg (`edgeSetupProbe.<random>`,

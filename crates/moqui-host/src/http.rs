@@ -36,11 +36,15 @@ use tokio::net::TcpListener;
 
 use crate::guard::{setting, Event, Guard, GuardConf};
 use crate::notws;
+use carried::Carried;
 
 pub(crate) mod admission;
-// each connection's listener and its closing signal, which long-lived handlers end on (plans/Runtime-Config.md §8.3)
+// the switches of the services carried on the web listeners, read on each request of their routes
+// (plans/archive/Runtime-Config.md §3.8)
+pub(crate) mod carried;
+// each connection's listener and its closing signal, which long-lived handlers end on (plans/archive/Runtime-Config.md §8.3)
 mod closing;
-// the web listeners' context and loops, which the listener registry starts and stops (plans/Runtime-Config.md §8.1)
+// the web listeners' context and loops, which the listener registry starts and stops (plans/archive/Runtime-Config.md §8.1)
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod listening;
 mod serve;
@@ -50,7 +54,7 @@ pub(crate) mod upload;
 
 pub(crate) use closing::{Closing, Grace, OnListener, StopSignal};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-pub(crate) use listening::{AddressHold, ServeTask, WebContext};
+pub(crate) use listening::{AddressHold, GrpcNames, ServeTask, WebContext};
 #[cfg(feature = "edge")]
 pub(crate) use serve::h2_request_form;
 pub(crate) use serve::{http1_builder, run_connection, Activity, Http, Listening, Serving};
@@ -238,7 +242,7 @@ struct RequestTelemetry {
 type TokenRoutes = Arc<dyn Fn() -> Arc<moqui_core::screen::token_route::Redaction> + Send + Sync>;
 
 /// Build the web app once, start the web listeners through the listener registry (HTTP, HTTPS or its standby, gRPC:
-/// the web pass, plans/Runtime-Config.md §3.1), publish the local addresses, and serve until `stop` is dropped or a
+/// the web pass, plans/archive/Runtime-Config.md §3.1), publish the local addresses, and serve until `stop` is dropped or a
 /// ctrl-c arrives; then stop the web listeners on a blocking thread. With no web bind nothing listens, and the app is
 /// reached in process only ([`crate::in_process::InProcess`], which every server has); `http` is then reported as
 /// port 0. `tls` is the HTTPS listener's TLS material, built whenever there is a web bind so HTTPS can be turned on
@@ -254,9 +258,13 @@ pub(crate) async fn listen(
     termination: Termination,
     ready: Sender<Result<ListenReport, String>>,
 ) -> Result<(), Error> {
-    // the certificates are an edge node's link's only when HTTPS serves at boot: with HTTPS off, or with no
-    // certificate (no certificate to pair with), the node takes no links until a restart; its listener, turned on or
-    // waiting for ACME, answers the web and ACME's challenges alone (plans/Runtime-Config.md §3.3)
+    // the keys of the certificates set up with ACME, held in memory from their rows, before anything below reads the
+    // certificates: a node whose only certificate came from ACME starts with it, as one with its key in a file does
+    crate::acme::load(&factory, tls.as_ref().map(|material| Arc::clone(&material.certs))).await;
+    // the certificates are an edge node's link's only when HTTPS serves one at boot that is not the self-signed one:
+    // with HTTPS off, or with no certificate to pair with (the self-signed one does not count), the node takes no links
+    // until a restart; its listener, turned on, serving the self-signed certificate or waiting for ACME, answers the
+    // web and ACME's challenges alone, and the link is never given the self-signed one (plans/archive/Runtime-Config.md §3.3)
     let https_at_boot = moqui_core::context::conf_env::switch_on(
         &factory
             .conf_value(moqui_core::listeners::HTTPS_SWITCH.enabled)
@@ -265,20 +273,18 @@ pub(crate) async fn listen(
     );
     let certs = tls
         .as_ref()
-        .filter(|material| https_at_boot && !material.certs.is_empty())
-        .map(|material| Arc::clone(&material.certs) as Arc<dyn rustls::server::ResolvesServerCert>);
+        .filter(|material| https_at_boot && material.certs.serves() == crate::tls::Serves::Certificates)
+        .map(|material| material.certs.without_self_signed());
     let cert_store = tls.as_ref().map(|material| Arc::clone(&material.certs));
     #[cfg(feature = "grpc")]
-    let grpc_tls = tls.as_ref().map(|material| Arc::clone(&material.config));
+    let grpc_tls = tls.as_ref().map(|material| Arc::clone(&material.grpc_config));
     let tls_config = tls.as_ref().map(|material| Arc::clone(&material.config));
-    let notws = endpoint_enabled(&factory, "/notws");
-    let termws = cfg!(feature = "tui") && endpoint_enabled(&factory, "/termws");
-    #[cfg(feature = "code")]
-    let agentws = crate::agentws::enabled(&factory);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (limits, guard) = protection(&factory);
     let guard = Arc::new(guard);
     guard.log_start(&factory);
+    // the SSH server asks the same guard: a banned client is refused at accept, its sign-ins counted (§3.9)
+    crate::guard::publish(&factory, &guard);
     // its bans told to and taken from the cluster and the edge links, and its view in the System app (plans/Edge-Node2.md §4.3)
     crate::guard_share::install(&factory, &guard);
     // a conf reload that changes the webapp's web-protection rules gives the guard the new ones; the listener limits
@@ -300,39 +306,47 @@ pub(crate) async fn listen(
     reload_conf_on_hangup(&factory, shutdown_rx.clone());
     crate::monitor::register_guard_gauges(&factory, &guard);
     tokio::spawn(sweep(Arc::clone(&guard), shutdown_rx.clone()));
-    // the certificates of the names set up with ACME, written by each member, and the late bind's signal
+    // the certificates of the names set up with ACME, written by each member, and the late bind's signal, from now on
+    // (the first sync was `acme::load`'s above)
     crate::acme::start(&factory, shutdown_rx.clone());
+    // the state every route is served with, made before the routes: a switched one hands a request it does not serve to
+    // the screens with it
+    let state = Arc::new(HttpState {
+        factory: Arc::clone(&factory),
+        shutdown: shutdown_rx.clone(),
+        limits,
+        guard: Arc::clone(&guard),
+        uploads: Arc::default(),
+    });
+    // the services carried on these listeners are mounted always and read their switches on each request; a switch
+    // turned off ends what its routes hold open (plans/archive/Runtime-Config.md §3.8)
+    carried::install(&factory);
+    // what the notification socket carries (co-editing, sheets, calls), made whether or not its switch is on now, so a
+    // socket turned on while the server runs carries it too
+    notws::collab::install(&factory, shutdown_rx.clone());
+    notws::calc::install(&factory, shutdown_rx.clone());
+    notws::rtc::install(&factory, shutdown_rx.clone());
     // Text responses are compressed when the client accepts gzip (`Compressible`).
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics));
-    // The notification socket, unless the webapp's `/notws` endpoint has enabled="false"; the html and qvt clients
-    // connect when the property is set.
-    let app = if notws {
-        moqui_lib::env::set_property(notws::ENDPOINT_PROPERTY, "/notws");
-        notws::collab::install(&factory, shutdown_rx.clone());
-        notws::calc::install(&factory, shutdown_rx.clone());
-        notws::rtc::install(&factory, shutdown_rx.clone());
-        // a call guest's socket (the /call/<token> page; notws/rtc.rs), with no session: the rtc feature
-        let app = notws::rtc::guest_route(app);
-        app.route("/notws", get(notws::upgrade).connect(notws::upgrade))
-    } else {
-        moqui_lib::env::set_property(notws::ENDPOINT_PROPERTY, "");
-        app
-    };
-    // The browser terminal, unless the `/termws` endpoint has enabled="false"; the account menu offers it when the
-    // property is set.
+    // The notification socket and a call guest's socket (the /call/<token> page; notws/rtc.rs, the rtc feature), while
+    // the webapp's `/notws` endpoint is on; the html and qvt clients connect while the property `carried` sets is.
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Notws,
+        notws::rtc::guest_route(Router::new()).route("/notws", get(notws::upgrade).connect(notws::upgrade)),
+    ));
+    // The browser terminal, while the `/termws` endpoint is on; the account menu offers it while its property is set.
     #[cfg(feature = "tui")]
-    let app = if termws {
-        moqui_lib::env::set_property(crate::termws::ENDPOINT_PROPERTY, "/termws");
-        app.route("/termws", get(crate::termws::upgrade).connect(crate::termws::upgrade))
-    } else {
-        moqui_lib::env::set_property(crate::termws::ENDPOINT_PROPERTY, "");
-        app
-    };
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Termws,
+        Router::new().route("/termws", get(crate::termws::upgrade).connect(crate::termws::upgrade)),
+    ));
     // The Workbench agent of the Assist drawer (Codex's app-server in the user's sandbox), while the sandbox command
-    // is set; the Assist bootstrap offers it when the property is set.
-    let app = if crate::codexws::enabled() && endpoint_enabled(&factory, "/codexws") {
+    // is set and the webapp's `/codexws` endpoint is on; the Assist bootstrap offers it when the property is set.
+    let app = if crate::codexws::enabled() && moqui_core::web::endpoint::endpoint_on(&factory, "/codexws", "true") {
         moqui_lib::env::set_property(crate::codexws::ENDPOINT_PROPERTY, "/codexws");
         app.route("/codexws", get(crate::codexws::upgrade).connect(crate::codexws::upgrade))
     } else {
@@ -342,37 +356,64 @@ pub(crate) async fn listen(
     // The Agent Code socket and its descriptor, while the `/agentws` endpoint is on (agentws.rs: on a dev instance by
     // default).
     #[cfg(feature = "code")]
-    let app = if agentws {
-        app.route(
-            "/agentws",
-            get(crate::agentws::upgrade).connect(crate::agentws::upgrade),
-        )
-        .route("/.well-known/moqui/agent-code", get(crate::agentws::descriptor))
-    } else {
-        app
-    };
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Agentws,
+        Router::new()
+            .route(
+                "/agentws",
+                get(crate::agentws::upgrade).connect(crate::agentws::upgrade),
+            )
+            .route("/.well-known/moqui/agent-code", get(crate::agentws::descriptor)),
+    ));
+    // git over HTTP and Git LFS, while git-server@http-enabled is on
     #[cfg(feature = "git")]
-    let app = app
-        .route("/git/{*rest}", axum::routing::any(crate::git_http::handle))
-        // the runner REST of the CI engine (docs/interfaces/Pipelines.md): tokens, no session
-        .route("/ci/runner/{*rest}", axum::routing::any(crate::git_http::handle_runner));
-    // the event stream of an agent run and its catch-up (the Assist drawer)
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::GitHttp,
+        Router::new().route("/git/{*rest}", axum::routing::any(crate::git_http::handle)),
+    ));
+    // the runner REST of the CI engine (docs/interfaces/Pipelines.md): tokens, no session, while git-ci@runner-enabled
+    // is on
+    #[cfg(feature = "git")]
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::CiRunner,
+        Router::new().route("/ci/runner/{*rest}", axum::routing::any(crate::git_http::handle_runner)),
+    ));
+    // the event stream of an agent run and its catch-up (the Assist drawer), and the A2A, MCP and gateway routes, each
+    // behind its switch
     #[cfg(feature = "llm")]
-    let app = crate::llm::routes(app);
-    // the DAV server (CalDAV, CardDAV, WebDAV over drives), with the well-known addresses clients look for
-    let app = app
-        .route("/dav", axum::routing::any(crate::dav_http::handle))
-        .route("/dav/", axum::routing::any(crate::dav_http::handle))
-        .route("/dav/{*rest}", axum::routing::any(crate::dav_http::handle))
-        .route("/.well-known/caldav", axum::routing::any(crate::dav_http::handle))
-        .route("/.well-known/carddav", axum::routing::any(crate::dav_http::handle));
+    let app = crate::llm::routes(app, &state);
+    // the DAV server (CalDAV, CardDAV, WebDAV over drives), with the well-known addresses clients look for, while
+    // dav-server@enabled is on
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Dav,
+        Router::new()
+            .route("/dav", axum::routing::any(crate::dav_http::handle))
+            .route("/dav/", axum::routing::any(crate::dav_http::handle))
+            .route("/dav/{*rest}", axum::routing::any(crate::dav_http::handle))
+            .route("/.well-known/caldav", axum::routing::any(crate::dav_http::handle))
+            .route("/.well-known/carddav", axum::routing::any(crate::dav_http::handle)),
+    ));
+    // the OTLP/HTTP receiver, while telemetry/receiver@enabled is on
     #[cfg(feature = "telemetry")]
-    let app = crate::monitor::routes(app);
-    // the chat bridges' webhooks and the files of their messages (src/channels.rs), when channels@webhooks-enabled
-    let app = crate::channels::routes(app, &factory);
-    // XMPP over WebSocket and its file uploads, while the XMPP server runs (xmpp-server@enabled)
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Otlp,
+        crate::monitor::routes(Router::new()),
+    ));
+    // the chat bridges' webhooks and the files of their messages (src/channels.rs), while channels@webhooks-enabled is on
+    let app = app.merge(carried::gated(
+        &state,
+        Carried::Webhooks,
+        crate::channels::routes(Router::new()),
+    ));
+    // XMPP over WebSocket and its file uploads, mounted whatever the XMPP server does: they answer 404 while it is off,
+    // and serve it once it is turned on (plans/archive/Runtime-Config.md RC8); the WebSocket while its switch is on too (RC9)
     #[cfg(feature = "xmpp")]
-    let app = crate::xmpp::routes(app, &factory);
+    let app = crate::xmpp::routes(app, &state);
     // a host whose root screen refuses the framework's routes (root-screen framework-routes="refuse", a site of its
     // own, plans/Edge-Node2.md §4.2) gets none of the routes above but git, LFS and the CI runner REST; the screens'
     // fallback decides the rest
@@ -401,13 +442,7 @@ pub(crate) async fn listen(
     let link_factory = Arc::clone(&factory);
     let app = app
         .layer(tower_http::compression::CompressionLayer::new().compress_when(Compressible))
-        .with_state(Arc::new(HttpState {
-            factory,
-            shutdown: shutdown_rx.clone(),
-            limits,
-            guard: Arc::clone(&guard),
-            uploads: Arc::default(),
-        }));
+        .with_state(state);
     let web = WebApp {
         allowed_hosts: serve::allowed_hosts_property(),
         ..WebApp::new(app, limits, Arc::clone(&guard))
@@ -435,22 +470,35 @@ pub(crate) async fn listen(
         edge: started.front,
         ..web
     };
-    // gRPC on the HTTPS listener over HTTP/2: the OTLP receiver's and the PASS authority's services, those that are on,
-    // whenever HTTPS can serve (it may be turned on later)
+    // gRPC on the HTTPS listener over HTTP/2 whenever HTTPS can serve (it may be turned on later): the OTLP receiver's
+    // services, which answer as for no such service while its switches are off (plans/archive/Runtime-Config.md §3.8), and the
+    // PASS authority's while its switch was on at the start; its row names those that are on as it starts
     #[cfg(feature = "grpc")]
-    let web_grpc = (tls_config.is_some() && crate::tls::http2_enabled())
-        .then(|| crate::grpc_listen::web_routes(&grpc_factory))
-        .flatten();
+    let web_grpc =
+        (tls_config.is_some() && crate::tls::http2_enabled()).then(|| crate::grpc_listen::web_routes(&grpc_factory));
     #[cfg(feature = "grpc")]
-    let https_grpc = web_grpc.as_ref().map(|(_, names)| names.clone());
+    let https_grpc: Option<GrpcNames> = web_grpc.as_ref().map(|_| {
+        let factory = Arc::clone(&grpc_factory);
+        Arc::new(move || crate::grpc_listen::web_names(&factory)) as GrpcNames
+    });
     #[cfg(not(feature = "grpc"))]
-    let https_grpc: Option<String> = None;
+    let https_grpc: Option<GrpcNames> = None;
+    // a gRPC call reaches the services only while one is on, read for each call; while none is, it goes through the web
+    // protection to the screens' 404 as any request does
+    #[cfg(feature = "grpc")]
+    let grpc_serves: Option<serve::GrpcServes> = web_grpc.as_ref().map(|_| {
+        let factory = Arc::clone(&grpc_factory);
+        let switches = carried::switches(&grpc_factory);
+        let pass = crate::pass_authority::direct_enabled();
+        Arc::new(move || pass || switches.serves(&factory, Carried::OtlpGrpc)) as serve::GrpcServes
+    });
     // a host whose root screen refuses the framework's routes gets no gRPC service either (plans/Edge-Node2.md §4.2)
     #[cfg(feature = "grpc")]
     let web = {
         let factory = Arc::clone(&grpc_factory);
         WebApp {
-            grpc: web_grpc.map(|(routes, _)| routes),
+            grpc: web_grpc,
+            grpc_serves,
             refusing_host: Some(Arc::new(move |host: &str| {
                 moqui_core::screen::info::host_refuses_framework_routes(&factory, host)
             })),
@@ -458,6 +506,8 @@ pub(crate) async fn listen(
         }
     };
     let edge = started.acceptor;
+    #[cfg(feature = "edge")]
+    let edge_tunnels = started.tunnels;
     // the manager link (plans/archive/Vault-Instances.md §4.4): on a manager the hand-off of moqui-manage/1, which an edge node's
     // listener does not take; on a managed instance its dialer, unless its sealed gate started it
     let manage = crate::manage_link::start(&link_factory, shutdown_rx.clone(), edge.is_some()).acceptor;
@@ -465,7 +515,7 @@ pub(crate) async fn listen(
         crate::in_process::InProcess::new(web.clone(), tokio::runtime::Handle::current(), shutdown_rx.clone());
     // the web listeners' context, then the web pass: each binds and serves (HTTP, HTTPS, also while ACME wants it with
     // no certificate yet, gRPC) and records its startup report row; one that fails to bind is a Failed row, and the
-    // start goes on (plans/Runtime-Config.md §6)
+    // start goes on (plans/archive/Runtime-Config.md §6)
     let tls = tls_config.map(|config| Tls {
         acceptor: tokio_rustls::TlsAcceptor::from(config),
         edge: edge.clone(),
@@ -489,6 +539,8 @@ pub(crate) async fn listen(
         guard: Arc::clone(&guard),
         #[cfg(feature = "grpc")]
         grpc_tls,
+        #[cfg(feature = "edge")]
+        edge_tunnels,
     });
     let pass = {
         let listeners = listeners.clone();
@@ -526,9 +578,10 @@ pub(crate) async fn listen(
         .address(crate::listeners::HTTP)
         .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)));
     let https_address = listeners.address(crate::listeners::HTTPS);
-    // the services and the conf reach the listeners through the factory from now on (plans/Runtime-Config.md §3.6)
+    // the services and the conf reach the listeners through the factory from now on (plans/archive/Runtime-Config.md §3.6)
     crate::listeners::control::install_control(&link_factory, &listeners);
-    // HTTPS with no certificate binds while ACME wants it, and serves once one is there: either change is a pass
+    // HTTPS with no certificate binds while ACME wants it, and serves once one is there; the self-signed one gives way to
+    // a certificate of its own: each change is a pass
     if let Some(certs) = cert_store {
         tokio::spawn(watch_https_signals(
             listeners.clone(),
@@ -546,12 +599,12 @@ pub(crate) async fn listen(
         posts,
         in_process: in_process.clone(),
     }));
+    // each carried service's routes are mounted whatever its switch says, and answer while it is on
     crate::startup_report::log(
         &link_factory,
         &format!(
-            "/health, /metrics, /dav, {}{}{}{}the webapp's servlets",
-            if notws { "/notws, " } else { "" },
-            if termws { "/termws, " } else { "" },
+            "/health, /metrics, /dav, /notws, {}{}{}the webapp's servlets",
+            if cfg!(feature = "tui") { "/termws, " } else { "" },
             if crate::codexws::enabled() { "/codexws, " } else { "" },
             if cfg!(feature = "git") { "/git, " } else { "" },
         ),
@@ -585,9 +638,10 @@ pub(crate) async fn listen(
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 const CERTIFICATE_CHECK: Duration = Duration::from_secs(5);
 
-/// Ask `listeners` for a pass when ACME starts or stops wanting the HTTPS listener (`Signal("ACME")`), or when `certs`
-/// gets its first certificate or loses its last (`Signal("certificate")`), until the process stops: what HTTPS wants
-/// changes with them (plans/Runtime-Config.md §8.3). Nobody waits for those passes; each records its rows.
+/// Ask `listeners` for a pass when ACME starts or stops wanting the HTTPS listener (`Signal("ACME")`), or when what
+/// `certs` serves changes (`Signal("certificate")`: its first certificate or its last, the self-signed one or one of
+/// its own), until the process stops: what HTTPS wants changes with them (plans/archive/Runtime-Config.md §3.3, §8.3). Nobody
+/// waits for those passes; each records its rows.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 async fn watch_https_signals(
     listeners: crate::listeners::Registry,
@@ -600,11 +654,11 @@ async fn watch_https_signals(
         drop(listeners.request(ReconcileRequest::new(Cause::Signal(signal)), Duration::ZERO));
     };
     let mut wanted = acme.wanted();
-    let empty = |certs: Arc<crate::tls::CertStore>| async move {
+    let serves = |certs: Arc<crate::tls::CertStore>| async move {
         // the store reads its directory again when its listing is old: not on the runtime's threads
-        tokio::task::spawn_blocking(move || certs.is_empty()).await.ok()
+        tokio::task::spawn_blocking(move || certs.serves()).await.ok()
     };
-    let mut had_none = empty(Arc::clone(&certs)).await;
+    let mut served = serves(Arc::clone(&certs)).await;
     // its own timer, which an ACME change does not start again
     let mut look_again = tokio::time::interval(CERTIFICATE_CHECK);
     look_again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -628,9 +682,9 @@ async fn watch_https_signals(
             _ = look_again.tick() => true,
         };
         if look {
-            let none = empty(Arc::clone(&certs)).await;
-            if none.is_some() && none != had_none {
-                had_none = none;
+            let now = serves(Arc::clone(&certs)).await;
+            if now.is_some() && now != served {
+                served = now;
                 ask("certificate");
             }
         }
@@ -705,7 +759,7 @@ impl Tls {
 
 /// Serve `web` as the listener `name`, telling `listening` its connections and when its port is let go, until `stop`
 /// comes, taking one of `permits` for each open connection; then let the port go at once and every open connection
-/// finish, as `axum::serve` does, for the grace `stop` gives (plans/Runtime-Config.md §3.1: `limits.shutdown` for the
+/// finish, as `axum::serve` does, for the grace `stop` gives (plans/archive/Runtime-Config.md §3.1: `limits.shutdown` for the
 /// process stop, `LIVE_STOP_GRACE` or none for a live stop), or until it says to end them now; what is still open then
 /// is dropped, upgraded sockets included. Each connection is served here rather than by
 /// `axum::serve`, which gives hyper no timer, so that `header_read_timeout` takes effect. With `tls` the handshake runs
@@ -1276,7 +1330,7 @@ async fn dispatch_screen(
         .get::<moqui_core::web::RequestVia>()
         .copied()
         .unwrap_or_default();
-    // which listener it came over, for the listener services' lockout guard (plans/Runtime-Config.md §3.6)
+    // which listener it came over, for the listener services' lockout guard (plans/archive/Runtime-Config.md §3.6)
     web.listener = parts.extensions.get::<OnListener>().map(|on| on.name.to_string());
     web.headers = header_map(&parts.headers);
     web.query = moqui_core::web::form_pairs(parts.uri.query().unwrap_or(""));
@@ -1927,12 +1981,6 @@ fn pool_stats(factory: &ExecutionContextFactory) -> Option<PoolStats> {
     let facade = factory.entity()?;
     let transactions = facade.transactions_for("moqui.basic.Enumeration").ok()?;
     Some(transactions.stats())
-}
-
-/// Whether the `webroot` webapp's `endpoint` at `path` is on: `enabled` `true` (the default), `false`, or `dev`; any
-/// other value is an error and off (`moqui_core::web::endpoint`).
-fn endpoint_enabled(factory: &ExecutionContextFactory, path: &str) -> bool {
-    moqui_core::web::endpoint::endpoint_on(factory, path, "true")
 }
 
 /// True when `ip` is in `configured` (the webapp's `status-ips`, comma-separated) or is a [`crate::local_peer`]: any in

@@ -111,7 +111,7 @@ fn every_runtime_conf_parses_merges_over_the_default_and_passes_the_schema() {
             .map(line),
     );
     let base_count = problems.len();
-    // no retired property, attribute or value (plans/Runtime-Config.md §8.2): the boot would refuse it
+    // no retired property, attribute or value (plans/archive/Runtime-Config.md §8.2): the boot would refuse it
     if let Err(err) = moqui_core::context::conf_env::refuse_retired(&base) {
         problems.push(format!("MoquiDefaultConf.xml: {err}"));
     }
@@ -159,4 +159,49 @@ fn every_runtime_conf_parses_merges_over_the_default_and_passes_the_schema() {
             dir.display()
         );
     }
+}
+
+/// Less attack surface (plans/Sealed-Secrets.md §3.9 and S12, plans/archive/Runtime-Config.md §3.9): the default conf opens
+/// HTTPS and SSH and nothing else. Every listener with a switch has it written off but those two; the cluster port
+/// opens only while there is a cluster; the edge node's conf tunnel ports are empty; and the gRPC services, which the
+/// dedicated gRPC port serves, are off.
+#[test]
+fn the_default_conf_opens_only_https_and_ssh() {
+    let path = repo().join("runtime/components/base/framework/conf/MoquiDefaultConf.xml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let conf = MNode::parse_text("MoquiDefaultConf.xml", &text).unwrap();
+    let value = |selector: &str| moqui_core::context::conf_env::conf_attribute(&conf, selector);
+    for listener in moqui_core::listeners::SWITCHES {
+        let wanted = if matches!(listener.name, "HTTPS" | "SSH") {
+            "true"
+        } else {
+            "false"
+        };
+        assert_eq!(
+            value(listener.enabled),
+            wanted,
+            "{} ({}) is not written {wanted} in MoquiDefaultConf.xml",
+            listener.name,
+            listener.enabled
+        );
+    }
+    assert_eq!(value("ssh-server@host"), "0.0.0.0", "SSH on every address");
+    assert_eq!(value("ssh-server@port"), "2222");
+    assert_eq!(value("webapp-list/webapp[webroot]@https-listen-port"), "8443");
+    assert_eq!(
+        value("cluster-member@listen"),
+        "auto",
+        "the cluster port only while there is a cluster"
+    );
+    for tunnel in ["edge@ssh-tunnel-port", "edge@xmpp-port", "edge@xmpp-tls-port"] {
+        assert_eq!(value(tunnel), "", "{tunnel} opens a port of the edge node's");
+    }
+    // written false
+    for service in ["pass-authority@grpc-enabled", "telemetry/receiver@grpc-enabled"] {
+        assert!(
+            !moqui_core::context::conf_env::switch_on(&value(service)),
+            "{service} is on in MoquiDefaultConf.xml"
+        );
+    }
+    assert_eq!(value("pass-authority@grpc-enabled"), "false");
 }

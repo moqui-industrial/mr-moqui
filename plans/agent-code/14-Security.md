@@ -37,7 +37,7 @@ the machine. MR Moqui cannot. This file lists every gate.
   While it is on, the screens, REST resources, services and tools are gated by `AgentCodeUse` and the sealed
   `AgentCodeHost` and `AgentCodeAdmin`. Today the route is mounted only when the switch is on at listen, and `endpoint`
   is a restart class, so a change waits for a restart; once [Runtime-Config
-  §3.8](../Runtime-Config.md#38-services-carried-on-a-listener) is built the route stays mounted and reads its switch on
+  §3.8](../archive/Runtime-Config.md#38-services-carried-on-a-listener) is built the route stays mounted and reads its switch on
   each request, so it turns off and on while the server runs ([09 §2.1](09-Wire-API.md#21-route-and-auth)).
 
 ## 2. Scopes
@@ -154,7 +154,7 @@ is written, the `code:*` rules above are T3's and not a storage format.
 |---|---|---|
 | Landlock (Linux 5.13+) | Write only to the work root, `<agent-code@home>/homes/<user>`, `/tmp/<thread>`; read deny for `runtime/conf`, `runtime/db`, `.env` | Small; no root; per process at spawn. Needs a fallback on older kernels and macOS. |
 | bubblewrap namespaces | Own mount view: only the work root, the home, system dirs read-only; no `runtime/` at all | Needs `bwrap` installed; harder with provider CLIs that need `~/.config`. |
-| Separate OS user (`agent-code@run-as`, started by [Terminal-Fancy2](../Terminal-Fancy2.md) TF6's sudo-gated `moqui term-exec` supervisor, the same path as a person's own OS account for host sessions) | Real OS boundary from the server's files | Needs root setup (a sudoers line and a root-owned `/etc/moqui/run-as.conf`); file ownership of work roots. |
+| Separate OS user (`agent-code@run-as`, started by [Terminal-Fancy2](../archive/Terminal-Fancy2.md) TF6's sudo-gated `moqui term-exec` supervisor, the same path as a person's own OS account for host sessions) | Real OS boundary from the server's files | Needs root setup (a sudoers line and a root-owned `/etc/moqui/run-as.conf`); file ownership of work roots. |
 | Container per thread | Strongest | Heavy; not for desktop. |
 
 Recommendation: Landlock on Linux in P2, the separate OS user as an admin option in P6 ([16](16-Phases.md) O7). macOS

@@ -40,6 +40,7 @@ mod dial;
 mod host;
 mod join;
 mod keystore;
+mod links;
 mod location;
 mod media;
 mod native;
@@ -166,7 +167,9 @@ pub fn run() {
             commands::location_share_stop,
             commands::location_share_status,
             commands::web_request,
-            commands::media_session
+            commands::media_session,
+            commands::fullscreen_orientation,
+            commands::opened_links
         ])
         .setup(move |app| {
             let embedded = files.take().ok_or("the app was set up twice")?;
@@ -351,7 +354,8 @@ fn clear_history(window: &tauri::WebviewWindow) {
 /// A navigation the page starts (a link, `location`): the shell's page and the server's pages stay in the webview, a
 /// server path on the shell's origin goes to the app origin, and the web opens outside.
 fn navigation(host: &Arc<MobileHost>, url: &Url) -> bool {
-    match goes(url, host.page.from().as_deref(), host.signed_in().is_some()) {
+    let app_ready = host.page_storage_ready() && host.signed_in().is_some();
+    match goes(url, host.page.from().as_deref(), app_ready) {
         Goes::Here => {
             host.page.navigating(Some(url));
             true
@@ -467,6 +471,12 @@ fn on_event(app: &AppHandle, event: RunEvent) {
                     match dial::nonce_of(&url).and_then(|nonce| native::take_dial_link(&nonce)) {
                         Some(number) => opened_dial(app, number),
                         None => log::warn!("A dial link the app did not make is refused"),
+                    }
+                } else if links::opened(&url) {
+                    // a web link to one of the build's hosts (src/links.rs): kept for the server page, which is told
+                    match app.try_state::<Arc<MobileHost>>() {
+                        Some(host) => host.tell_app_page(links::TELL_SCRIPT),
+                        None => log::info!("A web link before the app was set up: kept for the page"),
                     }
                 } else {
                     log::warn!("A link the app does not take: {}", url.scheme());

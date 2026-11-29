@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The MCP server (plans/LLM-A2A-Assist.md 4.16, D10; docs/ai/MCP.md), protocol version 2026-07-28, off by default
+//! The MCP server (plans/archive/LLM-A2A-Assist.md 4.16, D10; docs/ai/MCP.md), protocol version 2026-07-28, off by default
 //! (`llm-facade` `mcp server-enabled`). MCP is stateless at this version: no `initialize` and no session; every request
 //! carries its protocol version and client capabilities in `_meta`, and clients learn the server with
 //! `server/discover`.
@@ -89,10 +89,10 @@ pub mod code {
     pub const TOO_MANY: i64 = -31429;
 }
 
-/// Whether the server is on: the `llm-facade` and its `mcp server-enabled` are both.
+/// Whether the server is on: the `llm-facade` and its `mcp server-enabled` are both. The switch is read from the
+/// running conf, so it changes while the server runs (plans/archive/Runtime-Config.md §3.8); the facade's is read once.
 pub fn enabled(factory: &ExecutionContextFactory) -> bool {
-    let llm = crate::facade(factory);
-    llm.enabled() && llm.conf().mcp.server_enabled
+    crate::facade(factory).enabled() && factory.conf_flag("llm-facade/mcp", "server-enabled", false)
 }
 
 /// The protocol versions this server takes: the conf's `protocol-version`, which is [`PROTOCOL_VERSION`] unless an

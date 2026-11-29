@@ -1,8 +1,9 @@
 // The instance's Constitution (docs/ai/Constitution.md; org.moqui.admin.ConstitutionServices): a store needs the hash the
 // document was read at and the sealed ADMIN_CONSTITUTION_GLOBAL permission, and leaves the file as it was when refused;
 // customize, edit and reset move the global document between the shipped default and the instance's own; the trusted
-// reference origins are exact https origins; System › Constitution › Rules renders once in qvt and once in tui (it has a
-// template of each). Organization documents are Mantle's (mr-mantle test/party/Constitution.spec.js).
+// reference origins are exact https origins; a rule's group and level, its notes and the groups are edits refused by
+// rule; System › Constitution › Rules renders once in qvt and once in tui (it has a template of each), Edit once in
+// qvt. Organization documents are Mantle's (mr-mantle test/party/Constitution.spec.js).
 // Run: ./moq test tools --spec Constitution
 const ADMIN = "org.moqui.admin.ConstitutionServices"
 // a user in no group, the spec's own: the framework ships no such user (john.doe is in ADMIN)
@@ -16,10 +17,10 @@ function call(name, params) {
     ec.message.clearErrors()
     return Object.assign({}, out, {errors})
 }
-function render(path, mode) {
+function render(path, mode, params) {
     let test = ec.screen.makeTest().rootScreen(systemRoot).renderMode(mode)
     if (mode === "qvt") test = test.withStaticData()
-    const str = test.render(path, {lastStandalone: "-2"}, null)
+    const str = test.render(path, Object.assign({lastStandalone: "-2"}, params || {}), null)
     const output = String(str.output || "")
     ec.message.clearErrors()
     return {errors: str.errorMessages.join(" | "), output}
@@ -78,18 +79,53 @@ feature("customize, edit and reset move the global document between the instance
             ruleId: "C14", title: "Elsewhere", url: "https://untrusted.example/page"})
         const refused = call(`${ADMIN}.store#Constitution`, {documentText: badUrl.documentText, expectedHash: edited.globalHash})
         const preview = call(`${ADMIN}.preview#ConstitutionPrompt`, {scope: "global", locale: "es_MX"})
+        // the section of an agent whose constitutionDomains is dev: the dev application notes and no other domain's
+        const devPreview = call(`${ADMIN}.preview#ConstitutionPrompt`, {scope: "shipped", locale: "en", domains: "dev"})
         const reset = call(`${ADMIN}.reset#Constitution`, {expectedHash: global().globalHash})
-        return {customized, added, stored, edited, refused, preview, reset, after: global()}
+        return {customized, added, stored, edited, refused, preview, devPreview, reset, after: global()}
     },
-    then({customized, added, stored, edited, refused, preview, reset, after}) {
+    then({customized, added, stored, edited, refused, preview, devPreview, reset, after}) {
         customized.errors == "" && added.newId == "C14" && stored.errors == ""
         edited.source == "instance" && edited.customized == "Y" && edited.ruleCount == 14
         edited.ruleList[13].ruleId == "C14" && edited.ruleList[13].title == "Leave the place better"
         refused.errors.includes("untrusted.example is not a trusted reference origin")
         preview.locale == "es_MX" && preview.promptText.includes("C14 — Leave the place better") && preview.fallbackList.length == 2
         preview.promptText.startsWith("## Constitución")
+        preview.promptText.includes("\n### Igualdad y libre elección\n") && !preview.promptText.includes("\ndev: ")
+        devPreview.promptText.includes("C02 — Protect free and informed choice. [hold]\n")
+        devPreview.promptText.includes("\ndev: Run the build and tests before saying a change works.\n")
+        !devPreview.promptText.includes("\nsales: ")
         reset.errors == ""
         after.source == "shipped" && after.customized == "N" && after.ruleCount == 13
+    }
+})
+
+feature("a rule's group and level, its application notes and the groups are edits of the document, refused by rule", {
+    when() {
+        const doc = global().documentText
+        const edit = (documentText, operation, params) => call(`${ADMIN}.edit#ConstitutionDocument`, Object.assign({documentText, operation}, params))
+        const group = edit(doc, "addGroup", {locale: "en", title: "Agents' own"})
+        const options = edit(group.documentText, "setRuleOptions", {ruleId: "C04", groupId: group.newId, enforcement: "hold"})
+        const unknown = edit(options.documentText, "setRuleOptions", {ruleId: "C04", groupId: "G99"})
+        const note = edit(options.documentText, "setApplication", {ruleId: "C04", domain: "support", locale: "en", text: "Answer an upset customer calmly."})
+        const notDefault = edit(options.documentText, "setApplication", {ruleId: "C04", domain: "support", locale: "es", text: "Responde con calma."})
+        const preview = call(`${ADMIN}.preview#ConstitutionPrompt`, {documentText: note.documentText, locale: "en", domains: "support"})
+        const removed = edit(note.documentText, "removeGroup", {groupId: group.newId})
+        // the Edit screen once, as an editor sees it: its rules with their group and level, the groups and a rule's notes
+        const page = render("Constitution/Edit", "qvt", {ruleId: "C05"})
+        return {group, options, unknown, note, notDefault, preview, removed, page}
+    },
+    then({group, options, unknown, note, notDefault, preview, removed, page}) {
+        group.errors == "" && group.newId == "G01" && options.errors == "" && options.errorList.length == 0
+        unknown.errors.includes("no group G99")
+        note.errors == "" && notDefault.errors.includes("default locale")
+        // a group the rule names where the rule before it is in another group is a heading again
+        preview.promptText.includes("### Agents' own\n\nC04 — Meet distress without passing it on. [hold]\n")
+        preview.promptText.includes("\nsupport: Answer an upset customer calmly.\n")
+        removed.errors == "" && !JSON.parse(removed.documentText).rules.some((rule) => rule.group == group.newId)
+        page.errors == ""
+        page.output.includes("Group and level") && page.output.includes("Equal standing and choice")
+        page.output.includes("Application notes of C05") && page.output.includes("Reproduce a reported bug")
     }
 })
 
@@ -112,11 +148,16 @@ feature("the trusted origins take exact https origins with the revision they wer
     }
 })
 
-feature("System › Constitution › Rules renders the rules in qvt and in tui", {
+feature("System › Constitution › Rules renders the rules under their groups, with their levels, in qvt and in tui", {
     when() { return {qvt: render("Constitution/Rules", "qvt"), tui: render("Constitution/Rules", "tui")} },
     then({qvt, tui}) {
         qvt.errors == "" && tui.errors == ""
         qvt.output.includes("m-constitution-view") && qvt.output.includes("C13")
-        tui.output.includes("C01 — ")
+        // the view gets the groups and each rule's group and level, never the agent instructions
+        qvt.output.includes("&quot;groupId&quot;:&quot;standing&quot;") && qvt.output.includes("&quot;enforcement&quot;:&quot;hold&quot;")
+        !qvt.output.includes("&quot;instructions&quot;")
+        tui.output.includes("C01 — ") && tui.output.includes("Equal standing and choice")
+        tui.output.includes("C02 — Protect free and informed choice. [Hold]") && tui.output.includes("C01 — Meet every person as an equal. [Note]")
+        tui.output.includes("Hold: An agent leaves an action that goes against this rule undone")
     }
 })

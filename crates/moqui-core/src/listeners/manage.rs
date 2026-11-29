@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! Listing and switching the listeners as a person asks (plans/Runtime-Config.md §3.6, RC4): what
+//! Listing and switching the listeners as a person asks (plans/archive/Runtime-Config.md §3.6, RC4): what
 //! `org.moqui.admin.ListenerServices` and the operator socket share. [`rows`] lists each listener with its state and the
 //! settings behind it, each with where its running value comes from. [`change`] checks a change of one listener (its
 //! switch, port, host and own settings) and refuses one that would leave no way in over the network, open plain HTTP
@@ -22,7 +22,11 @@
 //! loopback, HTTP and HTTPS not on loopback unless a proxy on this machine is trusted. Who may ask, and whether they signed in
 //! recently, the caller checks ([`Actor`]); the operator socket is itself a way back, so no lockout guard applies to it.
 //! A switch has no timer: what is turned off stays off until someone turns it on (§6). [`recent`] keeps the last changes
-//! on the factory for System › Conf › Services and ports (§3.7).
+//! on the factory for System › Conf › Services and ports (§3.7). A change may name a service carried on the listener
+//! ([`super::carried`], §3.4, §3.8) in place of the listener's switch: it writes that service's switch alone, needs a
+//! reason to turn it off, and is audited and kept among the recent changes as a listener's is. No way in closes with
+//! it, so the lockout guard asks only when it turns off SSH's terminal client or admin shell while the other is off and
+//! SSH is the only way in clients reach.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -34,6 +38,8 @@ use moqui_lib::object::Value;
 use moqui_lib::sync::lock;
 use serde_json::{json, Value as Json};
 
+use super::carried::{self, SubService, SUB_SERVICES};
+use super::members::{self, Published};
 use super::{
     control, switch, Cause, ListenerControl, ListenerInfo, ListenerSwitch, ReconcileRequest, HTTPS_SWITCH, HTTP_SWITCH,
     SSH_SWITCH, SWITCHES,
@@ -57,7 +63,7 @@ const DEFER: Duration = Duration::from_secs(1);
 /// The address the HTTP and HTTPS listeners bind, and gRPC's while its own is empty.
 const HTTP_BIND: &str = "webapp-list/webapp[webroot]@http-bind";
 /// The reverse proxies believed in front: with none, plain HTTP on a public address reaches clients unencrypted.
-const TRUSTED_PROXIES: &str = "webapp-list/webapp[webroot]@trusted-proxies";
+pub(super) const TRUSTED_PROXIES: &str = "webapp-list/webapp[webroot]@trusted-proxies";
 
 /// The address setting of each listener that has one, by its row's name; the web listeners' are IP addresses.
 const HOSTS: [(&str, &str); 5] = [
@@ -100,41 +106,6 @@ pub const OWN_SETTINGS: [OwnSetting; 1] = [OwnSetting {
     values: &["open", "login", "key"],
 }];
 
-/// A service carried on a listener that a switch of its own turns off for everyone (§3.4), listed beside the listener
-/// ([`rows`]). It is changed in the conf: it is not one of the settings a [`Change`] takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SubService {
-    /// The listener's row name.
-    pub listener: &'static str,
-    pub selector: &'static str,
-    /// What it serves, in a person's words.
-    pub title: &'static str,
-}
-
-/// SSH's services, each with its switch (`true` by default); the `SSH_*` permissions still decide per user.
-pub const SUB_SERVICES: [SubService; 4] = [
-    SubService {
-        listener: "SSH",
-        selector: "ssh-server@tui-enabled",
-        title: "Terminal client and its sign-in dialog",
-    },
-    SubService {
-        listener: "SSH",
-        selector: "ssh-server@sftp-enabled",
-        title: "SFTP",
-    },
-    SubService {
-        listener: "SSH",
-        selector: "ssh-server@git-enabled",
-        title: "Git over SSH",
-    },
-    SubService {
-        listener: "SSH",
-        selector: "ssh-server@shell-enabled",
-        title: "Admin shell",
-    },
-];
-
 /// How many changes [`recent`] keeps on a factory.
 const RECENT_KEPT: usize = 20;
 
@@ -145,6 +116,8 @@ pub struct RecentChange {
     pub time: jiff::Timestamp,
     /// The listener's row name.
     pub name: &'static str,
+    /// The service carried on it that the change switched ([`SubService::name`]), when it named one.
+    pub service: Option<&'static str>,
     /// Who asked ([`Actor::who`]).
     pub who: String,
     /// Its state before and after, as the audit line has them (`on (port 2222)`).
@@ -160,12 +133,14 @@ pub struct RecentChange {
 }
 
 impl RecentChange {
-    /// `time` (RFC 3339), `name`, `who`, `from`, `to`, `reason`, `applied`, `outcome`, `endNow` and `persist`.
+    /// `time` (RFC 3339), `name`, `service` (null for the listener's own switch), `who`, `from`, `to`, `reason`,
+    /// `applied`, `outcome`, `endNow` and `persist`.
     #[must_use]
     pub fn to_json(&self) -> Json {
         json!({
             "time": self.time.to_string(),
             "name": self.name,
+            "service": self.service,
             "who": self.who,
             "from": self.from,
             "to": self.to,
@@ -226,8 +201,23 @@ pub struct Change {
     pub confirm_lockout: bool,
     /// Turn plain HTTP on at a public address with no proxy believed in front anyway.
     pub confirm_public_http: bool,
-    /// Turn SSH off anyway while the edge tunnel or the cluster's SSH transport depends on it.
+    /// Turn a listener off anyway while something depends on it (SSH's edge tunnel or the cluster's SSH transport,
+    /// call media's SIP engine).
     pub confirm_dependents: bool,
+    /// A service carried on the listener ([`SubService::name`], `notws`), switched to `enabled` in place of the
+    /// listener: its switch alone is written, with no port, host, own setting or `end_now` (its open sockets end at once
+    /// as it turns off), and a reason is required to turn it off.
+    pub service: Option<String>,
+    /// The value that turns the service on, one of its [`SubService::on_values`] (`dev` for Agent Code's socket, on a
+    /// dev instance only); none writes [`SubService::on_default`]. Only with `service` turned on.
+    pub service_value: Option<String>,
+    /// Make the change on every member of the cluster (plans/archive/Runtime-Config.md §3.6, RC10): once this member's own
+    /// checks pass it is published, signed, on the cluster topic before it is kept here, and each other member makes it
+    /// of itself with its own guards and the public HTTP and dependents confirmations given here, never this one's
+    /// `confirm_lockout` ([`super::members`]). Refused from the operator socket, for the cluster listener, for SSH turned
+    /// off or moved while the cluster's transport is SSH, for an address that is one machine's own, and on a member with
+    /// no cluster key to sign with.
+    pub all_members: bool,
 }
 
 impl Change {
@@ -256,37 +246,60 @@ pub enum Actor {
     /// A peer of the operator socket, by its user id: the socket's own access is the authorization, and it needs no
     /// network listener, so it is itself a way back.
     Operator { uid: u32 },
+    /// Another member of this server's cluster, which made the change of itself as its user asked for every member
+    /// (`allMembers`, plans/archive/Runtime-Config.md §3.6, RC10) and published it here, signed with the cluster's key: the
+    /// user's permission and recent sign-in, and that member's own guards, were checked there. This member's guards
+    /// apply again, with the public HTTP and dependents confirmations given there; its port check does not, since a
+    /// port it cannot bind is the pass's Failed row. The user is that member's claim: named on the audit line and in
+    /// the Monitor annotation's text, never as this member's user who made the annotation.
+    Member {
+        /// The member it was made on, by its instance id.
+        member: String,
+        /// Who asked there, as that member names them.
+        username: String,
+    },
 }
 
 impl Actor {
-    /// The user's name, or `operator socket (uid N)`.
+    /// The user's name, `operator socket (uid N)`, or for a change from another member `NAME on member ID (from the
+    /// cluster)`.
     #[must_use]
     pub fn who(&self) -> String {
         match self {
             Self::User { username, .. } => username.clone(),
             Self::Operator { uid } => format!("operator socket (uid {uid})"),
+            Self::Member { member, username, .. } => format!("{username} on member {member} (from the cluster)"),
         }
     }
 
-    /// The listener the request came over, when it came over one.
+    /// The listener the request came over, when it came over one: none from the operator socket or another member.
     #[must_use]
     pub fn origin(&self) -> Option<&str> {
         match self {
             Self::User { origin, .. } => origin.as_deref(),
-            Self::Operator { .. } => None,
+            Self::Operator { .. } | Self::Member { .. } => None,
         }
     }
 
+    /// The user of this server who asked, for the Monitor annotation's `created_by`: none from the operator socket,
+    /// nor for another member's change, whose user is that member's claim (its text names them).
     fn user_id(&self) -> Option<&str> {
         match self {
             Self::User { user_id, .. } => user_id.as_deref(),
-            Self::Operator { .. } => None,
+            Self::Operator { .. } | Self::Member { .. } => None,
         }
     }
 
     /// Whether the lockout guard applies: not to the operator socket, which is itself a way back.
     fn lockout_applies(&self) -> bool {
-        matches!(self, Self::User { .. })
+        matches!(self, Self::User { .. } | Self::Member { .. })
+    }
+
+    /// Whether a port the change binds is checked before it is kept: not for a change from another member, which
+    /// keeps what every member was asked to and lets the pass record a port it cannot bind as Failed, its retry trying
+    /// again.
+    fn checks_ports(&self) -> bool {
+        !matches!(self, Self::Member { .. })
     }
 }
 
@@ -341,7 +354,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
+    pub(super) fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -391,25 +404,48 @@ pub struct SettingSet {
 pub struct Answer {
     /// The listener's row name.
     pub name: &'static str,
+    /// The service carried on it that the change switched, when it named one: `enabled` is that service's.
+    pub service: Option<&'static SubService>,
     pub enabled: bool,
     /// Each setting kept, its switch first.
     pub settings: Vec<SettingSet>,
     pub applied: Applied,
     /// What else the caller should know: a shared address, a part that waits for a restart.
     pub notes: Vec<String>,
+    /// What an `allMembers` change told the cluster; none for a change of this member alone.
+    pub published: Option<Published>,
 }
 
 impl Answer {
-    /// One sentence: the listener, its state and what the pass did to it.
+    /// One sentence: the listener, its state and what the pass did to it; for a service, the service, its state and
+    /// when it applies.
     #[must_use]
     pub fn message(&self) -> String {
         let state = if self.enabled { "on" } else { "off" };
-        format!("{} set {state}; {}", self.name, outcome_text(self.name, &self.applied))
+        match self.service {
+            Some(service) => {
+                let value = self
+                    .settings
+                    .first()
+                    .map(|set| set.value.as_str())
+                    .filter(|value| !matches!(*value, "true" | "false"));
+                let state = value.map_or_else(|| state.to_string(), |value| format!("{state} ({value})"));
+                format!(
+                    "{} set {state}; {}",
+                    service.title,
+                    service_applies(&self.settings, &self.applied)
+                )
+            }
+            None => format!("{} set {state}; {}", self.name, outcome_text(self.name, &self.applied)),
+        }
     }
 
-    /// The answer as `set#Listener` gives it: `name`, `enabled`, `applied` ([`Applied::word`]), `message`,
+    /// The answer as `set#Listener` gives it: `name`, `service` (null for the listener's own switch), `enabled`,
+    /// `applied` ([`Applied::word`]), `message`,
     /// `settingList` (each `selector`, `envName`, `value`, `previous`, `kept`, `outrankedBy`, `applies` and `note`),
-    /// `outcomeList` (each listener's `name`, `action` and `detail`) and `noteList`.
+    /// `outcomeList` (each listener's `name`, `action` and `detail`), `noteList`, and for an `allMembers` change
+    /// `changeId` and `publishedTo` (the other members it was published to, as the cluster knows them: 0 when it went to
+    /// none; null for a change of this member alone, or when they could not be counted).
     #[must_use]
     pub fn to_json(&self) -> Json {
         let settings: Vec<Json> = self
@@ -446,14 +482,24 @@ impl Answer {
                 .collect(),
             Applied::Later | Applied::NoListeners | Applied::Failed(_) => Vec::new(),
         };
+        let published = self.published.as_ref();
         json!({
             "name": self.name,
+            "service": self.service.map(|service| service.name),
             "enabled": self.enabled,
             "applied": self.applied.word(),
             "message": self.message(),
             "settingList": settings,
             "outcomeList": outcomes,
             "noteList": self.notes,
+            "changeId": published.map(|published| published.change_id.clone()).filter(|id| !id.is_empty()),
+            "publishedTo": published.and_then(|published| {
+                if published.problem.is_some() {
+                    Some(0)
+                } else {
+                    published.members
+                }
+            }),
         })
     }
 }
@@ -509,7 +555,7 @@ fn conf(factory: &ExecutionContextFactory, selector: &str) -> String {
 }
 
 /// The address setting of the listener `name`, when it has one.
-fn host_selector(name: &str) -> Option<&'static str> {
+pub(super) fn host_selector(name: &str) -> Option<&'static str> {
     HOSTS
         .iter()
         .find(|(listener, _)| *listener == name)
@@ -540,11 +586,13 @@ fn valid_host(text: &str, web: bool) -> bool {
         })
 }
 
-/// A change checked: its listener and the settings it writes, its switch first.
+/// A change checked: its listener and the settings it writes, its switch first, or the switch of the service it names.
 #[derive(Debug)]
 struct Plan {
     entry: &'static ListenerSwitch,
     settings: Vec<(&'static str, String)>,
+    /// The service carried on the listener the change switches, in place of the listener.
+    service: Option<&'static SubService>,
 }
 
 impl Plan {
@@ -568,6 +616,7 @@ impl Plan {
     /// would be kept in `runtime/.env` all the same, where it outranks later edits of the conf files.
     fn changed(self, factory: &ExecutionContextFactory, persist: bool, held: &[String]) -> Self {
         let entry = self.entry;
+        let service = self.service;
         let settings = self
             .settings
             .into_iter()
@@ -578,6 +627,10 @@ impl Plan {
                 let running = conf(factory, selector);
                 let differs = if *selector == entry.enabled {
                     switch_on(&running) != switch_on(value)
+                } else if let Some(service) = service.filter(|service| service.selector == *selector) {
+                    // as the service reads its switch (`dev` where it is no dev instance is off, empty its default), or for
+                    // one with several values that turn it on, the value itself
+                    !service.same_value(&running, value)
                 } else if HOSTS.iter().any(|(_, host)| host == selector) {
                     !running.eq_ignore_ascii_case(value)
                 } else {
@@ -586,7 +639,11 @@ impl Plan {
                 differs || (persist && kept_elsewhere(factory, selector, value))
             })
             .collect();
-        Self { entry, settings }
+        Self {
+            entry,
+            settings,
+            service,
+        }
     }
 }
 
@@ -627,8 +684,32 @@ fn validate(change: &Change) -> Result<Plan, Refusal> {
     };
     let name = entry.name;
     let reason = change.reason.trim();
+    let service = match change
+        .service
+        .as_deref()
+        .map(str::trim)
+        .filter(|given| !given.is_empty())
+    {
+        Some(given) => Some(carried::sub_service(name, given).ok_or_else(|| {
+            let names: Vec<&str> = SUB_SERVICES
+                .iter()
+                .filter(|service| service.carried_on(name))
+                .map(|service| service.name)
+                .collect();
+            invalid(if names.is_empty() {
+                format!("{name} carries no service with a switch of its own")
+            } else {
+                format!(
+                    "\"{given}\" is not a service carried on {name}: one of {}",
+                    names.join(", ")
+                )
+            })
+        })?),
+        None => None,
+    };
+    let subject = service.map_or_else(|| name.to_string(), |service| format!("{name}'s {}", service.name));
     if !change.enabled && reason.is_empty() {
-        return Err(invalid(format!("A reason is required to turn {name} off")));
+        return Err(invalid(format!("A reason is required to turn {subject} off")));
     }
     // it goes on the audit log, the rows' cause, the Monitor charts and an operator's terminal: one line, no escapes
     if reason.chars().any(char::is_control) {
@@ -638,6 +719,58 @@ fn validate(change: &Change) -> Result<Plan, Refusal> {
     }
     if reason.chars().count() > REASON_MAX {
         return Err(invalid(format!("A reason is at most {REASON_MAX} characters")));
+    }
+    if let Some(service) = service {
+        let given = change.port.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || change.host.is_some()
+            || !change.settings.is_empty();
+        if given {
+            return Err(invalid(format!(
+                "A change of {subject} sets its switch alone: no port, address or setting of {name}"
+            )));
+        }
+        if change.end_now {
+            return Err(invalid(format!(
+                "endNow is for a listener: {subject} turned off ends its open sockets and streams at once"
+            )));
+        }
+        let given = change
+            .service_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let value = match given {
+            Some(value) if !change.enabled => {
+                return Err(invalid(format!(
+                    "A value turns {subject} on; turned off it is written false, not \"{value}\""
+                )))
+            }
+            Some(value) => match service.on_values.iter().find(|known| **known == value) {
+                Some(known) => (*known).to_string(),
+                None => {
+                    return Err(invalid(format!(
+                        "\"{value}\" does not turn {subject} on: one of {}",
+                        service.on_values.join(", ")
+                    )))
+                }
+            },
+            None if change.enabled => service.on_default().to_string(),
+            None => "false".to_string(),
+        };
+        return Ok(Plan {
+            entry,
+            settings: vec![(service.selector, value)],
+            service: Some(service),
+        });
+    }
+    if change
+        .service_value
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(invalid(format!(
+            "A value is for a service carried on {name}, with its name"
+        )));
     }
     let mut settings = vec![(entry.enabled, change.enabled.to_string())];
     if let Some(text) = change.port.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
@@ -677,7 +810,22 @@ fn validate(change: &Change) -> Result<Plan, Refusal> {
         }
         settings.push((own.selector, value.to_string()));
     }
-    Ok(Plan { entry, settings })
+    Ok(Plan {
+        entry,
+        settings,
+        service: None,
+    })
+}
+
+/// Every setting `change` writes once checked, its switch (or its service's) first, whatever the running conf has:
+/// what an `allMembers` change carries to the other members, and what a member that receives one checks it would write
+/// ([`super::members`]).
+///
+/// # Errors
+///
+/// As [`validate`].
+pub(super) fn written(change: &Change) -> Result<Vec<(&'static str, String)>, Refusal> {
+    validate(change).map(|plan| plan.settings)
 }
 
 /// The settings a listener reads, by its name: its switch, ports, address and own settings, with those its row says
@@ -790,7 +938,7 @@ struct Way {
 
 /// Whether `host` is the loopback interface only: `localhost`, or a loopback address (`::ffff:127.0.0.1` too). Another
 /// host name is not looked up and counts as reachable.
-fn on_loopback(host: &str) -> bool {
+pub(super) fn on_loopback(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
@@ -828,6 +976,16 @@ fn proxy_on_loopback(text: &str) -> bool {
                 range.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)) || range.contains(IpAddr::V6(Ipv6Addr::LOCALHOST))
             })
         })
+}
+
+/// SSH's `access` setting.
+pub(super) const SSH_ACCESS: &str = "ssh-server@access";
+
+/// Whether SSH, `on` at `host`, takes anyone who reaches it to its sign-in dialog from the network: not on loopback,
+/// with `access` (`text`, trimmed and in any case) `open` (plans/archive/Runtime-Config.md §3.4, §3.9). For Needs attention,
+/// which points at the ways out: access `login` or `key`, or the host `127.0.0.1`.
+pub(super) fn open_public(on: bool, host: &str, access: &str) -> bool {
+    on && !on_loopback(host) && access.trim().eq_ignore_ascii_case("open")
 }
 
 /// Whether a way in reaches the network: on, and bound where clients reach it. SSH on loopback does not; HTTP and
@@ -881,6 +1039,21 @@ fn ways_back(name: &str, names: &[String], kept: Option<Kept>) -> String {
         "The ways back: `moqui operator listener {name} on` over the operator socket on this server, which needs no \
          network listener (`moqui operator listeners` lists them; --host and --port move one back)"
     );
+    ways_back_from(socket, names, kept)
+}
+
+/// The ways back to a server whose change of an SSH service left no interactive way in over the network: HTTPS turned
+/// on over the operator socket, from which Services and ports turns the service on again, then as [`ways_back`].
+fn service_ways_back(names: &[String], kept: Option<Kept>) -> String {
+    let socket =
+        "The ways back: `moqui operator listener HTTPS on` over the operator socket on this server, which needs \
+                  no network listener, then turn it on again on System › Conf › Services and ports"
+            .to_string();
+    ways_back_from(socket, names, kept)
+}
+
+/// The ways back: `socket`, then where the change keeps its first setting (`kept`) under `names`.
+fn ways_back_from(socket: String, names: &[String], kept: Option<Kept>) -> String {
     let names = names.join(", ");
     let then = match kept {
         Some(Kept::DotEnv) => format!(
@@ -913,6 +1086,52 @@ fn ways_back_of(factory: &ExecutionContextFactory, plan: &Plan, persist: bool) -
     ways_back(plan.entry.name, &names, kept)
 }
 
+/// [`service_ways_back`] for `plan`'s setting as it would be kept with `persist`.
+fn service_ways_back_of(factory: &ExecutionContextFactory, plan: &Plan, persist: bool) -> String {
+    let names: Vec<String> = plan
+        .settings
+        .iter()
+        .map(|(selector, _)| conf_env::env_name_of(selector))
+        .collect();
+    let kept = plan
+        .settings
+        .first()
+        .and_then(|(selector, _)| conf_reload::keeps(factory, selector, persist).ok());
+    service_ways_back(&names, kept)
+}
+
+/// SSH's interactive services: with either on, an administrator who reaches SSH can switch the rest back (the admin
+/// shell runs `set#Listener`, the terminal client has Services and ports).
+const SSH_INTERACTIVE: [&SubService; 2] = [&carried::SSH_TUI, &carried::SSH_SHELL];
+
+/// The interactive lockout guard (§3.4, §3.6): `plan` turns off one of SSH's interactive services while the other is
+/// off already, and SSH is the only way in clients reach, so no administrator could sign in over the network.
+fn leaves_no_interactive_way(now: &Now, plan: &Plan, service: &SubService, local_proxy: bool) -> bool {
+    if !SSH_INTERACTIVE
+        .iter()
+        .any(|interactive| interactive.name == service.name)
+    {
+        return false;
+    }
+    let turns_off = plan
+        .value(service.selector)
+        .is_some_and(|value| !service.value_on(value));
+    let other_on = SSH_INTERACTIVE
+        .iter()
+        .any(|other| other.name != service.name && other.switched_on(now.factory));
+    if !turns_off || other_on {
+        return false;
+    }
+    let way = |name: &'static str| Way {
+        name,
+        on: now.on(name),
+        host: now.host(name),
+    };
+    reachable(&way(SSH_SWITCH.name), local_proxy)
+        && !reachable(&way(HTTPS_SWITCH.name), local_proxy)
+        && !reachable(&way(HTTP_SWITCH.name), local_proxy)
+}
+
 /// Whether plain HTTP bound at `bind` reaches every network that reaches the server (§3.3): every address (empty,
 /// `0.0.0.0`, `::`) or one that is not loopback; text that is no address is taken to be one.
 fn public_bind(bind: &str) -> bool {
@@ -936,26 +1155,42 @@ fn public_http(on_after: bool, turned_on: bool, bind_moved: bool, bind: &str, pr
     ))
 }
 
-/// The dependents guard (§3.4): turning SSH off while the edge tunnel or the cluster's SSH transport uses it.
+/// The dependents guard (§3.4, RC8): turning a listener off while something its row names depends on it, as SSH's edge
+/// tunnel or the cluster's SSH transport, or call media's SIP engine.
 fn dependents(name: &str, enabled: bool, row: Option<&ListenerInfo>) -> Option<String> {
-    if enabled || name != SSH_SWITCH.name {
+    if enabled {
         return None;
     }
     let row = row.filter(|row| !row.dependents.is_empty())?;
     Some(format!(
-        "Turning SSH off ends what depends on it: {}. Confirm it to turn it off anyway",
+        "Turning {name} off ends what depends on it: {}. Confirm it to turn it off anyway",
         row.dependents.join("; ")
     ))
 }
 
 /// The guards in order, each unless confirmed: the last way in (not for the operator socket, itself a way back), plain
-/// HTTP in public, SSH's dependents. Each message asks for the confirmation in words; the parameter that gives it is
+/// HTTP in public, a listener's dependents. Each message asks for the confirmation in words; the parameter that gives it is
 /// the kind's ([`RefusalKind::confirmation`]), which each caller names in its own terms (a screen's checkbox, a flag).
 fn guard(now: &Now, plan: &Plan, change: &Change, affected: &[&str], actor: &Actor) -> Result<(), Refusal> {
     let name = plan.entry.name;
-    if !change.confirm_lockout && actor.lockout_applies() {
+    let local_proxy = proxy_on_loopback(&conf(now.factory, TRUSTED_PROXIES));
+    // a change of a service turns no listener on or off, so no way in closes: only one of SSH's interactive services
+    // can leave an administrator none
+    if let (Some(service), false, true) = (plan.service, change.confirm_lockout, actor.lockout_applies()) {
+        if leaves_no_interactive_way(now, plan, service, local_proxy) {
+            return Err(Refusal::new(
+                RefusalKind::Lockout,
+                format!(
+                    "This change leaves no way in over the network for an administrator: SSH is the only way in clients \
+                     reach, and with {} off neither its terminal client nor its admin shell would be on. Confirm it to \
+                     make it anyway. {}",
+                    service.title,
+                    service_ways_back_of(now.factory, plan, change.persist)
+                ),
+            ));
+        }
+    } else if plan.service.is_none() && !change.confirm_lockout && actor.lockout_applies() {
         let (before, after) = ways(now, plan, change.enabled);
-        let local_proxy = proxy_on_loopback(&conf(now.factory, TRUSTED_PROXIES));
         if locks_out(&before, &after, affected, local_proxy, actor.origin()) {
             return Err(Refusal::new(
                 RefusalKind::Lockout,
@@ -1028,11 +1263,12 @@ fn check_ports(
             Ok(port) => port,
             Err(_) => continue,
         };
-        // an empty address is every address, or SSH's 127.0.0.1; gRPC's empty one follows http-bind
+        // an empty address is every address, or SSH's and SMTP's 127.0.0.1, as each binds it; gRPC's empty one follows
+        // http-bind
         let host = bind_selector(now.factory, plan, name)
             .and_then(|selector| plan.value(selector))
             .map(|host| match host {
-                "" if *name == SSH_SWITCH.name => "127.0.0.1",
+                "" if *name == SSH_SWITCH.name || *name == "SMTP" => "127.0.0.1",
                 "" => "0.0.0.0",
                 host => host,
             });
@@ -1102,12 +1338,12 @@ fn notes(plan: &Plan, spared: Option<&str>, ways_back: Option<String>, after: Op
 struct Changing(Mutex<()>);
 
 /// Check `change` of one listener, keep its settings and apply them through the listener registry, as `actor` asks
-/// (plans/Runtime-Config.md §3.6), one change at a time on a factory. In order: the listener and its values
+/// (plans/archive/Runtime-Config.md §3.6), one change at a time on a factory. In order: the listener and its values
 /// ([`validate`]), of which only those that change are written; a port a listener it affects would bind is free
 /// ([`ListenerControl::check_port`]); then the guards, each unless confirmed: no way in over the network left (not for
-/// the operator socket), plain HTTP at a public address with no proxy believed in front, SSH's dependents. The settings
-/// are kept as one ([`conf_reload::set_many_holding`], holding the listeners' hook), the change is logged on the audit
-/// log (a refusal too) and as a `config` annotation on the Monitor charts (written off this thread; one that cannot be
+/// the operator socket), plain HTTP at a public address with no proxy believed in front, a listener's dependents. The
+/// settings are kept as one ([`conf_reload::set_many_holding`], holding the listeners' hook), the change is logged on the
+/// audit log (a refusal too) and as a `config` annotation on the Monitor charts (written off this thread; one that cannot be
 /// written is logged and the change stands), and then one pass is asked for with the actor, the reason and the settings
 /// as its cause. A change that affects the listener the request came over is applied a second after its answer, and
 /// `end_now` spares that listener's connections so the answer gets out. With no listeners in this process the
@@ -1123,7 +1359,7 @@ pub fn change(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &A
     let answered = apply(factory, change, actor);
     if let Err(refusal) = &answered {
         audit_refused(
-            &change.name,
+            &subject_of(&change.name, change.service.as_deref()),
             actor,
             Some(change.enabled),
             refusal.kind.code(),
@@ -1133,11 +1369,37 @@ pub fn change(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &A
     answered
 }
 
+/// What a change is of, for the audit log: the listener as named, or its service (`HTTPS's notws`; `(no listener)'s
+/// dav` for a request that named a service and no listener).
+pub fn subject_of(name: &str, service: Option<&str>) -> String {
+    match service.map(str::trim).filter(|service| !service.is_empty()) {
+        Some(service) if name.trim().is_empty() => format!("(no listener)'s {service}"),
+        Some(service) => format!("{}'s {service}", name.trim()),
+        None => name.to_string(),
+    }
+}
+
 /// [`change`] once it holds the factory's lock.
 fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor) -> Result<Answer, Refusal> {
+    if change.all_members {
+        if let Some(refusal) = members::refused_before(&change.name, actor) {
+            return Err(refusal);
+        }
+    }
     let control = control(factory);
     let held = control.as_ref().map(|control| control.held()).unwrap_or_default();
-    let plan = validate(change)?.changed(factory, change.persist, &held);
+    let validated = validate(change)?;
+    // what an allMembers change carries: every setting it writes, whatever this member has already, as each member
+    // writes those that change for it
+    let for_all = change.all_members.then(|| validated.settings.clone());
+    if let Some(settings) = &for_all {
+        let refused = members::refused_for_all(validated.entry.name, settings, members::ssh_transport(factory))
+            .or_else(|| members::refused_unsigned(factory));
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
+    }
+    let plan = validated.changed(factory, change.persist, &held);
     let name = plan.entry.name;
     let rows = control.as_ref().map(|control| control.listeners());
     let now = Now {
@@ -1145,16 +1407,40 @@ fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor)
         rows: rows.as_deref(),
     };
     let affected = affected(factory, &plan, now.rows);
-    if let Some(control) = &control {
-        check_ports(control.as_ref(), &now, &plan, change, &affected)?;
+    // a change of a service turns no listener on or off: the port check and the guards see the listener as it is (a
+    // service on a listener that is off changes nothing it binds), and the listener whose port the service needs (the
+    // gRPC listener for OTLP over gRPC) is checked as any affected one is
+    let as_listener = plan.service.map(|_| Change {
+        enabled: now.switched_on(name),
+        ..change.clone()
+    });
+    let listener_change = as_listener.as_ref().unwrap_or(change);
+    if let Some(control) = control.as_ref().filter(|_| actor.checks_ports()) {
+        check_ports(control.as_ref(), &now, &plan, listener_change, &affected)?;
     }
-    guard(&now, &plan, change, &affected, actor)?;
-    let was_on = now.on(name);
-    let left_none = {
-        let (before, after) = ways(&now, &plan, change.enabled);
-        let local_proxy = proxy_on_loopback(&conf(factory, TRUSTED_PROXIES));
+    guard(&now, &plan, listener_change, &affected, actor)?;
+    // every check here passed: published before it is kept and applied here (§3.6), so a refused change goes nowhere
+    let published = for_all.map(|settings| {
+        members::publish(
+            factory,
+            name,
+            plan.service.map(|service| service.name),
+            &settings,
+            change,
+            actor,
+        )
+    });
+    let was_on = plan.service.map_or_else(|| now.on(name), |service| service.on(factory));
+    let local_proxy = proxy_on_loopback(&conf(factory, TRUSTED_PROXIES));
+    // what the change leaves, for its notes: no way in at all (a listener's change), or none an administrator signs in
+    // by (a change of one of SSH's interactive services, confirmed)
+    let left_none = plan.service.is_none() && {
+        let (before, after) = ways(&now, &plan, listener_change.enabled);
         locks_out(&before, &after, &affected, local_proxy, actor.origin())
     };
+    let left_no_admin = plan
+        .service
+        .is_some_and(|service| leaves_no_interactive_way(&now, &plan, service, local_proxy));
 
     let written: Vec<(&str, Option<&str>)> = plan
         .settings
@@ -1164,8 +1450,15 @@ fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor)
     let outcomes = if written.is_empty() {
         Vec::new()
     } else {
-        conf_reload::set_many_holding(factory, &written, change.persist, Group::Listeners)
-            .map_err(|err| Refusal::new(RefusalKind::Failed, format!("{name} was not changed: {err}")))?
+        conf_reload::set_many_holding(factory, &written, change.persist, Group::Listeners).map_err(|err| {
+            let told = published
+                .as_ref()
+                .filter(|published| published.problem.is_none())
+                .map_or("", |_| {
+                    " (it was published to the cluster first: the other members apply it)"
+                });
+            Refusal::new(RefusalKind::Failed, format!("{name} was not changed: {err}{told}"))
+        })?
     };
     let settings: Vec<SettingSet> = plan
         .settings
@@ -1176,7 +1469,20 @@ fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor)
             outcome,
         })
         .collect();
-    let states = record(factory, name, &settings, change, actor, was_on);
+    // a service whose switch is the listeners' group (the OTLP receiver's) is applied by the pass asked for below, its
+    // group's hooks held: the routes' hook, which takes the carried services' switches in and fires a turn off's signal,
+    // runs now
+    if plan.service.is_some()
+        && settings
+            .iter()
+            .any(|set| set.outcome.class == Class::Apply(Group::Listeners))
+    {
+        let set: Vec<String> = settings.iter().map(|set| set.outcome.selector.clone()).collect();
+        for problem in conf_reload::run_hooks(factory, &[Group::Routes], &conf_reload::HookCause::Set(set)) {
+            tracing::error!(listener = name, "{problem}");
+        }
+    }
+    let states = record(factory, name, plan.service, &settings, change, actor, was_on);
 
     // the listeners whose connections end now as they stop: the one named, and those the change affects (a stop
     // already draining is cut short too), but never the one this request came over, so that its answer gets out
@@ -1221,12 +1527,16 @@ fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor)
             RecentChange {
                 time: jiff::Timestamp::now(),
                 name,
+                service: plan.service.map(|service| service.name),
                 who: actor.who(),
                 from,
                 to,
                 reason: for_log(&change.reason),
                 applied: applied.word(),
-                outcome: outcome_text(name, &applied),
+                outcome: match plan.service {
+                    Some(_) => service_applies(&settings, &applied),
+                    None => outcome_text(name, &applied),
+                },
                 end_now: change.end_now,
                 persist: change.persist,
             },
@@ -1240,13 +1550,35 @@ fn apply(factory: &Arc<ExecutionContextFactory>, change: &Change, actor: &Actor)
         let names: Vec<String> = settings.iter().map(|set| set.outcome.env_name.clone()).collect();
         ways_back(name, &names, settings.first().map(|set| set.outcome.kept))
     });
+    let mut notes = notes(&plan, spared, ways_back, after.as_ref());
+    if let Some(published) = &published {
+        notes.push(published.note());
+    }
+    if left_no_admin {
+        let names: Vec<String> = settings.iter().map(|set| set.outcome.env_name.clone()).collect();
+        notes.push(format!(
+            "No way in over the network is left for an administrator. {}",
+            service_ways_back(&names, settings.first().map(|set| set.outcome.kept))
+        ));
+    }
     Ok(Answer {
         name,
+        service: plan.service,
         enabled: change.enabled,
-        notes: notes(&plan, spared, ways_back, after.as_ref()),
+        notes,
         settings,
         applied,
+        published,
     })
+}
+
+/// When a change of a service applies, as the change's pass went for its one setting: a route's switch applies as it
+/// is set (its hook ran), SSH's with the pass.
+fn service_applies(settings: &[SettingSet], applied: &Applied) -> String {
+    settings.first().map_or_else(
+        || "nothing changed in the conf".to_string(),
+        |set| applies(&set.outcome, applied),
+    )
 }
 
 /// A listener's state for the audit log: on or off, and its settings beside the switch (`port 2222, access open`).
@@ -1310,25 +1642,31 @@ pub fn audit_refused(name: &str, actor: &Actor, enabled: Option<bool>, code: &st
 fn record(
     factory: &Arc<ExecutionContextFactory>,
     name: &'static str,
+    service: Option<&'static SubService>,
     settings: &[SettingSet],
     change: &Change,
     actor: &Actor,
     was_on: bool,
 ) -> Option<(String, String)> {
     let who = actor.who();
+    let subject = subject_of(name, service.map(|service| service.name));
     // nothing changed in the conf: the pass is still asked for (it tries a failed listener again), and no chart marks it
     if settings.is_empty() {
         let state = if change.enabled { "on" } else { "off" };
         tracing::warn!(
             target: crate::live_settings::AUDIT,
-            "Listener {name} unchanged (pass asked) by {who}: asked {state}; reason: {:?}; end now: {}; persist: {}",
+            "Listener {subject} unchanged (pass asked) by {who}: asked {state}; reason: {:?}; end now: {}; persist: {}",
             for_log(&change.reason),
             change.end_now,
             change.persist
         );
         return None;
     }
-    let enabled = switch(name).map_or("", |entry| entry.enabled);
+    // the switch the change turns: the listener's, or its service's
+    let enabled = match service {
+        Some(service) => service.selector,
+        None => switch(name).map_or("", |entry| entry.enabled),
+    };
     let others = || {
         settings
             .iter()
@@ -1338,12 +1676,20 @@ fn record(
         was_on,
         others().map(|set| (set.outcome.selector.as_str(), set.outcome.previous.as_deref())),
     );
-    let to = state_text(
+    let mut to = state_text(
         change.enabled,
         others().map(|set| (set.outcome.selector.as_str(), Some(set.value.as_str()))),
     );
-    tracing::warn!(target: crate::live_settings::AUDIT, "{}", audit_line(name, &who, &from, &to, change));
-    let text = format!("{name} {from} → {to} by {who}: {}", change.reason.trim());
+    // a service turned on by a value other than `true` (Agent Code's socket on a dev instance only, `dev`) says it
+    if let Some(value) = service
+        .and_then(|_| settings.first())
+        .map(|set| set.value.as_str())
+        .filter(|value| !matches!(*value, "true" | "false"))
+    {
+        to = format!("{to} ({value})");
+    }
+    tracing::warn!(target: crate::live_settings::AUDIT, "{}", audit_line(&subject, &who, &from, &to, change));
+    let text = format!("{subject} {from} → {to} by {who}: {}", change.reason.trim());
     let user_id = actor.user_id().map(str::to_string);
     let factory = Arc::clone(factory);
     let spawned = std::thread::Builder::new()
@@ -1400,17 +1746,26 @@ fn annotate(factory: &ExecutionContextFactory, name: &str, text: &str, user_id: 
 /// Each listener with a switch in the startup report's order, then the registry's others (the cluster port), as
 /// `get#Listeners` answers them: its row ([`ListenerInfo::to_json`]) while listeners run in this process, else the
 /// conf's alone with `state` `not-running`; with `running` (listeners run in this process), `switchable`, `wayIn`,
-/// `enabled` (its switch in the running conf), `ownRequest` (the caller's request came over it, by `origin`),
+/// `enabled` (its switch in the running conf), `switchHeld` (the address the server was started on holds its switch, so
+/// it runs whatever the switch says until the switch is set: HTTP under `moqui test --serve`, [`ListenerControl::held`]),
+/// `ownRequest` (the caller's request came over it, by `origin`),
 /// `settingList` (each setting behind it with its running value and where that comes from, [`setting_row`]), and for
 /// a listener with a switch `portSelector` and `port`, `hostSelector` and `host` (the running conf's; null for one it
 /// has none of), `ownSettingList` (each [`OWN_SETTINGS`] entry's `name`, `selector`, `value` and `values`) and
-/// `subServiceList` (each of its [`SUB_SERVICES`] as a setting row with its `title` and `on`). A way in also answers
-/// `reachable` (on, and where clients reach it, as the lockout guard counts it: [`reachable`]) and HTTP `plainPublic`
-/// (on at a public address with no proxy believed in front, as the public HTTP guard sees it). While listeners run, a
-/// listener the registry has no entry of (TURN, which call media starts) is its startup report row.
+/// `subServiceList` (each of the [`SUB_SERVICES`] listed under it, the first of the listeners that carry it, as a
+/// setting row with its `name`, `title`, `listeners`, `on` (its switch and the one it is under), `switchOn` (its own),
+/// `under` and `underOn` (the switch it is under, null with none) and `built` (whether this server's host built it; null
+/// while no listeners run in this process)). A way in also answers
+/// `reachable` (on, and where clients reach it, as the lockout guard counts it: [`reachable`]), HTTP `plainPublic`
+/// (on at a public address with no proxy believed in front, as the public HTTP guard sees it) and SSH `openPublic` (on
+/// where clients reach it with `access` `open`, so anyone reaches its sign-in dialog: [`open_public`]). While listeners
+/// run, a listener the registry has no entry of is its startup report row (TURN's was, until RC8 gave it an entry of its
+/// own).
 #[must_use]
 pub fn rows(factory: &ExecutionContextFactory, origin: Option<&str>) -> Vec<Json> {
-    let infos = control(factory).map(|control| control.listeners());
+    let control = control(factory);
+    let infos = control.as_ref().map(|control| control.listeners());
+    let held = control.as_ref().map(|control| control.held()).unwrap_or_default();
     let view = match view::view(factory) {
         Ok(found) => Some(found),
         Err(err) => {
@@ -1434,7 +1789,7 @@ pub fn rows(factory: &ExecutionContextFactory, origin: Option<&str>) -> Vec<Json
         let enabled = switch_on(&conf(factory, entry.enabled));
         let mut row = match info {
             Some(info) => info.to_json(),
-            // a listener another one starts (TURN rides on call media): its own startup report row
+            // a listener the registry has no entry of (TURN's, before RC8): its own startup report row
             None if running => reported(factory, entry.name).unwrap_or_else(|| {
                 json!({"name": entry.name, "state": NOT_RUNNING,
                     "detail": "this server's registry has no such listener (not in this build)"})
@@ -1461,21 +1816,16 @@ pub fn rows(factory: &ExecutionContextFactory, origin: Option<&str>) -> Vec<Json
             .collect();
         let services: Vec<Json> = SUB_SERVICES
             .iter()
-            .filter(|service| service.listener == entry.name)
-            .map(|service| {
-                let mut found = setting_row(factory, view.as_ref(), service.selector);
-                if let Json::Object(fields) = &mut found {
-                    fields.insert("title".to_string(), json!(service.title));
-                    fields.insert("on".to_string(), json!(switch_on(&conf(factory, service.selector))));
-                }
-                found
-            })
+            .filter(|service| service.listeners.first() == Some(&entry.name))
+            .map(|service| service_row(factory, view.as_ref(), service))
             .collect();
         if let Json::Object(fields) = &mut row {
             fields.insert("running".to_string(), json!(running));
             fields.insert("switchable".to_string(), json!(true));
             fields.insert("wayIn".to_string(), json!(WAYS_IN.contains(&entry.name)));
             fields.insert("enabled".to_string(), json!(enabled));
+            let switch_held = held.iter().any(|held| conf_env::same_selector(held, entry.enabled));
+            fields.insert("switchHeld".to_string(), json!(switch_held));
             fields.insert("ownRequest".to_string(), json!(origin == Some(entry.name)));
             fields.insert("portSelector".to_string(), json!(port));
             fields.insert("port".to_string(), json!(port.map(|port| conf(factory, port))));
@@ -1495,6 +1845,10 @@ pub fn rows(factory: &ExecutionContextFactory, origin: Option<&str>) -> Vec<Json
             if entry.name == HTTP_SWITCH.name {
                 let plain = now.on(entry.name) && public_bind(&now.host(entry.name)) && proxies.is_empty();
                 fields.insert("plainPublic".to_string(), json!(plain));
+            }
+            if entry.name == SSH_SWITCH.name {
+                let open = open_public(now.on(entry.name), &now.host(entry.name), &conf(factory, SSH_ACCESS));
+                fields.insert("openPublic".to_string(), json!(open));
             }
         }
         rows.push(row);
@@ -1522,8 +1876,29 @@ pub fn rows(factory: &ExecutionContextFactory, origin: Option<&str>) -> Vec<Json
     rows
 }
 
+/// A service carried on a listener as its row lists it ([`rows`]): its switch's setting row, with what the service is and
+/// whether it is on.
+fn service_row(factory: &ExecutionContextFactory, view: Option<&view::ConfView>, service: &SubService) -> Json {
+    let mut found = setting_row(factory, view, service.selector);
+    if let Json::Object(fields) = &mut found {
+        let switched = service.switched_on(factory);
+        let under_on = service.under_on(factory);
+        fields.insert("name".to_string(), json!(service.name));
+        fields.insert("title".to_string(), json!(service.title));
+        fields.insert("listeners".to_string(), json!(service.listeners));
+        fields.insert("on".to_string(), json!(switched && under_on));
+        fields.insert("switchOn".to_string(), json!(switched));
+        fields.insert("under".to_string(), json!(service.under.map(|(selector, _)| selector)));
+        fields.insert("underOn".to_string(), json!(service.under.map(|_| under_on)));
+        fields.insert("built".to_string(), json!(carried::built(factory, service)));
+        fields.insert("onValues".to_string(), json!(service.on_values));
+        fields.insert("onDefault".to_string(), json!(service.on_default()));
+    }
+    found
+}
+
 /// The startup report's row of the listener `name`, as a listener row answers it, for one the registry has no entry of
-/// (TURN, which call media starts): its state, detail, since and cause, and nothing it does not know.
+/// (TURN's, before RC8 gave it one): its state, detail, since and cause, and nothing it does not know.
 fn reported(factory: &ExecutionContextFactory, name: &str) -> Option<Json> {
     let entry = crate::startup::report(factory)
         .entries()
@@ -1569,14 +1944,16 @@ fn named_source(source: &'static str, boot: &[Source]) -> &'static str {
     }
 }
 
-/// One setting of a listener row: `selector`, `envName`, `value` (the running conf's, masked for a secret), `source`
+/// One setting of a listener row: `selector`, `envName`, `value` (the running conf's, masked for a secret, which this
+/// never makes in the seal's store), `source`
 /// (`conf file`, `runtime/.env`, `the environment`, `-D`, or set while running and not kept) and for a conf file its
 /// `file`, `fileLabel` and `line`. Where a value comes from is the conf view's ([`view::view`]), with the boot's
 /// environment names ([`conf_env::boot_sources`]) telling a `-D` of the start from a property set since; without the
 /// view, the boot's names alone.
 fn setting_row(factory: &ExecutionContextFactory, view: Option<&view::ConfView>, selector: &str) -> Json {
     let path = AttrPath::parse(selector).ok();
-    let running = factory.conf_value(selector);
+    // a listing writes nothing: a generated secret not made yet is not made by reading its row (it is masked anyway)
+    let running = factory.conf_value_unmade(selector);
     let secret = running
         .as_ref()
         .map_or_else(|| conf_env::selector_secret(selector), |found| found.secret);

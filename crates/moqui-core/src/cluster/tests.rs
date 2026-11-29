@@ -351,7 +351,7 @@ impl Drop for CleanSsh {
 }
 
 /// An SSH server that binds again while the server runs has this member's row rewritten with its new address, the
-/// base URL of `transport="ssh"`, and its host key (plans/Runtime-Config.md §3.4, RC3); nothing is written before the
+/// base URL of `transport="ssh"`, and its host key (plans/archive/Runtime-Config.md §3.4, RC3); nothing is written before the
 /// start, which writes the row itself.
 #[test]
 fn a_refreshed_member_names_its_new_ssh_address_and_host_key() {
@@ -723,6 +723,117 @@ fn a_member_whose_row_was_deleted_registers_again_on_the_next_heartbeat() {
     assert_eq!(again.base_url, first.base_url);
     assert_eq!(again.session_fp, first.session_fp);
     assert_eq!(again.cert_fp, first.cert_fp);
+}
+
+/// A registry with one SSH listener on, for the member summary.
+struct OneListener;
+
+impl crate::listeners::ListenerControl for OneListener {
+    fn listeners(&self) -> Vec<crate::listeners::ListenerInfo> {
+        vec![crate::listeners::ListenerInfo {
+            name: "SSH".to_string(),
+            state: crate::startup::State::on("tcp 127.0.0.1:2222"),
+            since: None,
+            cause: None,
+            address: Some("127.0.0.1:2222".to_string()),
+            live: true,
+            pending: None,
+            last_error: None,
+            connections: None,
+            dependents: Vec::new(),
+            selectors: Vec::new(),
+        }]
+    }
+
+    fn reconcile(
+        &self,
+        _request: crate::listeners::ReconcileRequest,
+        _wait: Duration,
+    ) -> Result<Vec<crate::listeners::Outcome>, String> {
+        Ok(Vec::new())
+    }
+
+    fn reconcile_later(&self, _request: crate::listeners::ReconcileRequest, _delay: Duration) {}
+
+    fn check_port(&self, _name: &str, _host: Option<&str>, _port: u16) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Each heartbeat writes what this member's listeners are doing on its row, from its registry's published snapshot
+/// (plans/archive/Runtime-Config.md §3.6, RC10): none where no listeners run in the process, and a row written again after
+/// peers deleted it keeps it. A start writes none, so a row a previous run left says nothing stale.
+#[test]
+fn a_heartbeat_writes_the_members_listener_summary() {
+    let _lock = lock();
+    let _clean = Clean;
+    preset("inst-summary");
+    let (ctx, facade) = open_facade();
+    let _entered = ctx.enter();
+    let _authz = ctx.disable_authz();
+    let summary = || {
+        let rows = facade.find(super::MEMBER).unwrap().disable_authz().list().unwrap();
+        let text = |row: &crate::entity::EntityValue, name: &str| match row.get(name) {
+            Some(Value::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+        rows.values()
+            .iter()
+            .find(|row| text(row, "instanceId") == "inst-summary")
+            .map(|row| text(row, "listenerSummary"))
+    };
+    super::start(ctx.factory()).unwrap();
+    assert_eq!(summary().as_deref(), Some(""));
+    super::heartbeat(ctx.factory());
+    assert_eq!(summary().as_deref(), Some(""), "no listeners run in this process");
+    crate::listeners::install(ctx.factory(), Arc::new(OneListener));
+    super::heartbeat(ctx.factory());
+    assert_eq!(summary().as_deref(), Some("SSH on 2222"));
+    delete_member_row(&facade, "inst-summary");
+    super::heartbeat(ctx.factory());
+    assert_eq!(summary().as_deref(), Some("SSH on 2222"), "written again with the row");
+    super::start(ctx.factory()).unwrap();
+    assert_eq!(
+        summary().as_deref(),
+        Some(""),
+        "a start says nothing until its first heartbeat"
+    );
+}
+
+/// The members of this member's own cluster, as a change made for every member counts them and its receiver checks the
+/// sender (plans/archive/Runtime-Config.md §3.6): live rows of this member's material only, so another cluster's member on the
+/// same database is none, though every live row counts for `live_member_count`.
+#[test]
+fn a_live_cluster_member_is_one_of_this_members_material() {
+    let _lock = lock();
+    let _clean = Clean;
+    preset("inst-own");
+    let fingerprints = super::configured_fingerprints().unwrap();
+    let (ctx, facade) = open_facade();
+    let _entered = ctx.enter();
+    let _authz = ctx.disable_authz();
+    super::start(ctx.factory()).unwrap();
+    put_member(
+        &facade,
+        "inst-same",
+        "https://same.example:8444",
+        now_value(),
+        &fingerprints.session,
+        &fingerprints.cert,
+    );
+    put_member(
+        &facade,
+        "inst-other",
+        "https://other.example:8444",
+        now_value(),
+        "another session key",
+        "another certificate",
+    );
+    assert_eq!(super::live_member_count(ctx.factory(), &facade).unwrap(), 3);
+    assert_eq!(super::live_cluster_member_count(ctx.factory(), &facade).unwrap(), 2);
+    assert!(super::is_live_cluster_member(ctx.factory(), &facade, "inst-same").unwrap());
+    assert!(!super::is_live_cluster_member(ctx.factory(), &facade, "inst-other").unwrap());
+    assert!(super::is_live_member(ctx.factory(), &facade, "inst-other").unwrap());
 }
 
 /// The heartbeat has a thread of its own: a scheduler hook that does not return (a long job pass, a slow session
@@ -1798,7 +1909,7 @@ fn a_heartbeat_in_the_future_is_not_live() {
 }
 
 /// A cluster is detected from a read that finds a live peer until one that finds no other member's row left
-/// (plans/Runtime-Config.md §3.5): rows whose heartbeats fell behind keep it as it was, so the cluster port does not
+/// (plans/archive/Runtime-Config.md §3.5): rows whose heartbeats fell behind keep it as it was, so the cluster port does not
 /// close under a peer that is late, nor open for rows of members long gone. A read that began before the last one
 /// applied is dropped.
 #[test]

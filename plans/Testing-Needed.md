@@ -9,7 +9,7 @@ the row. **Tests to write** are missing automated tests that an open item names.
 Testing that another open plan already lists as needed stays in that plan: the deployed edge node checks
 ([Edge-Node2 §2.1](Edge-Node2.md#21-checks-on-a-deployed-edge-node)), the Dogfood pipeline and deploy runs on a
 second machine ([Dogfood](Dogfood.md)), the live Qwen 3.8 and 8B evaluation runs and the Constitution's published
-anchors ([LLM-A2A-Assist](LLM-A2A-Assist.md)), the sealed start's TPM reboot `SealedStart` and the other unbuilt
+anchors ([LLM-A2A-Assist2](LLM-A2A-Assist2.md#3-the-constitution)), the sealed start's TPM reboot `SealedStart` and the other unbuilt
 phases' checks ([Sealed-Secrets](Sealed-Secrets.md)), relevance and cover density on a real corpus
 ([Performance](Performance.md)), the screen walks of the `ui-review-*` plans, the browser terminal hand checks
 ([Mobile-Desktop-Exit-Checks](Mobile-Desktop-Exit-Checks.md)), and the Comms live checks that
@@ -21,11 +21,12 @@ phases' checks ([Sealed-Secrets](Sealed-Secrets.md)), relevance and cover densit
 ### Agents, Assist, A2A, MCP and the gateway
 
 Most checks ran on the scripted fake provider, fixtures or loopback servers. One live model has been run, recorded below.
-Plan [LLM-A2A-Assist](LLM-A2A-Assist.md); guide [Assist](../docs/ai/Assist.md).
+Plan [LLM-A2A-Assist2](LLM-A2A-Assist2.md) (the design is the archived [LLM-A2A-Assist](archive/LLM-A2A-Assist.md)); guides [Assist](../docs/ai/Assist.md), [Constitution](../docs/ai/Constitution.md).
 
 | Area | Item | Source |
 |---|---|---|
-| Live models | One live model so far: Claude Haiku 5.5 (the dev conf's `claude-haiku`), the 24 tasks of `tools` at 3 runs each; its baseline `baseline-claude-haiku.json` (Nov 12, 2026) is pass@1 0.92, pass^3 0.83, 12% wrong calls. Its weakest task is resolved dates (0 of 3: it reads the visits rather than filtering them). Not run: live embeddings, transcription and text actions (the Qwen 3.8 27B and 8B suites are in LLM-A2A-Assist). The provider stream fixtures (`llm/provider/testdata/`) are hand-written from the documented formats; replace them with recorded streams when an endpoint is at hand | 13.1, 13.3, 13.7, 13.13, 13.14 |
+| Live models | One live model so far: Claude Haiku 5.5 (the dev conf's `claude-haiku`), the 24 tasks of `tools` at 3 runs each; its baseline `baseline-claude-haiku.json` (Nov 12, 2026) is pass@1 0.92, pass^3 0.83, 12% wrong calls. Its weakest task is resolved dates (0 of 3: it reads the visits rather than filtering them). Not run: live embeddings, transcription and text actions (the Qwen 3.8 27B and 8B suites are in the archived LLM-A2A-Assist §8, 13.3 and 13.7). The provider stream fixtures (`llm/provider/testdata/`) are hand-written from the documented formats; replace them with recorded streams when an endpoint is at hand | 13.1, 13.3, 13.7, 13.13, 13.14 |
+| Constitution | The opt-in live-model evaluation of the rules (revised and renumbered Nov 28, 2026): conflicts found and cited by rule, `hold` acknowledged only by rule id or title, `note` said once and then followed, the materiality test (no conflict raised for remote effects, no moral commentary on routine work) and the `dev` notes, in en, es and zh. And the Grok anchors the 37 references name, published with headers that let the reference dialog frame them | [Assist2 §3](LLM-A2A-Assist2.md#3-the-constitution), [Constitution](../docs/ai/Constitution.md) |
 
 ### Mail
 
@@ -77,6 +78,7 @@ runs under 15 s with the add-ons since 2026-11-26.
 |---|---|---|
 | Zoom | Real 200% browser zoom of the framework apps, left pending by the UI review | [UI-Refinement, Coverage ledger](archive/UI-Refinement.md#coverage-ledger) |
 | Terminal | The browser terminal's keys and paste in Chrome, Firefox and Safari; the mouse (clicks, the wheel and drag to copy in kitty and GNOME Terminal over SSH, in local mode, and OSC 52 in the browser terminal in Chrome and Firefox); F-keys, Alt and paste in xterm, kitty, GNOME Terminal, tmux and the Linux console | [Screen-TUI-Impl](archive/Screen-TUI-Impl.md) §5 Phase 4 findings, §7 |
+| Terminal OS accounts | Host sessions as people's own OS accounts (`terminal@run-as="person"`) on a real shared Linux server: accounts from NSS (LDAP, SSSD), the site's own sudo policy, and the root-owned binary through an upgrade. `scripts/test-runas-docker.sh` proved local accounts in an Ubuntu 26.04 container, Nov 28, 2026; on the server, the opt-in `termws::a_host_session_runs_as_another_account` with `MOQUI_RUNAS_TEST_ACCOUNT` and `MOQUI_RUNAS_TEST_EXEC` | [Terminal-Fancy2](archive/Terminal-Fancy2.md#46-tf6-os-accounts-per-person-and-agent-codes-run-as), [Run-Deploy](../docs/Run-Deploy.md#host-sessions-as-peoples-own-accounts) |
 | Wasm host | The WebSocket check is `cargo test -p moqui-host --test it -- wasm_browser`, against that test's `/notws` mock, not moqui-host. A live-host mode needs the package served from moqui-host's origin, a signed-in session, and checks of what the real `/notws` does (the mock's `echo:`, `drop` and `Ack` replies are its own) | [Wasm, Status](archive/Wasm.md) |
 
 ### Maps
@@ -104,7 +106,6 @@ The parts of the security review's last findings that need a device, a build or 
 
 | Item | Source |
 |---|---|
-| On an Android phone: an account switch clears the shared app origin (`deleteOrigin`: localStorage, service workers), and the WebView hands the app scheme a fetch's own headers and the main frame's mark, so a cross-origin frame's GET is told apart (SEC-CLI-81, SEC-CLI-102; the Kotlin is not compiled here, no SDK platform 37) | [-Medium](archive/Security-Review-Medium.md), [-Low](archive/Security-Review-Low.md) |
 | On a built CEF desktop app: the per-account Chromium profiles keep accounts apart, and a subframe's request carries no origin of the window (SEC-CLI-81, SEC-CLI-102) | [-Medium](archive/Security-Review-Medium.md), [-Low](archive/Security-Review-Low.md) |
 | On a machine with the Android toolchain: Gradle dependency verification (`verification-metadata.xml`, from an Android build of the Tauri settings files) and the desktop's lock (SEC-CLI-104) | [-Medium](archive/Security-Review-Medium.md), [-Low](archive/Security-Review-Low.md) |
 | With cargo-deny installed: a run over the whole graph (`--all-features`, no target filter), to see whether the licenses check passes on the feature-gated crates (SEC-DAT-13) | [-Medium](archive/Security-Review-Medium.md), [-Low](archive/Security-Review-Low.md) |
@@ -144,20 +145,34 @@ and Windows.
 | Ubuntu 26.04 hosts | Rootless Podman cannot stop a network's pasta process (its AppArmor profile for pasta refuses Podman's signal), so every container removal there answers 500; the driver takes a removal as done when the container is gone, but the pasta processes may stay. Check that a profile allowing `signal (receive) peer=podman` ends them, and file it upstream | [Build-Test](../docs/Build-Test.md) |
 - Live location on a real Android phone: the confirmation, Not now, the notification's Stop, a removed location permission, sign-out while sharing, Android 14's dismissed notification, and the XMPP opt-in with a real XMPP client (the emulator walk covers the start, the notification and Stop only).
 
+### Services and ports
+
+The listener registry and its switches ([Runtime-Config](archive/Runtime-Config.md), archived 2026-11-28); guide
+[Run-Deploy](../docs/Run-Deploy.md).
+
+| Area | Item | Source |
+|---|---|---|
+| Acceptance | `edge_domains_comms::two_local_nodes_comms_stay_apart` was changed in RC11-b (its expected TURN secret now reads the pairing's key fingerprint) and has not run since | [RC11 follow-ups](archive/Runtime-Config.md#rc11-follow-ups) |
+| Linux | The CLI tests that run only on Linux, `crates/moqui/tests/cli/serve.rs` and `skeleton.rs`, have not run since RC1 and RC7 changed the listener flags and defaults | [§3.9](archive/Runtime-Config.md#39-defaults) |
+| Cluster | `allMembers` and the member listener summary on a cluster of separate machines: a change made on each member, a member that refuses one, Home's summary; Services and ports' cluster layout (its check and dialogs) in a browser, so far tested only through the screen's actions with stubbed answers | [§3.6](archive/Runtime-Config.md#36-services-authorization-and-the-ways-back) |
+| Edge | On a deployed edge node and local node: call media, TURN, SIP, mail and XMPP turned on and off on the edge node reaching the local node within a Ping, and a TURN `auth-secret` change reaching it | [RC11 follow-ups](archive/Runtime-Config.md#rc11-follow-ups) |
+| SIP | A SIP listener opened by the retry while a real trunk is registered and a call is up | [RC11 follow-ups](archive/Runtime-Config.md#rc11-follow-ups) |
+| Podman | The image's health check on `https://127.0.0.1:8443/health` with 8443 and 2222 published | [§3.9](archive/Runtime-Config.md#39-defaults) |
+
 ## Tests to write
 
 | Area | Item | Source |
 |---|---|---|
 | Assist drawer | Chromium smokes for the 13.14 drawer extras (they have node tests only) | docs/ai/Assist.md |
 | Assist canvas | A canvas `Lookup` against real option transitions in the Chromium smoke | 13.6, 13.8 |
+| Assist2 screens | A browser walk of what AS1 to AS10 added, light, dark and 390 px: the Constitution's groups, Hold and Note badges and legend in System › Constitution › Rules, the drawer's Rules pane and BOSS's screen; the Edit tab's Group and level dialog, Groups box and Application notes; System › LLM › Agents (list, New agent, the detail form with its user and group searches), A2A Tasks with a push, a gateway client's Make a key and the key shown once; a model's reported context after a probe against a real llama.cpp or LM Studio server; the drawer's Summarize earlier messages and its Undo | [Assist2](LLM-A2A-Assist2.md#2-phases) |
 | Monitoring git sync | A test of the gitECA path end to end (a push over HTTP or SSH, including a pull that deletes) | `report/git_sync.rs` |
 | Monitoring alerts | A test that drives a state write failing after a real delivery (the retry check stands in for it) | `report/alert.rs` |
 | Data grid | A client test of the grid's filter operators and its Record link (the server's operators are tested; the `.qvue` has no page test) | `tools/screen/Tools/Data/Grid.qvue` |
-| Chat | A Chromium smoke of BOSS's chat `m-assist-card` | mr-boss `plan/impl-drawers-commons.md` §5 M10; 13.9 |
+| Chat | A Chromium smoke of an agent's card in the room view (`m-chat-assist-card` in `BasicComms/Chat.qvue`): an approval decided by another member, a question's options, a form question answered by the asker and shown answered to the others | [Assist2](LLM-A2A-Assist2.md#2-phases) AS11; 13.9 |
 | Shell | The 390 px header check (`gate3_browser` tray test) runs without theme plugins: mr-marble's `ActiveOrgNav.qvue` adds a button and its organization's pseudoId as a label, which a long id can still push past a phone's width | framework gaps 2026-10-19 |
 | Co-editing | Co-editing across servers has no test: `cluster::publish` giving a message its `message_id` (without one a peer refuses `collab-update` posts) is checked only by a unit test of the post. A two-server test of a co-edited document should edit on one and see it on the other | `notws/collab.rs`, `cluster/mod.rs` |
 | BOSS walks | Projects and Commons have no golden-path client walk in the regression suite (one per app) | [Test-Reduction, Order of work](archive/Test-Reduction.md#order-of-work) |
-| Android screen share | A committed acceptance walk of the native share on the emulator (consent through `appops`, a browser leg seeing the screen, Stop, leave, rotation; and an encrypted call once the app's crypto device is set up in the walk) | [MM-Spike](archive/MM-Spike.md) §6, §7 |
 
 ## Checks to run, after v0.1.0
 

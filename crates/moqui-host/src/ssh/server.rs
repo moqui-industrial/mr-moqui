@@ -12,8 +12,8 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The built-in SSH server (`plans/archive/Ssh.md`): on while `ssh-server@enabled` is true (plans/Runtime-Config.md §3.2). It
-//! listens on `ssh-server@port` (2222) at `ssh-server@host` (default `127.0.0.1`) with the host key `ssh-server@host-key`, a secret property that is the base64 seed of an Ed25519 key
+//! The built-in SSH server (`plans/archive/Ssh.md`): on while `ssh-server@enabled` is true (plans/archive/Runtime-Config.md §3.2). It
+//! listens on `ssh-server@port` (2222) at `ssh-server@host` (`0.0.0.0` in the default conf, §3.9; an empty one is `127.0.0.1`) with the host key `ssh-server@host-key`, a secret property that is the base64 seed of an Ed25519 key
 //! (generated into `runtime/.env` like the other `CHANGEME` secrets) or an OpenSSH private key.
 //!
 //! Any user may connect, as any user may log in over HTTP; every screen and service is still checked as the user.
@@ -44,7 +44,7 @@
 //! the SSH cluster transport out. One let in with no user is closed when it has opened no `apps` within [`PREAUTH_TIMEOUT`] of its connection, or its dialog
 //! has not logged in within `crate::term::LOGIN_WAIT`.
 //!
-//! While the server runs (plans/Runtime-Config.md §3.4, §8.4) the listener registry starts, stops and binds it again
+//! While the server runs (plans/archive/Runtime-Config.md §3.4, §8.4) the listener registry starts, stops and binds it again
 //! and applies the settings above in place ([`super::intake`]); each new connection, login and channel reads them.
 //! Sessions still at the sign-in dialog end when the dialog is no longer offered. Signed-in sessions stay, but one
 //! signed in by a password opens no new channel once the access mode no longer takes passwords.
@@ -137,12 +137,12 @@ pub(crate) fn listen_target(conf: &MNode) -> Result<Option<(String, u16)>, Error
     })
 }
 
-/// The host and port of `port_text` and `host_text` (default `127.0.0.1`).
+/// The host and port of `port_text` and `host_text` (`127.0.0.1` when it is empty).
 ///
 /// # Errors
 ///
 /// When `port_text` is not a port: digits, 0 for one of the kernel's choosing; an empty one is a retired value the boot
-/// refuses by name (plans/Runtime-Config.md §8.2).
+/// refuses by name (plans/archive/Runtime-Config.md §8.2).
 pub fn listen_target_of(port_text: &str, host_text: &str) -> Result<(String, u16), Error> {
     let port_text = port_text.trim();
     let port: u16 = port_text.parse().map_err(|_| {
@@ -399,26 +399,44 @@ impl Slot {
 /// `max-dialog-sessions` and a user's dialog sessions count toward `max-sessions-per-user`. The `apps` session holds
 /// it by a weak reference: the connection's place goes when the connection does, whatever the session does after.
 /// Only with the terminal client, whose sign-in dialog it serves.
+///
+/// Each sign-in counts toward web protection's rate limits of a web sign-in and a refused one toward its
+/// `auth-failure` ban, by the connection's client address (plans/archive/Runtime-Config.md §3.9).
 #[cfg(feature = "tui")]
 #[derive(Debug)]
-struct SlotLogin(std::sync::Weak<Slot>);
+struct SlotLogin {
+    slot: std::sync::Weak<Slot>,
+    client: IpAddr,
+    factory: std::sync::Weak<ExecutionContextFactory>,
+}
 
 #[cfg(feature = "tui")]
 impl crate::term::DialogLogin for SlotLogin {
+    fn attempt(&self) -> Result<(), String> {
+        web_login(&self.factory, self.client)
+            .map_err(|wait| format!("Too many sign-ins from this address: try again in {wait} seconds"))
+    }
+
     fn take(&self, username: &str) -> Result<(), String> {
-        self.0.upgrade().map_or(Ok(()), |slot| slot.take_dialog_user(username))
+        self.slot
+            .upgrade()
+            .map_or(Ok(()), |slot| slot.take_dialog_user(username))
     }
 
     fn give_back(&self) {
-        if let Some(slot) = self.0.upgrade() {
+        if let Some(slot) = self.slot.upgrade() {
             slot.give_back_dialog_user();
         }
     }
 
     fn done(&self) {
-        if let Some(slot) = self.0.upgrade() {
+        if let Some(slot) = self.slot.upgrade() {
             slot.dialog_logged_in();
         }
+    }
+
+    fn refused(&self) {
+        web_auth_failure(&self.factory, self.client);
     }
 }
 
@@ -497,7 +515,7 @@ async fn dialog_expired_within(slot: &Slot, since: tokio::time::Instant, start: 
 }
 
 /// Resolves when the connection is at the sign-in dialog ([`Slot::at_dialog`]) while `dialog_off` says the dialog is no
-/// longer offered (`access` left `open`, or the terminal client was turned off; plans/Runtime-Config.md §3.4), so it
+/// longer offered (`access` left `open`, or the terminal client was turned off; plans/archive/Runtime-Config.md §3.4), so it
 /// does not go on; never for a session signed in.
 async fn dialog_closed(slot: &Slot, mut dialog_off: watch::Receiver<bool>) {
     loop {
@@ -524,6 +542,11 @@ pub(super) fn serve_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // web protection's rules and bans by address apply here too (plans/archive/Runtime-Config.md §3.9)
+    if !web_admits(&intake.shared.factory, peer.ip()) {
+        tracing::debug!("SSH connection from {peer} refused: web protection denies or bans that address");
+        return;
+    }
     let slot = match Slot::preauth(&intake.counts, peer.ip()) {
         Ok(slot) => slot,
         Err(SlotRefused::Full) => {
@@ -707,6 +730,31 @@ enum LoginBy {
 /// What a login by app password is told when it asks for anything but SFTP to the drives.
 const DRIVES_ONLY: &str = "an app password opens the drives over SFTP only; log in with a key or the account password";
 
+/// Log `username` in with `secret` from `client_ip`, on a request worker: an app password, the device password SFTP to
+/// the drives takes, before the account password; refused for an account that needs a second factor, which SSH does
+/// not take.
+fn password_login(username: &str, secret: &str, client_ip: &str) -> Result<(Permissions, LoginBy), CoreError> {
+    let by_app_password = moqui_core::user::looks_like_app_password(secret)
+        && moqui_core::user::with_client_ip(client_ip, || {
+            moqui_core::user::login_app_password(username, secret, "ssh")
+        })
+        .is_ok();
+    if !by_app_password {
+        // a failed app password try notes a refusal of its own: the account password decides whether one is counted
+        let _ = moqui_core::web::take_auth_failure();
+        moqui_core::user::with_client_ip(client_ip, || moqui_core::user::login_user(username, secret))?;
+    }
+    if moqui_core::user::current_user_id()?.is_none_or(|id| id.is_empty()) {
+        return Err(CoreError::new("a second factor is required, which SSH does not take"));
+    }
+    let by = if by_app_password {
+        LoginBy::AppPassword
+    } else {
+        LoginBy::Password
+    };
+    Ok((ssh_permissions()?, by))
+}
+
 fn ssh_permissions() -> Result<Permissions, CoreError> {
     Ok(Permissions {
         sftp: moqui_core::user::has_permission("SSH_SFTP")?,
@@ -812,13 +860,13 @@ impl Connection {
     }
 
     /// Whether a login by `method` is taken: by the access mode the connection was accepted under and by the mode now,
-    /// so a mode made stricter since refuses what it no longer takes (plans/Runtime-Config.md §3.4).
+    /// so a mode made stricter since refuses what it no longer takes (plans/archive/Runtime-Config.md §3.4).
     fn takes(&self, method: Method) -> bool {
         super::live::takes(self.accepted, method) && self.live().takes(method)
     }
 
     /// Whether this connection signed in by a password (an app password too) that the access mode now refuses
-    /// (plans/Runtime-Config.md §3.4): it is given no new channel and no new request on one it has, so `key` holds for
+    /// (plans/archive/Runtime-Config.md §3.4): it is given no new channel and no new request on one it has, so `key` holds for
     /// SFTP, git, the shell and the apps alike; what already runs on its channels goes on. Logged naming `what`.
     fn password_withdrawn(&self, what: &str) -> bool {
         let withdrawn = self.by_password && !self.live().takes(Method::Password);
@@ -978,7 +1026,11 @@ impl Connection {
                 (None, Some(_)) if self.dialog_used => return Err("one login screen per connection"),
                 (None, Some(name)) => crate::term::Who::Login {
                     name: Some(name.clone()).filter(|name| !name.is_empty()),
-                    done: Some(Arc::new(SlotLogin(Arc::downgrade(&self.slot)))),
+                    done: Some(Arc::new(SlotLogin {
+                        slot: Arc::downgrade(&self.slot),
+                        client: self.peer.ip(),
+                        factory: std::sync::Weak::clone(&self.shared.factory),
+                    })),
                 },
                 (None, None) => return Err(DIALOG_ONLY),
             };
@@ -1075,29 +1127,34 @@ impl russh::server::Handler for Connection {
             );
             return Ok(Auth::reject());
         }
+        // web protection's ban and the rate limits of a web sign-in, by the client's address (§3.9)
+        if let Err(wait) = web_login(&self.shared.factory, self.peer.ip()) {
+            tracing::info!(
+                "SSH password login of {} from {} refused by web protection: try again in {wait} seconds",
+                for_log(user, MAX_LOGGED_NAME),
+                self.peer
+            );
+            return Ok(Auth::reject());
+        }
         let (username, secret) = (user.to_string(), password.to_string());
         let client_ip = self.peer.ip().to_string();
         let checked = on_pool(&self.shared.factory, move |_| {
-            // an app password, the device password SFTP to the drives takes, before the account password
-            let by_app_password = moqui_core::user::looks_like_app_password(&secret)
-                && moqui_core::user::with_client_ip(&client_ip, || {
-                    moqui_core::user::login_app_password(&username, &secret, "ssh")
-                })
-                .is_ok();
-            if !by_app_password {
-                moqui_core::user::with_client_ip(&client_ip, || moqui_core::user::login_user(&username, &secret))?;
-            }
-            if moqui_core::user::current_user_id()?.is_none_or(|id| id.is_empty()) {
-                return Err(CoreError::new("a second factor is required, which SSH does not take"));
-            }
-            let by = if by_app_password {
-                LoginBy::AppPassword
-            } else {
-                LoginBy::Password
-            };
-            Ok((ssh_permissions()?, by))
+            let checked = password_login(&username, &secret, &client_ip);
+            // credentials that were not valid, as the login noted them for a web sign-in
+            Ok((checked, moqui_core::web::take_auth_failure()))
         })
         .await;
+        let checked = match checked {
+            Ok((checked, refused)) => {
+                // an account password shaped like an app password fails that try first, which notes a refusal too:
+                // only a login that failed counts
+                if refused && checked.is_err() {
+                    web_auth_failure(&self.shared.factory, self.peer.ip());
+                }
+                checked
+            }
+            Err(err) => Err(err),
+        };
         match checked {
             // the access mode may have left password logins while the password was checked
             Ok(_) if !self.takes(Method::Password) => {
@@ -1582,6 +1639,49 @@ impl russh::server::Handler for Connection {
         });
         Ok(())
     }
+}
+
+/// The web listeners' guard of `factory` (`crate::guard::of`), which web protection's checks of SSH ask. It is read
+/// again at each accept and each sign-in, so the checks apply from the moment `http::listen` makes it: SSH starts in an
+/// earlier boot stage, and a connection in those first seconds of a start is not checked. The factory is let go off the
+/// runtime when this was its last hold ([`crate::worker::release`]).
+#[cfg(feature = "axum")]
+fn web_guard(factory: &std::sync::Weak<ExecutionContextFactory>) -> Option<Arc<crate::guard::Guard>> {
+    let strong = factory.upgrade()?;
+    let guard = crate::guard::of(&strong);
+    crate::worker::release(strong);
+    guard
+}
+
+/// Whether web protection admits an SSH connection from `client` ([`crate::guard::Guard::ssh_admits`]): always before
+/// the web listeners' guard is made, and in a build with no web listeners.
+fn web_admits(factory: &std::sync::Weak<ExecutionContextFactory>, client: IpAddr) -> bool {
+    #[cfg(feature = "axum")]
+    if let Some(guard) = web_guard(factory) {
+        return guard.ssh_admits(client);
+    }
+    let _ = (factory, client);
+    true
+}
+
+/// An SSH login attempt with a password from `client`, through web protection ([`crate::guard::Guard::ssh_login`]):
+/// `Err` with the seconds to wait when refused.
+fn web_login(factory: &std::sync::Weak<ExecutionContextFactory>, client: IpAddr) -> Result<(), u64> {
+    #[cfg(feature = "axum")]
+    if let Some(guard) = web_guard(factory) {
+        return guard.ssh_login(client);
+    }
+    let _ = (factory, client);
+    Ok(())
+}
+
+/// A refused SSH login from `client`: it counts toward web protection's `auth-failure` ban.
+fn web_auth_failure(factory: &std::sync::Weak<ExecutionContextFactory>, client: IpAddr) {
+    #[cfg(feature = "axum")]
+    if let Some(guard) = web_guard(factory) {
+        guard.ssh_auth_failure(client);
+    }
+    let _ = (factory, client);
 }
 
 /// Whether an active `UserSshKey` with this fingerprint belongs to the account named `username`.

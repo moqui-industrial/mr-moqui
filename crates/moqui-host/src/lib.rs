@@ -131,6 +131,9 @@ mod pass_authority;
 #[cfg(all(feature = "grpc", not(feature = "edge")))]
 #[path = "pass_authority_off.rs"]
 mod pass_authority;
+// What the stops of the SMTP listener, the edge node's conf tunnel ports and the XMPP server wait for.
+#[cfg(any(feature = "inbound-smtp", feature = "edge", feature = "xmpp"))]
+mod held;
 // The PROXY header of the SMTP listener and of the edge link's passthrough tunnels.
 #[cfg(any(feature = "inbound-smtp", feature = "edge"))]
 mod proxy_header;
@@ -153,7 +156,7 @@ pub mod tui;
 mod tui_cmd;
 #[cfg(feature = "tui")]
 pub mod tui_remote;
-// `moqui term`: read and drive terminal sessions on a running server (plans/Terminal-Fancy2.md §4.3)
+// `moqui term`: read and drive terminal sessions on a running server (plans/archive/Terminal-Fancy2.md §4.3)
 #[cfg(all(feature = "devtools", feature = "tui"))]
 mod term_cli;
 pub mod types;
@@ -198,7 +201,7 @@ mod codexws;
 mod http;
 #[cfg(feature = "axum")]
 pub mod in_process;
-// the listener registry (plans/Runtime-Config.md §3.1), where a server boots: the boot starts and stops its listeners
+// the listener registry (plans/archive/Runtime-Config.md §3.1), where a server boots: the boot starts and stops its listeners
 // through it
 #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
 mod listeners;
@@ -365,7 +368,7 @@ fn run_again() -> Result<(), moqui_lib::error::Error> {
 
 /// What the `Listening on` line names, the address clients use: the HTTP listener's (`http`) while it is bound, as before
 /// (`moqui serve`, the desktop app's node and the restart test read it as a socket address); else, with HTTP off (port 0),
-/// the HTTPS listener's as a URL (`https://0.0.0.0:8443`); else that no web listener is bound (plans/Runtime-Config.md
+/// the HTTPS listener's as a URL (`https://0.0.0.0:8443`); else that no web listener is bound (plans/archive/Runtime-Config.md
 /// §3.3).
 fn listening_text(http: std::net::SocketAddr, https: Option<std::net::SocketAddr>) -> String {
     match https {
@@ -438,8 +441,8 @@ impl Server {
         None
     }
 
-    /// The inbound SMTP listener's address, when this build has the `inbound-smtp` feature and `smtp-server@enabled` is
-    /// true.
+    /// The inbound SMTP listener's address while it runs, in a build with the `inbound-smtp` feature: it is turned on,
+    /// moved and off while the server runs (plans/archive/Runtime-Config.md RC8).
     #[must_use]
     pub fn smtp_address(&self) -> Option<std::net::SocketAddr> {
         #[cfg(feature = "inbound-smtp")]
@@ -453,43 +456,36 @@ impl Server {
         }
     }
 
-    /// The call media socket's address, when this build has the `rtc` feature and `media-server@enabled` is true.
+    /// The call media socket's address while call media runs, in a build with the `rtc` feature: it is turned on, moved
+    /// and off while the server runs (plans/archive/Runtime-Config.md RC8).
     #[must_use]
     pub fn rtc_address(&self) -> Option<std::net::SocketAddr> {
-        #[cfg(feature = "rtc")]
-        {
-            let factory = self.factory.as_ref()?;
-            *lock(&factory.extension(|_| rtc::RtcAddress::default()).0)
-        }
-        #[cfg(not(feature = "rtc"))]
-        {
-            None
-        }
+        rtc::address(self.factory.as_ref()?)
     }
 
-    /// The SIP listener's address (UDP and TCP, else TLS), when this build has the `sip` feature and `sip-server@enabled` is
-    /// true, with `sip-server@port` or `sip-server@tls-port`.
+    /// The embedded TURN server's UDP listener address (else its first stream listener's) while it runs, in a build
+    /// with the `rtc` feature: it is turned on, moved and off while the server runs (plans/archive/Runtime-Config.md RC8).
+    #[must_use]
+    pub fn turn_address(&self) -> Option<std::net::SocketAddr> {
+        rtc::turn_address(self.factory.as_ref()?)
+    }
+
+    /// The SIP engine's listener address (UDP and TCP, else TLS) while it runs, in a build with the `sip` feature: it is
+    /// turned on, moved and off while the server runs (plans/archive/Runtime-Config.md RC8).
     #[must_use]
     pub fn sip_address(&self) -> Option<std::net::SocketAddr> {
-        #[cfg(feature = "sip")]
-        {
-            let factory = self.factory.as_ref()?;
-            *lock(&factory.extension(|_| sip::SipAddress::default()).0)
-        }
-        #[cfg(not(feature = "sip"))]
-        {
-            None
-        }
+        sip::address(self.factory.as_ref()?)
     }
 
-    /// The XMPP listeners' addresses (STARTTLS, direct TLS), when this build has the `xmpp` feature and `xmpp-server@enabled`
-    /// is true for its domain, with `xmpp-server@port` or `xmpp-server@tls-port`.
+    /// The XMPP listeners' addresses (STARTTLS, direct TLS) now, when this build has the `xmpp` feature and its XMPP
+    /// server runs (`xmpp-server@enabled` true, for its domain) with `xmpp-server@port` or `xmpp-server@tls-port`: they
+    /// follow the server turned on, moved and off while it runs (plans/archive/Runtime-Config.md RC8).
     #[must_use]
     pub fn xmpp_addresses(&self) -> (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>) {
         #[cfg(feature = "xmpp")]
         {
             match self.factory.as_ref() {
-                Some(factory) => *lock(&factory.extension(|_| xmpp::XmppSlot::default()).addresses),
+                Some(factory) => xmpp::addresses(factory),
                 None => (None, None),
             }
         }
@@ -523,7 +519,7 @@ impl Server {
     }
 
     /// The cluster port's address while it is open ([`Server::listener_address`]): with `cluster-member@listen="auto"`
-    /// (the default) only while another member is live, `on` always, `off` never (plans/Runtime-Config.md §3.5). Empty
+    /// (the default) only while another member is live, `on` always, `off` never (plans/archive/Runtime-Config.md §3.5). Empty
     /// `cluster-member@https-port` binds 8444; `0` is ephemeral, and this is the address the kernel chose.
     #[must_use]
     pub fn cluster_address(&self) -> Option<std::net::SocketAddr> {
@@ -573,7 +569,7 @@ impl Drop for Server {
 
 /// [`start_server`] with the web listeners from the conf and the properties set before it (each one's switch and port,
 /// `webapp-list/webapp[webroot]@http-bind`), as `moqui run` reads them, rather than on an address: a web port that does
-/// not bind is a Failed row on System Home, and the server starts without it (plans/Runtime-Config.md §6).
+/// not bind is a Failed row on System Home, and the server starts without it (plans/archive/Runtime-Config.md §6).
 ///
 /// # Errors
 ///
@@ -633,7 +629,7 @@ pub fn start_server(
 /// Start the server in the calling program on the runtime at `runtime_dir`, as `moqui` run does: the listeners from
 /// the conf and the properties the caller sets with [`moqui_lib::env::set_property`] first (each listener's switch and
 /// port, `webapp-list/webapp[webroot]@http-listen-enabled` and `@http-listen-port`, `@http-bind`,
-/// `cluster-member@https-port` and the rest; plans/Runtime-Config.md §3.2), the embedded cluster in `db/embedded`, and
+/// `cluster-member@https-port` and the rest; plans/archive/Runtime-Config.md §3.2), the embedded cluster in `db/embedded`, and
 /// the framework from `MOQUI_FRAMEWORK` or beside the runtime. For a program that hosts the node itself, such as the desktop app
 /// (plans/Mobile-Desktop.md, configuration 2). Drop the returned server to stop it and the postmaster.
 ///
@@ -1824,7 +1820,7 @@ fn serve_thread(
         }
     };
     // a web setting that does not parse is the listener's own Failed or Off row, and the start goes on
-    // (plans/Runtime-Config.md §6); the address read here is only for the warnings below
+    // (plans/archive/Runtime-Config.md §6); the address read here is only for the warnings below
     let address = listen_address(&bind, &moqui_core::context::conf_env::webroot_setting).unwrap_or_else(|err| {
         tracing::warn!("The web listeners' settings: {err}");
         None
@@ -1909,7 +1905,9 @@ fn serve_thread(
         .as_ref()
         .ok_or_else(|| moqui_lib::error::Error::new("http server has no runtime"))?;
     // The HTTPS listener's TLS material, whenever there is a web bind, so HTTPS can be turned on while the server runs
-    // (plans/Runtime-Config.md §3.3): one that does not build leaves HTTPS Off, saying so, and the start goes on.
+    // (plans/archive/Runtime-Config.md §3.3): one that does not build leaves HTTPS Off, saying so, and the start goes on. An
+    // instance that is not a dev one makes a self-signed certificate while HTTPS is on, naming only localhost and the
+    // loopback addresses, so a scan learns no name the server serves.
     let https = if matches!(bind, ListenBind::None) {
         None
     } else {
@@ -1987,7 +1985,7 @@ fn listen_address(
             http_port: Some(address.port()),
         })),
         ListenBind::Property => {
-            // the listener's switch and its own port (plans/Runtime-Config.md §3.2); http-port is the port of the URLs
+            // the listener's switch and its own port (plans/archive/Runtime-Config.md §3.2); http-port is the port of the URLs
             // the server writes, which it no longer follows
             let http_port = if moqui_core::context::conf_env::switch_on(&webroot("http-listen-enabled")) {
                 Some(web_listen_port("http-listen-port", &webroot("http-listen-port"))?)
@@ -2023,7 +2021,7 @@ pub(crate) fn web_bind_ip(host: &str) -> Result<std::net::IpAddr, moqui_lib::err
 ///
 /// # Errors
 ///
-/// When it is not a port, empty included (a retired value the boot refuses by name; plans/Runtime-Config.md §8.2).
+/// When it is not a port, empty included (a retired value the boot refuses by name; plans/archive/Runtime-Config.md §8.2).
 #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
 pub(crate) fn web_listen_port(name: &str, text: &str) -> Result<u16, moqui_lib::error::Error> {
     text.trim().parse().map_err(|_| {
@@ -2038,7 +2036,7 @@ fn boot_server(
     cluster_dir: &std::path::Path,
     bind: &ListenBind,
 ) -> Result<ServeProcess, moqui_lib::error::Error> {
-    let ports = port_check::hook(bind.clone(), runtime_dir.to_path_buf());
+    let ports = port_check::hook(bind.clone());
     boot_server_factory(
         runtime_dir,
         framework_dir,
@@ -2255,7 +2253,7 @@ fn boot_server_factory(
             });
         }
     };
-    // The listeners start and stop through the registry (plans/Runtime-Config.md §3.1), in staged passes between the
+    // The listeners start and stop through the registry (plans/archive/Runtime-Config.md §3.1), in staged passes between the
     // boot work below. It is made here, after the empty-database re-boot, so it belongs to the factory that serves.
     let cluster_posts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let registry = listeners::Registry::new(
@@ -2267,11 +2265,11 @@ fn boot_server_factory(
         },
     );
     listeners::add_boot_entries(&registry);
-    // the cluster port follows this member's cluster under `auto` (plans/Runtime-Config.md §3.5): told from the
+    // the cluster port follows this member's cluster under `auto` (plans/archive/Runtime-Config.md §3.5): told from the
     // cluster's start on
     listeners::follow_cluster_membership(&registry);
     // The SSH server binds before the member row is written: with moqui_conf__cluster_member__transport=ssh the row carries its address
-    // and host key. A failed bind is a Failed row and the boot goes on (plans/Runtime-Config.md §6); the ssh transport
+    // and host key. A failed bind is a Failed row and the boot goes on (plans/archive/Runtime-Config.md §6); the ssh transport
     // then fails the cluster's start, which needs the address.
     registry.run(
         listeners::Scope::Stage(listeners::Stage::BeforeCluster),
@@ -2331,7 +2329,7 @@ fn boot_server_factory(
         },
     );
     // the cluster port, as cluster-member@listen says: under auto open now only when the cluster's start found another
-    // live member; a failed bind is a Failed row and the boot goes on (plans/Runtime-Config.md §3.5, §6)
+    // live member; a failed bind is a Failed row and the boot goes on (plans/archive/Runtime-Config.md §3.5, §6)
     if let Err(err) = registry.run(
         listeners::Scope::Stage(listeners::Stage::ClusterPort),
         moqui_core::listeners::Cause::Boot,
@@ -2348,8 +2346,8 @@ fn boot_server_factory(
     #[cfg(feature = "print")]
     ipp::install();
     // call media (media-server@enabled), after the cluster so the node registers under its instance id; phone calls
-    // (sip-server@enabled), beside the call media they join; XMPP for local users (xmpp-server@enabled);
-    // SMTP last, so mail is taken only once everything it runs is up. None of them stops the boot.
+    // (sip-server@enabled), beside the call media they join; XMPP for local users (xmpp-server@enabled, live since
+    // RC8); SMTP last, so mail is taken only once everything it runs is up. None of them stops the boot.
     if let Err(err) = registry.run(
         listeners::Scope::Stage(listeners::Stage::Comms),
         moqui_core::listeners::Cause::Boot,

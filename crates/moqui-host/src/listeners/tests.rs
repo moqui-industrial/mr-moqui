@@ -38,6 +38,11 @@ struct Script {
     enqueue: bool,
     /// A failed start's error carries the bind's own error as its source.
     with_source: bool,
+    /// What of its bind each run says did not open ([`Running::incomplete`]).
+    incomplete: Option<String>,
+    /// The ports the runs of the fakes that share it hold, each until it is dropped: a start fails on one, as on a busy
+    /// port ([`share_ports`]).
+    ports: Option<Arc<Mutex<Vec<u16>>>>,
     /// The cause of each pass that asked what it wants.
     seen: Vec<String>,
 }
@@ -49,6 +54,8 @@ struct Fake {
     phase: StopPhase,
     rank: u8,
     extras: &'static [&'static str],
+    /// The listeners it runs on ([`Listener::depends_on`]).
+    runs_on: &'static [&'static str],
     live: bool,
     fatal: bool,
     overlap: bool,
@@ -65,6 +72,7 @@ impl Fake {
             phase: StopPhase::BeforeFactory,
             rank: 0,
             extras: &[],
+            runs_on: &[],
             live: true,
             fatal: false,
             overlap: false,
@@ -78,6 +86,8 @@ impl Fake {
                 drain: None,
                 enqueue: false,
                 with_source: false,
+                incomplete: None,
+                ports: None,
                 seen: Vec::new(),
             })),
             log: Arc::clone(log),
@@ -172,11 +182,31 @@ impl<P: Debug> Running<P> for FakeRun {
     fn connections(&self) -> Option<usize> {
         Some(2)
     }
+
+    fn incomplete(&self) -> Option<String> {
+        lock(&self.script).incomplete.clone()
+    }
 }
 
 impl Drop for FakeRun {
     fn drop(&mut self) {
         lock(&self.log).push(format!("drop {} {}", self.name, self.port));
+        let ports = lock(&self.script).ports.clone();
+        if let Some(ports) = ports {
+            let mut held = lock(&ports);
+            if let Some(at) = held.iter().position(|port| *port == self.port) {
+                held.remove(at);
+            }
+        }
+    }
+}
+
+/// `fakes` hold their runs' ports in one list, so a start of one fails on a port a run of another holds until that run
+/// is dropped, as two listeners of one port do.
+fn share_ports(fakes: &[&Fake]) {
+    let ports: Arc<Mutex<Vec<u16>>> = Arc::default();
+    for fake in fakes {
+        fake.script().ports = Some(Arc::clone(&ports));
     }
 }
 
@@ -228,7 +258,7 @@ impl Listener for Fake {
     }
 
     fn start(&self, ctx: &Ctx, bind: &u16, _in_place: &u8) -> Result<Option<FakeRun>, Error> {
-        let (busy, found_off, panics, enqueue, with_source) = {
+        let (busy, found_off, panics, enqueue, with_source, ports) = {
             let mut script = lock(&self.script);
             let enqueue = std::mem::take(&mut script.enqueue);
             (
@@ -237,8 +267,10 @@ impl Listener for Fake {
                 script.start_panics,
                 enqueue,
                 script.with_source,
+                script.ports.clone(),
             )
         };
+        let busy = busy || ports.as_ref().is_some_and(|ports| lock(ports).contains(bind));
         lock(&self.log).push(format!("start {} {bind}", self.name));
         if enqueue {
             let control = moqui_core::listeners::control(ctx.factory).expect("the test installed the control");
@@ -259,6 +291,9 @@ impl Listener for Fake {
             moqui_core::startup::listener(ctx.factory, self.name, State::off("fake@port is not set"));
             return Ok(None);
         }
+        if let Some(ports) = &ports {
+            lock(ports).push(*bind);
+        }
         // as call media records TURN: the rows it owns beside its own
         for extra in self.extras {
             moqui_core::startup::listener(ctx.factory, *extra, State::On(format!("udp 127.0.0.1:{bind}")));
@@ -278,6 +313,10 @@ impl Listener for Fake {
 
     fn dependents(&self, _ctx: &Ctx) -> Vec<String> {
         vec![format!("{} tunnel", self.name)]
+    }
+
+    fn depends_on(&self) -> &'static [&'static str] {
+        self.runs_on
     }
 
     fn target(&self, bind: &u16) -> Option<Target> {
@@ -460,6 +499,291 @@ fn off_while_running_stops_with_the_grace() {
     );
 }
 
+/// On but lacking something it needs (plans/archive/Runtime-Config.md §3.2): what runs stops with the grace and the row is
+/// Failed naming it, the listener counts as failed (a retry pass is asked), and once the conf has it a pass starts it.
+#[test]
+fn on_but_lacking_a_setting_stops_and_is_failed() {
+    let log = log();
+    let fake = Fake::new("A", &log);
+    fake.on(1, 0);
+    let registry = registry(&[&fake]);
+    boot(&registry);
+    taken(&log);
+    let lacking = "fake@allowed-addresses is empty".to_string();
+    fake.want(Wanted::Failed(lacking.clone()));
+    let outcomes = reload(&registry);
+    assert_eq!(actions(&outcomes), [("A", Action::Stopped)]);
+    assert_eq!(outcomes[0].detail, lacking);
+    assert_eq!(taken(&log), ["stop A 1 Grace(5s)", "finish A 1 7s", "drop A 1"]);
+    assert_eq!(row(&registry, "A").state, State::Failed(lacking.clone()));
+    let failed = info(&registry, "A");
+    assert_eq!(failed.last_error.as_deref(), Some(lacking.as_str()));
+    assert_eq!(registry.address("A"), None);
+    // still lacking: nothing runs to stop, the outcome says failed and the row is not recorded again
+    let since = row(&registry, "A").since;
+    assert_eq!(actions(&reload(&registry)), [("A", Action::Failed)]);
+    assert_eq!(row(&registry, "A").since, since);
+    fake.on(1, 0);
+    assert_eq!(actions(&reload(&registry)), [("A", Action::Started)]);
+    assert_eq!(info(&registry, "A").last_error, None);
+}
+
+/// An overlapping rebind that fails keeps the old bind by binding it again, which closed it a moment: so the bind that
+/// failed is not tried again by the retry, nor by a pass that wants it again unasked, which would close the kept one
+/// each time; its in-place settings still apply. A person's request tries it again, and another bind is tried at once.
+#[test]
+fn a_bind_kept_after_an_overlapping_rebind_failed_is_left_alone_by_a_retry() {
+    let log = log();
+    let fake = Fake {
+        overlap: true,
+        ..Fake::new("A", &log)
+    };
+    fake.on(1, 0);
+    let registry = registry(&[&fake]);
+    boot(&registry);
+    fake.busy(&[2]);
+    fake.on(2, 0);
+    taken(&log);
+    let outcomes = reload(&registry);
+    assert_eq!(actions(&outcomes), [("A", Action::Failed)]);
+    assert!(
+        outcomes[0].detail.starts_with("kept on 127.0.0.1:1"),
+        "{}",
+        outcomes[0].detail
+    );
+    let tried = taken(&log);
+    assert!(
+        tried.iter().any(|line| line == "start A 2") && tried.iter().any(|line| line == "start A 1"),
+        "{tried:?}"
+    );
+    for cause in [Cause::Signal(RETRY), Cause::ConfReload] {
+        let outcomes = registry.run(Scope::All, cause).unwrap();
+        assert_eq!(actions(&outcomes), [("A", Action::Failed)]);
+        assert!(
+            outcomes[0].detail.starts_with("kept on 127.0.0.1:1"),
+            "{}",
+            outcomes[0].detail
+        );
+        assert!(taken(&log).is_empty(), "neither stopped nor started again");
+    }
+    assert_eq!(registry.address("A"), address(1));
+    assert!(row(&registry, "A")
+        .state
+        .detail()
+        .contains("the new settings did not bind"));
+    // its in-place settings go to the kept bind
+    fake.on(2, 1);
+    reload(&registry);
+    assert_eq!(taken(&log), ["apply A 1"]);
+    // a person asks: tried again, kept again
+    let asked = Cause::Request {
+        user: "admin".to_string(),
+        reason: "the port is free now".to_string(),
+        selectors: Vec::new(),
+    };
+    assert_eq!(
+        actions(&registry.run(Scope::All, asked).unwrap()),
+        [("A", Action::Failed)]
+    );
+    assert!(taken(&log).iter().any(|line| line == "start A 2"));
+    // another bind is tried at once
+    fake.busy(&[]);
+    fake.on(3, 1);
+    assert_eq!(actions(&reload(&registry)), [("A", Action::Rebound)]);
+    assert_eq!(registry.address("A"), address(3));
+    assert_eq!(info(&registry, "A").last_error, None);
+}
+
+/// A run that has part of its bind only (the edge tunnels, a port each) keeps what did not open as its last error;
+/// the retry starts it again with the same bind, the new run first, which takes over what runs, and its row is not
+/// recorded again for nothing; once all of it runs, the error is over and a pass does nothing.
+#[test]
+fn a_run_with_part_of_its_bind_is_started_again_until_all_of_it_runs() {
+    let log = log();
+    let fake = Fake::new("A", &log);
+    fake.on(1, 0);
+    fake.script().incomplete = Some("port 2 of it did not open".to_string());
+    let registry = registry(&[&fake]);
+    assert_eq!(actions(&boot(&registry)), [("A", Action::Started)]);
+    assert_eq!(
+        info(&registry, "A").last_error.as_deref(),
+        Some("port 2 of it did not open")
+    );
+    let since = row(&registry, "A").since;
+    taken(&log);
+    let outcomes = registry.run(Scope::All, Cause::Signal(RETRY)).unwrap();
+    assert_eq!(actions(&outcomes), [("A", Action::Failed)]);
+    assert_eq!(outcomes[0].detail, "port 2 of it did not open");
+    assert_eq!(
+        taken(&log),
+        ["start A 1", "stop A 1 Grace(5s)", "finish A 1 7s", "drop A 1"]
+    );
+    assert_eq!(row(&registry, "A").since, since, "the row says the same");
+    fake.script().incomplete = None;
+    assert_eq!(
+        actions(&registry.run(Scope::All, Cause::Signal(RETRY)).unwrap()),
+        [("A", Action::Same)]
+    );
+    assert_eq!(info(&registry, "A").last_error, None);
+    assert!(taken(&log).is_empty());
+}
+
+/// A pass that leaves an entry failing on a port a later entry of the same pass lets go (an all-in-one node's XMPP port
+/// the edge tunnels held until their turn, plans/archive/Runtime-Config.md RC11-c) asks for one more pass at once, which starts
+/// it, rather than the 30-second retry; once it runs, nothing asks for another.
+#[test]
+fn a_port_a_later_entry_lets_go_is_taken_by_one_follow_up_pass() {
+    let log = log();
+    let (first, later) = (Fake::new("A", &log), Fake::new("B", &log));
+    share_ports(&[&first, &later]);
+    later.on(7, 0);
+    let registry = registry(&[&first, &later]);
+    assert_eq!(actions(&boot(&registry)), [("A", Action::Same), ("B", Action::Started)]);
+    first.on(7, 0);
+    later.off("fake@enabled is false");
+    let outcomes = reload(&registry);
+    assert_eq!(actions(&outcomes), [("A", Action::Failed), ("B", Action::Stopped)]);
+    eventually("the follow-up pass starts A", || {
+        matches!(row(&registry, "A").state, State::On(_))
+    });
+    assert_eq!(first.seen(), ["boot", "conf reload", "signal follow-up"]);
+    assert_eq!(row(&registry, "A").cause.as_deref(), Some("signal follow-up"));
+    assert_eq!(info(&registry, "A").last_error, None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(first.seen().len(), 3, "no other pass");
+    registry.close();
+}
+
+/// An earlier entry that lets go of a port a later entry of the same pass fails on (XMPP turned off on an all-in-one
+/// node, its port the edge tunnels' too) asks for the follow-up pass as well: stops finish only at the pass's end, so
+/// the later one could not take it in its turn.
+#[test]
+fn an_earlier_entry_that_lets_go_starts_a_later_one_in_one_follow_up_pass() {
+    let log = log();
+    let (first, later) = (Fake::new("A", &log), Fake::new("B", &log));
+    share_ports(&[&first, &later]);
+    first.on(7, 0);
+    later.on(7, 0);
+    let registry = registry(&[&first, &later]);
+    assert_eq!(
+        actions(&boot(&registry)),
+        [("A", Action::Started), ("B", Action::Failed)]
+    );
+    first.off("fake@enabled is false");
+    assert_eq!(
+        actions(&reload(&registry)),
+        [("A", Action::Stopped), ("B", Action::Failed)]
+    );
+    eventually("the follow-up pass starts B", || {
+        matches!(row(&registry, "B").state, State::On(_))
+    });
+    assert_eq!(later.seen(), ["boot", "conf reload", "signal follow-up"]);
+    assert_eq!(info(&registry, "B").last_error, None);
+    registry.close();
+}
+
+/// A follow-up pass asks for no other, so two entries that take a port from each other cannot loop: one still failing
+/// after it waits for the retry. A follow-up merged with another request asks as that request would; a change in place
+/// asks for none, and a pass that asks for none leaves one asked before it standing.
+#[test]
+fn a_follow_up_pass_asks_for_no_other() {
+    let log = log();
+    let (first, later) = (Fake::new("A", &log), Fake::new("B", &log));
+    first.on(8, 0);
+    first.busy(&[8]);
+    later.on(9, 0);
+    let registry = registry(&[&first, &later]);
+    boot(&registry);
+    let follow_ups = || first.seen().iter().filter(|cause| *cause == "signal follow-up").count();
+    later.on(9, 1);
+    assert_eq!(
+        actions(&reload(&registry)),
+        [("A", Action::Failed), ("B", Action::Applied)]
+    );
+    later.on(10, 1);
+    assert_eq!(
+        actions(&reload(&registry)),
+        [("A", Action::Failed), ("B", Action::Rebound)]
+    );
+    eventually("the follow-up pass", || follow_ups() == 1);
+    // the worker holds the lock until its pass is over
+    drop(lock(&registry.0.entries));
+    later.on(11, 1);
+    let again = registry.run(Scope::All, Cause::Signal(FOLLOW_UP)).unwrap();
+    assert_eq!(actions(&again), [("A", Action::Failed), ("B", Action::Rebound)]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(follow_ups(), 2, "only the one run here: {:?}", first.seen());
+
+    // passes run here with the lock, so no worker takes what they ask
+    let causes_pass = |causes: &[Cause]| {
+        let mut entries = lock(&registry.0.entries);
+        let outcomes = registry.0.pass(&mut entries, Scope::All, causes, &[], false).unwrap();
+        actions(&outcomes)
+            .iter()
+            .map(|(name, action)| (name.to_string(), *action))
+            .collect::<Vec<_>>()
+    };
+    later.on(12, 1);
+    let merged = causes_pass(&[Cause::Signal(FOLLOW_UP), Cause::ConfReload]);
+    assert_eq!(
+        merged,
+        [("A".to_string(), Action::Failed), ("B".to_string(), Action::Rebound)]
+    );
+    assert!(
+        registry.0.follow_up.load(Ordering::SeqCst),
+        "a merged pass asks as its request would"
+    );
+    let quiet = causes_pass(&[Cause::ConfReload]);
+    assert_eq!(
+        quiet,
+        [("A".to_string(), Action::Failed), ("B".to_string(), Action::Same)]
+    );
+    assert!(
+        registry.0.follow_up.swap(false, Ordering::SeqCst),
+        "the one asked before stands"
+    );
+    registry.close();
+}
+
+/// The process stop drops a follow-up pass the worker has not begun: joining the worker, which waits here for the lock a
+/// pass holds, ends it without that pass.
+#[test]
+fn the_process_stop_drops_a_follow_up_not_yet_begun() {
+    let log = log();
+    let fake = Fake::new("A", &log);
+    fake.on(1, 0);
+    let registry = registry(&[&fake]);
+    boot(&registry);
+    let held = lock(&registry.0.entries);
+    registry.0.follow_up.store(true, Ordering::SeqCst);
+    after_pass(&registry.0);
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(|| registry.join_worker());
+        eventually("the stop has begun", || {
+            matches!(*lock(&registry.0.worker), worker::State::Ended)
+        });
+        drop(held);
+        joined.join().expect("the worker joined");
+    });
+    assert_eq!(fake.seen(), ["boot"], "no follow-up pass ran");
+    registry.close();
+}
+
+/// The shared rules of the entries: a stop's grace by how it stops, and when two binds of a host and port collide.
+#[test]
+fn a_stop_gives_its_grace_and_a_bind_overlaps_on_its_port_at_one_address() {
+    assert_eq!(grace_of(StopHow::Process), None);
+    assert_eq!(grace_of(StopHow::Now), None);
+    assert_eq!(grace_of(StopHow::Grace(LIVE_STOP_GRACE)), Some(LIVE_STOP_GRACE));
+    assert!(host_overlaps(("127.0.0.1", 2222), ("127.0.0.1", 2222)));
+    assert!(host_overlaps(("0.0.0.0", 2222), ("127.0.0.1", 2222)));
+    assert!(host_overlaps(("127.0.0.1", 2222), ("::", 2222)));
+    assert!(host_overlaps(("localhost", 2222), ("127.0.0.1", 2222)));
+    assert!(!host_overlaps(("127.0.0.1", 2222), ("127.0.0.2", 2222)));
+    assert!(!host_overlaps(("127.0.0.1", 2222), ("127.0.0.1", 2223)));
+    assert!(!host_overlaps(("127.0.0.1", 0), ("127.0.0.1", 0)));
+}
+
 /// Each stop of a pass begins before any is waited on, so their graces run together; one turned off with "End
 /// connections now" gets the margin alone, and one that does not finish is dropped all the same.
 #[test]
@@ -501,6 +825,40 @@ fn the_stops_of_a_pass_wait_together() {
             "drop C 3",
         ]
     );
+}
+
+/// "End connections now" asked of a listener ends at once the connections of one that runs on it (SIP and TURN on call
+/// media, plans/archive/Runtime-Config.md RC8) as it stops in the same pass; another listener keeps its grace.
+#[test]
+fn ending_a_listener_now_ends_what_runs_on_it_now() {
+    let log = log();
+    let media = Fake::new("Media", &log);
+    let leg = Fake {
+        runs_on: &["Media"],
+        ..Fake::new("Leg", &log)
+    };
+    let other = Fake::new("Other", &log);
+    media.on(1, 0);
+    leg.on(2, 0);
+    other.on(3, 0);
+    let registry = registry(&[&media, &leg, &other]);
+    boot(&registry);
+    taken(&log);
+    for fake in [&media, &leg, &other] {
+        fake.off("fake@enabled is false");
+    }
+    requested(
+        &registry,
+        ReconcileRequest {
+            cause: Cause::ConfReload,
+            end_now: vec!["Media".to_string()],
+        },
+    );
+    let stops: Vec<String> = taken(&log)
+        .into_iter()
+        .filter(|line| line.starts_with("stop "))
+        .collect();
+    assert_eq!(stops, ["stop Media 1 Now", "stop Leg 2 Now", "stop Other 3 Grace(5s)"]);
 }
 
 /// A call media listener owns the TURN row its start records: a change sets its cause, and a stop records it off.
@@ -705,7 +1063,7 @@ fn a_failed_new_bind_still_applies_the_in_place_settings() {
 }
 
 /// "End connections now" asked while a listener drains its grace after a pass turned it off ends them at once, not
-/// after the pass, whose lock it does not wait for (plans/Runtime-Config.md §3.1).
+/// after the pass, whose lock it does not wait for (plans/archive/Runtime-Config.md §3.1).
 #[test]
 fn ending_now_cuts_short_a_stop_already_draining() {
     let log = log();
@@ -745,6 +1103,73 @@ fn ending_now_cuts_short_a_stop_already_draining() {
     );
 }
 
+/// "End connections now" asked of a listener while it and one that runs on it drain (call media and SIP,
+/// plans/archive/Runtime-Config.md RC8) ends both at once, as the pass that turned them off had begun their graces.
+#[test]
+fn ending_now_a_listener_draining_ends_what_runs_on_it_too() {
+    let log = log();
+    let media = Fake::new("Media", &log);
+    let leg = Fake {
+        runs_on: &["Media"],
+        ..Fake::new("Leg", &log)
+    };
+    media.on(1, 0);
+    leg.on(2, 0);
+    let registry = registry(&[&media, &leg]);
+    boot(&registry);
+    taken(&log);
+    for fake in [&media, &leg] {
+        fake.script().drain = Some(Duration::from_secs(5));
+        fake.off("fake@enabled is false");
+    }
+    let started = Instant::now();
+    let draining = {
+        let registry = registry.clone();
+        std::thread::spawn(move || reload(&registry))
+    };
+    while !lock(&log).iter().any(|event| event.starts_with("finish Media 1")) {
+        assert!(started.elapsed() < Duration::from_secs(3), "the stops began to drain");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    requested(
+        &registry,
+        ReconcileRequest {
+            cause: Cause::Request {
+                user: "operator".to_string(),
+                reason: "call media off now".to_string(),
+                selectors: Vec::new(),
+            },
+            end_now: vec!["Media".to_string()],
+        },
+    );
+    draining.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    let events = taken(&log);
+    for ended in ["now Media 1", "now Leg 2"] {
+        assert!(events.iter().any(|event| event == ended), "{ended}: {events:?}");
+    }
+    // the same when the request comes before the stop begins: a stop of a listener that runs on the one asked ends
+    let draining = Arc::new(Draining::default());
+    let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&ended);
+    assert_eq!(draining.end_now(&["Media".to_string()]), 0);
+    let guard = draining.add(
+        "Leg",
+        &["Media"],
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    assert_eq!(ended.load(Ordering::SeqCst), 1, "ended as its stop began");
+    assert_eq!(
+        draining.end_now(&["Media".to_string()]),
+        1,
+        "found by the name it runs on"
+    );
+    assert_eq!(draining.end_now(&["Other".to_string()]), 0);
+    drop(guard);
+}
+
 /// A request to end a listener's connections now that came before a pass running already began its stop ends it as
 /// the stop begins; once a pass has taken the request's job, the pass ends it itself and nothing is remembered.
 #[test]
@@ -758,13 +1183,13 @@ fn ending_now_asked_before_a_stop_begins_ends_it_as_it_begins() {
         })
     };
     assert_eq!(draining.end_now(&["A".to_string()]), 0, "nothing drains yet");
-    let a = draining.add("A", handle(&ended));
+    let a = draining.add("A", &[], handle(&ended));
     assert_eq!(ended.load(Ordering::SeqCst), 1, "ended as its stop began");
-    let b = draining.add("B", handle(&ended));
+    let b = draining.add("B", &[], handle(&ended));
     assert_eq!(ended.load(Ordering::SeqCst), 1, "another listener is not");
     draining.taken(&["A".to_string()]);
     drop((a, b));
-    let again = draining.add("A", handle(&ended));
+    let again = draining.add("A", &[], handle(&ended));
     assert_eq!(ended.load(Ordering::SeqCst), 1, "a job taken leaves nothing remembered");
     assert_eq!(draining.end_now(&["A".to_string()]), 1);
     assert_eq!(ended.load(Ordering::SeqCst), 2);
@@ -1306,7 +1731,7 @@ fn a_request_queued_from_inside_a_pass_runs_after_it() {
     registry.close();
 }
 
-/// The services' port check (plans/Runtime-Config.md §3.6): busy where the listener would bind, the host given or else
+/// The services' port check (plans/archive/Runtime-Config.md §3.6): busy where the listener would bind, the host given or else
 /// its conf's (SSH's 127.0.0.1 when empty), with the start check's explanation; free once let go.
 #[test]
 fn the_control_checks_a_port_where_the_listener_would_bind() {
@@ -1373,7 +1798,7 @@ fn the_control_reconciles_through_the_worker_and_a_deferred_request_waits() {
     );
 }
 
-/// The conf's `listeners` hook only queues a pass on the worker (plans/Runtime-Config.md §8.2): it returns while a pass
+/// The conf's `listeners` hook only queues a pass on the worker (plans/archive/Runtime-Config.md §8.2): it returns while a pass
 /// holds the registry's lock, and the pass it queued runs once the lock is free, with the cause of what ran the hook (a
 /// reload, or the selectors a set changed). A registry installed on the factory later takes the hook over.
 #[test]
@@ -1593,7 +2018,7 @@ fn a_registry_dropped_unclosed_drops_what_runs_last_added_first() {
     assert_eq!(taken(&log), ["drop B 2", "drop A 1"]);
 }
 
-/// A boot entry changes in a pass exactly when the conf reload applies its settings there (plans/Runtime-Config.md §8.1,
+/// A boot entry changes in a pass exactly when the conf reload applies its settings there (plans/archive/Runtime-Config.md §8.1,
 /// §8.2): every selector of a live entry is `Apply(Group::Listeners)` in the conf schema, and none of one that waits for a
 /// restart is. A phase that makes one live changes both together (the web listeners in RC2, SSH in RC3, the cluster
 /// port in RC6).
@@ -1605,7 +2030,7 @@ fn live_matches_the_conf_schema() {
     add_boot_entries(&registry);
     let entries = lock(&registry.0.entries);
     assert!(!entries.is_empty());
-    for entry in entries.iter() {
+    let matches = |entry: &dyn Entry| {
         assert!(!entry.selectors().is_empty(), "{}", entry.name());
         for selector in entry.selectors() {
             let path = moqui_lib::node::path::AttrPath::parse(selector)
@@ -1614,6 +2039,16 @@ fn live_matches_the_conf_schema() {
             let applies = attribute_class(&elements, &path.attribute) == Class::Apply(Group::Listeners);
             assert_eq!(applies, entry.live(), "{} {selector}", entry.name());
         }
+    };
+    for entry in entries.iter() {
+        matches(entry.as_ref());
+    }
+    // a node that takes edge links has the conf tunnels' entry too, which this factory's role leaves out
+    #[cfg(feature = "edge")]
+    {
+        let tunnels = Slot::new(super::edge::EdgeTunnels::default());
+        assert!(tunnels.live());
+        matches(&tunnels);
     }
     let cluster = entries
         .iter()
@@ -1627,7 +2062,9 @@ fn live_matches_the_conf_schema() {
 }
 
 /// The boot's real entries, in their fixed order and stages, stop in ServeProcess's order of before the registry:
-/// the web listeners together; XMPP, SIP, then call media; SMTP, SSH, then the cluster port. Nothing is started.
+/// the web listeners together; XMPP, SIP, call media, then TURN (its own entry since RC8, after call media, as its server
+/// stopped at the end of the media node's stop before); SMTP, SSH, then the cluster port. Nothing is started, and no
+/// entry records a row beside its own any more.
 #[test]
 fn the_boot_entries_stop_in_the_order_of_before_the_registry() {
     let context = ExecutionContextFactory::test_context();
@@ -1641,6 +2078,7 @@ fn the_boot_entries_stop_in_the_order_of_before_the_registry() {
     expected.extend([
         ("Cluster", Stage::ClusterPort),
         ("Call media", Stage::Comms),
+        ("TURN", Stage::Comms),
         ("SIP", Stage::Comms),
         ("XMPP", Stage::Comms),
         ("SMTP", Stage::Comms),
@@ -1670,7 +2108,7 @@ fn the_boot_entries_stop_in_the_order_of_before_the_registry() {
     assert_eq!(turns(StopPhase::Web), [web]);
     assert_eq!(
         turns(StopPhase::BeforeFactory),
-        [vec!["XMPP"], vec!["SIP"], vec!["Call media"]]
+        [vec!["XMPP"], vec!["SIP"], vec!["Call media"], vec!["TURN"]]
     );
     let mut after = vec![vec!["SMTP"]];
     #[cfg(feature = "ssh")]
@@ -1681,5 +2119,20 @@ fn the_boot_entries_stop_in_the_order_of_before_the_registry() {
         .iter()
         .flat_map(|entry| entry.extra_rows().iter().copied())
         .collect();
-    assert_eq!(extras, ["TURN"]);
+    assert!(extras.is_empty(), "{extras:?}");
+    // call media, TURN and SIP switch while the server runs since RC8
+    for name in ["Call media", "TURN", "SIP"] {
+        let entry = entries.iter().find(|entry| entry.name() == name).expect(name);
+        assert!(entry.live(), "{name}");
+    }
+}
+
+/// A listener of several ports is left out at boot only when each of its listeners was busy, the one port of two
+/// transports counted twice (TURN's and SIP's UDP and TCP).
+#[test]
+fn a_listener_of_several_ports_is_left_out_only_when_all_were_busy() {
+    assert!(super::all_busy(&[3478, 3478], &[3478, 5349, 3478]));
+    assert!(!super::all_busy(&[3478, 3478], &[3478, 5349]));
+    assert!(!super::all_busy(&[3478, 5349], &[3478, 3478]));
+    assert!(super::all_busy(&[], &[]));
 }

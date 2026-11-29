@@ -12,7 +12,7 @@ You should have received a copy of the CC0 Public Domain Dedication
 along with this software (see the LICENSE.md file). If not, see
 <http://creativecommons.org/publicdomain/zero/1.0/>.
 -->
-<!-- The admin services of the models and their usage (plans/LLM-A2A-Assist.md 4.18 and 6; the System > LLM screens).
+<!-- The admin services of the models and their usage (plans/archive/LLM-A2A-Assist.md 4.18 and 6; the System > LLM screens).
     The bodies are Rust: crates/moqui-core/src/llm/services.rs, in builds with the llm feature (a build without it says
     so). The configuration services need AgentAdmin. -->
 <services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-service-definition.xsd">
@@ -54,9 +54,16 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="probe" noun="Model" type="rust" location="moqui_llm::services::probe_model" transaction="ignore">
         <description>Tiny live requests for each capability (tools, parallel-tools, json-schema, streaming,
             reasoning-replay, prompt-caching), each verdict stored in LlmModelCapability with its evidence. An admin's
-            verdict is kept.</description>
+            verdict is kept. Then, for an OpenAI-compatible endpoint, the context the server reports it runs the model
+            with (llama.cpp GET /props, LM Studio GET /api/v1/models), with a warning when the configured context is
+            larger; nothing is stored, and a server that reports none is no failure.</description>
         <in-parameters><parameter name="modelId" required="true"/></in-parameters>
-        <out-parameters><parameter name="capabilityList" type="List"/></out-parameters>
+        <out-parameters><parameter name="capabilityList" type="List"/>
+            <parameter name="reportedContext" type="Long"><description>The tokens the server reports, when it does</description></parameter>
+            <parameter name="reportedContextKind"><description>running (the context it runs the model with now) or
+                maximum (the most it can load the model with)</description></parameter>
+            <parameter name="reportedContextSource"><description>The server and request that said it</description></parameter>
+        </out-parameters>
     </service>
 
     <service verb="set" noun="ModelCapability" type="rust" location="moqui_llm::services::set_model_capability">
@@ -174,6 +181,52 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="totals" type="Map"/>
             <parameter name="requestJson"/>
             <parameter name="memoryShown" type="Boolean"/>
+        </out-parameters>
+    </service>
+
+    <service verb="store" noun="AgentDefinition" type="rust" location="moqui_llm::agent_admin::store_agent_definition">
+        <description>Make or change an agent (System > LLM > Agents). A field left out keeps its value; one given empty
+            takes its default. Each field is checked as the runtime reads it: surfaces, tier, reasoning level, canvas
+            dialects (of this server; vue-sfc saves with a warning, the worker renderer not being built), Constitution
+            domains, budgets above 0, Y or N flags, a start path on this server, instructionsLocation a component's
+            Markdown file (it is read into every prompt), a2aSkillsJson a JSON list, the role group and users existing.
+            A run-as or chat user other than the caller acts as that account (a trigger may run as any agent's service
+            user), so naming one needs ADMIN_LOGIN_AS and an account holding nothing the caller lacks; a change of
+            either is logged to moqui.monitor.audit. A new agent's id is a letter, then letters, digits, _ and -.
+            lastUpdatedStamp is the one the editor read: a row changed since is not overwritten. Nothing is stored when
+            any check fails. An agent is disabled, not deleted.</description>
+        <in-parameters>
+            <parameter name="agentId" required="true"/>
+            <parameter name="agentName"/>
+            <parameter name="description"/>
+            <parameter name="instructions" allow-html="any"/>
+            <parameter name="instructionsLocation"/>
+            <parameter name="roleGroupId"/>
+            <parameter name="runAsUserId"/>
+            <parameter name="chatUserId"/>
+            <parameter name="featureId"/>
+            <parameter name="tier"/>
+            <parameter name="reasoningLevel"/>
+            <parameter name="surfaces"/>
+            <parameter name="startPath"/>
+            <parameter name="maxSteps"/>
+            <parameter name="maxToolCalls"/>
+            <parameter name="maxTokens"/>
+            <parameter name="maxCost"/>
+            <parameter name="maxRunSeconds"/>
+            <parameter name="localOnly"/>
+            <parameter name="requireSkill"/>
+            <parameter name="canvasDialects"/>
+            <parameter name="constitutionDomains"/>
+            <parameter name="exposeA2a"/>
+            <parameter name="exposeMcp"/>
+            <parameter name="a2aSkillsJson" allow-html="any"/>
+            <parameter name="disabled"/>
+            <parameter name="lastUpdatedStamp"><description>The stamp the editor read; empty for a new agent</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="agentId"/>
+            <parameter name="created" type="Boolean"/>
         </out-parameters>
     </service>
 
@@ -356,5 +409,17 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="disabled"/>
         </in-parameters>
         <out-parameters><parameter name="clientId"/></out-parameters>
+    </service>
+
+    <service verb="make" noun="LlmApiClientKey" type="rust" location="moqui_llm::gateway::make_api_client_key">
+        <description>A new key for a gateway client (System > LLM > Gateway > a client, Make a key): a key of the client's
+            user that opens the LLM gateway alone (UserLoginKey.scope gateway, named "LLM gateway client" and the client
+            in the user's device list), kept on the client only as its hash and given once in loginKey. A key of another
+            account than the caller's signs in as that account, so it needs ADMIN_LOGIN_AS and an account holding nothing
+            the caller lacks, and is logged to moqui.monitor.audit. Needs AgentAdmin and a sign-in in the last five
+            minutes. The key this service made for the client before ends now. A client without the gateway scope is
+            refused.</description>
+        <in-parameters><parameter name="clientId" required="true"/></in-parameters>
+        <out-parameters><parameter name="loginKey"><description>The key, shown this once</description></parameter></out-parameters>
     </service>
 </services>

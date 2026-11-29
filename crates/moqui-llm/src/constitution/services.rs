@@ -238,9 +238,15 @@ fn origin_errors(next: &Json, previous: Option<&Json>, policy: &Policy) -> Vec<F
     errors
 }
 
-/// The human reading view of a document in `locale`: document text with the locale each came from, the rules with
-/// their descriptions and references (agent instructions only for editors).
-fn reading_view(doc: &Json, requested: &str, policy: &Policy, with_instructions: bool) -> BTreeMap<String, Value> {
+/// The human reading view of a document in `locale`: document text with the locale each came from, its groups, the
+/// rules with their group, enforcement level (`hold` when a rule names none, as an agent reads it), descriptions and
+/// references (agent instructions and application notes only for editors).
+pub(super) fn reading_view(
+    doc: &Json,
+    requested: &str,
+    policy: &Policy,
+    with_instructions: bool,
+) -> BTreeMap<String, Value> {
     let default_locale = document::default_locale(doc);
     let localized = |map: Option<&Json>| -> (Value, Value) {
         match map.and_then(|map| locale::text(map, requested, &default_locale)) {
@@ -259,6 +265,18 @@ fn reading_view(doc: &Json, requested: &str, policy: &Policy, with_instructions:
         }
     };
     note(&title_locale);
+    let groups: Vec<Value> = document::groups(doc)
+        .iter()
+        .map(|group| {
+            let (group_title, group_title_locale) = localized(group.get("title"));
+            note(&group_title_locale);
+            map([
+                ("groupId", Value::string(document::id_of(group))),
+                ("title", group_title),
+                ("titleLocale", group_title_locale),
+            ])
+        })
+        .collect();
     let rules: Vec<Value> = document::rules(doc)
         .iter()
         .map(|rule| {
@@ -288,6 +306,11 @@ fn reading_view(doc: &Json, requested: &str, policy: &Policy, with_instructions:
                 .collect();
             let mut entries = vec![
                 ("ruleId", Value::string(document::id_of(rule))),
+                ("groupId", opt(document::group_of(rule))),
+                (
+                    "enforcement",
+                    Value::string(document::enforcement_of(rule).unwrap_or("hold")),
+                ),
                 ("title", rule_title),
                 ("titleLocale", rule_title_locale),
                 ("description", description),
@@ -299,6 +322,20 @@ fn reading_view(doc: &Json, requested: &str, policy: &Policy, with_instructions:
                 let (rule_instructions, rule_instructions_locale) = localized(rule.get("instructions"));
                 entries.push(("instructions", rule_instructions));
                 entries.push(("instructionsLocale", rule_instructions_locale));
+                // an editor reads each domain's note in the reading language, in the document's order
+                let notes: Vec<Value> = document::applications(rule)
+                    .into_iter()
+                    .flatten()
+                    .map(|(domain, note)| {
+                        let (text, text_locale) = localized(Some(note));
+                        map([
+                            ("domain", Value::string(domain)),
+                            ("text", text),
+                            ("textLocale", text_locale),
+                        ])
+                    })
+                    .collect();
+                entries.push(("applicationList", Value::List(notes)));
             }
             map(entries)
         })
@@ -312,6 +349,7 @@ fn reading_view(doc: &Json, requested: &str, policy: &Policy, with_instructions:
         ("titleLocale", title_locale),
         ("provenance", provenance),
         ("provenanceLocale", provenance_locale),
+        ("groupList", Value::List(groups)),
         ("ruleCount", count(rules.len())),
         ("ruleList", Value::List(rules)),
         ("fallbackCount", count(fallback_count)),
@@ -465,7 +503,7 @@ fn edit_constitution_document(parameters: &Parameters, _facade: &EntityFacade) -
     };
     let operation = text(parameters, "operation").unwrap_or_default();
     let get = |name: &str| match name {
-        "title" | "description" | "instructions" | "provenance" | "url" => raw(parameters, name),
+        "title" | "description" | "instructions" | "provenance" | "url" | "text" => raw(parameters, name),
         _ => text(parameters, name),
     };
     let applied = Edit::from_parameters(&operation, &get).and_then(|edit| edit::apply(&doc, &edit));
@@ -486,7 +524,8 @@ fn edit_constitution_document(parameters: &Parameters, _facade: &EntityFacade) -
 }
 
 /// `preview#ConstitutionPrompt`: the system-prompt section of `documentText` (else of the document that applies) in
-/// `locale`: its text, the fields that fell back to another locale, and its size.
+/// `locale`, with the application notes of `domains` (a comma list, as an agent's `constitutionDomains`): its text,
+/// the fields that fell back to another locale, and its size.
 fn preview_constitution_prompt(parameters: &Parameters, _facade: &EntityFacade) -> Out {
     let Some(user_id) = signed_in() else {
         return Ok(BTreeMap::new());
@@ -517,7 +556,10 @@ fn preview_constitution_prompt(parameters: &Parameters, _facade: &EntityFacade) 
             }
         }
     };
-    let rendered = render::prompt_section(&doc, &reading_locale(parameters));
+    let domains = text(parameters, "domains")
+        .map(|list| document::domains_of(&list))
+        .unwrap_or_default();
+    let rendered = render::prompt_section(&doc, &reading_locale(parameters), &domains);
     let fallbacks: Vec<Value> = rendered
         .fallbacks
         .iter()

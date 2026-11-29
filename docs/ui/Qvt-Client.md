@@ -45,7 +45,7 @@ inline script and no inline event handler, and the settings are a data block:
 | `basePath`, `linkBasePath` | `/apps` and `/qapps`: screens are fetched under the first and the address of the page is under the second. `getLinkPath` converts. |
 | `userId`, `username`, `userFullName` | the signed-in user |
 | `locale`, `timeZone`, `quasarLang` | `en-US` style tag, zone name, and the key of the language pack in `Quasar.Lang` (`enUS`, `ptBR`, `zhCN`, `de`, ...) |
-| `darkMode`, `leftOpen`, `leftMini` | the preferences `QUASAR_DARK` (`true`, `false` or `"auto"`, which follows the system), `QUASAR_LEFT_OPEN` and `QUASAR_LEFT_MINI` (the drawer as a rail of app icons) |
+| `darkMode`, `leftOpen`, `leftMini`, `leftWidth` | the preferences `QUASAR_DARK` (`true`, `false` or `"auto"`, which follows the system), `QUASAR_LEFT_OPEN`, `QUASAR_LEFT_MINI` (the drawer as a rail of icons) and `QUASAR_LEFT_WIDTH` (the drawer's width in px; `0` for the default) |
 | `appearance` | what `org.moqui.ui.ShellServices.get#Appearance` builds (see Appearance): the theme's color schemes (`{id, description, light, dark, custom, version, fonts}`), the fonts (`{id, description, kind, family, stylesheet}`), the themes the user may choose (`themes`, `{id, description}`; see Themes), `screenThemeId` (the theme shown), `defaultSchemeId`, `schemeId` (the scheme shown), `policy`, the user's `THEME_*` values the policy allows, `keys`, `tokens` and the style sheets the page links (`links`) |
 | `devMarker` | the `webapp-list/webapp[webroot]@dev-marker-color` conf property: the color of the small square a dev or test instance shows in the corner of the window; empty for none |
 | `density`, `startApp` | `SHELL_DENSITY` (`comfortable` or `compact`) and `SHELL_START_APP`, the app the user may open that `/qapps` with no path opens (empty for the app list) |
@@ -98,7 +98,14 @@ screen) with the extra path and query, and gives `callback` a component. It retu
   `m-script` and `m-stylesheet`; `static-template` is the script of a server-static screen (below). A handler may return a promise.
 - A response with `Cache-Control: max-age` is kept by screen path in `moqui.componentCache` (50 entries). A merged response says
   `private, no-store` and is never kept. For a static template the cache holds the means to make a component, and each use makes its own, since
-  each use fetches its own data.
+  each use fetches its own data. A `.qvue` or `.qjs` of a screen that says `server-static` for its mode is the same for everyone, and the
+  server says so with `X-Moqui-Server-Static: true`; the client keeps it too, though a signed-in user's answer stays `private, no-store` for
+  HTTP (a `.qjs` without its own template is not kept: its template is the screen's qvt).
+- **A new query on the same path.** `m-subscreens-active` keeps a level whose path and query did not change. When only the query of the
+  target changes, a cached component that sets `mqFollowsParameters: true` stays mounted, and its watch of `$root.currentParameters` applies
+  the new query (Comms' Mail and Chat open a thread or a room this way, without drawing the screen again); any other is made again, a new
+  instance from the cached component with no request for it, as a server-static template's new use is. A `.qvue` that follows its parameters
+  sets it beside that watch.
 - **The best client mode.** A URL with no extension and no `renderModes` (what `m-dynamic-container` and `m-dynamic-dialog` load: a tray tab,
   the quick-create dialog, a record panel, a screen's own container) is asked for as `.qvt` with `X-Moqui-Client-Modes: qvue,qjs`; the server
   renders the first of those the target screen names in its `render-modes` instead, and says which in `X-Moqui-Qvt` (`qvue`, `qjs`), as the
@@ -226,8 +233,15 @@ the synchronous confirm).
 since the menu data has only the subscreens of the path's screens. There is no row for the apps root: each app is a header row
 (its icon, or the first letter of its title), with a divider between apps. The open app's rows share one tinted panel. Its top-level
 screens sit at the apps' own left edge, and each deeper screen is indented 12px more, with a guide line. The screen shown (or its
-active saved find) gets a bar and a stronger tint. With `QUASAR_LEFT_MINI` the docked drawer is a 56px rail of app icons with their
-titles as tooltips; the button at its foot switches between the two. Below the breakpoint the drawer is an overlay, never a rail.
+active saved find) gets a bar and a stronger tint. With `QUASAR_LEFT_MINI` the docked drawer is a 56px rail of icons with their
+titles as tooltips (`moqui.drawerMiniRows`): the apps and, in the open app, its top-level screens and the open one's subscreens,
+each level smaller and set in 8px with a guide line; a screen with no image has its first letter. When the screen shown is deeper,
+its row at the third level is marked current. The button at the drawer's foot switches between the two. The docked drawer's right
+border is dragged for its width (`moqui.drawerSizes`: 180 to 480px and at most half the window, 260 by default), kept as
+`QUASAR_LEFT_WIDTH`; dragged under 140px it becomes the rail, keeping the width it had for the foot button, and dragged past
+that again it opens (`moqui.drawerResize`). The border is a focusable separator: the arrow keys move it 16px a press, a press
+left at 180px makes it the rail and a press right opens the rail at 180px; a double click toggles the rail.
+Below the breakpoint the drawer is an overlay, never a rail, with no border to drag.
 
 **Menu groups.** A long flat menu is grouped with `menu-group` on a `subscreens-item` (or a conf mount), by default the
 `default-menu-group` of the screen it mounts. The menu data has it as each item's `group`, and the drawer writes it as a small caption
@@ -523,7 +537,7 @@ desktop shell, so its components are precompiled; its tests are `test/client/Web
   to `assistReach`. An element with `data-assist-self` is never in reach, wherever it is.
 - **The kinds of this version**: `assist` (the Assist drawer's body, [Assist](../ai/Assist.md#the-drawer)), `tray` (a
   tab of the tray, above), `terminal` (below: the whole `m-terminal-view`, by `m-terminal-floats`), and since
-  plans/Terminal-Fancy2.md §4.8:
+  plans/archive/Terminal-Fancy2.md §4.8:
   - `screen`: any screen by its URL (`floats.openScreen(url, title, data)`), "Open in a window" in the screen title menu
     (`#m-app-screens`, `#m-screen-float`) and the palette. `m-float-screens`, mounted beside the layer, teleports an
     `m-float-screen` into each window: a dynamic container of its own (`m-float-screen-<n>`), so the screen loads anew
@@ -556,7 +570,7 @@ command palette actions (`moqui.shellPalette.registerActions`, rows with `run()`
 
 The user's preferences in the page are `config.preferences` (the keys the user has set, read through `ec.user.getPreference`),
 `config.density` and `config.startApp`. **`moqui.applyPreference(key, value)`** keeps a new value there and applies at once one
-the shell reads: `QUASAR_DARK` (`$q.dark`; `auto` follows the system), `QUASAR_LEFT_OPEN` (the drawer), `QUASAR_LEFT_MINI` (the drawer's rail), `KEYMAP` (`moqui.keymap.setOverrides`) and
+the shell reads: `QUASAR_DARK` (`$q.dark`; `auto` follows the system), `QUASAR_LEFT_OPEN` (the drawer), `QUASAR_LEFT_MINI` (the drawer's rail), `QUASAR_LEFT_WIDTH` (its width), `KEYMAP` (`moqui.keymap.setOverrides`) and
 `SHELL_DENSITY` (`moqui.applyDensity`: `compact` puts `m-density-compact` on the body, whose rules in `../css/WebrootVue.qvt.css`
 tighten the page, boxes, list rows, fields and menu items; anything else is the comfortable default) and the `THEME_*` keys of the
 Appearance below. Another key is only kept.
@@ -997,10 +1011,10 @@ notification socket, started by the shell root once mounted for a signed-in user
 (`framework/service/org/moqui/chat/ChatServices.xml`, which describes the rooms, the access rules and the pushes); BOSS's Chat screens use
 the store for the live parts and their own transitions over those services for the rest.
 
-**Agent cards** (plans/LLM-A2A-Assist.md 4.13, docs/ai/Assist.md "Chat members, triggers and AI tasks"): a message of an agent member may
+**Agent cards** (plans/archive/LLM-A2A-Assist.md 4.13, docs/ai/Assist.md "Chat members, triggers and AI tasks"): a message of an agent member may
 carry `event.assist`, an approval, a question or a reply of an agent's run. `chat.assistCard(event, me)` says who may act (any member
 decides an approval, as the server checks; the requester answers a question and opens the run), `chat.decideCard(roomId, eventSeq,
-{decision | choice})` posts the button to `/chatAssistCard`, and `<m-assist-card :event :chat-room-id>` draws it; the card changes
+{decision | choice})` posts the button to `/chatAssistCard`, and `<m-chat-assist-card :event :chat-room-id>` (its own name: the drawer's card is `m-assist-card`) draws it; the card changes
 through the room's `update` push. `chat.typingText(roomId, userId)` is an agent's typing status.
 
 **The pushes** are NotificationMessages that are not persisted and show no alert, routed by the socket to their users only:
@@ -1501,11 +1515,13 @@ listener on `calc:<roomId>` and sends, as JSON frames with `calc`:
 | `{calc: "select", room, client, sheet, area: {row, column, width, height}}` | The selection settled (200 ms after it moves) |
 | `{calc: "leave", room, client}` | The sheet is closed or shows another room |
 
-It gets, on its room's topic: `joined` (`peers`: who has the document open, each `client`, `userId`, `name`, `sheet`,
+It gets, on its room's topic: `joined` (`userId`, the socket's own user, whose other clients among the peers the sheet
+names "You, in another tab"; `peers`: who has the document open, each `client`, `userId`, `name`, `sheet`,
 `area`), `peer` (one came or went, `joined`), `select` (where one is now), and `changed` (`seq`, `userId`, `name`,
 `kind`: `edit`, `undo`, `redo`, `save`, `refresh` or `revert`) after this server's rooms of the document applied an edit
 made on any server. A `changed` past the sheet's own edit (or a save or refresh) reads the room's state (`calcState`)
-and its cells again, after a cell being typed in is set; one with `reopen` means the room could not follow and was
+and its cells again, after a cell being typed in is set, and says who (`You edited in another tab` for its own user's,
+unless one of its own edits is unanswered then); one with `reopen` means the room could not follow and was
 dropped, and the screen opens the document again. Presence is by document, across the rooms of every scope and server
 (cluster topic `calc-presence`); it carries names and places, never a value. The frames and the cluster topic
 `calc-update` carry no cell. The terminal's `calcgrid` component ([TUI](TUI.md#components)) sends and takes the same
@@ -1519,10 +1535,10 @@ it joined as: at most 256 of the rooms' frames a second, in bursts of 256, the r
 and goes to the component that joined it, never to the counters; on a socket, one is told from a notification by having
 no `message`. The component then reads the room's state on a `changed`, and its cells only when the edit changed one it
 holds, and polls every 15 seconds as a fallback; a link that cannot push (an agent's screens) reads with `calcCells`'s
-`since`, `client` and `selection` every second and a half instead.
+`since`, `client` and `selection` every second and a half instead (answered with the `peers` and its own `userId`).
 
 The sheet takes over three parts of Tabulator 6.7 (the vendored full build), pinned by `webroot/test/client/WebrootCalc.spec.js`
-(plans/IronCalc-DB2.md CG2): the fill handle's drop (`selectRange.fillHandle.handleMouseUp`, replaced so that it sends
+(plans/archive/IronCalc-DB2.md CG2): the fill handle's drop (`selectRange.fillHandle.handleMouseUp`, replaced so that it sends
 the `fill` edit and selects the range reached, in place of setting the cells' data; a handle of another shape is taken
 away, with a warning in the console), a cell's click taking the focus
 (`selectRange.initializeFocus`, held while a reference is pointed at, so the formula bar keeps it; the sheet takes the
@@ -1530,6 +1546,32 @@ grid's mousedown in the capture phase and prevents its default), and a row's hei
 `rowFormatter`, as the row resize does). A merged cell (the layout's `merges`, and a block's) is drawn by each of its
 cells as its slice of the box: the anchor's content over the whole box, shifted by the cell's place, reaching a pixel
 into the grid lines inside it; a selection meeting one takes it whole. A cell's text is a text node, never HTML.
+A text left or generally aligned, not wrapped and with no conditional format's decoration runs on over the empty cells
+after it in its row (`calc.runWidth`, from the widths the table was built with and those a column's resize gave since),
+up to a cell with content or a merged cell: its cell's overflow is visible and the text is a span of that width at
+`z-index: 1`, with the cell's underline and strikethrough (an inline block does not take them), over the cells' grid
+lines, fills and others' outlines (drawn as their backgrounds), under the frozen columns, the selection's outline and a
+cell being typed into. Rows are drawn again when a block of cells comes in, so a cell filled stops it. A text keeps to
+its cell in a frozen column (the next frozen column, sticky and opaque, would cover it), when it is justified, filled or
+distributed, and in general alignment when its first letter is of a script written right to left. A formula whose value
+is the empty text does not stop a run: the engine's block leaves out a cell with no text.
+Tabulator moves frozen rows into its header and gives the first the place of the first row below them, so its range
+selection would take that row: a press on a frozen row's cell is the sheet's (the capture-phase mousedown, not passed
+on), which selects the cell (its row's number, the row; a merged cell whole; with Shift, from the cell picked first, within
+the frozen rows), draws one outline over it in the frozen rows' holder (over merged cells' slices and frozen columns) and
+hides Tabulator's outline. While a frozen cell is picked the grid's keys are the sheet's, taken in the capture phase
+before Tabulator's (which would act on the range it had): the arrows and Tab move within the frozen rows (Shift with an
+arrow reaches from the first cell, no further than the frozen rows), and ArrowDown from the last frozen row goes to the
+first row below them, which Tabulator selects and takes the keys of again; ArrowUp from that row picks the frozen cell
+above. Enter opens the picked cell's editor (Enter and Tab in it step as the arrows do), Delete clears it, and Ctrl+C
+copies its texts (the clipboard API, or the browser's copy event). A change of Tabulator's range gives the pick up, but
+not the one Tabulator makes when a frozen cell is opened for typing (it moves its range to the row below). A Shift press
+below the frozen rows reaches from Tabulator's range, not from the frozen cell picked: a range does not span the header
+and the rows. A table built anew (an edit that changed the sheet's shape, such as a column's width, or another sheet)
+draws the selection again in place of the default range Tabulator gives it: a frozen pick picked again, any other as
+Tabulator's range, so that what is drawn is what an edit acts on. The grid element's classes are Tabulator's (`tabulator`, `tabulator-ranges`, which its CSS, `DataGrid.css` and
+the selection's outline need) beside the sheet's, set by hand (`m-calc-pointing`): a Vue class binding there would set
+`className` and take Tabulator's away.
 
 ## Mail sign-in popup
 

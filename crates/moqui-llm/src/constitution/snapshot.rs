@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The Constitution each agent run used (plans/LLM-A2A-Assist.md 7.10, "Run scope and caching"). A run resolves its
+//! The Constitution each agent run used (plans/archive/LLM-A2A-Assist.md 7.10, "Run scope and caching"). A run resolves its
 //! document, organization and locale when it starts and keeps them through its steps, pauses and resume; the document
 //! itself is stored once per distinct hash in `AgentConstitutionSnapshot`, which also keeps the before and after of
 //! every saved change. The run's key (source, organization, hash, locale) decides when a conversation's frozen prefix
@@ -202,11 +202,12 @@ pub fn load(facade: &EntityFacade, hash: &str) -> Result<Option<Arc<Value>>, Err
     Ok(Some(document))
 }
 
-/// The prompt section of a run's Constitution, from its snapshot; `None` when it has none or it cannot be read.
-pub fn section(facade: &EntityFacade, picked: &RunConstitution) -> Option<String> {
+/// The prompt section of a run's Constitution, from its snapshot, with the application notes of the agent's
+/// `domains`; `None` when it has none or it cannot be read.
+pub fn section(facade: &EntityFacade, picked: &RunConstitution, domains: &[String]) -> Option<String> {
     let hash = picked.hash.as_deref()?;
     match load(facade, hash) {
-        Ok(Some(document)) => Some(render::prompt_section(&document, &picked.locale).text),
+        Ok(Some(document)) => Some(render::prompt_section(&document, &picked.locale, domains).text),
         Ok(None) => {
             tracing::error!("the Constitution snapshot {hash} is missing, so the prompt has no Constitution");
             None

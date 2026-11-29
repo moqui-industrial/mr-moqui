@@ -345,7 +345,7 @@ impl ExecutionContextFactory {
         super::conf_env::log_overrides(&overrides);
         super::conf_env::refuse_retired(&conf_node)?;
         let artifacts_only = options.artifacts_only;
-        // a port set to turn a listener on whose switch is still off, kept for its Off row (plans/Runtime-Config.md
+        // a port set to turn a listener on whose switch is still off, kept for its Off row (plans/archive/Runtime-Config.md
         // §8.2; remove after one release); a factory for the artifacts alone starts no listener
         let upgrade_warnings = if artifacts_only {
             Vec::new()
@@ -462,7 +462,7 @@ impl ExecutionContextFactory {
             secrets_in_env: false,
         });
         // what set each overridden value, for the listeners' upgrade warning and their settings' sources
-        // (plans/Runtime-Config.md §8.2)
+        // (plans/archive/Runtime-Config.md §8.2)
         super::conf_env::keep_boot_overrides(&factory, overrides);
         crate::listeners::keep_upgrade_warnings(&factory, upgrade_warnings);
         if artifacts_only {
@@ -813,15 +813,16 @@ impl ExecutionContextFactory {
     }
 
     /// The root URL of a conf `webapp` for a render with no request: Java's `makeWebappHost` with no
-    /// web facade. `https://` and the https host and port when `https-enabled` is `true`, else `http://` and
-    /// the http ones; an empty host is `localhost`, and the default port is left out. Empty when the
+    /// web facade. `https://` and the https host and port when its links are https ([`Self::webapp_link_https`]), else
+    /// `http://` and the http ones; an empty host is `localhost`, and the default port is left out. Empty when the
     /// conf has no such webapp.
     pub fn webapp_root_url(&self, webapp_name: &str) -> String {
         self.webapp_root_url_for(webapp_name, None)
     }
 
-    /// [`webapp_root_url`](Self::webapp_root_url) with the scheme asked for: `Some(true)` is https when the webapp has
-    /// `https-enabled`, else http as Java's `makeWebappHost`; `Some(false)` is http; `None` follows `https-enabled`.
+    /// [`webapp_root_url`](Self::webapp_root_url) with the scheme asked for: `Some(true)` is https when the webapp's
+    /// links are https ([`Self::webapp_link_https`]), else http as Java's `makeWebappHost`; `Some(false)` is http;
+    /// `None` follows the links'.
     pub fn webapp_root_url_for(&self, webapp_name: &str, secure: Option<bool>) -> String {
         let conf = self.conf();
         let attr = |name: &str| {
@@ -832,16 +833,19 @@ impl ExecutionContextFactory {
         if conf.webapp_attr(webapp_name, "name").is_none() {
             return String::new();
         }
-        let https = attr("https-enabled") == "true" && secure != Some(false);
-        let (scheme, host, port, default_port) = if https {
-            ("https", attr("https-host"), attr("https-port"), "443")
+        let https = if secure == Some(false) {
+            None
         } else {
-            (
+            self.webapp_link_https(webapp_name)
+        };
+        let (scheme, host, port, default_port) = match https {
+            Some((host, port)) => ("https", host, port, "443"),
+            None => (
                 "http",
                 attr("http-host"),
                 crate::web::http_url_port(&attr("http-port")),
                 "80",
-            )
+            ),
         };
         let host = if host.is_empty() { "localhost".to_string() } else { host };
         if port.is_empty() || port == default_port {
@@ -849,6 +853,53 @@ impl ExecutionContextFactory {
         } else {
             format!("{scheme}://{host}:{port}")
         }
+    }
+
+    /// The https host and port of the links of a conf `webapp` when they are https (plans/archive/Runtime-Config.md §3.9):
+    /// `https-enabled` true, with its `https-host` (else `http-host`) and `https-port` (empty for 443); or, when the
+    /// deployment left `https-enabled` false, the webroot webapp's listeners as they are now: its HTTPS listener's switch
+    /// on and its plain HTTP listener off (its switch, and while listeners run here its row), so an http:// link would
+    /// reach nothing, and the links are https on `https-port`, else the HTTPS listener's own port
+    /// (`https-listen-port`, 8443). None when they are http. Only the links: the redirect to https and the refusal of a
+    /// writing transition over http follow `https-enabled` alone ([`Self::webapp_https`]).
+    pub fn webapp_link_https(&self, webapp_name: &str) -> Option<(String, String)> {
+        let conf = self.conf();
+        let attr = |name: &str| {
+            conf.webapp_attr(webapp_name, name)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        let host = || {
+            let host = attr("https-host");
+            if host.is_empty() {
+                attr("http-host")
+            } else {
+                host
+            }
+        };
+        if attr("https-enabled") == "true" {
+            return Some((host(), attr("https-port")));
+        }
+        let switch = |name: &str| crate::context::conf_env::switch_on(&attr(name));
+        let http_running = || {
+            crate::listeners::control(self).is_some_and(|control| {
+                control.listeners().iter().any(|row| {
+                    row.name == crate::listeners::HTTP_SWITCH.name && matches!(row.state, crate::startup::State::On(_))
+                })
+            })
+        };
+        let follows_listeners = webapp_name == "webroot"
+            && switch("https-listen-enabled")
+            && !switch("http-listen-enabled")
+            && !http_running();
+        if !follows_listeners {
+            return None;
+        }
+        let port = match attr("https-port") {
+            port if port.is_empty() => attr("https-listen-port"),
+            port => port,
+        };
+        Some((host(), port))
     }
 
     /// The https host and port of a conf `webapp` whose `https-enabled` is `true`, either empty when the conf leaves
@@ -958,6 +1009,18 @@ impl ExecutionContextFactory {
     /// a transitional shim for the readers that still take a `String`, until each reads its handle
     /// ([`Self::secret`]).
     pub fn conf_value(&self, selector: &str) -> Option<super::conf_env::ConfValue> {
+        self.conf_value_from(selector, crate::seal::secrets::get)
+    }
+
+    /// [`Self::conf_value`] for a reader that must not write: a generated secret the seal's store does not hold yet is
+    /// not made there ([`crate::seal::secrets::stored`]), and is answered as the conf files give it. What a listing
+    /// that only shows whether a secret is set reads (the listener rows of Services and ports).
+    pub fn conf_value_unmade(&self, selector: &str) -> Option<super::conf_env::ConfValue> {
+        self.conf_value_from(selector, crate::seal::secrets::stored)
+    }
+
+    /// [`Self::conf_value`] with the store read by `store`.
+    fn conf_value_from(&self, selector: &str, store: StoreRead) -> Option<super::conf_env::ConfValue> {
         let found = self.conf_value_files(selector);
         let secret = found
             .as_ref()
@@ -969,7 +1032,7 @@ impl ExecutionContextFactory {
         {
             return found;
         }
-        match crate::seal::secrets::get(self, selector) {
+        match store(self, selector) {
             Ok(Some(value)) => Some(super::conf_env::ConfValue {
                 value: value.to_string(),
                 secret: true,
@@ -1037,7 +1100,7 @@ impl ExecutionContextFactory {
 
     /// One reading of the running conf, for a reader of several settings that must see them as one: a set of several
     /// settings, or a reload, after it is not in it, half or whole (the listener registry's pass,
-    /// plans/Runtime-Config.md §8.3). Its live overrides are those of now.
+    /// plans/archive/Runtime-Config.md §8.3). Its live overrides are those of now.
     pub fn conf_snapshot(&self) -> ConfSnapshot {
         let overlay = self
             .conf_overlaid
@@ -1278,7 +1341,7 @@ impl ExecutionContext {
     }
 
     /// The agent run this context works for: a step job of an agent run sets it after its login, so a trigger's entity
-    /// hook can tell the agent's own writes from others' (the loop guard of plans/LLM-A2A-Assist.md 4.4, 4.14).
+    /// hook can tell the agent's own writes from others' (the loop guard of plans/archive/LLM-A2A-Assist.md 4.4, 4.14).
     pub fn agent_origin(&self) -> Option<AgentOrigin> {
         self.state.agent_origin.borrow().clone()
     }
@@ -1288,7 +1351,7 @@ impl ExecutionContext {
     }
 
     /// The listener this context's work came over, as its host set it ([`Self::set_listener_origin`]); a served
-    /// request's own is on the request ([`crate::listeners::origin`] reads both, plans/Runtime-Config.md §3.6).
+    /// request's own is on the request ([`crate::listeners::origin`] reads both, plans/archive/Runtime-Config.md §3.6).
     pub fn listener_origin(&self) -> Option<String> {
         self.state.listener_origin.borrow().clone()
     }
@@ -1919,6 +1982,10 @@ impl ConfState {
             .get_or_init(|| super::conf_env::attribute_values(&self.text))
     }
 }
+
+/// How [`ExecutionContextFactory::conf_value`] reads a secret the conf leaves to the seal's store: made there when
+/// generated ([`crate::seal::secrets::get`]), or as it is ([`crate::seal::secrets::stored`]).
+type StoreRead = fn(&ExecutionContextFactory, &str) -> Result<Option<zeroize::Zeroizing<String>>, Error>;
 
 /// One reading of the running conf ([`ExecutionContextFactory::conf_snapshot`]).
 #[derive(Clone)]

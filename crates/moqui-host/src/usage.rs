@@ -21,11 +21,11 @@ moqui: the Moqui server
 
 Usage: moqui [command] [args...]      moqui help [command]      moqui <command> --help
 
-With no command, start the HTTP server.
+With no command, start the server.
 
 Server
-  (no command)     [options]                                Start the HTTP server (HTTP port default 8080, HTTPS 8443: moqui help serve)
-  serve            [options]                                Start the HTTP server in the background, with no console log
+  (no command)     [options]                                Start the server (HTTPS 8443 and SSH 2222 by default: moqui help serve)
+  serve            [options]                                Start the server in the background, with no console log
   tui              [--path P] [--user U] [options]          The apps in this terminal, on this runtime
   term             list | capture | send | wait | events     Read and drive your terminal sessions on a running server
   operator         status | unseal | listener ...           The operator socket: the sealed start and the listeners
@@ -63,9 +63,9 @@ Help
 Server options
   -p, --port N       The plain HTTP port to listen on, or off (--http-port N): N sets http-port and
                      http-listen-port and turns http-listen-enabled on; off sets http-listen-enabled false.
-                     Without it HTTP follows http-listen-enabled: false in the dev conf, which listens on
-                     HTTPS 8443 only; on 8080 otherwise. (For moqui test-client and test-load, -p is the
-                     HTTPS port of the server they reach.) Also: port=N, -port=N, --port=N.
+                     Without it HTTP follows http-listen-enabled, false by default: a server listens on
+                     HTTPS 8443 and SSH 2222 and nothing else. (For moqui test-client and test-load, -p is
+                     the HTTPS port of the server they reach.) Also: port=N, -port=N, --port=N.
   --https-port N     HTTPS port to listen on, or off: N sets https-listen-port (default 8443) and turns
                      https-listen-enabled on; off sets it false. Certificates are looked up by domain in
                      runtime/cert (<domain>.crt and <domain>.key). Also: https-port=N.
@@ -98,10 +98,12 @@ Environment
   MOQUI_EMBEDDED_SHA256_RUNTIME, _POSTGRES, _OPENSEARCH, _CHROMIUM
                      The checksum each part built in must have, checked at startup (moqui help embedded)
   moqui_conf__webapp_list__webapp__WEBROOT__http_listen_port
-                     HTTP port (default 8080), on while __http_listen_enabled is true; __https_listen_port the
-                     HTTPS one (8443, __https_listen_enabled), moqui_conf__cluster_member__https_port the
-                     cluster's (8444); __http_port and __https_port are the ports in generated URLs (empty is
-                     80 and 443).
+                     HTTP port (8080), on while __http_listen_enabled is true (false by default);
+                     __https_listen_port the HTTPS one (8443, __https_listen_enabled, true by default),
+                     moqui_conf__ssh_server__port SSH's (2222, moqui_conf__ssh_server__enabled, true by
+                     default, on every address), moqui_conf__cluster_member__https_port the cluster's
+                     (8444, open only while there is a cluster); __http_port and __https_port are the
+                     ports in generated URLs (empty is 80 and 443).
   moqui_conf__entity_facade__datasource__TRANSACTIONAL__database_conf_name
                      postgres, mysql, or mysql8 for an external server; otherwise embedded (moqui help conf)
 
@@ -110,7 +112,7 @@ Other conf properties are environment variables with underscore names.
 
 const SERVE: &str = "\
 moqui serve [options]
-    Start the HTTP server in the background.
+    Start the server in the background.
 
 The options are the server options of a foreground start (moqui help). The command returns when
 the server is listening and prints the address and the process id. Log lines go to moqui.log and
@@ -130,7 +132,8 @@ moqui tui [--path PATH] [--user NAME] [--serve] [--ascii] [--no-color] [--keys S
 
   --path PATH        The first screen (default /apps).
   --user NAME        Log in as NAME without a password. Only on an instance whose instance@purpose is dev.
-  --serve            Also start the HTTP, SSH and cluster listeners, so the browser can work beside the TUI.
+  --serve            Also start the listeners the conf turns on (HTTPS and SSH by default, the cluster port
+                     while there is a cluster), so the browser can work beside the TUI.
   --ascii            Plain ASCII for borders and symbols (also when TERM is linux or vt100).
   --no-color         Monochrome: reverse video and underline only (also when NO_COLOR is set).
   --keys SCHEME      modern or classic, for this run only. Otherwise the scheme chosen in the palette (Keys) or the
@@ -512,7 +515,7 @@ Agent evaluation (docs/Build-Test.md, Agent evaluation):
                                   every task to pass.
   --write-baseline                Write test/agent/baseline-<profile>.json from this run.
 
-Skill retrieval (plans/LLM-A2A-Assist.md 7.5):
+Skill retrieval (plans/archive/LLM-A2A-Assist.md 7.5):
   moqui test tools --skills
 
   --skills                        Run each component's test/skill-retrieval.json over the skill
@@ -808,7 +811,7 @@ moqui conf env [--names] [text]
 
   moqui conf env ssh_server
   moqui conf env --names
-  moqui_conf__ssh_server__enabled=true moqui_conf__ssh_server__port=2200 moqui
+  moqui_conf__ssh_server__host=127.0.0.1 moqui_conf__ssh_server__port=2200 moqui
 ";
 
 const OPERATOR: &str = "\
@@ -845,15 +848,20 @@ moqui operator <command> [--socket PATH]
     secret list              The kept secrets' names, kinds (bootstrap or value) and generations
     secret rm NAME           Remove a kept secret (not a crypt pass or a datasource password)
     listeners                Each listener of the serving server: its state, address, since when and why, its
-                             connections, what waits for a restart and its last error (surface is the same)
+                             connections, what waits for a restart and its last error, and the services carried
+                             on it, each on or off (surface is the same)
     listener NAME on|off [--reason TEXT] [--now] [--port N] [--host H] [--access open|login|key]
-             [--confirm-public-http] [--confirm-dependents] [--no-persist]
+             [--service S [--service-value V]] [--confirm-public-http] [--confirm-dependents] [--no-persist]
                              Turn a listener (HTTP, HTTPS, gRPC, SSH, SMTP, XMPP, SIP, \"Call media\", TURN) on or
                              off, move it or set SSH's access, as System's Services and ports does: the way back
-                             to a server with every listener off (plans/Runtime-Config.md 3.6). Off needs
+                             to a server with every listener off (plans/archive/Runtime-Config.md 3.6). Off needs
                              --reason; --now ends its connections at once; kept in runtime/.env unless
                              --no-persist. Plain HTTP on a public address with no trusted proxy, and SSH off
-                             under the edge tunnel or the cluster's SSH transport, need their confirmation
+                             under the edge tunnel or the cluster's SSH transport, need their confirmation.
+                             --service switches a service carried on the listener instead (HTTPS's dav, mcp,
+                             ci-runner; SSH's tui, sftp, git, shell: the names listeners prints), its switch
+                             alone, with no --port, --host, --access or --now; --service-value picks what turns
+                             it on (true, or dev for agentws)
     bind PATH [--group G] -- COMMAND ...
                              As root: make the operator socket at PATH (root's, mode 0660 with group G or
                              0600) and run COMMAND with it open, for a server that then drops to its own user
@@ -863,6 +871,7 @@ moqui operator <command> [--socket PATH]
   moqui operator unseal
   moqui operator listener HTTPS on
   moqui operator listener SSH off --reason \"incident 12\" --now
+  moqui operator listener HTTPS off --service dav --reason \"incident 12\"
 ";
 
 const VAULT: &str = "\
@@ -1042,7 +1051,7 @@ impl ServerOptions {
 }
 
 /// The webroot webapp's HTTP listener's port and switch, and `http-port` (the port of the URLs it writes), by their
-/// environment names, which `-p` sets (plans/archive/Conf-Paths.md §1, plans/Runtime-Config.md §3.2).
+/// environment names, which `-p` sets (plans/archive/Conf-Paths.md §1, plans/archive/Runtime-Config.md §3.2).
 pub const HTTP_LISTEN_PORT: &str = "moqui_conf__webapp_list__webapp__WEBROOT__http_listen_port";
 pub const HTTP_LISTEN_ENABLED: &str = "moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled";
 pub const HTTP_PORT: &str = "moqui_conf__webapp_list__webapp__WEBROOT__http_port";
@@ -1129,7 +1138,7 @@ fn require_conf(value: &str) -> Result<(), Error> {
 }
 
 /// `-p N`: the HTTP listener on, at N, which the URLs name too; `-p off`: the listener off, its port kept (shorthand for
-/// the switch, plans/Runtime-Config.md §3.2). An explicit empty or non-numeric port is an error.
+/// the switch, plans/archive/Runtime-Config.md §3.2). An explicit empty or non-numeric port is an error.
 fn set_http_port(opts: &mut ServerOptions, raw: &str) -> Result<(), Error> {
     if raw.trim() == "off" {
         opts.push(HTTP_LISTEN_ENABLED, "false");
@@ -1231,7 +1240,8 @@ pub fn command_usage(command: &str) -> Error {
             "moqui operator status | init [--method M | --take-shares | --from FILE] | unseal [--recovery] | seal \
              | rekey --method M | rotate-root | export-seal FILE | secret put NAME [--file PATH] [--force] | secret list \
              | secret rm NAME | listeners | listener NAME on|off [--reason TEXT] [--now] [--port N] [--host H] \
-             [--access M] [--confirm-public-http] [--confirm-dependents] [--no-persist] [--socket PATH]"
+             [--access M] [--service S [--service-value V]] [--confirm-public-http] [--confirm-dependents] \
+             [--no-persist] [--socket PATH]"
         }
         "vault" => "moqui vault --server URL --user USERNAME key init | key show | key check <username> | list | open <vaultId>",
         "embedded" => {

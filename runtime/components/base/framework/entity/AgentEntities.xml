@@ -12,7 +12,7 @@ You should have received a copy of the CC0 Public Domain Dedication
 along with this software (see the LICENSE.md file). If not, see
 <http://creativecommons.org/publicdomain/zero/1.0/>.
 -->
-<!-- Agents, conversations and runs (plans/LLM-A2A-Assist.md sections 4.3 to 4.16 and 5; crates/moqui-core/src/llm). One
+<!-- Agents, conversations and runs (plans/archive/LLM-A2A-Assist.md sections 4.3 to 4.16 and 5; crates/moqui-core/src/llm). One
     conversation, run, message and event model serves every surface: the Assist drawer, chat rooms, A2A (a context is a
     conversation, a task is a run), MCP, jobs and the terminal. No data compatibility with the Java prototype.
 
@@ -37,7 +37,9 @@ along with this software (see the LICENSE.md file). If not, see
             reads what its reads list names as the user; its frame is held by /assist/sandboxHost, whose policy keeps the
             frame's navigations on this site's sandbox (SEC-AI-81). Where the browser does not enforce webrtc 'block', a
             component could still send what it read out by WebRTC. chatUserId is the service user that is the agent's
-            member in chat rooms (a ChatRoomMember with role CmrAgent and the agentRef handle#ChatMessage). A system
+            member in chat rooms (a ChatRoomMember with role CmrAgent and the agentRef handle#ChatMessage).
+            constitutionDomains is a comma list of the kinds of work it does (dev, sales): its prompt gets the
+            Constitution's application notes for them (docs/ai/Constitution.md), and none when empty. A system
             agent (isSystem) ships in seed data.</description>
         <field name="agentId" type="id" is-pk="true"/>
         <field name="agentName" type="text-medium"/>
@@ -60,6 +62,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="localOnly" type="text-indicator"><description>Use only endpoints marked local</description></field>
         <field name="requireSkill" type="text-medium"/>
         <field name="canvasDialects" type="text-medium"/>
+        <field name="constitutionDomains" type="text-medium"/>
         <field name="exposeA2a" type="text-indicator"/>
         <field name="exposeMcp" type="text-indicator"/>
         <field name="a2aSkillsJson" type="text-long"/>
@@ -164,6 +167,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="skillCatalog" type="text-long"/>
         <field name="modelId" type="id"/>
         <field name="compactedThroughSeq" type="number-integer"/>
+        <field name="summarizeNext" type="text-indicator"><description>Y: its user asked for the earlier messages to be
+            summarized, which its next run does before its first model call and then clears (the drawer's Summarize
+            earlier messages)</description></field>
         <field name="compactionSummary" type="text-very-long"/>
         <field name="screenStateJson" type="text-very-long"/>
         <field name="recordEntityName" type="text-medium"/>
@@ -267,6 +273,7 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="AGENT_RUN_USER"><index-field name="userId"/><index-field name="submittedDate"/></index>
         <index name="AGENT_RUN_STATUS"><index-field name="statusId"/><index-field name="leaseExpireDate"/></index>
         <index name="AGENT_RUN_PARENT"><index-field name="parentRunId"/></index>
+        <index name="AGENT_RUN_AGENT"><index-field name="agentId"/><index-field name="userId"/><index-field name="submittedDate"/></index>
         <index name="AGENT_RUN_REQUEST" unique="true"><index-field name="userId"/><index-field name="clientRequestId"/></index>
     </entity>
 
@@ -438,14 +445,27 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="expireDate" type="date-time"/>
         <field name="resultJson" type="text-very-long"/>
         <field name="policy" type="text-medium"/>
+        <field name="skillId" type="id"><description>The skill that the approved service changes (targetKind stays what it calls)</description></field>
+        <field name="baseVersionNum" type="number-integer"><description>The skill version before</description></field>
+        <field name="resultVersionNum" type="number-integer"><description>The skill version after the execute</description></field>
+        <field name="candidateExperimentId" type="id"><description>The candidate experiment. Its baseExperimentId is the experiment of the live version</description></field>
+        <field name="passRateBefore" type="number-decimal"><description>A copy from the base experiment, for display</description></field>
+        <field name="passRateAfter" type="number-decimal"><description>A copy from the candidate experiment, for display</description></field>
+        <field name="brokenCount" type="number-integer"><description>A copy from the candidate experiment, for display</description></field>
+        <field name="estimatedCost" type="currency-amount"><description>The cost to run it</description></field>
+        <field name="revertedDate" type="date-time"><description>An undo after the execute (AgaReverted). The statusId audit log records who did it</description></field>
         <relationship type="one-nofk" related="moqui.agent.AgentRun" short-alias="run"/>
         <relationship type="one-nofk" related="moqui.agent.AgentToolCall" short-alias="toolCall"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user"/>
         <relationship type="one" related="moqui.basic.StatusItem" short-alias="status"/>
         <relationship type="one" title="AgentClassification" related="moqui.basic.Enumeration" short-alias="classification">
             <key-map field-name="classificationEnumId"/></relationship>
+        <relationship type="one-nofk" related="moqui.agent.AgentSkill" short-alias="skill"/>
+        <relationship type="one-nofk" title="Candidate" related="moqui.agent.AgentExperiment" short-alias="candidateExperiment">
+            <key-map field-name="candidateExperimentId" related="experimentId"/></relationship>
         <index name="AGENT_APPR_RUN"><index-field name="runId"/></index>
         <index name="AGENT_APPR_USER"><index-field name="userId"/><index-field name="statusId"/></index>
+        <index name="AGENT_APPR_SKILL"><index-field name="skillId"/><index-field name="statusId"/></index>
     </entity>
 
     <entity entity-name="AgentQuestion" package="moqui.agent" use="transactional" cache="never">
@@ -580,9 +600,10 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="sectionName" type="text-medium"/>
         <field name="outcome" type="text-short"/>
         <field name="usedDate" type="date-time"/>
+        <field name="versionNum" type="number-integer"><description>The skill version that ran</description></field>
         <relationship type="one-nofk" related="moqui.agent.AgentSkill" short-alias="skill"/>
         <relationship type="one-nofk" related="moqui.agent.AgentRun" short-alias="run"/>
-        <index name="AGENT_SKUSE_SKILL"><index-field name="skillId"/></index>
+        <index name="AGENT_SKUSE_SKDATE"><index-field name="skillId"/><index-field name="usedDate"/></index>
         <index name="AGENT_SKUSE_RUN"><index-field name="runId"/></index>
         <index name="AGENT_SKUSE_CONV"><index-field name="conversationId"/></index>
     </entity>
@@ -605,11 +626,16 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="conversationId" type="id"/>
         <field name="useCount" type="number-integer"/>
         <field name="createdDate" type="date-time"/>
+        <field name="skillId" type="id"><description>The owner's skill (skillName is the same for every owner)</description></field>
+        <field name="approvalId" type="id"><description>The rejected approval that the lesson came from</description></field>
         <relationship type="one-nofk" title="Author" related="moqui.security.UserAccount" short-alias="author">
             <key-map field-name="authorUserId" related="userId"/></relationship>
         <relationship type="one" related="moqui.basic.StatusItem" short-alias="status"/>
+        <relationship type="one-nofk" related="moqui.agent.AgentSkill" short-alias="skill"/>
+        <relationship type="one-nofk" related="moqui.agent.AgentApproval" short-alias="approval"/>
         <index name="AGENT_LESSON_SKILL"><index-field name="skillName"/></index>
         <index name="AGENT_LESSON_SCREEN"><index-field name="screenPath"/></index>
+        <index name="AGENT_LESSON_SKID"><index-field name="skillId"/><index-field name="statusId"/></index>
     </entity>
 
     <entity entity-name="AgentMemory" package="moqui.agent" use="transactional" cache="never">

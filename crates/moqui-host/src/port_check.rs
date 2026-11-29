@@ -3,10 +3,11 @@
 //! holding it when this user can see it (`/proc` on Linux, `lsof` elsewhere).
 //!
 //! The same list names the listeners of the startup report (`crate::startup_report`). Every port is optional since the
-//! cluster port became so (plans/Runtime-Config.md §3.5, §6): a busy one is warned about and the start goes on. HTTP,
+//! cluster port became so (plans/archive/Runtime-Config.md §3.5, §6): a busy one is warned about and the start goes on. HTTP,
 //! HTTPS, SSH and the cluster port, live (§3.3, §3.4, §3.5), try their bind anyway when they open and record it Failed,
 //! naming the holder, and try it again while it fails; the rest (gRPC, SMTP, call media, TURN, SIP, XMPP, the edge
-//! tunnels) ask [`busy`] at the start and record it skipped instead of trying the port again. A target marked required
+//! tunnels) ask [`busy`] or [`busy_ports`] at the start and record it skipped instead of trying the port again (those
+//! whose ports each open on their own only when every port, or call media's media port, was busy). A target marked required
 //! would stop the start on a busy port; no listener's is now.
 
 // Without a server boot only the busy list is read (by the optional listeners that are built).
@@ -16,8 +17,6 @@
 )]
 
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
-#[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
-use std::path::{Path, PathBuf};
 #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -87,14 +86,39 @@ struct Holder {
 }
 
 /// The live listeners that try a port busy at the check anyway, recording it Failed and trying it again later
-/// (plans/Runtime-Config.md §3.3, §3.4, §3.5): not left out as skipped.
+/// (plans/archive/Runtime-Config.md §3.3, §3.4, §3.5): not left out as skipped.
 const TRIED_ANYWAY: [&str; 4] = ["HTTP", "HTTPS", "SSH", "Cluster"];
+
+/// The live listeners of several ports each opened on its own: one busy at the check leaves the others to open, and
+/// the listener tries it again later; it is left out only when all its ports are busy ([`busy_ports`]).
+const PER_PORT: [&str; 2] = ["XMPP", "TURN"];
+
+/// The live listeners of several ports each opened on its own whose engine is the process's one, so a port that did
+/// not open is tried again only when the listener starts again (plans/archive/Runtime-Config.md RC8): the SIP engine, left out
+/// only when all its ports are busy, and call media, left out only when its media port is (its ICE-TCP port is
+/// optional).
+const PER_PORT_ONCE: [&str; 2] = ["Call media", "SIP"];
 
 /// The optional listeners whose port was busy at the last check, with the port.
 static BUSY: Mutex<Vec<(&'static str, u16)>> = Mutex::new(Vec::new());
 
+/// The ports of `listener` busy at the start check: a listener whose ports open each on its own is left out only when
+/// all of them are (the XMPP server's two client ports, TURN's and SIP's), or call media only when its media port is.
+#[cfg_attr(not(any(feature = "xmpp", feature = "rtc")), allow(dead_code))]
+pub(crate) fn busy_ports(listener: &str) -> Vec<u16> {
+    lock(&BUSY)
+        .iter()
+        .filter(|(name, _)| *name == listener)
+        .map(|(_, port)| *port)
+        .collect()
+}
+
 /// Why `listener` is left out, when one of its ports was busy at the start check: its start records this as skipped
 /// and does not bind.
+#[cfg_attr(
+    not(any(feature = "grpc", feature = "inbound-smtp", feature = "edge")),
+    allow(dead_code)
+)]
 pub(crate) fn busy(listener: &str) -> Option<String> {
     lock(&BUSY)
         .iter()
@@ -104,11 +128,11 @@ pub(crate) fn busy(listener: &str) -> Option<String> {
 
 /// The [`moqui_core::context::BootOptions::before_init`] hook for a server that will listen on `bind`.
 #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
-pub(crate) fn hook(bind: ListenBind, runtime_dir: PathBuf) -> moqui_core::context::BeforeInit {
+pub(crate) fn hook(bind: ListenBind) -> moqui_core::context::BeforeInit {
     // The message alone: a converted error keeps itself as its source and prints twice.
     let plain = |err: Error| moqui_core::context::Error::new(err.message());
     Arc::new(move |conf: &MNode| {
-        let targets = targets(&bind, &runtime_dir, conf).map_err(plain)?;
+        let targets = targets(&bind, conf).map_err(plain)?;
         *lock(&BUSY) = check(&targets).map_err(plain)?;
         Ok(())
     })
@@ -133,7 +157,7 @@ fn conf_setting(conf: &MNode, path: &str, name: &str) -> String {
 /// listener's row. The on-demand ranges (TURN relays, SIP RTP legs) are not here.
 #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
 #[cfg_attr(not(feature = "ssh"), allow(unused_variables))]
-fn targets(bind: &ListenBind, runtime_dir: &Path, conf: &MNode) -> Result<Vec<Target>, Error> {
+fn targets(bind: &ListenBind, conf: &MNode) -> Result<Vec<Target>, Error> {
     let mut targets = Vec::new();
     // a node reached in process only has no HTTP, HTTPS, cluster or gRPC port
     let webroot = |name: &str| {
@@ -155,7 +179,7 @@ fn targets(bind: &ListenBind, runtime_dir: &Path, conf: &MNode) -> Result<Vec<Ta
         if let Some(port) = http.http_port {
             targets.push(Target::optional("HTTP", "http-listen-port", http.ip, port, Proto::Tcp));
         }
-        match crate::tls::planned_port(runtime_dir, &crate::tls::Listen::of(&webroot)) {
+        match crate::tls::planned_port(&crate::tls::Listen::of(&webroot)) {
             Ok(Some(port)) => {
                 https = true;
                 targets.push(Target::optional(
@@ -170,7 +194,7 @@ fn targets(bind: &ListenBind, runtime_dir: &Path, conf: &MNode) -> Result<Vec<Ta
             Err(err) => tracing::warn!("The HTTPS port is not checked: {err}"),
         }
     }
-    // the cluster port, live (plans/Runtime-Config.md §3.5): checked only under cluster-member@listen="on", the one
+    // the cluster port, live (plans/archive/Runtime-Config.md §3.5): checked only under cluster-member@listen="on", the one
     // mode that opens it at every start; under auto it opens once another member is live (a lone server would be
     // warned of a busy 8444 at every boot for a port it does not open), and a bind that fails then says so on its row
     if !matches!(bind, ListenBind::None) {
@@ -190,7 +214,7 @@ fn targets(bind: &ListenBind, runtime_dir: &Path, conf: &MNode) -> Result<Vec<Ta
             }
         }
     }
-    // SSH, live, is tried anyway as HTTP and HTTPS are (plans/Runtime-Config.md §3.4); a port that is not one is
+    // SSH, live, is tried anyway as HTTP and HTTPS are (plans/archive/Runtime-Config.md §3.4); a port that is not one is
     // left to its row
     #[cfg(feature = "ssh")]
     if let Ok(Some((host, port))) = crate::ssh::server::listen_target(conf) {
@@ -254,6 +278,18 @@ fn check(targets: &[Target]) -> Result<Vec<(&'static str, u16)>, Error> {
                 "Port {text}; {} tries it when it opens, and says on its row that it failed while the port is held",
                 target.listener
             );
+        } else if PER_PORT.contains(&target.listener) {
+            tracing::warn!(
+                "Port {text}; {} opens its other ports, and tries this one when it opens and again later",
+                target.listener
+            );
+            busy_optional.push((target.listener, target.port));
+        } else if PER_PORT_ONCE.contains(&target.listener) {
+            tracing::warn!(
+                "Port {text}; {} opens its other ports, and tries this one when it opens and each time it starts again",
+                target.listener
+            );
+            busy_optional.push((target.listener, target.port));
         } else {
             tracing::warn!("Port {text}; {} will not start", target.listener);
             busy_optional.push((target.listener, target.port));
@@ -278,8 +314,8 @@ fn check(targets: &[Target]) -> Result<Vec<(&'static str, u16)>, Error> {
 }
 
 /// Bind `target` and let it go, as the start check does for each port: the pre-check of a listener turned on while the
-/// server runs (plans/Runtime-Config.md §3.6), with the busy port explained ([`explain`]). Port 0 is always free.
-// the listener services call it from RC4 on (plans/Runtime-Config.md §8.1)
+/// server runs (plans/archive/Runtime-Config.md §3.6), with the busy port explained ([`explain`]). Port 0 is always free.
+// the listener services call it from RC4 on (plans/archive/Runtime-Config.md §8.1)
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_one(target: &Target) -> Result<(), String> {
     if target.port == 0 {

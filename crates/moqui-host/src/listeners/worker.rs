@@ -12,14 +12,13 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The `moqui-listeners` thread (plans/Runtime-Config.md §8.1): the passes asked for after the start. A conf hook may
+//! The `moqui-listeners` thread (plans/archive/Runtime-Config.md §8.1): the passes asked for after the start. A conf hook may
 //! fire on a thread that holds a transaction, and a service runs with an ExecutionContext entered, so hooks, signals
 //! and services only enqueue a request here; this thread merges what waits into one pass (the causes merged, the
 //! listeners to end at once joined, a deferred request held until it is due) and answers each request that asked.
 //! Started on the first request, it holds the registry weakly and ends when the registry does or
 //! [`super::Registry::join_worker`] stops it.
 
-use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Weak};
@@ -58,7 +57,7 @@ struct Job {
 /// Queue `request` for a pass after `delay`, starting the worker on the first request. A boot or shutdown cause is
 /// answered with an error at once: the staged boot passes and the stops are the server's own, never the worker's. A
 /// listener it ends now whose stop is draining already (a pass turned it off with its grace) has its connections ended
-/// here, at once, without waiting for that pass (plans/Runtime-Config.md §3.1).
+/// here, at once, without waiting for that pass (plans/archive/Runtime-Config.md §3.1).
 pub(super) fn submit(inner: &Arc<Inner>, request: ReconcileRequest, delay: Duration) -> Receiver<Answer> {
     let (reply, answer) = mpsc::sync_channel(1);
     if matches!(request.cause, Cause::Boot | Cause::Shutdown) {
@@ -97,7 +96,8 @@ pub(super) fn submit(inner: &Arc<Inner>, request: ReconcileRequest, delay: Durat
     answer
 }
 
-/// Stop the worker and wait for a pass it is running; a later request is answered with a disconnect.
+/// Stop the worker and wait for a pass it is running; a later request is answered with a disconnect, and a follow-up
+/// pass the worker has not begun is dropped (`super::follow_up`).
 pub(super) fn join(inner: &Inner) {
     let state = std::mem::replace(&mut *lock(&inner.worker), State::Ended);
     let State::Running(Worker { jobs, thread }) = state else {
@@ -147,10 +147,17 @@ fn work(registry: &Weak<Inner>, queue: &Receiver<Job>) {
         waiting.extend(queue.try_iter());
         let now = Instant::now();
         // a request after a conf change is answered by any pass, which reads the conf it applied
-        let (due, later): (Vec<Job>, Vec<Job>) = waiting
+        let (mut due, later): (Vec<Job>, Vec<Job>) = waiting
             .drain(..)
             .partition(|job| job.due <= now || matches!(job.request.cause, Cause::ConfReload | Cause::SetValue(_)));
         waiting = later;
+        if matches!(*lock(&inner.worker), State::Ended) {
+            // the process stop has begun ([`join`]): the registry's own follow-up is dropped, as a retry not yet due is
+            due.retain(|job| job.request.cause != Cause::Signal(super::FOLLOW_UP));
+            if due.is_empty() {
+                continue;
+            }
+        }
         let (causes, end_now) = merge(&due);
         for job in &due {
             inner.draining.taken(&job.request.end_now);
@@ -175,7 +182,7 @@ fn work(registry: &Weak<Inner>, queue: &Receiver<Job>) {
         for job in due {
             let _ = job.reply.send(answer.clone());
         }
-        super::retry_if_failing(&inner);
+        super::after_pass(&inner);
     }
 }
 
@@ -196,34 +203,6 @@ fn merge(jobs: &[Job]) -> (Vec<Cause>, Vec<String>) {
     (causes, end_now)
 }
 
-/// Run `future` on `handle` and wait up to `limit` for it on a plain channel, as `crate::edge::block_on` does: an
-/// entry's async bind from the pass's plain thread, which holds the registry's lock, so a bind that never resolves is
-/// aborted at the limit rather than holding the lock. Never `Handle::block_on`, which panics on a runtime's worker
-/// thread.
-///
-/// # Errors
-///
-/// When the future did not finish within `limit`, panicked, or the runtime dropped it.
-pub(crate) fn on_runtime<F>(handle: &tokio::runtime::Handle, limit: Duration, future: F) -> Result<F::Output, String>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let (tx, rx) = mpsc::sync_channel(1);
-    let task = handle.spawn(async move {
-        let _ = tx.send(future.await);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(output) => Ok(output),
-        Err(RecvTimeoutError::Timeout) => {
-            task.abort();
-            Err(format!(
-                "the listener's task did not finish within {:.1} s",
-                limit.as_secs_f64()
-            ))
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            Err("the listener's task panicked or its runtime dropped it before it finished".to_string())
-        }
-    }
-}
+/// An entry's async bind from the pass's plain thread, on a runtime and within a limit (`crate::edge::on_runtime`, which
+/// the XMPP server's node uses too, in builds with no registry).
+pub(crate) use crate::edge::on_runtime;

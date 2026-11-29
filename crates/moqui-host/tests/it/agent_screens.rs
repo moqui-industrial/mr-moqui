@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The agents' screen sessions on a seeded server on embedded Postgres (plans/LLM-A2A-Assist.md 4.7, 4.8, 9 Screens and
+//! The agents' screen sessions on a seeded server on embedded Postgres (plans/archive/LLM-A2A-Assist.md 4.7, 4.8, 9 Screens and
 //! Approvals): a press that writes is held and leaves the row as it was, the held request run again with a valid
 //! approval grant writes it and with a tampered one does not, the browser's values come in by form `domId` and field
 //! name, the session answers follow events, and runs of the scripted fake provider use the `screen` tool end to end:
@@ -523,6 +523,8 @@ fn a_run_uses_the_screen_tool(factory: &Arc<ExecutionContextFactory>) {
         ENDPOINT,
         vec![
             fake::Reply::steps(vec![
+                // a path that names no screen is answered with the nearest screens of the user's menus
+                tool("s0", json!({"go": "/apps/system/Visits"})),
                 tool("s1", json!({"go": format!("{PATH}/updateEnumType")})),
                 tool(
                     "s2",
@@ -586,8 +588,16 @@ fn a_run_uses_the_screen_tool(factory: &Arc<ExecutionContextFactory>) {
             )
         })
         .collect();
-    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results.len(), 3, "{results:?}");
+    let missing = &results["s0"];
+    assert!(
+        missing.contains("there is no screen at /apps/system/Visits")
+            && missing.contains("Did you mean /apps/system/Visit"),
+        "{missing}"
+    );
     let (refused, held) = (&results["s1"], &results["s2"]);
+    // an action is not a missing screen: no screens are offered for it
+    assert!(!refused.contains("Did you mean"), "{refused}");
     assert!(
         refused.contains("is an action (updateEnumType), not a screen"),
         "{refused}"

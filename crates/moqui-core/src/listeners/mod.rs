@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The listener registry as core sees it (plans/Runtime-Config.md §3.1, §8.1): what each listener is doing now, and a
+//! The listener registry as core sees it (plans/archive/Runtime-Config.md §3.1, §8.1): what each listener is doing now, and a
 //! reconcile that makes the listeners match the running conf. The registry is the host's (`moqui_host::listeners`); it
 //! installs its control on the factory when its listeners start, as the web protection view does
 //! (`crate::web::protection_view`), so the services in core and devkit reach it without depending on the host. A
@@ -24,7 +24,11 @@
 //!
 //! [`rows`] and [`change`] (`manage`) list the listeners with the settings behind each, and switch one as a person asks,
 //! for `org.moqui.admin.ListenerServices` and the operator socket (§3.6); [`recent`] lists the changes people made
-//! since the server started, for System › Conf › Services and ports (§3.7).
+//! since the server started, for System › Conf › Services and ports (§3.7). [`carried`] names the services carried on
+//! a listener that a switch of their own turns off (SSH's, §3.4, and the web listeners' routes, §3.8), which a change
+//! may name in place of the listener's switch. `members` carries a change made for every member of the cluster
+//! ([`Change::all_members`], [`receive`]) and writes what this member's listeners are doing on its member row
+//! ([`summary`], RC10).
 
 use std::cell::OnceCell;
 use std::fmt;
@@ -38,13 +42,19 @@ use crate::context::conf_env::{self, Override};
 use crate::context::{ConfFile, ConfRole, ExecutionContextFactory};
 use crate::startup::State;
 
+pub mod carried;
 mod manage;
+mod members;
+pub use carried::{sub_service, SubService, SUB_SERVICES};
 pub use manage::{
-    audit_refused, change, origin, recent, rows, Actor, Answer, Applied, Change, OwnSetting, RecentChange, Refusal,
-    RefusalKind, SettingSet, SubService, OWN_SETTINGS, SUB_SERVICES, WAYS_IN,
+    audit_refused, change, origin, recent, rows, subject_of, Actor, Answer, Applied, Change, OwnSetting, RecentChange,
+    Refusal, RefusalKind, SettingSet, OWN_SETTINGS, WAYS_IN,
+};
+pub use members::{
+    other_members, receive, summary, summary_of, MemberChange, Published, CLUSTER_LISTENER, NONE_ON, SUMMARY_MAX,
 };
 
-/// A listener's switch and the settings that turned it on before it had one (plans/Runtime-Config.md §3.2).
+/// A listener's switch and the settings that turned it on before it had one (plans/archive/Runtime-Config.md §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListenerSwitch {
     /// Its row's name in the startup report.
@@ -141,7 +151,7 @@ pub trait ListenerControl: Send + Sync {
     /// on) or the registry has stopped.
     fn reconcile(&self, request: ReconcileRequest, wait: Duration) -> Result<Vec<Outcome>, String>;
     /// Reconcile after `delay`, without waiting: a change that closes the connection its request came over is
-    /// answered first and applied a little later (plans/Runtime-Config.md §3.6).
+    /// answered first and applied a little later (plans/archive/Runtime-Config.md §3.6).
     fn reconcile_later(&self, request: ReconcileRequest, delay: Duration);
     /// Whether the listener `name` could bind `port` now, on `host` or, with none, where it binds now (its running
     /// address, else its conf's): the services' check before a change that binds a new port (§3.6). Err says why not:
@@ -323,8 +333,9 @@ pub fn control(factory: &ExecutionContextFactory) -> Option<Arc<dyn ListenerCont
         .and_then(|slot| moqui_lib::sync::lock(&slot.0).clone())
 }
 
-// The upgrade warning (plans/Runtime-Config.md §8.2). Remove it after one release: by then a deployment that set a
-// port, or XMPP's domain, to turn a listener on has been told to set its switch.
+// The upgrade warning (plans/archive/Runtime-Config.md §8.2, §3.9). Remove it after one release: by then a deployment that set
+// a port, or XMPP's domain, to turn a listener on has been told to set its switch, one whose SSH the new defaults opened
+// to the network has been told so, and one whose proxy spoke plain HTTP to the old default has been told to turn HTTP on.
 
 /// One listener's upgrade warning: its row's name, and what was set where with the switch to set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,6 +358,11 @@ struct UpgradeWarnings(Mutex<Vec<UpgradeWarning>>);
 /// `enabled="false"` is warned, and a fresh one is not. An empty value turned nothing on, so it is not counted. A live
 /// turn-off writes the switch false, so it never warns. A file's place is its path from `base`. A file that does not
 /// parse is logged and left out.
+///
+/// Two more, for the new defaults (§3.9): SSH on where clients reach it with `access` `open` while the deployment set
+/// neither its switch nor its host (it was off, on 127.0.0.1, before); and `trusted-proxies` or `client-ip-header` set
+/// by the deployment while HTTP is off and its switch was never set (a proxy that spoke plain HTTP to the old default
+/// reaches nothing now).
 #[must_use]
 pub fn upgrade_warnings(conf: &MNode, overrides: &[Override], files: &[ConfFile], base: &Path) -> Vec<UpgradeWarning> {
     // every boot with a switch off reads its own conf files again here (not the default conf): a few small files, about
@@ -420,8 +436,72 @@ pub fn upgrade_warnings(conf: &MNode, overrides: &[Override], files: &[ConfFile]
             });
         }
     }
+    // the deployment set `selector`, by an environment name or a conf file of its own, and where
+    let set_by = |selector: &str| {
+        named(selector)
+            .map(|item| item.source.name().to_string())
+            .or_else(|| in_files(selector).map(|(place, _)| place))
+    };
+    let ssh = &SSH_SWITCH;
+    let ssh_host = conf_env::conf_attribute(conf, SSH_HOST);
+    let ssh_host = if ssh_host.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        ssh_host
+    };
+    let ssh_public = manage::open_public(
+        conf_env::switch_on(&conf_env::conf_attribute(conf, ssh.enabled)),
+        &ssh_host,
+        &conf_env::conf_attribute(conf, manage::SSH_ACCESS),
+    );
+    if ssh_public && set_by(ssh.enabled).is_none() && set_by(SSH_HOST).is_none() {
+        warnings.push(UpgradeWarning {
+            name: ssh.name,
+            message: format!(
+                "SSH is on at {ssh_host}:{} with access open, by the default conf (plans/archive/Runtime-Config.md §3.9): \
+                 anyone who reaches it gets its sign-in dialog. Set {} to login or key, {SSH_HOST} to 127.0.0.1 to \
+                 keep it on this machine, or {}=false",
+                conf_env::conf_attribute(conf, "ssh-server@port"),
+                manage::SSH_ACCESS,
+                conf_env::env_name_of(ssh.enabled),
+            ),
+        });
+    }
+    let http = &HTTP_SWITCH;
+    let http_warned = warnings.iter().any(|warning| warning.name == http.name);
+    if !http_warned
+        && !conf_env::switch_on(&conf_env::conf_attribute(conf, http.enabled))
+        && set_by(http.enabled).is_none()
+    {
+        let proxy = [manage::TRUSTED_PROXIES, CLIENT_IP_HEADER]
+            .into_iter()
+            .find_map(|selector| {
+                let value = conf_env::conf_attribute(conf, selector);
+                (!value.trim().is_empty())
+                    .then(|| set_by(selector).map(|place| (selector, place)))
+                    .flatten()
+            });
+        if let Some((selector, place)) = proxy {
+            warnings.push(UpgradeWarning {
+                name: http.name,
+                message: format!(
+                    "{selector} is set ({place}) but {enabled} is false: HTTP is off by default now (plans/archive/Runtime-Config.md \
+                     §3.9), so a proxy that reached this server over plain HTTP on {port} reaches nothing; set {env}=true, \
+                     or {enabled} false for a proxy that reaches HTTPS",
+                    enabled = http.enabled,
+                    port = conf_env::conf_attribute(conf, "webapp-list/webapp[webroot]@http-listen-port"),
+                    env = conf_env::env_name_of(http.enabled),
+                ),
+            });
+        }
+    }
     warnings
 }
+
+/// SSH's address setting.
+const SSH_HOST: &str = "ssh-server@host";
+/// The header a proxy names the client's address in: set, a proxy is in front.
+const CLIENT_IP_HEADER: &str = "webapp-list/webapp[webroot]@client-ip-header";
 
 /// The attribute at `selector` in one conf file's `node`, written there or not.
 fn attribute_in(node: &MNode, selector: &str) -> Option<String> {

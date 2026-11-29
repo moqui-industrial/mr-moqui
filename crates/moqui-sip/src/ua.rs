@@ -14,10 +14,11 @@
 
 //! The SIP user agent and B2BUA toward trunk providers (plans/archive/Comms-Framework.md §5.2; D-V1: rsipstack), on Tokio.
 //!
-//! [`Ua::start`] binds the listeners (UDP, TCP, TLS) and serves them; the host hears what happens through a channel of
-//! [`UaEvent`]s and acts through [`Ua`]'s methods. It runs no business logic: whether a call may ring a user, which
-//! trunk a number uses and whether a destination is allowed are the voice services', asked by the host. What is checked
-//! here is what protects the listener and the trunks whatever the services say:
+//! [`Ua::start`] binds the listeners (UDP, TCP, TLS) and serves them, and [`Ua::open_missing`] opens one that did not
+//! bind on the running endpoint later; the host hears what happens through a channel of [`UaEvent`]s and acts through
+//! [`Ua`]'s methods. It runs no business logic: whether a call may ring a user, which trunk a number uses and whether a
+//! destination is allowed are the voice services', asked by the host. What is checked here is what protects the
+//! listener and the trunks whatever the services say:
 //!
 //! - **Who may call in.** An INVITE is taken from a trunk's signaling addresses (its host's addresses and the
 //!   `inbound` ones its profile lists), or, for a PBX trunk only ([`TrunkConfig::inbound_digest`]), with a digest
@@ -396,6 +397,9 @@ struct TrunkEntry {
     /// in are taken from each of their addresses.
     targets: Vec<SocketAddr>,
     stop: CancellationToken,
+    /// Answered when its registration or ping loop has ended, its last REGISTER (Expires 0) sent
+    /// ([`Ua::unregister_trunks`]).
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 struct Inner {
@@ -411,7 +415,19 @@ struct Inner {
     /// The registrar's other realms (lower case), each with its own nonces: device domains besides the configured
     /// realm ([`Ua::set_device_realms`]).
     device_realms: Mutex<HashMap<String, NonceBook>>,
-    bound: Bound,
+    /// The listeners open now, each as it opened: at the start or later ([`Ua::open_missing`]).
+    bound: Mutex<Bound>,
+    /// The UDP and TCP listeners [`UaConfig`] set, which [`Ua::open_missing`] opens while they are not open.
+    udp_set: Option<SocketAddr>,
+    tcp_set: Option<SocketAddr>,
+    /// How long a TLS client has to finish its handshake.
+    tls_handshake: Duration,
+    /// The ports of the TCP and TLS listeners, shared with the block inspector, which takes a connection on one as
+    /// accepted, so it is closed unless it authenticates in time (SEC-COM-26): each port is in it before its listener
+    /// takes a connection. The connection caps hold on every stream connection, whatever its port.
+    listen_ports: ListenPorts,
+    /// One [`Ua::open_missing`] at a time, so two never bind the same listener.
+    opening: tokio::sync::Mutex<()>,
     public_host: Option<String>,
     stop: CancellationToken,
     /// The registrar, when it is on.
@@ -425,12 +441,18 @@ struct Inner {
     tls_flows: Mutex<HashMap<(SocketAddr, String), SipConnection>>,
     /// The stream connections, by their remote address, on which a request authenticated (SEC-COM-26).
     authenticated: Authenticated,
+    /// The listeners set that did not bind at the last try, each with why ([`Ua::failed`]).
+    failed: Mutex<Vec<String>>,
 }
 
 /// The stream connections, by remote address, on which a request authenticated: a phone's REGISTER or call, a PBX
 /// trunk's digest. An accepted connection not among them, and not a trunk's, is closed after
 /// `sip-server/limits@unauthenticated-seconds` (SEC-COM-26).
 type Authenticated = Arc<Mutex<HashSet<SocketAddr>>>;
+
+/// The ports of this side's TCP and TLS listeners, one entry for each listener, which the user agent adds to as a
+/// listener opens and the block inspector reads (plans/archive/Runtime-Config.md RC11-d).
+type ListenPorts = Arc<std::sync::RwLock<Vec<u16>>>;
 
 /// The running user agent. Dropping it does not stop it: call [`Ua::shutdown`].
 #[derive(Clone)]
@@ -457,8 +479,9 @@ struct BlockInspector {
     authenticated: Authenticated,
     /// The user agent, once made, for its trunks' addresses.
     inner: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>>,
-    /// The ports of this side's TCP and TLS listeners: a connection on one was accepted, not dialed.
-    listen_ports: Vec<u16>,
+    /// The ports of this side's TCP and TLS listeners, shared with the user agent, which adds a listener opened later:
+    /// a connection on one was accepted, not dialed, and is closed unless it authenticates in time (SEC-COM-26).
+    listen_ports: ListenPorts,
     /// How long an accepted connection may go without authenticating; zero for no limit.
     unauthenticated: Duration,
     /// The open connections counted as an unknown source's when they opened, by remote address.
@@ -693,13 +716,13 @@ fn known_source(
 }
 
 impl BlockInspector {
-    /// Whether `connection` was accepted by one of this side's listeners (its local port is a listener's), not
-    /// dialed by this side.
+    /// Whether `connection` was accepted by one of this side's listeners (its local port is a listener's, one opened
+    /// later included), not dialed by this side.
     fn accepted(&self, connection: &SipConnection) -> bool {
         connection
             .get_addr()
             .get_socketaddr()
-            .is_ok_and(|local| self.listen_ports.contains(&local.port()))
+            .is_ok_and(|local| moqui_lib::sync::read(&self.listen_ports).contains(&local.port()))
     }
 
     /// Close `connection` after [`Self::unauthenticated`] unless a request on it authenticated by then, or its source
@@ -849,41 +872,14 @@ impl rsipstack::platform::net::UdpSocket for StunAnswering {
 }
 
 impl Ua {
-    /// Binds the listeners that are set and starts serving them. A listener that does not bind is an error: the host
-    /// logs it and starts without SIP.
+    /// Binds the listeners that are set and starts serving them. Each binds on its own (plans/archive/Runtime-Config.md RC8):
+    /// one that does not is left closed and named in [`Ua::failed`], and the others serve; the start fails only when
+    /// none of those set binds (or none is set). They open as [`Ua::open_missing`] opens one later (RC11-d), on the
+    /// endpoint once it serves.
     pub async fn start(config: UaConfig, events: mpsc::UnboundedSender<UaEvent>) -> Result<Ua, String> {
         crate::install_crypto();
         let stop = CancellationToken::new();
         let transport_layer = TransportLayer::new(stop.child_token());
-        let mut bound = Bound::default();
-        if let Some(addr) = config.udp {
-            // a UDP phone's STUN keepalive (RFC 5626) is answered on this socket before the SIP stack sees it
-            let socket = tokio::net::UdpSocket::bind(addr)
-                .await
-                .map_err(|e| format!("SIP UDP {addr}: {e}"))?;
-            let socket: Arc<dyn rsipstack::platform::net::UdpSocket> = Arc::new(StunAnswering(socket));
-            let udp = UdpConnection::from_socket(socket, None, Some(stop.child_token()))
-                .await
-                .map_err(|e| format!("SIP UDP {addr}: {e}"))?;
-            bound.udp = udp.get_addr().get_socketaddr().ok();
-            transport_layer.add_transport(udp.into());
-        }
-        if let Some(addr) = config.tcp {
-            let addr = free_port(addr).await?;
-            let tcp = TcpListenerConnection::new(addr, None).await.map_err(sip_err)?;
-            bound.tcp = Some(addr);
-            transport_layer.add_transport(SipConnection::TcpListener(tcp));
-        }
-        let mut tls_listener = None;
-        if let Some((addr, cert, key)) = &config.tls {
-            let acceptor = tls_acceptor(cert, key)?;
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| format!("SIP TLS {addr}: {e}"))?;
-            let addr = listener.local_addr().map_err(|e| format!("SIP TLS {addr}: {e}"))?;
-            bound.tls = Some(addr);
-            tls_listener = Some((listener, acceptor, addr));
-        }
         transport_layer.set_tls_config(TlsConfig {
             ca_certs: config.ca_pem.clone(),
             ..Default::default()
@@ -898,6 +894,7 @@ impl Ua {
         let dialogs_slot = Arc::new(std::sync::OnceLock::new());
         let inner_slot: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>> = Arc::new(std::sync::OnceLock::new());
         let authenticated: Authenticated = Arc::default();
+        let listen_ports: ListenPorts = Arc::default();
         let phones = config.registrar.as_ref().map(Phones::new);
         let endpoint: Endpoint = EndpointBuilder::new()
             .with_user_agent(user_agent)
@@ -912,36 +909,15 @@ impl Ua {
                 invites: Mutex::default(),
                 authenticated: Arc::clone(&authenticated),
                 inner: Arc::clone(&inner_slot),
-                listen_ports: [bound.tcp, bound.tls]
-                    .into_iter()
-                    .flatten()
-                    .map(|addr| addr.port())
-                    .collect(),
+                listen_ports: Arc::clone(&listen_ports),
                 unauthenticated: Duration::from_secs(config.limits.unauthenticated_seconds),
                 unknown_connections: Mutex::default(),
             }))
             .build();
         let mut incoming = endpoint.incoming_transactions().map_err(sip_err)?;
         let endpoint_inner = endpoint.inner.clone();
-        if let Some((listener, acceptor, local)) = tls_listener {
-            tokio::spawn(accept_tls(
-                listener,
-                acceptor,
-                local,
-                Arc::downgrade(&endpoint_inner),
-                config.tls_handshake.unwrap_or(TLS_HANDSHAKE),
-                stop.child_token(),
-            ));
-        }
         let _ = endpoint_slot.set(Arc::downgrade(&endpoint_inner));
-        {
-            let serve = endpoint_inner.clone();
-            tokio::spawn(async move {
-                if let Err(err) = serve.serve().await {
-                    tracing::error!("SIP endpoint stopped: {err}");
-                }
-            });
-        }
+        serve_endpoint(Arc::clone(&endpoint_inner)).await;
         let inner = Arc::new(Inner {
             dialogs: Arc::new(DialogLayer::new(endpoint_inner.clone())),
             endpoint: endpoint_inner,
@@ -959,7 +935,12 @@ impl Ua {
                 NONCE_SECONDS,
             )),
             device_realms: Mutex::new(HashMap::new()),
-            bound,
+            bound: Mutex::default(),
+            udp_set: config.udp,
+            tcp_set: config.tcp,
+            tls_handshake: config.tls_handshake.unwrap_or(TLS_HANDSHAKE),
+            listen_ports,
+            opening: tokio::sync::Mutex::new(()),
             public_host: config.public_host.filter(|h| !h.trim().is_empty()),
             stop: stop.clone(),
             phones,
@@ -968,12 +949,23 @@ impl Ua {
             ca_pem: config.ca_pem,
             tls_flows: Mutex::new(HashMap::new()),
             authenticated,
+            failed: Mutex::default(),
         });
         let _ = dialogs_slot.set(Arc::downgrade(&inner.dialogs));
         let _ = inner_slot.set(Arc::downgrade(&inner));
-        phones::sweep(&inner);
+        let ua = Ua { inner };
+        let failed = ua.open_missing(config.tls).await;
+        if ua.bound() == Bound::default() {
+            ua.shutdown();
+            return Err(if failed.is_empty() {
+                "no SIP listener is set".to_string()
+            } else {
+                failed.join("; ")
+            });
+        }
+        phones::sweep(&ua.inner);
         {
-            let inner = Arc::clone(&inner);
+            let inner = Arc::clone(&ua.inner);
             tokio::spawn(async move {
                 loop {
                     let tx = tokio::select! {
@@ -986,11 +978,76 @@ impl Ua {
                 }
             });
         }
-        Ok(Ua { inner })
+        Ok(ua)
+    }
+
+    /// Opens each listener set that is not open (plans/archive/Runtime-Config.md RC11-d): UDP and TCP as [`UaConfig`] set them,
+    /// and TLS at `tls`, its address with its certificate chain and key (PEM), which the host reads again each time,
+    /// so a certificate added later opens it. Each opens on its own and is served on the running endpoint at once, as
+    /// at the start, so calls, phones' bindings and trunk registrations go on; a TCP or TLS listener's port counts as
+    /// accepted before it takes its first connection, so one that authenticates nothing is closed in time (SEC-COM-26).
+    /// The listeners set that are still not open, each with why, which [`Ua::failed`] answers from now on.
+    pub async fn open_missing(&self, tls: Option<(SocketAddr, Vec<u8>, Vec<u8>)>) -> Vec<String> {
+        let inner = &self.inner;
+        let _one = inner.opening.lock().await;
+        let open = self.bound();
+        let layer = &inner.endpoint.transport_layer;
+        let mut failed = Vec::new();
+        if let (Some(addr), None) = (inner.udp_set, open.udp) {
+            match udp_transport(addr, &inner.stop).await {
+                Ok((udp, at)) => {
+                    // listed (outbound UDP takes it), then a TCP listener opened before it listed again after it, as at
+                    // the start: rsipstack takes the first listener for the Via, Record-Route and Contact of what it
+                    // sends with no transport of its own, an INVITE over UDP among them. The list goes [TCP, UDP],
+                    // [UDP], [UDP, TCP], never empty for a request made meanwhile; then served
+                    layer.add_transport(SipConnection::Udp(udp.clone()));
+                    if let Some(tcp) = open.tcp {
+                        if let Ok(tcp) = TcpListenerConnection::new(tcp, None).await {
+                            layer.del_transport(tcp.get_addr());
+                            layer.add_transport(SipConnection::TcpListener(tcp));
+                        }
+                    }
+                    layer.inner.serve_connection(SipConnection::Udp(udp));
+                    lock(&inner.bound).udp = Some(at);
+                }
+                Err(err) => failed.push(err),
+            }
+        }
+        if let (Some(addr), None) = (inner.tcp_set, open.tcp) {
+            match tcp_transport(addr, layer, &inner.listen_ports).await {
+                Ok(at) => lock(&inner.bound).tcp = Some(at),
+                Err(err) => failed.push(err),
+            }
+        }
+        if let (Some((addr, cert, key)), None) = (tls, open.tls) {
+            match tls_transport(addr, &cert, &key).await {
+                Ok((listener, acceptor, at)) => {
+                    moqui_lib::sync::write(&inner.listen_ports).push(at.port());
+                    tokio::spawn(accept_tls(
+                        listener,
+                        acceptor,
+                        at,
+                        Arc::downgrade(&inner.endpoint),
+                        inner.tls_handshake,
+                        inner.stop.child_token(),
+                    ));
+                    lock(&inner.bound).tls = Some(at);
+                }
+                Err(err) => failed.push(err),
+            }
+        }
+        lock(&inner.failed).clone_from(&failed);
+        failed
     }
 
     pub fn bound(&self) -> Bound {
-        self.inner.bound
+        *lock(&self.inner.bound)
+    }
+
+    /// The listeners set that did not bind at the last try (the start or [`Ua::open_missing`]), each with why: the
+    /// others serve without them.
+    pub fn failed(&self) -> Vec<String> {
+        lock(&self.inner.failed).clone()
     }
 
     /// Replaces the trunks: their registrations start over, a trunk left out stops (and unregisters). A trunk whose
@@ -1003,17 +1060,24 @@ impl Ua {
                 tracing::warn!("SIP trunk {} ({}) did not resolve", trunk.id, trunk.host);
             }
             let stop = self.inner.stop.child_token();
+            let (ended_tx, ended) = tokio::sync::oneshot::channel();
             if trunk.register && trunk.has_credentials() {
                 let inner = Arc::clone(&self.inner);
                 let config = trunk.clone();
                 let token = stop.clone();
-                tokio::spawn(async move { inner.register_loop(config, token).await });
+                tokio::spawn(async move {
+                    inner.register_loop(config, token).await;
+                    let _ = ended_tx.send(());
+                });
             } else {
                 // one that does not register is pinged, so it still shows up or down before a call fails
                 let inner = Arc::clone(&self.inner);
                 let config = trunk.clone();
                 let token = stop.clone();
-                tokio::spawn(async move { inner.ping_loop(config, token).await });
+                tokio::spawn(async move {
+                    inner.ping_loop(config, token).await;
+                    let _ = ended_tx.send(());
+                });
             }
             entries.insert(
                 trunk.id.clone(),
@@ -1021,6 +1085,7 @@ impl Ua {
                     config: trunk,
                     targets,
                     stop,
+                    ended: Some(ended),
                 },
             );
         }
@@ -1162,6 +1227,29 @@ impl Ua {
             .map(|r| String::from_utf8_lossy(&r.body).into_owned()))
     }
 
+    /// Lets every trunk go as a trunk taken out of [`Ua::set_trunks`] is, waiting up to `wait` for them: a registered
+    /// one's registration is removed (REGISTER with Expires 0) and reported `Unregistered`, a pinged one stops. For an
+    /// engine turned off while the server runs (plans/archive/Runtime-Config.md RC8), so a provider sends no more calls to an
+    /// address that will not answer; [`Ua::shutdown`] alone leaves the registrations to expire.
+    pub async fn unregister_trunks(&self, wait: Duration) {
+        let entries: Vec<TrunkEntry> = lock(&self.inner.trunks).drain().map(|(_, entry)| entry).collect();
+        let mut ended = Vec::new();
+        for mut entry in entries {
+            entry.stop.cancel();
+            ended.extend(entry.ended.take());
+        }
+        let all = async move {
+            for loop_ended in ended {
+                let _ = loop_ended.await;
+            }
+        };
+        if tokio::time::timeout(wait, all).await.is_err() {
+            tracing::warn!(
+                "SIP: not every trunk's registration was let go within {wait:?}; the rest expire on their own"
+            );
+        }
+    }
+
     /// Stops the listeners, the registrations and the legs.
     pub fn shutdown(&self) {
         for (_, entry) in lock(&self.inner.trunks).drain() {
@@ -1171,8 +1259,83 @@ impl Ua {
     }
 }
 
-/// A port of 0 for a stream listener is picked here, since rsipstack binds stream listeners when it serves them and
-/// would not tell the port.
+/// Serve `endpoint` on a task of its own, answered once its first poll has claimed the transport's events and served
+/// the listeners its transport layer held then: none, since [`Ua::open_missing`] serves each listener itself as it
+/// opens, at the start or later, so none is served twice (rsipstack serves its listeners once, as its endpoint starts:
+/// `serve_listens`, which 0.8.6 runs within that first poll, before it first waits for an event).
+async fn serve_endpoint(endpoint: Arc<EndpointInner>) {
+    let (polled, first_polled) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut serving = std::pin::pin!(endpoint.serve());
+        let mut polled = Some(polled);
+        let ended = std::future::poll_fn(|cx| {
+            let poll = std::future::Future::poll(serving.as_mut(), cx);
+            if let Some(polled) = polled.take() {
+                let _ = polled.send(());
+            }
+            poll
+        })
+        .await;
+        if let Err(err) = ended {
+            tracing::error!("SIP endpoint stopped: {err}");
+        }
+    });
+    let _ = first_polled.await;
+}
+
+/// The UDP listener at `addr`, a phone's STUN keepalive (RFC 5626) answered on its socket before the SIP stack sees it,
+/// with the address it bound.
+async fn udp_transport(addr: SocketAddr, stop: &CancellationToken) -> Result<(UdpConnection, SocketAddr), String> {
+    let socket = tokio::net::UdpSocket::bind(addr)
+        .await
+        .map_err(|e| format!("SIP UDP {addr}: {e}"))?;
+    let socket: Arc<dyn rsipstack::platform::net::UdpSocket> = Arc::new(StunAnswering(socket));
+    let udp = UdpConnection::from_socket(socket, None, Some(stop.child_token()))
+        .await
+        .map_err(|e| format!("SIP UDP {addr}: {e}"))?;
+    let at = udp.get_addr().get_socketaddr().unwrap_or(addr);
+    Ok((udp, at))
+}
+
+/// The TCP listener at `addr` (a port of 0 picked here) opened and served on `layer`, and listed there, with the
+/// address it took. rsipstack's `serve_listener` binds it (SO_REUSEADDR, as a tokio listener binds) and answers a port
+/// another socket holds, so a busy port is named, as a busy UDP or TLS port is. Its port is in `ports` before it can
+/// take a connection, and left out again when it did not bind.
+async fn tcp_transport(
+    addr: SocketAddr,
+    layer: &TransportLayer,
+    ports: &std::sync::RwLock<Vec<u16>>,
+) -> Result<SocketAddr, String> {
+    let addr = free_port(addr).await?;
+    let tcp = TcpListenerConnection::new(addr, None)
+        .await
+        .map_err(|e| format!("SIP TCP {addr}: {e}"))?;
+    moqui_lib::sync::write(ports).push(addr.port());
+    if let Err(err) = tcp.serve_listener(Arc::clone(&layer.inner)).await {
+        let mut ports = moqui_lib::sync::write(ports);
+        if let Some(at) = ports.iter().position(|port| *port == addr.port()) {
+            ports.remove(at);
+        }
+        return Err(format!("SIP TCP {addr}: {err}"));
+    }
+    layer.add_transport(SipConnection::TcpListener(tcp));
+    Ok(addr)
+}
+
+/// The TLS listener at `addr` with the certificate chain and key `cert` and `key` (PEM), bound, and the address it bound.
+async fn tls_transport(
+    addr: SocketAddr,
+    cert: &[u8],
+    key: &[u8],
+) -> Result<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor, SocketAddr), String> {
+    let acceptor = tls_acceptor(cert, key)?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("SIP TLS {addr}: {e}"))?;
+    let at = listener.local_addr().map_err(|e| format!("SIP TLS {addr}: {e}"))?;
+    Ok((listener, acceptor, at))
+}
+
 /// The TLS server settings of the listener: the certificate chain and key, PEM.
 fn tls_acceptor(cert: &[u8], key: &[u8]) -> Result<tokio_rustls::TlsAcceptor, String> {
     use rustls::pki_types::pem::PemObject;
@@ -1247,6 +1410,8 @@ async fn accept_tls(
     }
 }
 
+/// A port of 0 for the TCP listener is picked here, so its port is known (and counted as a listener's) before
+/// rsipstack binds it.
 async fn free_port(addr: SocketAddr) -> Result<SocketAddr, String> {
     if addr.port() != 0 {
         return Ok(addr);
@@ -1280,14 +1445,15 @@ impl Inner {
 
     /// The Contact host and port for a transport.
     fn contact(&self, transport: Transport, user: &str) -> String {
+        let open = *lock(&self.bound);
         let bound = match transport {
-            Transport::Udp => self.bound.udp,
-            Transport::Tcp => self.bound.tcp,
-            Transport::Tls => self.bound.tls,
+            Transport::Udp => open.udp,
+            Transport::Tcp => open.tcp,
+            Transport::Tls => open.tls,
         }
-        .or(self.bound.udp)
-        .or(self.bound.tcp)
-        .or(self.bound.tls);
+        .or(open.udp)
+        .or(open.tcp)
+        .or(open.tls);
         let port = bound.map(|b| b.port()).unwrap_or(transport.default_port());
         let host = self
             .public_host

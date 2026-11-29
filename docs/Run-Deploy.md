@@ -75,7 +75,8 @@ On the server:
 2. Put the certificate for your host in `/opt/moqui/cert/`, for example certbot's `cert/erp.example.com/fullchain.pem`
    and `privkey.pem` ([certificates](#certificates)), or set a name up with ACME once the server runs. A key file
    there works and is named in a warning; once unsealed, `moqui operator secret put tls-key/<name> --file <key>` keeps
-   it in the database instead ([where secrets live](#where-secrets-live)).
+   it in the database instead ([where secrets live](#where-secrets-live)). With none there, the first start makes a
+   self-signed certificate so that 8443 answers at once (browsers warn of it); it gives way to yours.
 3. Write the host's settings to `/opt/moqui/.env`. Secrets do not go there: the server makes its own into `seal.json`
    and the database ([where secrets live](#where-secrets-live)).
    `webapp-list/webapp[webroot]@https-port` is the port clients use; leave it out when they reach the server on 443.
@@ -150,10 +151,11 @@ podman/build.sh                                    # ./moq build --release, then
 cp podman/env.example podman/.env                  # then change the passwords
 systemctl --user start podman.socket
 podman compose -f podman/moqui-compose.yml up -d   # one container, embedded Postgres
-podman exec moqui-moqui-1 curl -fsS http://127.0.0.1:8080/health
+podman exec moqui-moqui-1 curl -fsSk https://127.0.0.1:8443/health
 ```
 
-The image runs the production conf, so the first start loads the seed, seed-initial and install data. Three more
+The image runs the production conf, so the first start loads the seed, seed-initial and install data. The stacks
+publish HTTPS (8443) and SSH (2222), the two listeners a server opens by default ([ports](#ports)). Three more
 stacks (Postgres; Postgres and OpenSearch; MySQL and OpenSearch), the data volume and Quadlet are in
 [podman/README.md](../podman/README.md).
 
@@ -232,8 +234,13 @@ what is not built ([Edge-Node2 §3](../plans/Edge-Node2.md#3-topologies)).
   the recovery bundle (`seal.json`) the encrypted fields cannot be read.
 - **Data**: no demo data, so no `john.doe` with password `moqui` ([first start](#data-and-the-first-start)).
 - **HTTPS**: a certificate in `runtime/cert`, or a proxy in front with `webapp-list/webapp[webroot]@trusted-proxies` set
-  ([HTTPS](#https-ports-and-proxies)).
-- **Ports**: firewall 8080. `webapp-list/webapp[webroot]@http-bind` sets the address of both HTTP and HTTPS, so `127.0.0.1` suits only a
+  ([HTTPS](#https-ports-and-proxies)). Until one is there HTTPS serves a self-signed certificate, which the System
+  home lists under Needs attention ([certificates](#certificates)).
+- **Ports**: a server opens HTTPS (8443) and SSH (2222) on every address and nothing else; open those two, or only
+  HTTPS with SSH firewalled to the administrators' addresses (or `ssh-server@enabled` false, or `ssh-server@access`
+  `key`). Plain HTTP (8080) is off; turn it on only behind a proxy that speaks plain HTTP to the server, with
+  `webapp-list/webapp[webroot]@trusted-proxies` set, and firewall it to the proxy.
+  `webapp-list/webapp[webroot]@http-bind` sets the address of both HTTP and HTTPS, so `127.0.0.1` suits only a
   server behind a proxy on the same machine. The cluster listener (8444) opens only while another cluster member is
   live in the database (`cluster-member@listen="auto"`), on every address; firewall it to the members, or set
   `cluster-member@listen="off"` on a server that is never one ([ports](#ports)).
@@ -241,7 +248,9 @@ what is not built ([Edge-Node2 §3](../plans/Edge-Node2.md#3-topologies)).
   ([backups](#backups)).
 - **Disk and memory**: the thresholds at which the System home warns are `resource-watch`'s; copy the disk, memory
   and CPU alert rules so someone is told ([resource watch](#resource-watch)).
-- **Listeners**: SSH, inbound SMTP, A2A, MCP and the LLM gateway are off by default. Turn on only the ones that are used.
+- **Listeners**: plain HTTP, the dedicated gRPC port, inbound SMTP, XMPP, SIP, call media, TURN, A2A, MCP and the LLM
+  gateway are off by default; SSH is on, with `access="open"`. Turn on only the ones that are used, and SSH off where
+  no one uses it ([optional services](#optional-services)).
 - **CORS**: leave `webapp-list/webapp[webroot]@allow-origins` empty. The dev conf names `localhost,127.0.0.1` (this machine on any port);
   `*` is never sent with credentials.
 - **Lock-down**: the full list is in [Attack-Surface.md, Heavy lock-down](security/Attack-Surface.md#heavy-lock-down).
@@ -359,14 +368,14 @@ component is the exception: `example_disabled=true` leaves it out. The demo dev 
 
 Every setting is an attribute of an element of the merged conf, with its default written in `MoquiDefaultConf.xml`
 (or, for a component's own settings, the component's `MoquiConf.xml`: basic-comms' `comms`, mr-pass's `pass`). A conf
-file sets one by its element: `<ssh-server enabled="true"/>` in the runtime conf. Docs, scripts and System › Conf name a
+file sets one by its element: `<ssh-server enabled="false"/>` in the runtime conf. Docs, scripts and System › Conf name a
 setting by its path, a selector: `ssh-server@port`, `webapp-list/webapp[webroot]@http-port` (a keyed element's key in
 brackets).
 
 Any attribute can also be set from the environment, over every conf file, by a name built from the same path:
 
 ```sh
-moqui_conf__ssh_server__enabled=true                           # ssh-server@enabled
+moqui_conf__ssh_server__enabled=false                          # ssh-server@enabled
 moqui_conf__ssh_server__port=2200                              # ssh-server@port
 moqui_conf__webapp_list__webapp__WEBROOT__http_port=8091       # webapp-list/webapp[webroot]@http-port
 moqui_conf__entity_facade__datasource__TRANSACTIONAL__database_conf_name=postgres
@@ -426,13 +435,13 @@ boot refuses a conf file or an environment name that still sets an old one, nami
 ports are separate from the ports of generated URLs: `http-listen-port` and `https-listen-port` are what the server
 binds, `http-port` and `https-port` what its URLs say.
 
-**Upgrading to the listener switches** ([plan](../plans/Runtime-Config.md), §3.2). Each listener has a switch,
+**Upgrading to the listener switches** ([plan](../plans/archive/Runtime-Config.md), §3.2). Each listener has a switch,
 `enabled` beside its ports, and its ports are written in `MoquiDefaultConf.xml`: on the webroot webapp
-`http-listen-enabled` (8080), `https-listen-enabled` (8443) and `grpc-listen-enabled` (4317), all on; and, all off,
-`ssh-server@enabled` (2222), `smtp-server@enabled` (2525), `xmpp-server@enabled` (5222 and 5223), `sip-server@enabled`
-(5060), `media-server@enabled` (10000) and `media-server/turn-server@enabled` (3478). What changed:
+`https-listen-enabled` (8443), on, and `http-listen-enabled` (8080) and `grpc-listen-enabled` (4317), off;
+`ssh-server@enabled` (2222), on; and, all off, `smtp-server@enabled` (2525), `xmpp-server@enabled` (5222 and 5223),
+`sip-server@enabled` (5060), `media-server@enabled` (10000) and `media-server/turn-server@enabled` (3478). What changed:
 
-- A port alone, or XMPP's domain alone, no longer turns a listener on: set its switch (`moqui_conf__ssh_server__enabled=true`).
+- A port alone, or XMPP's domain alone, no longer turns a listener on: set its switch (`moqui_conf__smtp_server__enabled=true`).
 - The old ways to turn one off are refused at the boot, naming the switch to set instead: `off` or an empty port for
   HTTP, HTTPS and gRPC, and an empty port for SSH, SMTP and call media. An empty plain port of XMPP, SIP or TURN is
   still that one transport off beside the other.
@@ -444,7 +453,35 @@ binds, `http-port` and `https-port` what its URLs say.
   setting, where it was set and the switch to set, and that listener's row on System Home says it. Setting the switch
   either way ends it.
 
-**The web listeners apply live** ([plan](../plans/Runtime-Config.md), §3.3). The webroot webapp's
+**Upgrading to the new defaults** ([plan](../plans/archive/Runtime-Config.md), §3.9). A server opens HTTPS (8443) and SSH
+(2222) and nothing else, so a new server is set up by turning on what it needs, in the conf beforehand or while it
+runs. What changed from the defaults before:
+
+- **Plain HTTP is off** (`http-listen-enabled` false). Behind a reverse proxy or load balancer that reaches the server
+  over plain HTTP, set `moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled=true` (with
+  `webapp-list/webapp[webroot]@trusted-proxies` naming it); `conf/local-cluster/MoquiLocalConf.xml` does, for its load
+  balancer. A health check or monitor that asked `http://...:8080/health` asks `https://...:8443/health` instead
+  (`curl -k`: a probe by IP address sends no name and gets the self-signed certificate, beside a certificate of
+  its own too). A deployment that set `http-listen-port` without the switch
+  is warned at the boot, as above, and so for one release is one that set `trusted-proxies` or `client-ip-header`
+  while HTTP is off and its switch was never written: a proxy that spoke plain HTTP to the old default reaches nothing.
+- **The dedicated gRPC port is off** (`grpc-listen-enabled` false). The OTLP receiver and the PASS authority answer gRPC
+  over HTTP/2 on the HTTPS port; a client of port 4317 names the HTTPS port instead, or set
+  `moqui_conf__webapp_list__webapp__WEBROOT__grpc_listen_enabled=true`.
+- **SSH is on, on every address** (`ssh-server@enabled` true, `host` `0.0.0.0`, port 2222), with `access="open"`: anyone
+  may connect, and one with no key or password gets only the sign-in dialog. Firewall 2222 to who needs it, set
+  `ssh-server@access` to `login` or `key`, or `moqui_conf__ssh_server__enabled=false` to keep it off. The dev conf keeps
+  a dev instance's on `127.0.0.1`, as do the local node confs behind an edge or front node (their SSH tunnel is served
+  in process); the desktop node turns it off. A deployment that wrote `ssh-server@enabled="false"` keeps it off. While
+  SSH is open to the network with access `open`, System Home's Needs attention says so, and for one release a boot whose
+  SSH the default conf made public logs a warning. SSH password logins and the login dialog's sign-ins and code requests
+  count toward web protection's `login` rate limit and `auth-failure` ban by client address, and a banned address is
+  refused at SSH's accept, unless `web-protection@enabled` is written `false`; unlike the web's per-client checks these
+  do not wait for `trusted-proxies`, and a trusted proxy's address is never limited or banned.
+- **Generated URLs follow the listeners** while `https-enabled` is false: https on the HTTPS listener's port while plain
+  HTTP is off ([listen ports and URL ports](#listen-ports-and-url-ports)).
+
+**The web listeners apply live** ([plan](../plans/archive/Runtime-Config.md), §3.3). The webroot webapp's
 `http-listen-enabled`, `http-listen-port`, `http-bind`, `https-listen-enabled`, `https-listen-port`,
 `grpc-listen-enabled`, `grpc-listen-port` and `grpc-listen-bind` take effect while the server runs, from System › Conf,
 `systemctl reload moqui` (SIGHUP) or a setting a service sets, and Conf › Changes no longer lists them as waiting for a
@@ -453,16 +490,57 @@ XMPP sockets, event streams, the edge and manager links on it) and gives its req
 connections end, or none when it is turned off with "end connections now", which also cuts short a grace already
 running; the process stop keeps `web-protection/connections@shutdown-timeout`. A new port or address binds
 before the old one closes (on the same port, the old one closes first); one that cannot bind keeps the listener where
-it was, and its row on System Home says so, and a Failed one is tried again every 30 seconds. A web port that cannot
-bind at the start is a Failed row there, and the server starts without it: the HTTP and HTTPS ports are no longer
+it was, and its row on System Home says so, and a Failed one is tried again every 30 seconds; a change that lets a
+port go (a listener stopped or bound elsewhere) while another listener fails, before or after it in the same pass, asks
+for one more pass at once, and only one, rather than wait for the retry. A web port that cannot bind at the start is a
+Failed row there, and
+the server starts without it: the HTTP and HTTPS ports are no longer
 required by the start's port check (a server started on an address it was given, as `moqui test --serve` is, still
-refuses to start without it). HTTPS with no
-certificate binds while ACME wants it and serves once one is added, without a restart; the TLS settings are made at the
-start even with HTTPS off, so it can be turned on later. An edge node takes edge links on HTTPS turned on after the
-start only after a restart. The gRPC services' own switches (`telemetry/receiver@grpc-enabled`,
-`pass-authority@grpc-enabled`) still wait for a restart.
+refuses to start without it). An instance that is not a dev one with no
+certificate makes a self-signed one when HTTPS is on, at its start or when it is turned on, so HTTPS serves at once, and
+serves a certificate added or set up with ACME in its place, without a restart ([certificates](#certificates)); with no
+certificate at all HTTPS binds while ACME wants it. The TLS settings are made at the start even with HTTPS off, so it can be turned on later. An edge node takes edge links on HTTPS turned on after the
+start only after a restart. The OTLP receiver's switches open and close the gRPC listener as below; the PASS
+authority's (`pass-authority@grpc-enabled`) still waits for a restart.
 
-**The SSH server applies live** ([plan](../plans/Runtime-Config.md), §3.4). `ssh-server@enabled`, `port` and `host`
+**The services carried on the web listeners apply live** ([plan](../plans/archive/Runtime-Config.md), §3.8). Their routes are
+mounted always and each request reads its switch from the running conf, so a change from System › Conf, Services and
+ports, `runtime/.env` and SIGHUP, or a setting a service sets, takes effect at the next request, and Conf › Changes does
+not list them as waiting for a restart:
+
+| Switch | Routes | Default |
+|---|---|---|
+| `webapp-list/webapp[webroot]/endpoint[/notws]@enabled` | `/notws`, `/callws` | `true` |
+| `webapp-list/webapp[webroot]/endpoint[/termws]@enabled` | `/termws` | `true` |
+| `webapp-list/webapp[webroot]/endpoint[/agentws]@enabled` | `/agentws`, `/.well-known/moqui/agent-code` (and the Agent Code services) | `dev`: on a dev instance only |
+| `dav-server@enabled` | `/dav`, `/.well-known/caldav`, `/.well-known/carddav` | `true` |
+| `git-server@http-enabled` | `/git/` (smart HTTP, Git LFS) | `true` |
+| `git-ci@runner-enabled` | `/ci/runner/`, the CI runner REST ([Pipelines](interfaces/Pipelines.md#the-runner-rest)) | `true` |
+| `llm-facade/mcp@server-enabled` | `/mcp`, `/mcp/server-card`, `/mcp/setup`, `/.well-known/mcp.json`, `/.well-known/ai-catalog.json` | `false` |
+| `llm-facade/a2a@enabled` | `/a2a`, `/.well-known/agent-card.json` | `false` |
+| `llm-facade/gateway@enabled` | `/llm/v1` | `false` |
+| `channels@webhooks-enabled` | `/channels/{chatBridgeId}/webhook`, `/channels/{chatBridgeId}/media/{token}` | `false` |
+| `xmpp-server@websocket-enabled` | `/xmpp-websocket`, while XMPP runs | `false` |
+| `telemetry/receiver@enabled` | `/v1/traces`, `/v1/logs`, `/v1/metrics`, `/v1/annotations`, `/v1/recovery`, and the gRPC services | `true` |
+| `telemetry/receiver@grpc-enabled` | the OTLP collector services over gRPC, on the HTTPS listener and the gRPC listener's port | `false` |
+
+A switch that is off answers its paths as the server answers a path it does not know (the screens' 404, with no body
+read; a gRPC call on the HTTPS listener while no gRPC service is on is an ordinary request to the screens' 404, and one
+to the OTLP services on the gRPC listener's port `UNIMPLEMENTED`), whatever the method, so an off service says nothing
+of itself. Turned off, its open sockets end at once (`/notws` and `/callws`, `/termws`, `/agentws`, `/xmpp-websocket`), a
+request still in progress is dropped (answered 503), and a response that streams (a DAV or git download, an A2A or
+gateway event stream) is cut; a switch turned on serves the next request. Work already handed to a worker is not
+stopped: an MCP tool call running as its switch turns off keeps running, its client gets 503, and a retry may run it
+again. MCP, A2A and the gateway are under `llm-facade@enabled` too, which is read once, as the agent runtime starts. The
+gRPC listener's port opens while its own switch and one of its services are on: `telemetry/receiver@grpc-enabled` opens
+and closes it when OTLP is the only service on it, and never drops the PASS authority's clients. Services and ports turns
+Agent Code's socket on, or on for a dev instance only (`dev`, the choice it offers first on a dev instance). Pages render the notification socket and the browser terminal by the switches as they are when the page
+loads. Monitor › Settings may override `telemetry/receiver@enabled` for a while, which the next request reads. The
+startup report's integration rows of the webhooks, the MCP server, A2A and the gateway follow their switches, so System
+Home says what is on now (the LLM facade's own row says what started). What else a switch turns on stays as it was: an
+edge node's link offers the webhooks as it links.
+
+**The SSH server applies live** ([plan](../plans/archive/Runtime-Config.md), §3.4). `ssh-server@enabled`, `port` and `host`
 start, stop and bind it again while the server runs, as the web listeners do: its old socket's sessions end 5 seconds
 later (at once with "end connections now"), the host key is read again at each bind, and the start or new bind
 rewrites this member's cluster row, which carries its address and host key. A port that cannot bind, at the start or
@@ -491,24 +569,109 @@ and the admin shell off for everyone, each checked when a channel asks for it; t
 user. `ssh-server@login-dialog` is retired: a conf that sets it is
 refused at boot, naming `access` (`true` was `open`, `false` was `login`).
 
-**Listeners switched from a screen** ([plan](../plans/Runtime-Config.md), §3.7). System › Conf › Services and ports,
+**The SMTP listener applies live** ([plan](../plans/archive/Runtime-Config.md), RC8). `smtp-server@enabled` starts and stops it
+while the server runs, and a new `listen-port`, `listen-host`, `protocol` (smtp or lmtp) or STARTTLS certificate
+(`starttls`, `tls-cert-file` and `tls-key-file`, or the `runtime/cert` one found by `hostname`) binds it again, new port
+first. Turned off or moved, it takes no new connection at once and tells its open sessions `421` 5 seconds later (at
+once with "end connections now"). The rest of `smtp-server` (`allowed-addresses`, `hostname`, `internet`,
+`authserv-id`, the limits and timeouts, `proxy-protocol`, `plus-separator`, `spam-headers`, `chunking`, `dsn` and the
+internet mode's limits and Rspamd URL) applies to the next session; a session keeps the settings it started with. On but
+missing what it needs (no `allowed-addresses` outside internet mode, a `protocol` that is neither, `require-tls` without
+`starttls`) it is a Failed row naming it, and a front node never runs it. A STARTTLS certificate that does not load
+keeps the bind that runs, whose row says so, and `require-tls` is not in force on a bind that offers no STARTTLS. A new
+bind that could take the old one's place only after it closed (the same port) and then failed is not tried again by the
+30-second retry, which would close the kept one each time, but by another change or a request from Services and ports;
+this holds for SSH and every listener alike. On an edge node, its offer and the next link's Hello say whether it takes
+mail as the listener is now, and a link already up is told within a Ping (15 s).
+
+**The XMPP server applies live** ([plan](../plans/archive/Runtime-Config.md), RC8; [XMPP](interfaces/XMPP.md#settings)).
+`xmpp-server@enabled` starts and stops it while the server runs. Its `domain`, `rooms-domain`, `upload-domain`,
+`port`, `host`, `tls-port` and `tls-host` are what a start of it is made for: a change of any stops it and starts it
+again (new ports first), its client ports close at once, and its sessions, over TCP, direct TLS, `/xmpp-websocket` and
+an edge node's tunnels, are told `system-shutdown` 5 seconds later (at once with "end connections now"). A new domain
+gives its users new addresses (`username@<domain>`), so their apps must be set up again, and behind an edge node the
+wizard's Apply must run again. On with no domain it is a Failed row naming it, and setting the domain starts it. A client
+port that does not bind is named on the row while the other serves, and the 30-second retry opens it on the same start,
+its sessions undisturbed; a source blocked for failed sign-ins stays blocked across a new start. `resume-seconds`,
+`fast-token-days`, `turn-enabled`, `routed-rate`, `routed-burst`, `scram-decoy-key` and `upload@url` and `max-bytes`
+apply to the next session. `/xmpp-upload/` and `/xmpp-websocket` are always mounted and answer 404 while XMPP is off,
+an upload's `OPTIONS` too; `/xmpp-websocket` serves while `websocket-enabled` is true, read on each request (above). A
+client port that is not a port is left closed and named, and at the start XMPP is skipped only when every port it sets
+is busy. On an edge node the offer names its own XMPP ports (all-in-one) as they run, and the conf tunnel ports skip
+the server's own XMPP port by the running conf: a port XMPP newly takes from the tunnels is let go by them later in
+the same pass, which then asks for one more pass at once, where XMPP opens it, and a port XMPP lets go as it is turned
+off or moved is taken by the tunnels the same way.
+
+**Call media, TURN and the SIP engine apply live** ([plan](../plans/archive/Runtime-Config.md), RC8; [WebRTC](interfaces/WebRTC.md),
+[TURN](interfaces/TURN.md), [SIP](interfaces/SIP.md)). `media-server@enabled`, `media-server/turn-server@enabled` and
+`sip-server@enabled` start and stop each while the server runs; TURN and the SIP engine need call media, so with it off
+each is a Failed row naming it, and the pass that turns call media on starts them too. Call media's and the SIP
+engine's engines are one per process, so a change of any of their settings stops the running one before the new one
+starts: call media's `port`, `host`, `tcp-port` and `public-address`, and every `sip-server` setting (its ports and
+hosts, `tls-ca-file`, `rtp-ports`, `rtp-host`, `public-address`, `domain`, `limits` and `registrar`), which its user
+agent takes at its start. Turned off or changed, call media takes no new call at once (its node drains), keeps its
+calls for 5 seconds (none with "end connections now" and at the process stop), then lets its ports go, removes its node
+and ends its calls as a lost media node's, so their participants see the call end; the SIP engine registers draining
+(no new call is routed to it), refuses a call that still comes (503), hangs its calls up 5 seconds later and tells the
+voice services each ended, lets its trunks' registrations go when it is turned off or changed while the server runs
+(the process stop leaves them to expire), then lets its ports go. Turning call media off while the SIP engine runs is
+refused by Services and ports and the operator socket unless confirmed (the dependents confirmation), and "end
+connections now" for call media ends the SIP engine's and TURN's at once too, also while their stops drain. TURN's
+`port`, `tls-port`, `tls443-host`, `host`, `public-host`, `relay-ports` and `auth-secret` start a new TURN server: beside
+the old one when no port of the two collides (a new `port`), the media node registering the new URLs at once; else the
+old one stops first, its URLs gone at once and its relays ended 5 seconds later (at once with "end connections now"),
+and the new one starts then, so for about those 5 seconds the server gives no TURN URL. `public-host` is compared as
+written and looked up as a server starts. Its `allowed-peers`, `max-allocations` and `max-kbps` (and call
+media moved to another port, its relay peer) apply to the running server, for new permissions and allocations;
+`credential-hours` and `external-urls` are read each time ICE servers are asked for. TURN's listeners, call media's
+ICE-TCP port and the SIP engine's listeners each open on their own: one that does not is named on the row and opened
+by the 30-second retry, TURN's on the same server, call media's ICE-TCP port on the same media node (its calls go on,
+and the legs that join from then on are offered it), and the SIP engine's on the same engine (its calls and trunk
+registrations go on; TLS's certificate is read at each try, so one added later opens it, and a TLS port with none has
+the retry try it every 30 seconds while SIP is on); at the start each is skipped only when all its ports are busy (call
+media when its media port is). `/callws` and the call frames on
+`/notws` stay mounted whatever this node's call media does, since a call's media may be on another member: with it
+off, a frame for it is answered `noMedia`. On an
+edge node the offer and the next link's Hello carry the media node and SIP engine as they run, and a link already up is
+told within a Ping (15 s): its local node writes or removes the edge node's media and SIP rows then, and takes TURN's
+secret again after a new `auth-secret`.
+
+**The edge node's conf tunnel ports apply live** (RC8). `edge@ssh-tunnel-port`, `edge@xmpp-port` and
+`edge@xmpp-tls-port`, with `edge@ssh-tunnel-host` and `edge@xmpp-host`, are the "Edge tunnels" row on System Home and in
+Services and ports, which lists the ports that run. Each port is a switch of its own (set to open it, empty to close it)
+and binds on its own: opening, closing or moving one leaves the others' connections alone (a port moved onto an
+address an old one holds closes that one first), and one closed takes no new connection at once and ends its tunnels 5
+seconds later. A port that does not bind is named on the row while the others open, and the 30-second retry opens it
+once it can, leaving the others as they are. A port that is not one, a host that is not an address, or a port another
+of the three takes already is named on the row and left closed. The offer names the ports that run. The ports of one
+pairing each (`EdgePort` rows, System › Edge Clients › Ports) open and close as before, and bind again on
+`edge@ssh-tunnel-host`, `edge@smtp-tunnel-host` or `edge@xmpp-host` within seconds of a change of it.
+
+**Listeners switched from a screen** ([plan](../plans/archive/Runtime-Config.md), §3.7). System › Conf › Services and ports,
 also a dialog on System Home's Listeners and integrations box, is the first way: it lists each listener with its state,
-address, connections and the settings behind it with where each comes from, SSH's services and their switches, and the
-changes people made since the start. A holder of `LISTENER_CONTROL` turns one on or off there (turning one off asks a
-reason and offers "End connections now"), moves it, or sets SSH's access, after "Confirm it is you" when the last sign-in
-is older than five minutes. A change a guard refuses (the last way in, plain HTTP in public, what depends on SSH) comes
+address, connections and the settings behind it with where each comes from, the services carried on a listener and
+their switches (SSH's, and the web listeners' routes above), and the changes people made since the start. A holder of
+`LISTENER_CONTROL` turns one on or off there (turning one off asks a reason and offers "End connections now"), moves it,
+or sets SSH's access, and turns a carried service on or off (turning one off asks a reason), after "Confirm it is you"
+when the last sign-in is older than five minutes. A change a guard refuses (the last way in, plain HTTP in public, what depends on SSH or call media) comes
 back as its form with the refusal and the confirmation it needs, and a busy port as its form to choose another. System
 Home's Needs attention lists a listener that failed after a change, plain HTTP on a public address with no proxy, and no
 way in over the network left by a change while running (a server started with none, such as the desktop node, is not
 listed), each linked there. The screen calls the service below.
 
-**Listeners switched from a service** ([plan](../plans/Runtime-Config.md), §3.6). `org.moqui.admin.ListenerServices`
+**Listeners switched from a service** ([plan](../plans/archive/Runtime-Config.md), §3.6). `org.moqui.admin.ListenerServices`
 changes the same settings as the conf, `runtime/.env` and SIGHUP, and the listener registry applies them.
 `get#Listeners` (the `ADMIN` group) lists each listener with its state, address, connections, what depends on it,
 whether the caller's own request came over it, and the settings behind it with where each value comes from: a conf file
 and line, `runtime/.env`, the environment, a `-D`, or set while running and not kept; and the last 20 changes people
 made on this server since it started (from the services and the operator socket; the audit log keeps them all). `set#Listener` turns one on or off
-and can move it (`port`, `host`) or set SSH's `access`. It needs the `ADMIN` group, the sealed `LISTENER_CONTROL`
+and can move it (`port`, `host`) or set SSH's `access`; with `service` (a name of the listener's `subServiceList`:
+`notws`, `termws`, `agentws`, `dav`, `git-http`, `mcp`, `a2a`, `gateway`, `webhooks`, `xmpp-websocket`, `otlp`,
+`otlp-grpc`, and SSH's `tui`, `sftp`, `git`, `shell`) it turns that service on or off in the listener's place: its switch
+alone, a reason to turn it off, no port, host, access or `endNow`, audited as `Listener HTTPS's dav changed by ...`;
+`serviceValue` picks what turns it on (`true`, or `dev` for Agent Code's socket; `dev` by default on a dev instance). It
+needs no lockout confirmation, since no listener changes, but for one case: turning off SSH's `tui` or `shell` while the
+other is off and SSH is the only way in clients reach leaves no administrator a way in, and asks for `confirmLockout`. It needs the `ADMIN` group, the sealed `LISTENER_CONTROL`
 permission (seeded on `ADMIN_ADV`; apart from `CONF_EDIT`, so an incident responder switches services without editing
 the conf) and a sign-in within the last five minutes ("Confirm it is you"). Turning a listener off needs a reason (one
 line, at most 500 characters). Only
@@ -526,17 +689,66 @@ switch has no timer: a listener turned off stays off until someone turns it on. 
 `moqui.monitor.audit` (who, the listener, from, to, the reason, `endNow`, `persist`), and so is each refusal, and the
 change as a `config` annotation on the Monitor charts.
 
+**A change on every member of a cluster** ([plan](../plans/archive/Runtime-Config.md), §3.6). `set#Listener` with `allMembers`
+is checked on the member it is made on as any change is (the permission, the recent sign-in, the values, the port check,
+the guards), and a change refused there goes nowhere. Once it passes it is published on the cluster topic
+`listener-change`, over whatever transport the cluster uses, before it is kept and applied there. The message carries
+the settings the change writes as selectors and values (switches, ports, addresses, SSH's access, a carried service's
+switch: never a secret), the reason, the user, the member's id, the public HTTP and dependents confirmations given,
+`persist`, `endNow`, a change id and the time it was made, and is signed with an HMAC under a key derived from the
+cluster's shared `cluster-member@tls-key`, so only a holder of the cluster material makes one a member takes. Each other
+member takes it only with a good signature, made within the last two minutes by its clock (a minute ahead allowed for
+clocks that differ), from a live member of its own cluster by its row (the same session key and certificate
+fingerprints, so not another cluster's on the same database), and each change once, in the order they come (at most 64
+wait; more are dropped and logged). It applies it as a change of itself: it keeps the settings in its own
+`runtime/.env` (or until its restart, where its environment names one), its own registry applies them, and its own
+guards apply. A change that would leave a member no way in over the network is refused there always: `confirmLockout`
+answered the guard of the member it was made on and does not travel, so locking out every member takes a change on
+each. Plain HTTP in public, or a listener off under what depends on it, is refused unless the change carries that
+confirmation. A port a member cannot bind is a Failed listener there, which its 30-second retry tries again, not a
+refusal. Each member logs and audits the change or its refusal (`Listener SSH changed by alice on member 3f2a… (from
+the cluster): ...`, the user being the other member's claim), and what one member does never stops the others. The
+answer says the change was published and to how many other members of this cluster it went (`publishedTo`,
+`changeId`), not whether they applied it: a member of an older version, which does not know the topic, refuses the
+message and keeps its listeners, and one that joins later does not get it. `allMembers` is refused for the cluster
+listener, for SSH turned off or moved while the cluster's transport is SSH (either would cut the members off from each
+other and from the topic), for an address other than none, every address (`0.0.0.0`, `::`) or loopback (one machine's
+address, which every other member would keep and fail to bind, and boot with at its next start), from the operator
+socket, which is one server's way back, and on a member with no cluster key to sign with. Services and ports offers it
+on a member with other members live (`get#Listeners` answers `clusterMembers`, the others live now: 0 on a lone
+server, null only where the cluster never started, as under `moqui test`, or its rows cannot be read): each turn-off,
+change and turn-on form, of a listener or of a carried service, has "On every member of the
+cluster" with that count, and Turn on is then a small dialog with the check, an optional reason and "Keep it after a
+restart" rather than a one-click link; a change a guard refused is asked for every member again when it is confirmed.
+A listener's change writes its switch with its port, address or access, so on Change… the check reads "On every member
+of the cluster, turned on there too": a member where that listener was off turns it on, with the new values.
+The answer's notes say whether it was published. On a server in no cluster it applies there only and says so.
+
+Each member writes what its switched listeners are doing on its `ClusterMember` row with its heartbeat
+(`listenerSummary`, from its registry, every `service-facade@scheduled-job-check-time`, 60 seconds; for example `HTTPS
+on 8443; SSH on 2222; SMTP failed`, or `none on`), then each carried service its build has whose own switch is not as
+the framework ships it, `+name` turned on or `-name` turned off (`HTTPS on 8443; SSH on 2222; -sftp; +mcp`, or
+`none on; -dav`; 255 characters at most), and System Home's members table shows it as the Listeners column
+(`HTTPS 8443 · SSH 2222 · sftp Off · mcp On`), so a member that missed a change made for all members stands out.
+`/agentws` ships `dev`, which reads per instance (on a dev instance, off on any other), so in a cluster of dev and
+production members an explicit `true` or `false` is named on one kind of member and not the other, and a turn-on for
+every member made from a dev member writes `dev`, which stays off on a production member.
+
 **The ways back** to a server with no way in over the network. First the operator socket, on the server itself, which
-needs no listener: `moqui operator listeners` lists them (`surface` is the same), and `moqui operator listener <name>
-on|off [--reason TEXT] [--now] [--port N] [--host H] [--access open|login|key] [--no-persist]` switches one as
+needs no listener: `moqui operator listeners` lists them (`surface` is the same) with the services carried on each,
+on or off (`service mcp off (off while llm-facade@enabled is off)`, `(not in this build)`), and `moqui operator listener
+<name> on|off [--reason TEXT] [--now] [--port N] [--host H] [--access open|login|key] [--no-persist]` switches one as
 `set#Listener` does, for root and the socket's group, with no lockout guard (the socket is itself a way back) and the
 public HTTP and dependents confirmations as `--confirm-public-http` and `--confirm-dependents`; turning one off needs
-`--reason`, and the audit log names the socket's peer. Then the files: a listener turned off from a service with
-`persist` keeps `enabled=false` in `runtime/.env`, which outranks the conf files, so edit or remove its line there
-(`moqui_conf__webapp_list__webapp__WEBROOT__https_listen_enabled`, `moqui_conf__ssh_server__enabled`) and run
-`systemctl reload moqui` (SIGHUP), or restart; editing the conf alone does not bring it back. A change kept as a process
-property (`persist` false, or a switch the OS environment names) outranks `.env` and the conf files in a reload too, so
-only the operator socket or a restart undoes it. The refusal of a lockout says which applies.
+`--reason`, and the audit log names the socket's peer. With `--service S` (`moqui operator listener HTTPS off --service
+dav --reason "incident 12"`) it switches a service carried on the listener instead, its switch alone, with no `--port`,
+`--host`, `--access` or `--now`; `--service-value V` picks what turns it on (`dev` for `agentws`). A change for every
+member of the cluster is made from a signed-in session, never from the socket. Then the files: a listener turned off
+from a service with `persist` keeps `enabled=false` in `runtime/.env`, which outranks the conf files, so edit or remove
+its line there (`moqui_conf__webapp_list__webapp__WEBROOT__https_listen_enabled`, `moqui_conf__ssh_server__enabled`)
+and run `systemctl reload moqui` (SIGHUP), or restart; editing the conf alone does not bring it back. A change kept as
+a process property (`persist` false, or a switch the OS environment names) outranks `.env` and the conf files in a
+reload too, so only the operator socket or a restart undoes it. The refusal of a lockout says which applies.
 
 The settings most deployments set or should know. Their defaults are in `MoquiDefaultConf.xml`.
 
@@ -547,11 +759,11 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `webapp-list/webapp[webroot]@http-host` | empty: the request's host | The host in generated URLs |
 | `webapp-list/webapp[webroot]@http-bind` | empty: every address | The address the HTTP and HTTPS listeners bind; `127.0.0.1` keeps them on the machine |
 | `webapp-list/webapp[webroot]@http-port` | empty: 8080 | The HTTP port in generated URLs |
-| `webapp-list/webapp[webroot]@http-listen-enabled`, `webapp-list/webapp[webroot]@http-listen-port` | `true` (`false` in the dev conf), `8080` | The HTTP listener: on while the switch is true, on its port, which no longer follows `http-port`. A numeric `-p` sets the port and `http-port` and turns it on; `-p off` turns it off |
+| `webapp-list/webapp[webroot]@http-listen-enabled`, `webapp-list/webapp[webroot]@http-listen-port` | `false`, `8080` | The HTTP listener: on while the switch is true, on its port, which no longer follows `http-port`; turn it on behind a proxy that speaks plain HTTP. A numeric `-p` sets the port and `http-port` and turns it on; `-p off` turns it off |
 | `webapp-list/webapp[webroot]@https-listen-enabled`, `webapp-list/webapp[webroot]@https-listen-port` | `true`, `8443` | The HTTPS listener (`--https-port N` sets the port and turns it on, `--https-port off` turns it off) |
 | `webapp-list/webapp[webroot]@https-port` | empty: 443 | The HTTPS port in generated URLs and redirects |
 | `webapp-list/webapp[webroot]@https-enabled` | `false` | `true` makes generated URLs https |
-| `webapp-list/webapp[webroot]@grpc-listen-enabled`, `webapp-list/webapp[webroot]@grpc-listen-port` | `true` (`false` in the dev conf), `4317` | The dedicated gRPC listener for the OTLP receiver and the PASS authority, opened while the switch is true and one of them is on; gRPC over HTTP/2 on the HTTPS listener works either way. The port was `pass-authority@grpc-port` and `telemetry/receiver@grpc-port` |
+| `webapp-list/webapp[webroot]@grpc-listen-enabled`, `webapp-list/webapp[webroot]@grpc-listen-port` | `false`, `4317` | The dedicated gRPC listener for the OTLP receiver and the PASS authority, opened while the switch is true and one of them is on; gRPC over HTTP/2 on the HTTPS listener works either way. The port was `pass-authority@grpc-port` and `telemetry/receiver@grpc-port` |
 | `webapp-list/webapp[webroot]@grpc-listen-bind` | empty: `http-bind`'s | The address the gRPC listener binds. Was `pass-authority@grpc-host` and `telemetry/receiver@grpc-bind` |
 | `webapp-list/webapp[webroot]@allow-origins` | empty (`localhost,127.0.0.1` in the dev conf) | Other origins allowed for CORS; `*` allows any origin without credentials |
 | `webapp-list/webapp[webroot]@trusted-proxies` | empty | Address ranges of the proxies in front ([proxies](#behind-a-proxy-or-load-balancer)) |
@@ -561,17 +773,17 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `terminal@command-line`, `terminal@host-sessions` | `dev` | The browser terminal's `moqui>` command line, and programs on the server's operating system: `dev` on a dev instance, `true` on for any purpose, `false` off; any other value, empty included, is off with an error in the log ([Terminal](ui/Terminal.md#conf)) |
 | `terminal@remote` | `false` | `true` lets those be reached from other machines, over HTTPS with a recent sign-in; `moqui_conf__terminal__remote=true` in `runtime/.env` is the lightest way ([Terminal](ui/Terminal.md#who-may-open-what-and-from-where)) |
 | `terminal@recording`, `recording-days`, `recording-max-mb` | `offer`, `30`, `256` | Recording what a session shows: offered to its owner, `always` on every host session, or `off`; kept 30 days, each stopping at 256 MB ([Terminal](ui/Terminal.md#recording)) |
-| `terminal@run-as`, `terminal@run-as-sudo` | `server`, `sudo` | Host sessions as the server's OS user, or with `person` as each user's own OS account through sudo, on Linux, once the server is set up for it (below; [Terminal](ui/Terminal.md#os-accounts)) |
+| `terminal@run-as`, `terminal@run-as-sudo`, `terminal@run-as-exec` | `server`, `sudo`, empty | Host sessions as the server's OS user, or with `person` as each user's own OS account through sudo, on Linux, once the server is set up for it; `run-as-exec` is the binary sudo runs as root, empty for the server's own, which only root may be able to change (below; [Terminal](ui/Terminal.md#os-accounts)) |
 | `terminal@token-key` | generated | The key of a host session's `MOQUI_TERMINAL_TOKEN`, generated into `runtime/.env` ([Terminal](ui/Terminal.md#driving-a-session)) |
 | `screen-facade/pdf@chromium-path` | empty | The Chromium for PDF and the browser tests; empty looks in `runtime/chromium`, then for an installed Chromium, Google Chrome or Microsoft Edge (the PATH and the OS's install locations) |
 | `load-runner@targets`, `load-runner@max-runs`, `load-runner@max-users` | empty, `1`, `1000` | Load runs from Tools: the URL prefixes a run may reach besides this server and loopback (any URL on a dev instance; plain http to another machine only when listed), the loads at once, and the users a run |
 | `maps@external-requests`, `maps@import-max-bytes`, `maps@max-features` | `true`, `536870912` (512 MiB), `5000` | Maps ([plan](../plans/archive/Maps.md#42-metadata-and-effective-settings)): `false` stops the server's outside map requests (a geocoder, a Geo data download) and its handing a browser a profile with outside URLs; the largest Geo data download or file and what it may unzip to; the most features one overlay or viewport query returns (`0`: record layers off) |
 | `location@max-share-hours`, `location@trail-max-days`, `location@min-interval-seconds`, `location@approximate-interval-seconds`, `location@max-active-shares`, `location@max-audience`, `location@link-max-views-per-minute`, `location@link-max-failed-tries` | `24`, `30`, `5`, `60`, `20`, `50`, `30`, `10` | Shared live location ([Maps, Live location](tools/Maps.md#live-location)): the longest a share runs from its start or last extension; the longest a kept trail stays after its share ends; the shortest time between two positions a share takes (a sooner one is answered 429), and an approximate share's; the most shares a person has on at once; the most people, contacts and links a share has; the most reads a minute of a guest link's page; the wrong secrets after which a guest link is refused |
-| `ssh-server@enabled`, `ssh-server@port`, `ssh-server@host` | `false` (`true` in the dev conf), `2222`, `127.0.0.1` | The SSH server (SFTP, git, the apps in a terminal), on while its switch is true; applies while the server runs |
+| `ssh-server@enabled`, `ssh-server@port`, `ssh-server@host` | `true`, `2222`, `0.0.0.0` (`127.0.0.1` in the dev conf) | The SSH server (SFTP, git, the apps in a terminal), on while its switch is true; applies while the server runs |
 | `ssh-server@access` | `open` | Who may connect over SSH: `open` (anyone, to the sign-in dialog), `login` (a password or a key), `key` (a registered key alone); applies to new connections |
 | `ssh-server@tui-enabled`, `ssh-server@sftp-enabled`, `ssh-server@git-enabled`, `ssh-server@shell-enabled` | `true` | The SSH server's terminal client, SFTP, git and admin shell, each off for everyone when false; applies to the next channel |
-| `smtp-server@enabled`, `smtp-server@listen-port`, `smtp-server@listen-host` | `false`, `2525`, `127.0.0.1` | The SMTP listener for hosted and shared mail accounts ([Mail-Inbound](interfaces/Mail-Inbound.md)), on while its switch is true |
-| `media-server@enabled`, `media-server@port`, `media-server@host`, `media-server@public-address` | `false`, `10000`, `127.0.0.1`, empty | Call media ([WebRTC](interfaces/WebRTC.md)), on while its switch is true; the public address is what browsers are told, for a server behind 1:1 NAT |
+| `smtp-server@enabled`, `smtp-server@listen-port`, `smtp-server@listen-host` | `false`, `2525`, `127.0.0.1` | The SMTP listener for hosted and shared mail accounts ([Mail-Inbound](interfaces/Mail-Inbound.md)), on while its switch is true; applies while the server runs |
+| `media-server@enabled`, `media-server@port`, `media-server@host`, `media-server@public-address` | `false`, `10000`, `127.0.0.1`, empty | Call media ([WebRTC](interfaces/WebRTC.md)), on while its switch is true; the public address is what browsers are told, for a server behind 1:1 NAT; applies while the server runs (a change starts it again, ending its calls) |
 | `calls@ring-seconds` | `45` | How long a call rings before it is missed |
 | `board@max-document-bytes`, `board@max-update-bytes` | 20 MB, 1 MB | Boards (wiki and meeting whiteboards): the largest scene a board holds, and the largest single co-editing update a client sends |
 | `board@max-total-image-bytes` | `209715200` | Maximum total board image bytes (200 MiB). Saving a board prunes unused images after a grace period |
@@ -584,21 +796,23 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `media-server@cascade-enabled` | `false` | Cascading media nodes ([WebRTC](interfaces/WebRTC.md#cascading-media-nodes)): a leg's media goes to the media node of its own socket, which relays to the call's node over both nodes' `media-server@port`; set it on every node |
 | `calls/captions@enabled`, `calls/captions@provider`, `calls/captions@store` | `false`, `llm`, `false` | Live captions in calls ([WebRTC, Captions](interfaces/WebRTC.md#captions)): off unless `true`; the provider is the model bound to the `transcribe` feature (`local`, speech-local, is not built yet); `true` keeps each caption as a `CallTranscript` |
 | `calls/captions@chunk-seconds`, `calls/captions@queue`, `calls/captions@workers`, `calls/captions@timeout-seconds`, `calls/captions@language` | `5`, `6`, `2`, `20`, empty | The longest chunk of speech sent, the chunks that wait (past this the oldest is dropped), how many of a call's go at once (all calls on a node together use at most half the service pool), how long one may take, and the language (empty lets the model tell) |
-| `media-server/turn-server@enabled`, `media-server/turn-server@port`, `media-server/turn-server@tls-port`, `media-server/turn-server@tls443-host`, `media-server/turn-server@public-host`, `media-server/turn-server@auth-secret`, `media-server/turn-server@external-urls`, ... | `false`, `3478`, empty (5349 by convention), empty; the secret generated | The embedded TURN server beside call media, on while its switch is true (an empty port leaves that transport closed), or coturn instead ([TURN](interfaces/TURN.md)) |
+| `media-server/turn-server@enabled`, `media-server/turn-server@port`, `media-server/turn-server@tls-port`, `media-server/turn-server@tls443-host`, `media-server/turn-server@public-host`, `media-server/turn-server@auth-secret`, `media-server/turn-server@external-urls`, ... | `false`, `3478`, empty (5349 by convention), empty; the secret generated | The embedded TURN server, on while its switch is true and call media runs (an empty port leaves that transport closed), or coturn instead ([TURN](interfaces/TURN.md)); applies while the server runs |
 | `calls/recording@enabled`, `calls/recording@ack-required`, `calls/recording@policy-revision` | `false`, `false`, `1` | Call recording by a call's host, with a notice to every leg, and whether each leg must acknowledge it ([Call recording](interfaces/Call-Recording.md)) |
 | `calls/recording@retention-days` | `90` | Recordings are deleted this long after they start; `0` keeps them |
 | `calls/recording@queue-frames`, `calls/recording@segment-mb`, `calls/recording@segment-minutes`, `calls/recording@max-mb` | `4096`, `64`, `30`, `2048` | The recorder's queue, when a file is cut into the next segment, and where a recording stops |
 | `calls/recording@prompt-audio`, `calls/captions@prompt-audio` | empty | WAV files a phone leg hears after the recording and captions tones ([SIP, Notices](interfaces/SIP.md#notices)) |
-| `sip-server@enabled`, `sip-server@port`, `sip-server@host`, `sip-server@tls-port`, `sip-server@tls-host`, `sip-server@rtp-ports`, `sip-server@rtp-host`, `sip-server@public-address`, `sip-server@tls-ca-file` | `false`, `5060`, `127.0.0.1`, empty (5061 by convention), `sip-server@host`, `20000-20999`, `sip-server@host`, empty, the system bundle | Phone calls over SIP trunks ([SIP](interfaces/SIP.md)), on while its switch is true and only beside call media; an empty port leaves that transport closed; the public address is what trunks are told in Contact and SDP |
-| `channels@webhooks-enabled`, `channels@webhook-max-bytes` | `false`, `262144` | The chat bridges' routes a provider calls: `POST /channels/{chatBridgeId}/webhook` (its body at most this many bytes) and `GET /channels/{chatBridgeId}/media/{token}` ([SMS](interfaces/SMS.md)) |
+| `calls/agent@url`, `calls/agent@token`, `calls/agent@token-file` | empty | The agent bridge of voice agents in calls ([Call-Agent](interfaces/Call-Agent.md)): the speech worker's `ws://` URL, and its bearer token (a secret) or a file with it |
+| `calls/agent@services` | empty | A comma list of the services an agent user's `moqui.call.agentService` preference may name; empty asks no agent to join a call ([Call-Agent](interfaces/Call-Agent.md)) |
+| `sip-server@enabled`, `sip-server@port`, `sip-server@host`, `sip-server@tls-port`, `sip-server@tls-host`, `sip-server@rtp-ports`, `sip-server@rtp-host`, `sip-server@public-address`, `sip-server@tls-ca-file` | `false`, `5060`, `127.0.0.1`, empty (5061 by convention), `sip-server@host`, `20000-20999`, `sip-server@host`, empty, the system bundle | Phone calls over SIP trunks ([SIP](interfaces/SIP.md)), on while its switch is true and only beside call media; an empty port leaves that transport closed; the public address is what trunks are told in Contact and SDP; applies while the server runs (a change starts the engine again, ending its calls) |
+| `channels@webhooks-enabled`, `channels@webhook-max-bytes` | `false`, `262144` | The chat bridges' routes a provider calls: `POST /channels/{chatBridgeId}/webhook` (its body at most this many bytes) and `GET /channels/{chatBridgeId}/media/{token}` ([SMS](interfaces/SMS.md)); the switch applies while the server runs |
 | `chat@groupme-self-service` | `true` | Whether users connect their own GroupMe account in Settings, Chat ([GroupMe](interfaces/GroupMe.md#connect)); `false` leaves it to an administrator (System, Chat Bridges) |
 | `chat@groupme-node-max` | `50` | The most GroupMe bridges one node holds the push connections of; the others go to other nodes ([GroupMe](interfaces/GroupMe.md#how-it-works)) |
 | `channels@public-url`, `channels@media-key`, `channels@media-minutes` | empty, generated, `60` | The https base a provider reaches this server at, for the files of an MMS that goes out (none without it), the key their addresses are signed with, and how long one works |
 | `channels/edge-limits@webhooks-per-minute`, `channels/edge-limits@webhooks-per-client-minute`, `channels/edge-limits@unverified-max-bytes`, `channels/edge-limits@unverified-waiting` | `600`, `120`, `32768`, `500` | On an edge node, for a bridge whose provider signs with a secret it does not hold (the local node checks them): the webhooks a minute it queues for the bridge and from one client address, the largest body, and how many of the bridge's may wait; past them 413 or 429 |
 | `sip-server/limits@request-rate`, `sip-server/limits@request-burst`, `sip-server/limits@max-transactions`, `sip-server/limits@max-connections`, `sip-server/limits@max-connections-per-source`, `sip-server/limits@max-connections-per-unknown-source`, `sip-server/limits@max-unknown-connections`, `sip-server/limits@unauthenticated-seconds` | `20`, `100`, `2000`, `500`, `100`, `10`, `250`, `30` | The SIP listener's flood caps: new requests a second per source and at once, the transactions past which new requests are dropped, TCP and TLS connections at once, from one source, and from one with no trunk's address, phone's binding or authenticated connection; an accepted connection on which nothing authenticated is closed after the seconds unless it is a trunk's ([SIP, Settings](interfaces/SIP.md#settings)) |
 | `sip-server/registrar@enabled`, `sip-server@domain` | `false`, empty | The registrar for desk and soft phones, off even with the SIP listeners on; the realm and domain phones register to (`sip-server@public-address`, else `moqui`, when empty) ([SIP, Registrar](interfaces/SIP.md#registrar)) |
-| `xmpp-server@enabled`, `xmpp-server@domain`, `xmpp-server@rooms-domain`, `xmpp-server@upload-domain` | `false`, empty, `rooms.<domain>`, `upload.<domain>` | XMPP for local users ([XMPP](interfaces/XMPP.md)): on while its switch is true, for its domain (switched on with no domain it fails); users are `user@<domain>`, rooms `room@rooms.<domain>` |
-| `xmpp-server@port`, `xmpp-server@host`, `xmpp-server@tls-port`, `xmpp-server@tls-host`, `xmpp-server@websocket-enabled` | `5222`, `0.0.0.0`, `5223`, `xmpp-server@host`, `false` | The XMPP client listeners while XMPP is on: STARTTLS and direct TLS, each closed while written empty; `/xmpp-websocket` on the HTTP listener when `true` |
+| `xmpp-server@enabled`, `xmpp-server@domain`, `xmpp-server@rooms-domain`, `xmpp-server@upload-domain` | `false`, empty, `rooms.<domain>`, `upload.<domain>` | XMPP for local users ([XMPP](interfaces/XMPP.md)): on while its switch is true, for its domain (switched on with no domain it fails); users are `user@<domain>`, rooms `room@rooms.<domain>`; applies while the server runs (a new domain starts it again) |
+| `xmpp-server@port`, `xmpp-server@host`, `xmpp-server@tls-port`, `xmpp-server@tls-host`, `xmpp-server@websocket-enabled` | `5222`, `0.0.0.0`, `5223`, `xmpp-server@host`, `false` | The XMPP client listeners while XMPP is on: STARTTLS and direct TLS, each closed while written empty, applied while the server runs; `/xmpp-websocket` on the web listeners while `true` (read on each request) |
 | `xmpp-server/upload@url`, `xmpp-server/upload@max-bytes`, `xmpp-server/upload@secret` | `https://<domain>` (with `webapp-list/webapp[webroot]@https-port`), `20971520`, generated | The HTTPS base of upload URLs (`/xmpp-upload/`), the largest upload, and the secret the URLs of chat files sent to XMPP clients are derived with |
 | `xmpp-server@resume-seconds`, `xmpp-server@fast-token-days` | `300`, `14` | How long a dropped session waits for stream resumption, and how long a FAST token lasts |
 | `xmpp-server/upload@seconds` | `300` | The longest a PUT to an upload slot may take |
@@ -619,9 +833,9 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `edge/node@url`, `edge/node@key`, `edge/node@pin` | empty | On a local node, its edge node: the address, this node's private key (a secret) and the pin of the edge node's link key. Pairing writes them to `runtime/.env` and unpairing removes them; they are not generated |
 | `edge/node@calls-enabled` | empty (on) | On a paired local node, whether new calls have their media on the edge node's media node; `false` keeps its media row as draining, so new calls use this node's own media nodes and calls already on the edge node go on. The wizard's Apply writes it and unpairing removes it ([Edge node](#a-local-server-with-an-edge-node)) |
 | `edge/node@sip-enabled` | empty (on) | On a paired local node, whether its trunks and phones go through the edge node's SIP engine; `false` sends the replicated sets `voiceTrunks` and `voiceFallbacks` empty, so the edge node registers no trunk and answers no number from a fallback, and keeps its `SipNode` row but gives it no new call. The wizard's Apply writes it and unpairing removes it ([SIP](interfaces/SIP.md#behind-an-edge-node)) |
-| `edge@ssh-tunnel-port`, `edge@ssh-tunnel-host` | empty | On an edge node, a port whose connections go to the SSH server of the one paired local node (refused with several, and while it is away), and the address it listens on (empty for every one). With several local nodes each gets a port of its own: a `moqui.edge.EdgePort` row (System › Edge Clients › Ports), on `edge@ssh-tunnel-host` |
+| `edge@ssh-tunnel-port`, `edge@ssh-tunnel-host` | empty | On an edge node, a port whose connections go to the SSH server of the one paired local node (refused with several, and while it is away), and the address it listens on (empty for every one); applies while the server runs. With several local nodes each gets a port of its own: a `moqui.edge.EdgePort` row (System › Edge Clients › Ports), on `edge@ssh-tunnel-host` |
 | `edge@smtp-tunnel-host` | empty | On a front node, the address an `EdgePort` row of kind `smtp` listens on (empty for every one): port 25 passed to an edge cluster's members with a PROXY header naming the client ([Mail-Inbound](interfaces/Mail-Inbound.md), plans/Edge-Node2.md §4.7) |
-| `edge@xmpp-port`, `edge@xmpp-tls-port`, `edge@xmpp-host` | empty | On an edge node, the ports for every local node's XMPP domain, STARTTLS (5222) and direct TLS (5223), and the address they listen on (empty for every one): each connection goes to the node whose domain it names. A node's own pair of ports is an `EdgePort` row each |
+| `edge@xmpp-port`, `edge@xmpp-tls-port`, `edge@xmpp-host` | empty | On an edge node, the ports for every local node's XMPP domain, STARTTLS (5222) and direct TLS (5223), and the address they listen on (empty for every one): each connection goes to the node whose domain it names; applies while the server runs. A node's own pair of ports is an `EdgePort` row each |
 | `edge@call-legs-per-pairing` | 200 | On an edge node, the most call legs of one local node on its media node at once; 0 for no cap |
 | `edge@offline-page` | empty | On an edge node, the location of the page a terminate host shows while its node's link is down; empty for the built-in one |
 | `edge@public-addresses` | empty | On an edge node, its public IPv4 and IPv6 addresses, comma-separated, which it offers its local nodes for their A and AAAA records; empty, and the wizard expects the addresses of its MX host name |
@@ -650,11 +864,17 @@ On a shared Linux dev server, `terminal@run-as="person"` runs each user's host s
 ([Terminal](ui/Terminal.md#os-accounts)). It needs root once:
 
 1. `moqui term-exec --print-setup`, run as the server's OS user, prints a sudoers line and a `run-as.conf`.
-2. Install the sudoers line with `visudo -f /etc/sudoers.d/moqui-term`: the server's user may run only
+2. The binary sudo runs as root must be one only root can change, the file and every directory above it: whoever
+   could replace it would have root through the sudoers line, and `term-exec` refuses to run otherwise. The usual
+   `/opt/moqui` is the `moqui` user's, so `--print-setup` then prints the lines that install a copy at
+   `/usr/local/libexec/moqui/moqui` and name it in `run-as-exec`. Install the copy again at each upgrade, with the
+   server's binary.
+3. Install the sudoers line with `visudo -f /etc/sudoers.d/moqui-term`: the server's user may run only
    `<moqui> term-exec *` as root, with no password and `!use_pty`.
-3. Write `/etc/moqui/run-as.conf`, owned by root and writable by no one else: the `group` whose members may be used,
+4. Write `/etc/moqui/run-as.conf`, owned by root and writable by no one else: the `group` whose members may be used,
    any `account` named one by one, and the `server` account, which never is.
-4. Set `<terminal run-as="person"/>`, and on System › Terminal Sessions map each user to their OS account.
+5. Set `<terminal run-as="person"/>` (with `run-as-exec` when step 2 made a copy), and on System › Terminal Sessions
+   map each user to their OS account.
 
 The server then starts `sudo -n -- <moqui> term-exec --run-as <account>`; `term-exec` checks the account against the
 file as root, gives it the pty, drops to it for the program and ends it when the session ends. A user with no account
@@ -693,7 +913,8 @@ Operations › Health lists in full). With telemetry on, the readings are also r
 as gauges ([Monitoring](tools/Monitoring.md)), and four alert rule templates in the System folder of Dashboards ›
 Alerts (low disk space, high memory use, high CPU load, a certificate expiring) send a notification once an
 administrator saves a copy with its contact points. The certificates are those in `runtime/cert`, read again as the
-readings are, so a renewed one is seen without a restart. Linux reports every reading; macOS the filesystems only; Windows none, and a reading that is not
+readings are, so a renewed one is seen without a restart; the self-signed one is not among them, since the server
+renews it itself. Linux reports every reading; macOS the filesystems only; Windows none, and a reading that is not
 reported has no level.
 
 ## Command line
@@ -1044,13 +1265,17 @@ local or the shared runtime. Windows supports checkout-local operation.
 
 ### Ports
 
+A server opens HTTPS (8443) and SSH (2222) and nothing else by default ([plan](../plans/archive/Runtime-Config.md), §3.9):
+each other listener is turned on by its switch, in the conf beforehand or while it runs (System › Conf › Services and
+ports, `moqui operator listener`). A firewall in front opens 8443, and 2222 to whoever uses SSH.
+
 | Port | Listener | Default | Properties |
 |---|---|---|---|
-| 8080 | HTTP | Off in dev (`http-listen-enabled` false), otherwise on every address | `webapp-list/webapp[webroot]@http-listen-enabled`, `webapp-list/webapp[webroot]@http-listen-port`, `webapp-list/webapp[webroot]@http-bind` |
-| 8443 | HTTPS, certificates from `runtime/cert`; HTTP/2 or HTTP/1.1 by ALPN, and gRPC over HTTP/2 when a gRPC service is on | On when there is a certificate (dev makes one) or a name set up with ACME | `webapp-list/webapp[webroot]@https-listen-enabled`, `webapp-list/webapp[webroot]@https-listen-port`, `webapp-list/webapp[webroot]@http2` |
-| 4317 | Dedicated gRPC | Off in dev, otherwise opened when a gRPC service is enabled | Webroot `grpc-listen-enabled`, `grpc-listen-port`, `grpc-listen-bind` |
+| 8080 | HTTP | Off (`http-listen-enabled` false); on, every address. For a proxy or load balancer that speaks plain HTTP to the server | `webapp-list/webapp[webroot]@http-listen-enabled`, `webapp-list/webapp[webroot]@http-listen-port`, `webapp-list/webapp[webroot]@http-bind` |
+| 8443 | HTTPS, certificates from `runtime/cert`; HTTP/2 or HTTP/1.1 by ALPN, and gRPC over HTTP/2 when a gRPC service is on | On, every address: dev makes its own certificate, any other instance a self-signed one until a certificate is installed or set up with ACME | `webapp-list/webapp[webroot]@https-listen-enabled`, `webapp-list/webapp[webroot]@https-listen-port`, `webapp-list/webapp[webroot]@http2` |
+| 4317 | Dedicated gRPC | Off (`grpc-listen-enabled` false): the gRPC services answer on the HTTPS port; on, opened while a gRPC service is enabled | Webroot `grpc-listen-enabled`, `grpc-listen-port`, `grpc-listen-bind` |
 | 8444 | Cluster: TLS with the cluster certificate, client certificate required; gRPC on HTTP/2, or HTTP/1.1 | `auto`: open only while another member with the same session key and cluster certificate is live in the member table, every address | `cluster-member@listen` (`auto`, `on`, `off`), `cluster-member@https-port`, `cluster-member@bind-address`, `cluster-member@protocol` |
-| 2222 (`ssh-server@port`) | SSH: SFTP, git, admin shell, the apps (`ssh -p 2222 john.doe@localhost` in dev) | Off (`ssh-server@enabled`); on 127.0.0.1 in the dev conf | `ssh-server@enabled`, `ssh-server@port`, `ssh-server@host` |
+| 2222 (`ssh-server@port`) | SSH: SFTP, git, admin shell, the apps (`ssh -p 2222 john.doe@localhost` in dev) | On, every address, `ssh-server@access` `open`; on 127.0.0.1 in the dev conf, off on the desktop node | `ssh-server@enabled`, `ssh-server@port`, `ssh-server@host`, `ssh-server@access` |
 | 2525 (`smtp-server@listen-port`) | Inbound SMTP behind a mail gateway ([Mail-Inbound](interfaces/Mail-Inbound.md)) | Off (`smtp-server@enabled`); Maximal and Enterprise only | `smtp-server@enabled`, `smtp-server@listen-port`, `smtp-server@listen-host` |
 | 10000 (`media-server@port`, UDP) | Call media: every browser leg of a call through the SFU ([WebRTC](interfaces/WebRTC.md)); with `media-server@cascade-enabled`, the relay links between the media nodes of a call too, so the nodes must reach each other's | Off (`media-server@enabled`); Maximal, Enterprise and Debug only | `media-server@enabled`, `media-server@port`, `media-server@host`, `media-server@public-address`, `media-server@cascade-enabled` |
 | `media-server@tcp-port` (TCP) | ICE-TCP, for browsers that cannot reach the UDP media port ([TURN](interfaces/TURN.md)) | Off (empty) | `media-server@tcp-port` |
@@ -1067,7 +1292,10 @@ Through a reverse proxy whose client-ip header is believed, the client it names 
 list a monitor that probes through the proxy, or have it probe the port directly.
 
 The gRPC listener (webroot `grpc-listen-port`, default 4317, at `grpc-listen-bind` or the web bind address) and the edge tunnel
-ports (`edge@ssh-tunnel-port`, `edge@xmpp-port`, `edge@xmpp-tls-port`) also open only when they are configured.
+ports (`edge@ssh-tunnel-port`, `edge@xmpp-port`, `edge@xmpp-tls-port`) also open only when they are configured, and each
+opens and closes while the server runs.
+A test (`the_default_conf_opens_only_https_and_ssh`, `crates/moqui-devkit/src/runtime_conf_tests.rs`) keeps the
+default conf so.
 
 Before the database opens, a start checks every port it will bind, over TCP or UDP as the listener uses it, and logs
 `Ports checked free: …`; a busy port is a warning naming the process that holds it, and the start goes on. HTTP, HTTPS,
@@ -1087,7 +1315,7 @@ plain HTTP listener is HTTP/1.1 only. `moqui_conf__webapp_list__webapp__WEBROOT_
 - **WebSockets** (`/notws`, `/callws`, `/termws`, `/xmpp-websocket`) open on an HTTP/2 connection by extended CONNECT
   (RFC 8441), or on a connection of their own over HTTP/1.1, as the client chooses.
 - **gRPC.** When the OTLP/gRPC receiver or the PASS authority's gRPC is on, the HTTPS listener takes their calls over
-  HTTP/2 too, so a client can use the HTTPS port instead of 4317; the dedicated port can be disabled independently.
+  HTTP/2 too, so a client uses the HTTPS port; the dedicated port, 4317, is off unless `grpc-listen-enabled` is true.
 - **Limits.** One HTTP/2 connection carries at most `webapp-list/webapp[webroot]/web-protection/connections@http2-max-streams` (100) requests at once. One with no
   request for `webapp-list/webapp[webroot]/web-protection/connections@header-timeout` (30 seconds) is closed with a GOAWAY, as an idle HTTP/1.1 connection is closed,
   and so is a client's connection when web protection refuses that client.
@@ -1132,14 +1360,39 @@ new leaves; run `./moq trust-dev-cert` again to trust the new root (it removes t
 `cert/localhost.*` (an unmanaged localhost or default identity) keeps serving it, and `./moq trust-dev-cert` stops
 naming the fix: `moqui dev-cert --replace` (`./moq moqui dev-cert --replace` in a checkout) moves the pair aside into
 `cert/replaced-<time>` and issues a managed leaf; a key the seal held for that pair is replaced at the server's next
-renewal. Outside dev with no
-certificate, the HTTPS listener does not start until a name is set up with ACME (below) or a certificate is added to
-`runtime/cert` (seen within seconds, without a restart). HTTPS switched on (`webapp-list/webapp[webroot]@https-listen-enabled`,
-the default) with no certificate does not fail the start: the listener waits the same way.
+renewal.
+
+**The self-signed certificate** ([plan](../plans/archive/Runtime-Config.md), §3.3). Outside dev, with HTTPS switched on, the
+server makes a self-signed one in `runtime/cert`, `self-signed.crt` and `self-signed.key` (a
+new P-256 key, mode 0600), at the start or when HTTPS is turned on while it runs; with HTTPS off it makes none. It
+names `localhost`, 127.0.0.1 and ::1 alone (no name the server serves, nor the machine's own: a scan of the address
+learns none, so an origin behind a CDN or an edge node stays unlinked to its domain),
+is valid a year, and is made again within 30 days of its end, and again if its files are deleted, by a check once a day
+while HTTPS stays on. The HTTPS listener serves it at once, for every name and for a client that sends none, so setup
+and health checks need no HTTP port; browsers warn of it, and the System home lists it under Needs attention with a
+link to Certificates. Put a certificate in `runtime/cert`, or set a name up with ACME (below), and it gives way within
+seconds, without a restart: each name then gets its own certificate and a name with none gets a refused handshake, as
+before, while a client that sends no name (a health check or monitor that connects by IP address, `curl -k
+https://127.0.0.1:8443/health`) still gets the self-signed one, unless a `default` pair is there for it, and so is
+shown none of the names of your certificates. It stays, renewed while HTTPS is on, and serves every name again if the
+other certificate goes; one deleted is made again. A certificate directory that takes no write (a read-only mount of a
+Kubernetes secret) gets none: that is logged once, and a client that sends no name is refused there unless a `default`
+pair answers it. A server behind a proxy that ends TLS sets `webapp-list/webapp[webroot]@https-listen-enabled` to `false`,
+and so makes none. Two production instances on one host now both try 8443: the second gets a Failed HTTPS row on
+System Home until its `https-listen-port` is changed or its HTTPS turned off. It is not made while a certificate file is there and none loads (an ACME certificate
+before its key is held from its row, a broken file): the listener stands by for that one. It is never served by XMPP,
+TURN or SMTP or on gRPC's own port (plain h2c beside it as with no certificate, and only a certificate of its own over
+TLS there), it is not in the certificate expiry readings and alert, and an edge node does not pair with it: an edge node whose only
+certificate is the self-signed one takes no links until it restarts with another. With no certificate at all (the
+self-signed one could not be written, or a certificate there does not load) the HTTPS listener does not start until a
+name is set up with ACME or a certificate is added (seen within seconds, without a restart); HTTPS switched on
+(`webapp-list/webapp[webroot]@https-listen-enabled`, the default) with no certificate does not fail the start.
 
 **System › Certificates** lists the names this node answers (its own host, its sites' hosts, the SMTP host, the XMPP
 domain, an edge node's terminate hosts, the files in `runtime/cert`) and the certificate each is served: its issuer,
-its expiry and its file. A name with none gets no HTTPS.
+its expiry and its file. A name with none gets the self-signed certificate while it is in use, marked as such, and no
+HTTPS once a certificate is there; the screen says whether the self-signed one is in use, or answers only clients that
+send no name.
 
 **From ACME.** Set up with ACME, on that screen, gets a name's certificate from an ACME authority: Let's Encrypt
 (`acme@directory-url`), its staging directory for a first try, or any other authority's directory URL. Nothing is ever
@@ -1150,10 +1403,12 @@ asked for a name nobody set up there.
   Set up first checks that the name's DNS has an address and that 443 there reaches this node; a router that cannot
   connect to its own public address fails the check, and the screen offers to order without it. The check takes up
   to about 20 seconds, and the screen waits for it.
-- **The first certificate.** A node with no certificate at all starts its HTTPS listener when a name is set up (on any
-  member of its cluster), and for the length of a check. Until a certificate is there it answers only the challenges
-  of names set up and refuses every other handshake, and serves once one is there. An edge node that started with no
-  certificate, or with HTTPS off, takes no links either: restart it once it has one.
+- **The first certificate.** A node that serves the self-signed certificate answers the challenges with it running,
+  and serves the name's own certificate in its place once the order has written it. A node with no certificate at all
+  starts its HTTPS listener when a name is set up (on any member of its cluster), and for the length of a check. Until
+  a certificate is there it answers only the challenges of names set up and refuses every other handshake, and serves
+  once one is there. An edge node that started with no certificate but the self-signed one, or with HTTPS off, takes
+  no links either: restart it once it has one.
 - **Behind an edge node.** For a passthrough host the challenge goes down the tunnel untouched, so the local node sets
   the name up on its own Certificates screen and gets its own certificate. For a terminate host the edge node sets it
   up on its own screen.
@@ -1176,6 +1431,10 @@ asked for a name nobody set up there.
 
 `webapp-list/webapp[webroot]@https-listen-port` is the port the server binds. `webapp-list/webapp[webroot]@https-port` is the port clients see in generated URLs
 and https redirects; empty is 443, as in Moqui Java. To make generated URLs use https, set `moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=true`.
+Left false, the URLs follow the listeners ([plan](../plans/archive/Runtime-Config.md), §3.9): while plain HTTP is off and HTTPS
+on, as by default, an http:// URL would reach nothing, so the URLs (in mail, notifications, a render with no request)
+are https at `https-host` (else `http-host`) on `https-port`, else the HTTPS listener's own port (8443); only
+`https-enabled` makes the server redirect a screen asked for over http, or refuse a writing transition over http.
 
 | Clients reach the server | Set |
 |---|---|
@@ -1196,6 +1455,10 @@ Environment=moqui_conf__webapp_list__webapp__WEBROOT__https_listen_port=443
 
 The server terminates HTTPS itself, so a proxy is optional. A proxy or load balancer in front needs these settings:
 
+- It reaches the server on HTTPS (8443), or over plain HTTP on 8080, which is off by default:
+  `moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled=true` turns it on (a firewall keeps 8080 to the proxy,
+  or `http-bind` `127.0.0.1` for a proxy on the same machine, which moves HTTPS there too). Plain HTTP on a public
+  address with `trusted-proxies` empty is listed under Needs attention.
 - `webapp-list/webapp[webroot]@trusted-proxies` lists the proxies' address ranges (`10.0.0.0/8`, `fd00::/8`, or single addresses). Only
   those peers are believed for `X-Forwarded-Proto` and the client address header. The client address is then the
   rightmost address that is not a trusted proxy.
@@ -1285,6 +1548,7 @@ moqui operator secret list               # the kept secrets' names, kinds and ge
 moqui operator secret rm NAME
 moqui operator listeners                 # each listener: state, address, since when and why, connections
 moqui operator listener HTTPS on         # the way back to a server with every listener off (--reason to turn one off)
+moqui operator listener HTTPS on --service dav   # a service carried on a listener (the names listeners prints)
 ```
 
 **Methods** (`seal@method`, or `init --method`):
@@ -1423,7 +1687,8 @@ on a newer host (Ubuntu 26.04) does not start there, and `build.sh` refuses it; 
 builds it in the build image instead. One volume at `/var/lib/moqui` holds the database, logs, certificates and
 generated secrets.
 There are compose stacks for embedded Postgres, an external Postgres, Postgres with OpenSearch, and MySQL with
-OpenSearch, and `podman/quadlet/` runs the single container as a systemd service. Everything is in
+OpenSearch, and `podman/quadlet/` runs the single container as a systemd service. Each publishes HTTPS (8443) and SSH
+(2222), and the image's health check asks `https://127.0.0.1:8443/health`. Everything is in
 [podman/README.md](../podman/README.md).
 
 ### Upgrading
@@ -1449,7 +1714,10 @@ OpenSearch, and `podman/quadlet/` runs the single container as a systemd service
 
    `db/`, `.env`, `cert/` and `log/` are not in the archive, so they stay. `MoquiConf.xml` is replaced, which is why
    per-host settings belong in `.env`.
-4. Start the server: `sudo systemctl start moqui`. The table check adds new tables and columns. New seed data is not
+4. Start the server: `sudo systemctl start moqui`. The table check adds new tables and columns (`startup-add-missing`,
+   which needs the database user's right to alter tables; without it, add each new column by hand before the upgrade:
+   since the Runtime-Config release, `cluster_member.listener_summary`, `VARCHAR(255)`, `ClusterMember.listenerSummary`,
+   without which a member logs once that its listener summary is not written and goes on). New seed data is not
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
 
@@ -1463,7 +1731,9 @@ A deploy marker for the dashboards can be posted from the upgrade script ([Monit
 | OpenSearch | [Search](#search) |
 | Outbound mail | SMTP through a `moqui.basic.email.EmailServer` record; every package has it |
 | Inbound mail | IMAP polling, or the SMTP listener behind a gateway ([Mail-Inbound](interfaces/Mail-Inbound.md)); Maximal and Enterprise |
-| SSH | `moqui_conf__ssh_server__enabled=true` (on `ssh-server@port`, 2222), with `moqui_conf__ssh_server__host=0.0.0.0` to reach it from other machines ([TUI](ui/TUI.md), [Sync](interfaces/Sync.md), [Git-Hosting](interfaces/Git-Hosting.md)) |
+| SSH | On by default, on every address at `ssh-server@port` (2222) with `ssh-server@access` `open` ([TUI](ui/TUI.md), [Sync](interfaces/Sync.md), [Git-Hosting](interfaces/Git-Hosting.md)); `moqui_conf__ssh_server__enabled=false` turns it off, `moqui_conf__ssh_server__host=127.0.0.1` keeps it on the machine |
+| Plain HTTP | Off by default: `moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled=true` (on `http-listen-port`, 8080) behind a proxy or load balancer that speaks plain HTTP to the server, with `webapp-list/webapp[webroot]@trusted-proxies` naming it ([behind a proxy](#behind-a-proxy-or-load-balancer)) |
+| The dedicated gRPC port | Off by default: the OTLP receiver and the PASS authority answer gRPC over HTTP/2 on the HTTPS port; `moqui_conf__webapp_list__webapp__WEBROOT__grpc_listen_enabled=true` opens 4317 too |
 
 ## Several sites by host name
 
@@ -1588,7 +1858,9 @@ dropped link resumes each terminal by the count of what it drew ([Terminal](ui/T
 The status screen shows what is set up, with Set up again, which opens the wizard at Discover. Edge Clients › Domains
 shows what each node's setup sent. The offer is read fresh each time; a page waits at most 3 s for it, and says when the edge
 node is not answering. The area names in the edge node's Hello are
-read at its start, so restart it after changing its mail, chat, PASS or XMPP settings. A name the operator adds by
+read at its start, so restart it after changing its chat or PASS settings; its mail and XMPP areas are as its SMTP
+listener and conf tunnel ports are, which turn on and off while it runs: a link already up is told within a Ping
+(15 s). A name the operator adds by
 hand on Edge Clients is not checked against the edge node's own names.
 
 **Web access.** Point each host name's DNS at the edge node; in the office's DNS the same name can point at the local
@@ -1960,9 +2232,9 @@ cluster as in [An edge cluster](#an-edge-cluster).
   refused. The front is then a single point for the links as well as the web: while it is down the local nodes'
   queue, delegated calls and replication stop too. Set an edge member's `edge@link-url` to a name at its own address
   instead (443 open on it) to keep the links up without the front.
-- **The edge members' first certificate.** An edge member with no certificate starts no link server (no EdgeServer,
-  no relay down), and an ACME standby listener takes no links, so a link name's first certificate cannot come through
-  the front. Give the edge cluster's own name (`webapp-list/webapp[webroot]@http-host`, its System app, with address records at the
+- **The edge members' first certificate.** An edge member with no certificate, or only the self-signed one it makes
+  for want of one, starts no link server (no EdgeServer, no relay down), and an ACME standby listener takes no links,
+  so a link name's first certificate cannot come through the front. Give the edge cluster's own name (`webapp-list/webapp[webroot]@http-host`, its System app, with address records at the
   members' own addresses) a certificate first: System › Certificates with ACME at a member, which answers the
   challenge on its own 443, or a copied one in `runtime/cert`. The `AcmeCertificate` rows are shared, so every member
   writes it. Pair the local nodes there, or at a link name once its certificate is set up the same way.
@@ -1994,7 +2266,7 @@ Sessions are rows in the shared database, so any member can serve any request.
                       | https
                load balancer             webapp-list/webapp[webroot]@trusted-proxies on each member
            +----------+----------+
-       member 1   member 2   member 3    conf/local-cluster/MoquiLocalConf.xml; 8444 between members only
+       member 1   member 2   member 3    conf/local-cluster/MoquiLocalConf.xml; 8080 from the load balancer, 8444 between members only
            +----------+----------+
               shared Postgres            database-conf-name=postgres
 ```
@@ -2041,6 +2313,10 @@ node](#a-local-cluster-with-an-edge-node).
 5. The conf writes each session change before the response (`<session-config flush="guarantee"/>`), for a load
    balancer that does not keep a client on one member. With sticky sessions it can go.
 6. Set `webapp-list/webapp[webroot]@trusted-proxies` and `webapp-list/webapp[webroot]@client-ip-header` for the load balancer, then start the other members.
+   The conf turns the plain HTTP listener on (8080, off in the default conf) for the load balancer: open 8080 to it
+   only. A load balancer that reaches the members over HTTPS (8443, with a certificate on each) needs no HTTP: set
+   `moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled=false`. Each member's SSH (2222) is on too; a load
+   balancer that sends SSH to the members forwards 2222, and otherwise firewall it to the administrators.
 7. Check the cluster with `SELECT instance_id, cluster_base_url, heartbeat FROM cluster_member;` on the shared database.
 
 ### Transports
@@ -2193,7 +2469,7 @@ dev conf, with a few properties in their `.env`. Those names and the commands ar
    [One production server](#one-production-server).
 2. **Git hosting** ([Git-Hosting](interfaces/Git-Hosting.md)):
    - HTTPS clones work as soon as HTTPS does: `https://team.example.com/git/<repositoryId>.git`.
-   - The conf runs the SSH server on every address, on 2222 (22 is usually the system's sshd).
+   - The SSH server runs on every address, on 2222 (22 is usually the system's sshd), as it does by default.
    - Grant `SSH_GIT` to the developers' group. Seed data grants it to ADMIN only.
    - Create repositories from a project's Repositories tab, or on the Git Repositories screen (System, Resource
      Finder). On a cluster, make them `db` repositories.
@@ -2258,7 +2534,7 @@ url="https://team.example.com/git/${name}.git"/></repository>`), the default LLM
 
 1. Run a dev instance (`./moq run`, or `MOQUI_CONF=conf/MoquiDevConf.xml`) with the components the users extend, and
    set `moqui_conf__dev_aide__shared=true`.
-2. Give it a certificate, leave `webapp-list/webapp[webroot]@http-bind` empty, and do not publish 8080. Set `webapp-list/webapp[webroot]@allow-origins` to the
+2. Give it a certificate, leave `webapp-list/webapp[webroot]@http-bind` empty, and leave plain HTTP off (as the dev conf does). Set `webapp-list/webapp[webroot]@allow-origins` to the
    server's own origin, such as `https://dev.example.com`, in place of the dev conf's `*`. An empty value would not
    replace it.
 3. Put its users in `DEV_AIDE_EXTENDERS`, who may write site components and publish them, or `DEV_AIDE_USERS`, who may

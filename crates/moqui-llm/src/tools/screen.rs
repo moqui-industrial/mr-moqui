@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The `screen` tool (plans/LLM-A2A-Assist.md 7.3, 7.4, 7.7): the apps as the user, through the run's screen session
+//! The `screen` tool (plans/archive/LLM-A2A-Assist.md 7.3, 7.4, 7.7): the apps as the user, through the run's screen session
 //! ([`crate::screen`]). One call runs its steps in order, `go`, `set`, `find`, `do` and `key`, and a failed step
 //! stops the rest; with none it looks again. The answer is the screen as text, `--- ok` or `--- error <why>` last, with
 //! a `did you mean:` clause for a name that finds no element.
@@ -92,11 +92,22 @@ impl AgentTool for ScreenTool {
         };
         command.agent_id.clone_from(&ctx.agent.agent_id);
         command.run_id = ctx.run.map(|run| run.run_id.clone());
-        // a go that is not a screen the user may open runs nothing: the screen as it is, and why
-        let refused = command
-            .go
-            .as_deref()
-            .and_then(|path| screen::check_screen_path(&factory, path).err());
+        // a go that is not a screen the user may open runs nothing: the screen as it is, and why, with the nearest
+        // screens of the user's menus when the path names none (as the data tool's no_screen does)
+        let refused = command.go.as_deref().and_then(|path| {
+            screen::refused_screen_path(&factory, path).err().map(|refused| {
+                let near = if refused.missing {
+                    super::apps::nearest_screens(ctx, path, 3)
+                } else {
+                    Vec::new()
+                };
+                if near.is_empty() {
+                    refused.message
+                } else {
+                    format!("{}. Did you mean {}?", refused.message, near.join(", "))
+                }
+            })
+        });
         if refused.is_some() {
             command = ScreenCommand {
                 agent_id: command.agent_id,

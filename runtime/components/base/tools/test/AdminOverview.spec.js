@@ -159,21 +159,45 @@ feature("recovery editors load configuration, keep rejected blanks and separate 
 })
 
 // The System home (plans/archive/Tools-Fancy.md §3), its one render: plain XML widgets, so html alone. `moqui test` serves no
-// requests, so the runtime report has no listeners and the page says so; a server's page has a row for each. john.doe holds
-// LISTENER_CONTROL (ADMIN_ADV), so the Listeners box has the Services and ports dialog (plans/Runtime-Config.md §3.7), which
-// includes Conf › Services and ports: this is that screen's one html render in the suite, so its checks are here, with a
-// change a guard refused kept in the session as its transition keeps one (SSH turned off, the lockout already confirmed,
-// refused for what depends on SSH). Its transition's rules are ServicesPorts.spec.js's.
+// requests, so the runtime report has no listeners and the page says so; a server's page has a row for each. Two cluster
+// member rows written for the render show the members table with each member's listener summary. john.doe holds
+// LISTENER_CONTROL (ADMIN_ADV), so the Listeners box has the Services and ports dialog (plans/archive/Runtime-Config.md §3.7), which
+// includes Conf › Services and ports: this is that screen's one html render in the suite, so its checks are here (the
+// services carried on a listener among them), with a change a guard refused kept in the session as its transition keeps
+// one (SSH turned off, the lockout already confirmed, refused for what depends on SSH). Its transition's rules are
+// ServicesPorts.spec.js's.
 const SERVICES_LISTENERS = ["HTTP", "HTTPS", "gRPC", "SSH", "SMTP", "XMPP", "SIP", "Call media", "TURN"]
 feature("the System home shows the instance, its listeners or their absence, and what needs attention", {
     when() {
         const status = ec.factory.getStatusMap(true)
         const report = ec.factory.getStartupReport()
+        // Agent Code's socket off, so its row offers to turn it on, or on for a dev instance only
+        setConf("webapp-list/webapp[webroot]/endpoint[/agentws]@enabled", "false")
         ec.web.sessionAttributes.listenerConfirm = JSON.stringify({name: "SSH", enabled: false, port: "", host: "", access: "",
             reason: "spec: incident", persist: true, endNow: true, confirmLockout: true, confirmPublicHttp: false,
             confirmDependents: false, confirm: "confirmDependents", reasonCode: "dependents",
             message: "Turning SSH off ends what depends on it: the edge node's SSH tunnel. Confirm it to turn it off anyway"})
-        const page = render("Home")
+        // two members of a cluster with what their listeners did at their last heartbeat (plans/archive/Runtime-Config.md §3.6,
+        // RC10): the members table names each one's listeners, so one that missed a change made for all members stands out,
+        // and the carried services not as shipped (RC11): SFTP turned off and MCP on on the second
+        const members = [["SPEC_MEMBER_A", "HTTPS on 8443; SSH on 2222; SMTP on 2525"],
+            ["SPEC_MEMBER_B", "HTTPS on 8443; SSH on 2222; SMTP failed; -sftp; +mcp"]]
+        sys(() => {
+            for (const [instanceId, listenerSummary] of members) {
+                const member = ec.entity.makeValue("moqui.server.ClusterMember")
+                member.setFields({instanceId, clusterBaseUrl: "https://" + instanceId.toLowerCase() + ".invalid:8444",
+                    heartbeat: ec.user.nowTimestamp, listenerSummary}, true, null, null)
+                member.createOrUpdate()
+            }
+        })
+        let page
+        try {
+            page = render("Home")
+        } finally {
+            sys(() => {
+                for (const [instanceId] of members) ec.entity.find("moqui.server.ClusterMember").condition("instanceId", instanceId).deleteAll()
+            })
+        }
         return {
             keptAfter: ec.web.sessionAttributes.listenerConfirm ?? null,
             page,
@@ -197,6 +221,11 @@ feature("the System home shows the instance, its listeners or their absence, and
             ? page.output.includes('id="ListenerList_table"') && page.output.includes(">" + listeners[0].name + "<") &&
                 page.output.includes("Conf/ServicesPorts")
             : page.output.includes("This process reported no listeners")
+        // the cluster members, each with its listeners from its row's summary: a port where it is on, the state where not
+        page.output.includes('id="ClusterMemberList_table"')
+        page.output.includes("SPEC_MEMBER_A")
+        page.output.includes("HTTPS 8443 · SSH 2222 · SMTP 2525")
+        page.output.includes("HTTPS 8443 · SSH 2222 · SMTP Failed · sftp Off · mcp On")
         // the Services and ports button and its dialog: each listener with a switch, its state from the conf (no listeners
         // run here), a control on the HTTPS row, the settings with where each comes from, SSH's services, the recent changes
         listenerControl
@@ -212,6 +241,21 @@ feature("the System home shows the instance, its listeners or their absence, and
         page.output.includes("moqui_conf__ssh_server__access")
         page.output.includes('id="ServicesSubList_table"')
         page.output.includes("ssh-server@sftp-enabled")
+        // the services carried on the web listeners, each with its switch and its own control (plans/archive/Runtime-Config.md
+        // §3.8): DAV on by default, so Turn off…; the MCP server off by default, so Turn on
+        page.output.includes("webapp-list/webapp[webroot]/endpoint[/notws]@enabled")
+        page.output.includes("DAV: WebDAV, CalDAV and CardDAV (/dav)")
+        page.output.includes("llm-facade/mcp@server-enabled")
+        page.output.includes('data-dialog="TurnOffService_HTTPS_dav')
+        page.output.includes('data-confirm="Turn MCP server (/mcp and its documents) on?"')
+        // the CI runner REST, on by default (RC11); no cluster under moqui test, so Turn on is a link, with no check for
+        // every member
+        page.output.includes("git-ci@runner-enabled")
+        page.output.includes('data-dialog="TurnOffService_HTTPS_ci_runner')
+        !page.output.includes('name="allMembers"')
+        // Agent Code's socket, turned off above, offers on and on for a dev instance only
+        page.output.includes('data-dialog="TurnOnService_HTTPS_agentws')
+        page.output.includes("On for a dev instance only")
         page.output.includes('id="ServicesChangeList_table"') || page.output.includes("No listener was changed here since the server started")
         // the refused change again, once: what was asked (the reason, End connections now), the confirmation the refusal
         // named as a checkbox, the one already given carried, and no port, address or access the request did not carry

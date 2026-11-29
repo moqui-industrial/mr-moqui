@@ -12,9 +12,10 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! `org.moqui.admin.ListenerServices` (plans/Runtime-Config.md §3.6, RC4): `get#Listeners`, each listener with its state
-//! and the settings behind it, for the `ADMIN` group; and `set#Listener`, one listener switched, moved or set, for a
-//! holder of the sealed `LISTENER_CONTROL` permission who signed in recently. The work is
+//! `org.moqui.admin.ListenerServices` (plans/archive/Runtime-Config.md §3.6, RC4): `get#Listeners`, each listener with its state
+//! and the settings behind it, for the `ADMIN` group; and `set#Listener`, one listener switched, moved or set, or one
+//! service carried on it switched (`service`, §3.8, RC9), for a holder of the sealed `LISTENER_CONTROL` permission who
+//! signed in recently. The work is
 //! [`crate::listeners::rows`] and [`crate::listeners::change`], which the operator socket calls too; a refusal adds its
 //! error and answers `reasonCode`, and `confirm` names the parameter that lets a guarded change through. A refusal is
 //! on the audit log, as a change is. No Java counterpart.
@@ -76,8 +77,10 @@ fn refused(code: &str, confirm: Option<&str>) -> BTreeMap<String, Value> {
 }
 
 /// `get#Listeners`: `listenerList` ([`crate::listeners::rows`]), `running` (listeners run in this process), `origin`
-/// (the listener the caller's request came over) and `recentChanges` (the changes people made since the server started,
-/// newest first, [`crate::listeners::recent`]). Needs the `ADMIN` group.
+/// (the listener the caller's request came over), `recentChanges` (the changes people made since the server started,
+/// newest first, [`crate::listeners::recent`]) and `clusterMembers` (the other live members of this server's cluster, a
+/// change for all members is published to: 0 on a lone server; null only where the cluster never started, as under
+/// `moqui test`, or its rows cannot be read, [`crate::listeners::other_members`]). Needs the `ADMIN` group.
 fn get_listeners(
     _parameters: &BTreeMap<String, Value>,
     _facade: &EntityFacade,
@@ -107,14 +110,23 @@ fn get_listeners(
             Value::Bool(crate::listeners::control(&factory).is_some()),
         ),
         ("origin".to_string(), origin.map_or(Value::Null, Value::string)),
+        (
+            "clusterMembers".to_string(),
+            crate::listeners::other_members(&factory).map_or(Value::Null, |count| {
+                Value::I64(i64::try_from(count).unwrap_or(i64::MAX))
+            }),
+        ),
     ]))
 }
 
-/// `set#Listener`: one listener turned on or off, with its port, host and own settings (`access` for SSH), as
-/// [`crate::listeners::change`] checks and applies it. Needs the `ADMIN` group, the sealed `LISTENER_CONTROL` and a
+/// `set#Listener`: one listener turned on or off, with its port, host and own settings (`access` for SSH), or with
+/// `service` one service carried on it turned on or off in its place, as [`crate::listeners::change`] checks and applies
+/// it; with `allMembers` published for every member of the cluster once this member's checks pass, before it applies
+/// here (plans/archive/Runtime-Config.md §3.6, RC10). Needs the `ADMIN` group, the sealed `LISTENER_CONTROL` and a
 /// recent sign-in, in that order; each refusal adds its error and answers `reasonCode` (`permission`,
 /// `reauthRequired`, or the change's own: `invalid`, `portBusy`, `lockout`, `publicHttp`, `dependents`, `failed`) and,
-/// for a guard, `confirm`. Out: `name`, `enabled`, `applied`, `message`, `settingList`, `outcomeList`, `noteList`.
+/// for a guard, `confirm`. Out: `name`, `enabled`, `applied`, `message`, `settingList`, `outcomeList`, `noteList`, and
+/// with `allMembers` `changeId` and `publishedTo`.
 fn set_listener(
     parameters: &BTreeMap<String, Value>,
     _facade: &EntityFacade,
@@ -125,6 +137,7 @@ fn set_listener(
         return Err(LibError::new("set#Listener needs an execution context"));
     };
     let name = param_text(parameters, "name").trim().to_string();
+    let service = given(parameters, "service");
     let enabled = flag(parameters, "enabled", false);
     let reason = param_text(parameters, "reason").trim().to_string();
     let actor = Actor::User {
@@ -136,7 +149,8 @@ fn set_listener(
         origin,
     };
     let refuse = |code: &str, message: Option<String>| {
-        crate::listeners::audit_refused(&name, &actor, Some(enabled), code, &reason);
+        let subject = crate::listeners::subject_of(&name, service.as_deref());
+        crate::listeners::audit_refused(&subject, &actor, Some(enabled), code, &reason);
         if let Some(message) = message {
             add_error(message);
         }
@@ -173,6 +187,9 @@ fn set_listener(
         confirm_lockout: flag(parameters, "confirmLockout", false),
         confirm_public_http: flag(parameters, "confirmPublicHttp", false),
         confirm_dependents: flag(parameters, "confirmDependents", false),
+        service,
+        service_value: given(parameters, "serviceValue"),
+        all_members: flag(parameters, "allMembers", false),
         name,
     };
     match crate::listeners::change(&factory, &change, &actor) {

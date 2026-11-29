@@ -14,7 +14,7 @@ needs the `ssh` feature, which Default leaves out.
 moqui tui                                   the apps on this runtime, after a login
 moqui tui --user john.doe                   log in as john.doe (an instance@purpose of dev only)
 moqui tui --path /apps/gallery/List         start on a screen
-moqui tui --serve                           also open the HTTP, SSH and cluster ports, for the browser beside it
+moqui tui --serve                           also open the listeners the conf turns on (HTTPS and SSH by default), for the browser beside it
 moqui tui --snapshot /apps/gallery/Detail --size 100x40     print one screen as text and exit
 moqui tui --server https://erp.example.com  the apps of a running server, over HTTP
 moqui tui --keys classic                    the Classic keys for this run (Keys)
@@ -82,7 +82,7 @@ another user is refused against an existing session. Session cookies are not wri
 
 ## Over SSH
 
-When the built-in SSH server runs (`ssh-server@enabled`, on `ssh-server@port`, 2222 by default; see `crates/moqui-host/src/ssh/server.rs`), the same client runs on an
+When the built-in SSH server runs (`ssh-server@enabled`, on by default, on `ssh-server@port`, 2222 by default; see `crates/moqui-host/src/ssh/server.rs`), the same client runs on an
 SSH channel, in the server's process, for any user, as the browser is for any user:
 
 ```
@@ -192,7 +192,7 @@ with every row of the screen. An element that runs a transition which is not rea
 button) has `writes: true`. A name that finds no element answers the nearest labels, as `--- error no element named
 "Svae"; did you mean: Save (button)?`.
 
-The Assist agents use the same client in process, one session per conversation (plans/LLM-A2A-Assist.md 4.7): there
+The Assist agents use the same client in process, one session per conversation (plans/archive/LLM-A2A-Assist.md 4.7): there
 each render is fenced and every write is held for the user's approval, so the answers mark such elements `[needs
 approval]` and add a `[needs approval] Save, Delete` line. `agent-apps` writes with its own credentials and is not
 gated.
@@ -585,7 +585,7 @@ The framework's components, with their props documented at the top of each file 
 | `artifact-browser` | A reference graph as Miller columns: what uses the center, the center (its lines and its links, each with its key), what it uses, each side in sections by kind; `source` answers `{center, usedBy, uses, kinds, filter}` and is asked again (`Act::Call`) for each new center or filter. A row on the trail is marked `↺`. Narrower than 100 columns the panes stack and one shows at a time. Dev AIDE's Browser twin (`Artifacts/BrowseTui`) | Up/Down, PgUp/PgDn, Home/End in a column; Left/Right the column (or pane); Enter makes the row the center; Backspace and `]` back and forward on the trail; `k` the next kind; `h` hide framework; `x` hide observed-only; each link's own key (`t` Text, `y` Try, `d` Data, `p` Preview, `r` Refs, `D` Doc) |
 | `board` | Cards in columns by group from lg, else grouped under headings; `source` answers `{groups, rows}`, or the props hold them (a list's board view) | Up/Down, Left/Right (wide), `m` moves a card through `move`, Enter opens `open` |
 | `calendar` | An agenda by day, with the month grid from lg; `source` answers `{month, events}`, or the props hold the events; an event's `_open` is its screen | Up/Down, PgUp/PgDn months, `t` today |
-| `calcgrid` | A CalcGrid workbook's sheet ([Database](../tools/Database.md#calc-mode)): the formula bar, the column letters, the cells that fit (frozen rows and columns kept, numbers right, a text running on into empty cells, bold, italic and underline, the font colours and fills where they read: [Sheet colours](#sheet-colours), and merged cells as one box: [Merged cells](#merged-cells)), the sheet tabs, and a status line with who else has it open and where and the last calculation's time (a warning past the room's `slowMs`, the conf's `calc@slow-ms`, else 250 ms); `room` is what `open#CalcDocument` answered when the screen drew, and the screen's `calc*` transitions answer the rest | Arrows, PgUp/PgDn, Home/End, Shift to select; Enter or `e` edits a cell, `=` or a digit starts one (Tab takes a completion); Delete; `u`/`U` undo and redo; `b` `i` `_`; `[` `]` sheets; `<` `>` width; `F` freeze; `d` fill down; `c` charts, `C` the next chart; `z` kiosk; `R` refresh; `m` the rest (rows and columns, sheets, number formats, save, discard, export, and an author's chart edits: add one of the selection, its first column the labels and a series for each other column, as the browser's toolbar Chart does; the chosen chart's title, labels, series and type; remove it; each sent as the `charts` edit of the document's whole list; and an author's Merge and Unmerge of the selection, not on a data sheet) |
+| `calcgrid` | A CalcGrid workbook's sheet ([Database](../tools/Database.md#calc-mode)): the formula bar, the column letters, the cells that fit (frozen rows and columns kept, numbers right, a text running on into empty cells, bold, italic and underline, the font colours and fills where they read: [Sheet colours](#sheet-colours), and merged cells as one box: [Merged cells](#merged-cells)), the sheet tabs, and a status line with who else has it open and where (one's own other clients, from the `userId` of `joined` or of a poll, as "You, in another tab") and the last calculation's time (a warning past the room's `slowMs`, the conf's `calc@slow-ms`, else 250 ms); `room` is what `open#CalcDocument` answered when the screen drew, and the screen's `calc*` transitions answer the rest | Arrows, PgUp/PgDn, Home/End, Shift to select; Enter or `e` edits a cell, `=` or a digit starts one (Tab takes a completion); Delete; `u`/`U` undo and redo; `b` `i` `_`; `[` `]` sheets; `<` `>` width; `F` freeze; `d` fill down; `c` charts, `C` the next chart; `z` kiosk; `R` refresh; `m` the rest (rows and columns, sheets, number formats, save, discard, export, and an author's chart edits: add one of the selection, its first column the labels and a series for each other column, as the browser's toolbar Chart does; the chosen chart's title, labels, series and type; remove it; each sent as the `charts` edit of the document's whole list; and an author's Merge and Unmerge of the selection, not on a data sheet) |
 | `chart` | A table of the datasets (`labels`, `series`) with a bar for the first series | `r` reads again |
 | `code` | An editor for one text: line numbers with problem marks (`!` an error, `·` a warning), light highlighting, long lines scrolled sideways, and a status line (Ln/Col, the language, `●` when changed, the problem at the cursor); below. Dev AIDE's twins, System › Conf's Edit (`Conf/EditTui`) and Tools › SQL (`SqlTui`) | Arrows, Home/End, PgUp/PgDn, Ctrl+Home/End; Ctrl+Left/Right by word; Shift to select; Ctrl+C/X/V; Tab/Shift+Tab indent and outdent; Esc lets go; Ctrl+Z/Y; Ctrl+G; Ctrl+F, F3/Shift+F3; Ctrl+Space; F8/Shift+F8 |
 | `map` | The `map-view` element's form: the places as a list over a braille land mask, each its label, latitude and longitude, precision and source, then the attribution; with `pick` a point chosen by typing its latitude and longitude. Its props are the element's; `source` (Maps › Browse's `terminalMap`) answers the same keys, with `notes` shown above the places, its own `attribution`, `overlays` (the user's own and shared overlays, listed after the places; the saved places, a shared one marked read-only, are among the places) and `postalSearch`; with a source `s` types a postal code and its country (`US 02134`), sent as the source's `postal` parameter, whose approximate places from the local Geo data come first | Up/Down, `c` copies the place's coordinates, `p` types a point, `s` a postal search, Enter chooses or searches, Esc stops typing |
@@ -682,7 +682,7 @@ edits; a data sheet and a reader are not offered them.
 ## Assist
 
 F2 (or Alt+A) opens the Assist pane, the terminal's copy of the browser's Assist drawer (docs/ai/Assist.md,
-plans/LLM-A2A-Assist.md 4.12): the user asks in the pane, the agent works the user's own screens as the user, this
+plans/archive/LLM-A2A-Assist.md 4.12): the user asks in the pane, the agent works the user's own screens as the user, this
 session follows it, and every write waits for the user's approval. It speaks the drawer's `/assist/*` calls through the
 same JSON lane the palette uses, so it works in process, over SSH, in the browser terminal and over `--server`. The
 code is `crates/moqui-tui/src/assist/` (`state.rs` the reducer, `draw.rs` the pane) and `src/session/assist.rs` (its

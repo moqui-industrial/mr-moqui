@@ -3,7 +3,7 @@
 The Assist drawer is the agent of the `/qapps` shell: the user asks in a side panel, the agent works the user's own
 screens through a server-side screen session as the user, the user's page follows it, and every write waits for the
 user's approval. This page is the contract between the drawer (`js/WebrootAssist.js`, phase 13.5 part B) and the server
-(part A), and how the server side works. The design is [plans/LLM-A2A-Assist.md](../../plans/LLM-A2A-Assist.md) (4.4 runs,
+(part A), and how the server side works. The design is [plans/archive/LLM-A2A-Assist.md](../../plans/archive/LLM-A2A-Assist.md) (4.4 runs,
 4.5 events and the drawer's calls, 4.7 screens, 4.8 approvals, 4.11 the drawer, 4.18 the admin screens, 7.1 the tail).
 As of Oct 22, 2026 (13.5 built: the server, the drawer and their Chromium smokes; 13.6: the OpenUI canvas, "The canvas" below;
 13.9: chat members, triggers and AI tasks, "Chat members, triggers and AI tasks" below; 13.14: memory, lessons, Save as
@@ -312,6 +312,18 @@ once; one working stops at its next check, and the text streamed so far is kept.
 conversation's end acts then: the Dev AIDE ends the
 session's worktree ([Dev-AIDE](../tools/Dev-AIDE.md#dev-assist)). `{"conversationId", "statusId"}`.
 
+### `POST summarize`
+
+`conversationId` (required), `summarize` (true by default; false takes the request back). The user's own conversation
+is marked (`AgentConversation.summarizeNext`) for its next run to summarize the earlier messages before that run's
+first model call, whatever the window's watermark: the completed turns' tool results become digests and every turn
+before the last three of the user's becomes the conversation's summary on the agent's model (the deterministic one
+when that call does not answer), as compaction makes it (`window::summarize_now`). The run takes the mark as it does
+this, so one request is one summary; nothing runs at the call, so the summary is the run's own model call, inside its
+lease, budget and call log. A conversation of three turns or fewer is left as it is. The conversation's
+`summarizeNext` says the request waits. The drawer asks from the context meter's menu and shows "Earlier messages will
+be summarized with your next message" with Undo while it waits. `{"conversationId", "summarizeNext"}`.
+
 ### `POST retry`
 
 Runs the conversation's last user message again after its run failed or was stopped: `conversationId`,
@@ -469,7 +481,7 @@ would post one is refused (a canvas does not post secrets; a password form is a 
 
 ### The calls of 13.14
 
-Memory, lessons, Save as skill and the composer extras (plans/LLM-A2A-Assist.md 4.9, 4.11, 7.5, 7.6;
+Memory, lessons, Save as skill and the composer extras (plans/archive/LLM-A2A-Assist.md 4.9, 4.11, 7.5, 7.6;
 `crates/moqui-llm/src/assist/extras.rs`, `files.rs`, `llm/memory.rs`, `llm/skills/learn.rs`). Every call acts on
 the caller's own rows only; anything of another user's is 404.
 
@@ -880,7 +892,7 @@ follows there. They are acceptance tests of the framework, run by `./moq accept-
   `test/client/WebrootAssist.spec.js` (`moqui test-client webroot --offline`).
 
 **Not in the client yet**: the canvas's phone tabs (Chat, Canvas) and its Wide and Page modes (the canvas takes the page
-beside the docked drawer, "The canvas"); "Summarize earlier messages" beside the context meter; a language picker for
+beside the docked drawer, "The canvas"); a language picker for
 Translate (the user's language is the target); the history's filters, rename, export and attach; "Let Assist save it"
 on a hand-off (the server has no call that turns a hand-off back into an approval) and the phone's "View page" pill.
 The composer is a plain text area rather than `m-rich-text`.
@@ -1182,7 +1194,8 @@ or signature; [Dev-AIDE](../tools/Dev-AIDE.md#group-servers)) and `terminal` (la
 shells read, typed into, waited on and ended through the framework's driving services: the first read or keystroke of
 a session in a run is an EXTERNAL approval naming the session, which then covers that session for the rest of the run
 (an executed approval of target `terminal:<sessionId>`, `approval::executed_in_run`); ending one is a DESTRUCTIVE
-approval each time; over MCP each write call is a run of its own, so each asks; a screen is untrusted data;
+approval each time, which the dev agent's policy row for `terminal` allows (it pins the tool, so the dev agent has it
+as a tool of its own; another agent needs a row with `allowDestructive` to end one); over MCP each write call is a run of its own, so each asks; a screen is untrusted data;
 [Terminal](../ui/Terminal.md#driving-a-session)). A conversation with a worktree of a root (the Workspace's
 Sessions tab) has its file and git tools rooted in the worktree in place of that root.
 
@@ -1309,7 +1322,10 @@ tasks, `ec.llm.summarize`/`classify`/`extract`/`startRun`, `propose#AiFieldValue
   shows the changed fields' current and proposed values to the room, as the agent's reply would.
 - **The client.** `js/WebrootChat.js`: `moqui.chat.assistCard(event, me)` (who may act, the lines to show),
   `moqui.chat.decideCard(roomId, eventSeq, params)`, `moqui.chat.typingText(roomId, userId)`, and the component
-  `<m-assist-card :event :chat-room-id>` that a chat screen writes for a message with `event.assist` (BOSS's chat screen).
+  `<m-chat-assist-card :event :chat-room-id>`, which the room view (`BasicComms/Chat.qvue`, and the chat panel that
+  shows it) draws for a message with `event.assist`; the person who asked answers a form question there too, its values
+  checked as the drawer's are and shown to nobody else (`valuesJson` of `decide#ChatCard`), except a form with a record
+  field, which is answered in Assist.
 
 ### Triggers
 
@@ -1369,6 +1385,33 @@ tasks, `ec.llm.summarize`/`classify`/`extract`/`startRun`, `propose#AiFieldValue
   conflict), and the write is the entity-auto update as the user.
 
 ## Admin screens
+
+### Agents
+
+System › LLM › **Agents** (`AgentAdmin`): the agents with their surfaces, model, role group, run-as user, canvas
+dialects and Constitution domains, a New agent dialog, and each agent's page with Prompt preview, Tool policies and
+Disable (its running and paused runs end at their next step; an agent is never deleted). Saving goes through
+`org.moqui.agent.AgentAdminServices.store#AgentDefinition` (`crates/moqui-llm/src/agent_admin.rs`), which checks each
+field as the runtime reads it and stores nothing when one does not read: surfaces, tier, reasoning level, canvas
+dialects of this server (naming `vue-sfc` saves with a warning: [the worker renderer](#the-canvas) is not built),
+Constitution domains, budgets above 0, a start path on this server, a2aSkillsJson a JSON list, and the role group and
+users existing. Two fields act as other accounts and are checked as such: `runAsUserId` (its jobs and triggers) and
+`chatUserId` (its chat member) other than the caller need `ADMIN_LOGIN_AS` and an account holding nothing the caller
+lacks, as Login as does, and a change of either is logged to `moqui.monitor.audit`; and `instructionsLocation` is read
+into every prompt of the agent, so it is a component's Markdown file (`component://name/…​.md`), never a file, database
+or other location. The page sends the `lastUpdatedStamp` it read, so a change made elsewhere since is not overwritten.
+A shipped agent (`isSystem`) can be changed; loading the seed again puts its values back.
+
+### Models
+
+System › LLM › **Models** › a model: Test (one small call), Probe Capabilities (a tiny live request for each
+capability, each verdict kept with its evidence unless an admin set one) and, after a probe, the context the model's
+server reports it runs the model with, for an OpenAI-compatible endpoint (`crates/moqui-llm/src/provider/reported.rs`):
+llama.cpp's `GET /props` (`default_generation_settings.n_ctx`, a request's share with `--parallel`) and LM Studio's
+`GET /api/v1/models` (the loaded instance's `config.context_length`, else `max_context_length`, the most it can load
+it with). A configured context larger than the server runs overflows on the server rather than being compacted here,
+so the probe warns and the page offers to store the reported tokens on the model's row. A server that says nothing is
+no failure, and nothing is stored without that choice.
 
 System › LLM › **Triggers** (list, detail with Fire Now and Reset Breaker, the waiting events and the runs) and
 **Inbox** (the viewer's own AgentInbox messages) come with phase 13.9.

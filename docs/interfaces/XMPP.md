@@ -8,9 +8,9 @@ is C3b, not built. The XMPP view is of the same rooms, messages and presence the
   (`fast.rs`), the session (`session/`: sign-in, stream management, the iq handlers, chat, the archive, PEP, push),
   the session registry (`registry.rs`) and the connections (`conn.rs`). It knows no ExecutionContext: what it reads
   and writes it asks of a backend by service name.
-- The host's side is `crates/moqui-host/src/xmpp/`: the listeners, the certificates, `/xmpp-websocket` (`ws.rs`),
-  `/xmpp-upload/` (`upload.rs`), the backend (each call on a request worker) and the subscription to the notification
-  bus.
+- The host's side is `crates/moqui-host/src/xmpp/`: the node (the listeners, the certificates, the backend, each call
+  on a request worker, and the subscription to the notification bus), `/xmpp-websocket` (`ws.rs`) and `/xmpp-upload/`
+  (`upload.rs`); the listener registry starts and stops it (`listeners/xmpp.rs`).
 - The services are `org.moqui.chat.XmppServices`, with `framework/entity/XmppEntities.xml`; chat is
   `org.moqui.chat.ChatServices`, called as the signed-in user.
 - The design is [plans/archive/Comms-Framework.md](../../plans/archive/Comms-Framework.md) §4.3 "XMPP server (C3)", §6.5 and D-C3.
@@ -29,7 +29,7 @@ come only through an edge node's ports and the WebSocket writes both empty (`<xm
 | `xmpp-server@rooms-domain`, `xmpp-server@upload-domain` | `rooms.<domain>`, `upload.<domain>` | The MUC service and the upload service |
 | `xmpp-server@port`, `xmpp-server@host` | `5222`, `0.0.0.0` | STARTTLS |
 | `xmpp-server@tls-port`, `xmpp-server@tls-host` | `5223`, `xmpp-server@host` | Direct TLS with ALPN `xmpp-client` (XEP-0368) |
-| `xmpp-server@websocket-enabled` | `false` | `/xmpp-websocket` (RFC 7395) on the HTTP listener |
+| `xmpp-server@websocket-enabled` | `false` | `/xmpp-websocket` (RFC 7395) on the web listeners, read on each request |
 | `xmpp-server/upload@url` | `https://<domain>` (and `webapp-list/webapp[webroot]@https-port`) | The base of upload URLs |
 | `xmpp-server/upload@max-bytes` | 20971520 | The largest upload |
 | `xmpp-server/upload@secret` | generated | Derives the URLs of chat files sent to XMPP clients |
@@ -44,6 +44,40 @@ come only through an edge node's ports and the WebSocket writes both empty (`<xm
 | `xmpp-server@turn-per-hour` | 30 | TURN credentials a user gets an hour |
 | `xmpp-server@scram-decoy-key` | generated | Derives the SCRAM salts of unknown users, the same across restarts and nodes |
 
+**While the server runs** ([plans/archive/Runtime-Config.md](../../plans/archive/Runtime-Config.md) RC8). XMPP is a live listener: a
+conf reload, a setting set from System › Conf or the listener services, or SIGHUP turns it on and off without a restart,
+and its row on System Home (and Protocols › Server configuration, "While it runs") follows. Each start is a node with its
+own sessions, and what it is started for is fixed for its life:
+
+- `enabled` starts and stops it. A change of `domain`, `rooms-domain`, `upload-domain`, `port`, `host`, `tls-port` or
+  `tls-host` stops the node and starts another (the new one first when its ports are not the old one's). A stopped
+  node's client ports close at once, `/xmpp-websocket`, the uploads and an edge node's tunnels stop reaching it, and its
+  sessions (TCP, direct TLS, WebSocket, tunneled) are told `system-shutdown` after 5 seconds, or at once with "End
+  connections now"; a connection still in its TLS handshake, still naming its domain on an all-in-one node, or piped to
+  a paired node ends with them, so no idle connection holds the stop open. Clients reconnect to the new node, and a
+  source blocked for failed sign-ins stays blocked across it. Turned on with no domain it is a Failed row naming
+  `xmpp-server@domain`, and setting the domain starts it. A client port that is not a port is left closed and named on
+  the row (Failed only when no port that is set is one); one that does not bind is named on the row while the other
+  serves, and the registry's retry (every 30 s) opens it on the same node, its sessions undisturbed. At the start it is
+  left out (Skipped) only when every port it sets is busy.
+- At the process stop each session ends at once, and the last session of each user calls `DISCONNECT` (the user's
+  presence goes offline) as it ends; the stop waits for those calls, which wait for a request worker, within the stop's
+  own wait.
+- A new `domain` is a new server for its users: their JIDs become `username@<new domain>` and their apps must be set up
+  with it, rooms move to the new `rooms.` domain, and JIDs kept with the old domain (block lists, PEP and roster items a
+  client stored) no longer match. Its certificate must be in `runtime/cert`, and behind an edge node the wizard's Apply
+  must run again so the edge node routes the new domain. Readers of the domain that read the conf at each use follow it
+  at once (the edge claims and setup, ACME's names on System › Certificates), and the services' room JIDs and upload
+  URLs follow the new node as it starts.
+- `resume-seconds`, `fast-token-days`, `turn-enabled`, `routed-rate`, `routed-burst`, `scram-decoy-key`,
+  `upload@url` and `upload@max-bytes` apply to the next session; an open session keeps what it started with. The
+  `pep-max-bytes`, `block-max-jids`, `push-max-registrations` and `turn-per-hour` caps and the other `upload` settings are
+  read at each call.
+- `websocket-enabled` is read on each request of `/xmpp-websocket` (Runtime-Config RC9): the route is always mounted
+  and answers as a path the server does not know (404) while the switch or XMPP is off, and turned off it ends the
+  WebSocket sessions at once. `/xmpp-upload/` is always mounted and answers 404 while XMPP is off, an upload's `OPTIONS`
+  too.
+
 **DNS and certificates.** `_xmpp-client._tcp.<domain>` (5222) and `_xmpps-client._tcp.<domain>` (5223) name the host.
 The TLS listeners use `runtime/cert` by the name a client asks for (the domain, `rooms.<domain>`, `upload.<domain>`,
 else `default`; [Run-Deploy](../Run-Deploy.md)). The WebSocket and uploads are on the HTTPS listener and its
@@ -56,7 +90,8 @@ A local server behind an edge node ([Run-Deploy](../Run-Deploy.md), [plans/archi
 
 - On the edge node, `edge@xmpp-port` (STARTTLS, 5222) and `edge@xmpp-tls-port` (direct TLS, 5223) on
   `edge@xmpp-host`, one pair of ports for every local node's domain ([plans/Edge-Node2.md](../../plans/Edge-Node2.md)
-  §4.1, E16): each connection goes to the local node whose XMPP domain it names, by the TLS server name (SNI) on the
+  §4.1, E16), each opened, closed and moved while the server runs (its "Edge tunnels" row, plans/archive/Runtime-Config.md
+  RC8), and offered to local nodes while it runs: each connection goes to the local node whose XMPP domain it names, by the TLS server name (SNI) on the
   direct TLS port and by the `to` of the stream header the client sends in the clear on the STARTTLS port. The edge
   node reads only that (at most 16 KB, within 10 seconds), passes the bytes it read on first, and sees no stanza. A
   local node's domain is the one its Configure named (the wizard's Apply sends `xmpp-server@domain`). While one local node

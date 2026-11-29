@@ -13,7 +13,7 @@
  */
 
 //! What `http::listen` builds once for its web listeners, which the listener registry's web entries start and stop
-//! with (plans/Runtime-Config.md §8.1, §8.3): [`WebContext`] (the app, the connection permits, the TLS handshake and
+//! with (plans/archive/Runtime-Config.md §8.1, §8.3): [`WebContext`] (the app, the connection permits, the TLS handshake and
 //! its certificates, the process-wide stop), and [`ServeTask`], one listener's serve loop on the axum runtime. A loop
 //! bound in the boot's web pass takes no connection until `http::listen` releases [`WebContext::go`], where its accept
 //! loops started before the registry (after the startup report, READY and the shutdown task); one started later serves
@@ -33,6 +33,10 @@ use tokio::sync::watch;
 use super::{serve, Grace, Listening, StopSignal, Tls, WebApp};
 use crate::listeners::StopHow;
 
+/// The names of the gRPC services that are on now, which the HTTPS listener's row gives as it starts (the OTLP receiver's
+/// switches change while the server runs, plans/archive/Runtime-Config.md §3.8).
+pub(crate) type GrpcNames = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// What the web listeners serve with, built once by `http::listen` and installed on the registry.
 pub(crate) struct WebContext {
     /// The axum runtime, which the loops run on and the binds are made on (`listeners::worker::on_runtime`).
@@ -43,10 +47,12 @@ pub(crate) struct WebContext {
     /// The HTTPS handshake (the edge and manager links' hand-offs, ACME's challenges), built at boot whenever there is
     /// a web bind so HTTPS can be turned on later; none when its TLS material did not build.
     pub(super) tls: Option<Tls>,
-    /// The certificates the handshake serves: with none, HTTPS binds only while ACME wants it.
+    /// The certificates the handshake serves, the self-signed one while no other loads: with none, HTTPS binds only
+    /// while ACME wants it.
     pub(super) certs: Option<Arc<crate::tls::CertStore>>,
-    /// The gRPC services the HTTPS listener carries over HTTP/2, as its startup report row names them.
-    pub(super) https_grpc: Option<String>,
+    /// The names of the gRPC services the HTTPS listener carries over HTTP/2 that are on now, as its startup report row
+    /// names them when it starts; none when it carries no gRPC.
+    pub(super) https_grpc: Option<GrpcNames>,
     /// The process-wide stop, which every loop ends on.
     pub(super) shutdown: watch::Receiver<bool>,
     /// Turns true when the loops may take connections; a sender dropped first (a start that failed) serves nothing.
@@ -55,9 +61,13 @@ pub(crate) struct WebContext {
     pub(super) held: AddressHold,
     #[cfg(feature = "grpc")]
     pub(super) guard: Arc<crate::guard::Guard>,
-    /// The HTTPS listener's TLS settings, which the gRPC listener serves with while there is a certificate.
+    /// The HTTPS listener's TLS settings without the self-signed certificate, which the gRPC listener serves with
+    /// while there is a certificate of its own.
     #[cfg(feature = "grpc")]
     pub(super) grpc_tls: Option<Arc<rustls::ServerConfig>>,
+    /// On a node that takes edge links, what its conf tunnel ports are opened with (the "Edge tunnels" entry).
+    #[cfg(feature = "edge")]
+    pub(super) edge_tunnels: Option<crate::edge_link::tunnel::ConfTunnels>,
 }
 
 impl WebContext {
@@ -65,19 +75,34 @@ impl WebContext {
         &self.handle
     }
 
-    pub(crate) fn https_grpc(&self) -> Option<&str> {
-        self.https_grpc.as_deref()
+    /// What the edge node's conf tunnel ports are opened with; none on a node that takes no links.
+    #[cfg(feature = "edge")]
+    pub(crate) fn edge_tunnels(&self) -> Option<&crate::edge_link::tunnel::ConfTunnels> {
+        self.edge_tunnels.as_ref()
     }
 
-    /// Whether HTTPS has TLS settings, and then whether a certificate loads (read again at most every few seconds,
-    /// so call it on a plain thread): none when the material did not build.
-    pub(crate) fn has_certificate(&self) -> Option<bool> {
-        self.certs.as_ref().map(|certs| !certs.is_empty())
+    /// The gRPC services the HTTPS listener carries that are on now, by name; none while none is.
+    pub(crate) fn https_grpc(&self) -> Option<String> {
+        self.https_grpc.as_ref().and_then(|names| names())
+    }
+
+    /// Whether HTTPS has TLS settings, and then what its certificates serve (read again at most every few seconds, so
+    /// call it on a plain thread): none when the material did not build.
+    pub(crate) fn serves(&self) -> Option<crate::tls::Serves> {
+        self.certs.as_ref().map(|certs| certs.serves())
+    }
+
+    /// HTTPS's switch as a pass reads it, before it asks [`WebContext::serves`]: on, the self-signed certificate is
+    /// made when there is no certificate (`tls::CertStore::switch`). Call it on a plain thread.
+    pub(crate) fn https_switch(&self, on: bool) {
+        if let Some(certs) = &self.certs {
+            certs.switch(on);
+        }
     }
 
     /// Whether this node is to take edge links on its HTTPS listener but has no acceptor for them: one is made at boot
-    /// only, with a certificate and HTTPS on, so HTTPS turned on later takes links after a restart
-    /// (plans/Runtime-Config.md §3.3).
+    /// only, with a certificate other than the self-signed one and HTTPS on, so HTTPS turned on later takes links after
+    /// a restart (plans/archive/Runtime-Config.md §3.3).
     pub(crate) fn edge_links_wait(&self) -> bool {
         moqui_core::edge::takes_links() && self.tls.as_ref().is_none_or(|tls| tls.edge.is_none())
     }
@@ -217,7 +242,7 @@ async fn ends_now(mut own: OwnStop) {
     let _ = own.wait_for(|stop| *stop == Some(StopHow::Now)).await;
 }
 
-/// The grace a web listener's connections get when the registry stops it `how` (plans/Runtime-Config.md §3.1):
+/// The grace a web listener's connections get when the registry stops it `how` (plans/archive/Runtime-Config.md §3.1):
 /// `limit` (`limits.shutdown`) for the process stop, as before the registry; a live stop's own grace; none for "end
 /// connections now".
 fn grace_of(how: StopHow, limit: Option<Duration>) -> Grace {
@@ -275,7 +300,7 @@ impl ServeTask {
     }
 
     /// What ends this loop's connections now, also once its stop has begun with a grace: the registry keeps it while
-    /// the loop drains, outside its lock, for "end connections now" (plans/Runtime-Config.md §3.1).
+    /// the loop drains, outside its lock, for "end connections now" (plans/archive/Runtime-Config.md §3.1).
     pub(crate) fn end_now_handle(&self) -> crate::listeners::EndNow {
         let stop = self.stop.clone();
         Arc::new(move || upgrade(&stop, StopHow::Now))

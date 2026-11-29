@@ -125,7 +125,7 @@ preference `database.selected`; `template/DatabaseParts.xml` has the picker.
   conf file with `CONF_EDIT` (Edit, `Edit.qvue`, `EditTui.xml` in the terminal) and reloads it (Changes)
   ([docs/tools/Component-Deploy.md](../../../../docs/tools/Component-Deploy.md)). Its Logging and telemetry tab
   (`Logging.xml`) is Monitor › Settings mounted a second time. Its Services and ports tab (`ServicesPorts.xml`,
-  [plans/Runtime-Config.md](../../../../plans/Runtime-Config.md) §3.7) lists each listener from
+  [plans/archive/Runtime-Config.md](../../../../plans/archive/Runtime-Config.md) §3.7) lists each listener from
   `ListenerServices.get#Listeners` (state, address, since and why, connections, a pending or last error, the one the user is
   connected through), the settings behind each with where each value comes from, SSH's services with their own switches,
   and the changes people made since the start; a holder of the sealed `LISTENER_CONTROL` turns a listener on or off, moves
@@ -166,7 +166,8 @@ whether Dev AIDE is mounted (`devMounted`): then an entity's and a service's pag
 ([plans/archive/Tools-Fancy.md](../../../../plans/archive/Tools-Fancy.md) §3.4): the resource readings past their
 `resource-watch` thresholds and the live state it reads itself (a listener that failed at the start or after a change,
 plain HTTP on a public address with no proxy believed in front, no way in over the network left by a change while
-running, each linked to Conf › Services and ports; a draining instance, saturated workers or pool), the counts of work
+running, each linked to Conf › Services and ports; the self-signed certificate HTTPS serves while `runtime/cert` has
+none of its own, linked to Certificates; a draining instance, saturated workers or pool), the counts of work
 that waits (system messages in error, incidents, alerts, checks, approvals), and
 the readiness checks that are not ready, from `org.moqui.admin.ReadinessServices.get#Readiness`, the source Health
 reads too: the framework's own (mail, backup, report delivery, administrator factors, failed job runs, the cluster,

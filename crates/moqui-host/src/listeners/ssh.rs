@@ -12,14 +12,14 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The SSH server's entry (plans/Runtime-Config.md §3.4, §8.4, RC3), live: its switch, host and port start, stop and
+//! The SSH server's entry (plans/archive/Runtime-Config.md §3.4, §8.4, RC3), live: its switch, host and port start, stop and
 //! bind it again while the server runs, and its access mode, limits, git settings, SFTP to the drives and sub-service
 //! flags apply in place ([`SshLive`]). It starts before the cluster, whose member row carries its address and host
 //! key; a start or a new bind sets them again and rewrites the row. A failed bind is a Failed row and the boot goes on
 //! (§6). The edge node's SSH tunnel and the cluster's SSH transport depend on it: turning it off ends their sessions
 //! too, and a pass that does so logs them ([`Listener::dependents`]).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use crate::ssh::live::SshLive;
 /// The startup report's name, as [`moqui_core::listeners::SWITCHES`] has it.
 const NAME: &str = "SSH";
 
-/// Its switch, port and host (plans/Runtime-Config.md §3.2).
+/// Its switch, port and host (plans/archive/Runtime-Config.md §3.2).
 const ENABLED: &str = "ssh-server@enabled";
 const PORT: &str = "ssh-server@port";
 const HOST: &str = "ssh-server@host";
@@ -91,18 +91,6 @@ pub(super) fn ssh_wanted(setting: &dyn Fn(&str) -> Option<String>) -> Wanted<Ssh
     }
 }
 
-/// Whether binding `new` would collide with `old` while it is bound: the same port, not one of the kernel's choosing,
-/// on the same host or with either on every address; a host that is a name is taken to collide.
-pub(super) fn ssh_overlaps(old: &SshBind, new: &SshBind) -> bool {
-    if old.port != new.port || old.port == 0 {
-        return false;
-    }
-    match (old.host.parse::<IpAddr>(), new.host.parse::<IpAddr>()) {
-        (Ok(old), Ok(new)) => old == new || old.is_unspecified() || new.is_unspecified(),
-        _ => true,
-    }
-}
-
 /// The port target of `bind`, for a failed bind's explanation and the pre-check.
 fn target_of(bind: &SshBind) -> Target {
     Target::optional(NAME, PORT, &bind.host, bind.port, Proto::Tcp)
@@ -115,10 +103,7 @@ fn state_of(address: SocketAddr, live: &SshLive) -> State {
 
 /// How a stop the registry begins ends the bind's sessions: the process stop at once, as before the registry.
 fn ending(how: StopHow) -> Ending {
-    match how {
-        StopHow::Process | StopHow::Now => Ending::Now,
-        StopHow::Grace(grace) => Ending::After(grace),
-    }
+    super::grace_of(how).map_or(Ending::Now, Ending::After)
 }
 
 /// A bind of the SSH server, as the registry holds it.
@@ -233,11 +218,11 @@ impl Listener for Ssh {
     }
 
     fn overlaps(&self, old: &SshBind, new: &SshBind) -> bool {
-        ssh_overlaps(old, new)
+        super::host_overlaps((&old.host, old.port), (&new.host, new.port))
     }
 
     /// The cluster's SSH transport, whose peers post over it, and the edge node's SSH tunnel to this node: turned off,
-    /// SSH ends their sessions too (plans/Runtime-Config.md §3.4).
+    /// SSH ends their sessions too (plans/archive/Runtime-Config.md §3.4).
     fn dependents(&self, ctx: &Ctx) -> Vec<String> {
         let mut dependents = Vec::new();
         let transport = ctx.conf.value("cluster-member@transport").unwrap_or_default();

@@ -4,7 +4,7 @@ Moqui serves its agents to other agents over A2A 1.0, with both bindings: JSON-R
 sends a message, the same run engine as the Assist drawer works it (the agent uses its screens and data as the caller,
 with the headless addendum), and the answer comes back as the task's `response` artifact. Every write the agent wants
 waits for its human owner: the task goes to `TASK_STATE_AUTH_REQUIRED` with a link the owner opens in Moqui, and it goes
-on by itself once they decide. The design is [plans/LLM-A2A-Assist.md](../../plans/LLM-A2A-Assist.md) (4.15, D9, D10,
+on by itself once they decide. The design is [plans/archive/LLM-A2A-Assist.md](../../plans/archive/LLM-A2A-Assist.md) (4.15, D9, D10,
 4.5, 4.8). As of Oct 22, 2026 (13.10 built; the client, [Delegating to remote agents](#delegating-to-remote-agents),
 13.12).
 
@@ -249,9 +249,27 @@ Tested in `crates/moqui-llm/src/tools/remote_tests.rs` against fixture servers o
 a question, a link, a redirect) and in `crates/moqui-host/tests/it/agent_remote.rs` against this server's own A2A server
 on a second server over loopback.
 
+## Browsers (CORS)
+
+A2A clients are servers, so by default no web page may call `/a2a` (no CORS headers; a preflight is 403).
+`llm-facade/a2a@allow-origins` lists the pages that may: exact `https` origins such as `https://app.example.com`,
+comma separated, no wildcard (a value that is not one is logged and allows nothing), read on each request. A listed
+origin's preflight is answered with the methods (`GET, POST, DELETE, OPTIONS`) and headers (`Authorization`,
+`Content-Type`, `Accept`, `A2A-Version`, `A2A-Extensions`, `X-API-Key`, `Last-Event-ID`) it may use, and its responses
+carry `Access-Control-Allow-Origin` with `Vary: Origin`, never `Access-Control-Allow-Credentials`: the page signs in
+with its own key or app password, not a cookie. The public card at `/.well-known/agent-card.json` allows any origin.
+
+## Administration
+
+System › LLM › **A2A Tasks** (`AgentAdmin`): the server's tasks, which are the runs of the `a2a` surface (the task is
+the run, its context the run's conversation), with who sent each, its agent, state and dates, linking to the run
+(where Cancel is) and its conversation. A selected task shows the push configs its client gave (where each posts,
+never its token or credentials) and their deliveries, newest first: attempts, the last answer and error, delivered or
+failed. It shows no content; a run's messages and a delivery's payload are in Runs and Conversations to the run's own
+user or with `AgentAudit`.
+
 ## Not yet
 
 Long remote tasks: a delegation waits for its task within its timeout, and a `RemoteTask` pause resumed by the remote's
 push notifications is not built; OIDC JWT validation (and with it the `openIdConnect` scheme on
-the card); tenants in the HTTP+JSON paths; the admin screen of A2A
-tasks; the cleanup of old tasks (`clean#AgentData`; the push rows are cleaned by the push thread).
+the card); tenants in the HTTP+JSON paths; the cleanup of old tasks (`clean#AgentData`; the push rows are cleaned by the push thread).

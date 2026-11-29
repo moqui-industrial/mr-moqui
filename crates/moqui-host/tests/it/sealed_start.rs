@@ -20,7 +20,7 @@
 //! counted and the next attempt waits longer; a conf that names another method is ignored; an automatic (`tpm`, a
 //! stub `systemd-creds`) first start holds its recovery shares once, and when it fails the recovery shares unseal; a
 //! recovery bundle restored on a new runtime directory unseals with the shares, then rekeys and rotates the root key.
-//! The operator socket is also the way back to a server with no listener open (plans/Runtime-Config.md §3.6, RC4): it
+//! The operator socket is also the way back to a server with no listener open (plans/archive/Runtime-Config.md §3.6, RC4): it
 //! lists the listeners and turns HTTP off and on again.
 
 #![cfg(all(unix, feature = "embedded-postgres"))]
@@ -198,7 +198,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// RC4 (plans/Runtime-Config.md §3.6): `moqui operator listeners` and `moqui operator listener HTTP off|on` on a
+/// RC4 (plans/archive/Runtime-Config.md §3.6): `moqui operator listeners` and `moqui operator listener HTTP off|on` on a
 /// running gated server, as the operator: the rows with their state, HTTP turned off (a reason needed, its connections
 /// ended now) and on again, each row's cause naming the socket's peer. The server's own user runs neither. No
 /// permission or lockout guard applies to the socket, itself a way back.
@@ -271,6 +271,43 @@ fn the_operator_socket_lists_the_listeners_and_turns_http_off_and_on() {
     assert_eq!(on["answer"]["applied"], "now", "{on}");
     eventually("HTTP open again", || !refused(http));
     assert!(serves(http));
+
+    // a service carried on the web listeners, switched over the socket in the listener's place (plans/archive/Runtime-Config.md
+    // §3.8, RC11): off needs a reason, and its row under HTTPS says its switch is off, then on again
+    let dav = || {
+        row("HTTPS")["subServiceList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|service| service["name"] == "dav")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(dav()["switchOn"], true, "{}", dav());
+    let err = call(
+        &socket,
+        json!({"command": "listener", "name": "HTTPS", "service": "dav", "enabled": false}),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("A reason is required to turn HTTPS's dav off"),
+        "{err}"
+    );
+    let off = call(
+        &socket,
+        json!({"command": "listener", "name": "HTTPS", "service": "dav", "enabled": false, "reason": "the test",
+            "persist": false}),
+    )
+    .unwrap();
+    assert_eq!(off["answer"]["service"], "dav", "{off}");
+    assert_eq!(dav()["switchOn"], false, "{}", dav());
+    let on = call(
+        &socket,
+        json!({"command": "listener", "name": "HTTPS", "service": "dav", "enabled": true, "persist": false}),
+    )
+    .unwrap();
+    assert_eq!(on["answer"]["enabled"], true, "{on}");
+    assert_eq!(dav()["switchOn"], true, "{}", dav());
     drop(server);
 }
 

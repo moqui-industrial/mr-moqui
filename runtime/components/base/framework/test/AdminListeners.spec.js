@@ -1,10 +1,13 @@
-// The listeners switched by a person, org.moqui.admin.ListenerServices (plans/Runtime-Config.md §3.6;
+// The listeners switched by a person, org.moqui.admin.ListenerServices (plans/archive/Runtime-Config.md §3.6;
 // crates/moqui-core/src/service/listeners.rs over moqui_core::listeners, whose guards are unit tested in
 // crates/moqui-core/src/listeners/manage_tests.rs): set#Listener needs the sealed LISTENER_CONTROL beside ADMIN (an ADMIN
 // without it is refused, naming it, where a holder of it through ADMIN_ADV is not) and a recent sign-in; turning a
 // listener off needs a reason; leaving no way in over the network (SSH on loopback is none, nor is HTTP moved to loopback,
 // which HTTPS shares), and turning plain HTTP on at a public address with no proxy, are refused until confirmed; endNow
-// is taken; get#Listeners lists a row per switch with where each setting comes from. No listeners run
+// is taken; get#Listeners lists a row per switch with where each setting comes from (and no other cluster members); a
+// service carried on a listener is switched by set#Listener's service (plans/archive/Runtime-Config.md §3.8), its switch alone
+// and with a reason; allMembers is refused for the cluster listener and, with no cluster under moqui test, applies here
+// and says so (RC10). No listeners run
 // under moqui test, so a change is kept for their start (persist false here, a process property) and each setting this
 // spec changes is put back by the testkit when it ends.
 // Run: ./moq test framework --spec AdminListeners
@@ -20,6 +23,7 @@ const HTTPS = WEBROOT + "https-listen-enabled"
 const SSH = "ssh-server@enabled"
 const BIND = WEBROOT + "http-bind"
 const PROXIES = WEBROOT + "trusted-proxies"
+const DAV = "dav-server@enabled"
 const SOURCES = ["conf file", "runtime/.env", "the environment", "-D", "set while running, not kept past a restart"]
 
 function sys(run) {
@@ -108,13 +112,14 @@ spec({
         })
         // each listener setting the features change is put back when the spec ends; they start from HTTPS on, HTTP off on
         // every address with no proxy believed in front, and SSH on, as the dev conf has them
-        for (const selector of [HTTP, HTTPS, SSH, BIND, PROXIES]) setConf(selector, null)
+        for (const selector of [HTTP, HTTPS, SSH, BIND, PROXIES, DAV]) setConf(selector, null)
         for (const [selector, value] of [
             [HTTP, "false"],
             [HTTPS, "true"],
             [SSH, "true"],
             [BIND, ""],
-            [PROXIES, ""]
+            [PROXIES, ""],
+            [DAV, "true"]
         ])
             if (conf(selector) !== value) setConf(selector, value)
     },
@@ -225,6 +230,8 @@ feature("get#Listeners lists a row per switch, for ADMIN, with where each settin
     then({listed, rows, ssh, sshEnabled, unknown}) {
         listed.errors == ""
         listed.running == false
+        // moqui test starts no cluster: no other member to offer a change for all members to
+        listed.clusterMembers == null
         rows.length == 9
         rows.map(row => row.name).join(",") == "HTTP,HTTPS,gRPC,SSH,SMTP,XMPP,SIP,Call media,TURN"
         ssh.state == "not-running"
@@ -235,5 +242,74 @@ feature("get#Listeners lists a row per switch, for ADMIN, with where each settin
         sshEnabled.source == "set while running, not kept past a restart"
         sshEnabled.envName == "moqui_conf__ssh_server__enabled"
         unknown.length == 0
+    }
+})
+
+feature("a service carried on a listener is switched by set#Listener's service: LISTENER_CONTROL, a reason to turn it off, its switch alone", {
+    when() {
+        // HTTPS on, which an earlier feature turned off: the service's change leaves it as it is
+        setConf(HTTPS, "true")
+        const davOff = {name: "HTTPS", service: "dav", enabled: false, reason: "spec: DAV off"}
+        signIn(ADMIN)
+        confirm()
+        const admin = set(davOff)
+        const davAfterAdmin = conf(DAV)
+        signIn(HOLDER)
+        confirm()
+        const noReason = set({name: "HTTPS", service: "dav", enabled: false})
+        const notCarried = set({name: "HTTPS", service: "sftp", enabled: false, reason: "spec"})
+        const withPort = set({name: "HTTPS", service: "dav", enabled: true, port: "8444"})
+        const off = set(davOff)
+        const listed = call(S + "get#Listeners")
+        const https = (listed.listenerList || []).find(row => row.name == "HTTPS") || {subServiceList: []}
+        const dav = https.subServiceList.find(service => service.name == "dav") || {}
+        const recent = (listed.recentChanges || []).find(change => change.service == "dav") || {}
+        return {admin, davAfterAdmin, noReason, notCarried, withPort, off, davAfter: conf(DAV), httpsAfter: conf(HTTPS), dav, recent}
+    },
+    then({admin, davAfterAdmin, noReason, notCarried, withPort, off, davAfter, httpsAfter, dav, recent}) {
+        admin.reasonCode == "permission"
+        davAfterAdmin == "true"
+        noReason.reasonCode == "invalid"
+        noReason.errors.includes("A reason is required to turn HTTPS's dav off")
+        notCarried.errors.includes("is not a service carried on HTTPS")
+        withPort.errors.includes("sets its switch alone")
+        off.errors == ""
+        off.service == "dav"
+        off.enabled == false
+        off.settingList.length == 1
+        off.settingList[0].selector == DAV
+        off.settingList[0].value == "false"
+        off.message.startsWith("DAV: WebDAV, CalDAV and CardDAV (/dav) set off")
+        davAfter == "false"
+        httpsAfter == "true"
+        dav.on == false
+        dav.switchOn == false
+        dav.title == "DAV: WebDAV, CalDAV and CardDAV (/dav)"
+        dav.listeners.join(",") == "HTTPS,HTTP"
+        recent.name == "HTTPS"
+        recent.from == "on"
+        recent.to == "off"
+        recent.reason == "spec: DAV off"
+    }
+})
+
+feature("allMembers is refused for the cluster listener; on a server in no cluster it applies here and says it went to no member", {
+    when() {
+        signIn(HOLDER)
+        confirm()
+        const cluster = set({name: "Cluster", enabled: false, reason: "spec: cluster off", allMembers: true})
+        const ssh = set({name: "SSH", enabled: true, allMembers: true})
+        return {cluster, ssh, sshAfter: conf(SSH)}
+    },
+    then({cluster, ssh, sshAfter}) {
+        cluster.reasonCode == "invalid"
+        cluster.errors.includes("allMembers is refused for the cluster listener")
+        // moqui test starts no cluster: published to no member, applied here
+        ssh.errors == ""
+        ssh.enabled == true
+        ssh.publishedTo == 0
+        ssh.changeId == null
+        ssh.noteList.some(note => note.startsWith("Not published to the cluster: this server has not joined a cluster"))
+        sshAfter == "true"
     }
 })

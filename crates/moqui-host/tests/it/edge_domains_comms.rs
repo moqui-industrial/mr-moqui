@@ -115,7 +115,7 @@ fn two_pairings_xmpp_domains_share_one_pair_of_ports_and_a_port_row_goes_to_its_
     let local = crate::common::start_with_conf_files(
         "edge-domains-local",
         None,
-        // only the direct TLS client port, as before the written 5222 (plans/Runtime-Config.md §3.2)
+        // only the direct TLS client port, as before the written 5222 (plans/archive/Runtime-Config.md §3.2)
         r#"<xmpp-server port=""/>"#,
         &[
             (
@@ -421,7 +421,17 @@ fn two_local_nodes_comms_stay_apart() {
         let edge_factory = edge.server.factory();
         let context = edge_factory.new_context();
         let _entered = context.enter();
-        let salt = moqui_core::edge::media::pairing_turn_salt(&edge_factory.entity().unwrap(), node)
+        let facade = edge_factory.entity().unwrap();
+        let key = facade
+            .find("moqui.edge.EdgeClient")
+            .unwrap()
+            .eq("pairedNodeId", Value::string(node))
+            .disable_authz()
+            .one()
+            .unwrap()
+            .and_then(|row| row.get("keyFingerprint").map(to_plain_string))
+            .unwrap_or_default();
+        let salt = moqui_core::edge::media::pairing_turn_salt(&facade, node, &key)
             .unwrap()
             .unwrap_or_else(|| panic!("{node} is not active"));
         moqui_rtc::turn::pairing_secret(EDGE_SECRET.as_bytes(), node, &salt)

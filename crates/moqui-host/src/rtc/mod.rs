@@ -13,9 +13,20 @@
  */
 
 //! The call media node (plans/archive/Comms-Framework.md §6.2, §6.5): the UDP media socket and one driver thread that owns it
-//! and the [`moqui_rtc::Sfu`]. On while `media-server@enabled` is true (plans/Runtime-Config.md §3.2), on `media-server@port`. The socket binds
+//! and the [`moqui_rtc::Sfu`]. On while `media-server@enabled` is true (plans/archive/Runtime-Config.md §3.2), on `media-server@port`. The socket binds
 //! `media-server@host` (127.0.0.1 by default) and advertises `media-server@public-address` (the bound address by default; a node
 //! behind 1:1 NAT names its public one) as its ICE candidate.
+//!
+//! The listener registry starts and stops it while the server runs ([`MediaNode`], `listeners/media.rs`,
+//! plans/archive/Runtime-Config.md RC8). Its driver's command channel is the process's one ([`command`]), so a node starts only
+//! once the one before it has stopped, and a stop clears the channel only while it is its own. An ICE-TCP port that did
+//! not bind is opened by a later pass on the running node (RC11-c): a start for the same settings takes the node over
+//! (counted in its runs, as TURN's server), binds the port and tells the driver ([`Command::Tcp`]), so the calls go on
+//! and the legs that join from then on are offered it. A stop takes no new call
+//! (the node registers draining), keeps the calls on it through the grace, then closes the media port and its ICE-TCP
+//! port, removes the node's row and ends its calls as a lost media node's end (`expire#Calls`), so their participants are
+//! told. The embedded TURN server is a listener of its own ([`turn`], `listeners/turn.rs`): the node reads its URLs from
+//! [`TurnSlot`] at each registration and in its advert, and TURN tells it when they change.
 //!
 //! The driver takes commands from a bounded channel: the signaling frames of the legs whose media is here (from
 //! `notws/rtc.rs` on this node or another, by the `rtc-signal` cluster topic) and the control messages of the call
@@ -41,14 +52,16 @@
 //! relayed frames go between them as `roomFrame` (`driver.rs`). A leg node that stops ends only its legs
 //! (`expire#Calls`).
 
+pub(crate) mod agent;
 pub(crate) mod captions;
 mod driver;
 pub(crate) mod follow;
 mod ink;
 pub(crate) mod media;
 pub(crate) mod recorder;
+pub(crate) mod stop;
 mod tcp;
-mod turn;
+pub(crate) mod turn;
 // the edge wizard's TURN check, which only the edge link calls
 #[cfg(feature = "edge")]
 pub(crate) mod turn_probe;
@@ -58,9 +71,9 @@ pub(crate) mod turn_probe;
 use turn_client_proto as _;
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -127,6 +140,13 @@ pub(crate) enum Command {
         from: SocketAddr,
         data: Vec<u8>,
     },
+    /// ICE-TCP opened (`Shared::open_missing`, at the start or by a later pass, plans/archive/Runtime-Config.md RC11-c): the
+    /// legs that join from now on are offered `addr`, and the driver takes the datagrams of its connections, whose
+    /// writing halves are `streams`.
+    Tcp {
+        addr: SocketAddr,
+        streams: tcp::Streams,
+    },
     /// A consumer attaching or an injected leg (`media.rs`).
     Media(media::MediaCommand),
     /// A frame for every leg of a room, from the room's own work on this node (captions).
@@ -177,15 +197,35 @@ impl NoticeKind {
     }
 }
 
-fn media() -> &'static Mutex<Option<SyncSender<Command>>> {
-    static MEDIA: OnceLock<Mutex<Option<SyncSender<Command>>>> = OnceLock::new();
-    MEDIA.get_or_init(|| Mutex::new(None))
+/// The driver's command channel while a media node runs, with that node's generation: a stop clears it only while it is
+/// its own, so nothing talks to a stopped driver and a node's late stop never clears the next node's.
+fn media() -> &'static Mutex<Option<Channel>> {
+    static MEDIA: Mutex<Option<Channel>> = Mutex::new(None);
+    &MEDIA
+}
+
+/// A media node's generation and its driver's channel.
+type Channel = (u64, SyncSender<Command>);
+
+/// Taken by each unit test that sets the process's driver channel ([`media`]), so two never share it.
+#[cfg(test)]
+pub(crate) static CHANNEL_TESTS: Mutex<()> = Mutex::new(());
+
+/// The next number of a media node or TURN server, each start's own.
+pub(crate) fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The driver's channel, while a media node runs.
+fn sender() -> Option<SyncSender<Command>> {
+    lock(media()).as_ref().map(|(_, sender)| sender.clone())
 }
 
 /// Hands a command to this node's driver. Err `noMedia` when this node holds no media, `overloaded` when the driver
 /// is behind.
 pub(crate) fn command(command: Command) -> Result<(), &'static str> {
-    let sender = lock(media()).clone().ok_or("noMedia")?;
+    let sender = sender().ok_or("noMedia")?;
     match sender.try_send(command) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(_)) => Err("overloaded"),
@@ -196,7 +236,7 @@ pub(crate) fn command(command: Command) -> Result<(), &'static str> {
 /// A command that must not be dropped (a recording's notice to its legs): when the queue is full it waits for room, up to
 /// `wait`, instead of answering `overloaded` at once.
 pub(crate) fn command_waiting(mut command: Command, wait: Duration) -> Result<(), &'static str> {
-    let sender = lock(media()).clone().ok_or("noMedia")?;
+    let sender = sender().ok_or("noMedia")?;
     let until = std::time::Instant::now() + wait;
     loop {
         match sender.try_send(command) {
@@ -218,44 +258,449 @@ pub(crate) fn own_node(factory: &ExecutionContextFactory) -> String {
     moqui_core::cluster::instance_id(factory).unwrap_or_else(|| "local".to_string())
 }
 
-/// The media socket's bound address once it started, for `Server::rtc_address`.
+/// Call media as it runs now, per factory: what `Server::rtc_address`, the SIP engine's and TURN's settings and the
+/// listener rows read (plans/archive/Runtime-Config.md RC8). Set by a start, cleared as its stop begins.
 #[derive(Default)]
-pub struct RtcAddress(pub Mutex<Option<SocketAddr>>);
+pub(crate) struct MediaSlot(Mutex<Option<MediaNow>>);
 
-/// The media socket and its threads, stopped when dropped.
-pub(crate) struct RtcNode {
-    stop: Arc<AtomicBool>,
-    driver: Option<JoinHandle<()>>,
-    register: Option<JoinHandle<()>>,
-    /// On a node that takes links, what hands the TURN server the active pairings (E16).
-    pairings: Option<JoinHandle<()>>,
-    tcp: Option<JoinHandle<()>>,
-    turn: Option<Arc<turn::TurnNode>>,
-    /// On an edge node, the factory whose link Hello advertises this media node, until it stops.
-    advertised: Option<std::sync::Weak<ExecutionContextFactory>>,
+/// A running media node, as [`MediaSlot`] holds it.
+#[derive(Clone)]
+pub(crate) struct MediaNow {
+    generation: u64,
+    /// The media socket's bound address.
+    pub(crate) bound: SocketAddr,
+    /// The address it is advertised at.
+    pub(crate) public: SocketAddr,
+    /// What its node registers with and is told of TURN through.
+    shared: Arc<Shared>,
 }
 
-impl Drop for RtcNode {
-    fn drop(&mut self) {
-        if let Some(factory) = self.advertised.take().and_then(|factory| factory.upgrade()) {
-            moqui_core::edge::media::set_advert(&factory, None);
+/// Call media of `factory` as it runs now: none while it is off, or stopping.
+pub(crate) fn running(factory: &ExecutionContextFactory) -> Option<MediaNow> {
+    lock(&factory.extension(|_| MediaSlot::default()).0).clone()
+}
+
+/// The media socket's bound address while call media runs, for `Server::rtc_address`.
+pub(crate) fn address(factory: &ExecutionContextFactory) -> Option<SocketAddr> {
+    running(factory).map(|now| now.bound)
+}
+
+/// The embedded TURN server as it runs now, per factory (plans/archive/Runtime-Config.md RC8): its URLs, which the media node
+/// registers and advertises, and the server, which the driver revokes a leaving leg's credential on.
+#[derive(Default)]
+pub(crate) struct TurnSlot(Mutex<Option<TurnNow>>);
+
+struct TurnNow {
+    generation: u64,
+    node: Weak<turn::TurnNode>,
+    urls: Vec<String>,
+}
+
+/// The URLs of `factory`'s TURN server while it runs, else none.
+pub(crate) fn turn_urls(factory: &ExecutionContextFactory) -> Vec<String> {
+    lock(&factory.extension(|_| TurnSlot::default()).0)
+        .as_ref()
+        .map(|now| now.urls.clone())
+        .unwrap_or_default()
+}
+
+/// The generation of `factory`'s TURN server while it runs, else 0: a new server's is new, also when its URLs are the
+/// same (a live `media-server/turn-server@auth-secret` change starts one), so an edge node's up connections tell their
+/// local nodes its pairing secrets again (plans/archive/Runtime-Config.md RC11-b).
+#[cfg(feature = "edge")]
+pub(crate) fn turn_generation(factory: &ExecutionContextFactory) -> u64 {
+    lock(&factory.extension(|_| TurnSlot::default()).0)
+        .as_ref()
+        .map_or(0, |now| now.generation)
+}
+
+/// The UDP listener's address of `factory`'s TURN server while it runs, else its first stream listener's, for
+/// `Server::turn_address`.
+pub(crate) fn turn_address(factory: &ExecutionContextFactory) -> Option<SocketAddr> {
+    let node = lock(&factory.extension(|_| TurnSlot::default()).0)
+        .as_ref()
+        .and_then(|now| now.node.upgrade())?;
+    let bound = node.bound();
+    bound.udp.or(bound.tcp).or(bound.tls).or(bound.tls443)
+}
+
+/// TURN started, or opened more listeners: `node` with `urls` is the one registered and advertised from now on.
+pub(crate) fn set_turn(factory: &ExecutionContextFactory, node: &Arc<turn::TurnNode>, urls: Vec<String>) {
+    *lock(&factory.extension(|_| TurnSlot::default()).0) = Some(TurnNow {
+        generation: node.generation,
+        node: Arc::downgrade(node),
+        urls,
+    });
+    turn_changed(factory);
+}
+
+/// TURN server `generation` stops: its URLs are no longer registered or advertised, unless a newer one took its place.
+pub(crate) fn clear_turn(factory: &ExecutionContextFactory, generation: u64) {
+    {
+        let slot = factory.extension(|_| TurnSlot::default());
+        let mut now = lock(&slot.0);
+        if now.as_ref().is_some_and(|now| now.generation != generation) {
+            return;
         }
+        *now = None;
+    }
+    turn_changed(factory);
+}
+
+/// Revoke `leg`'s TURN credential on `factory`'s TURN server, while one runs.
+fn revoke_turn(factory: &ExecutionContextFactory, leg: &str) {
+    let node = lock(&factory.extension(|_| TurnSlot::default()).0)
+        .as_ref()
+        .and_then(|now| now.node.upgrade());
+    if let Some(node) = node {
+        node.revoke(leg);
+    }
+}
+
+/// What TURN's URLs are now, told to the running media node when they changed since it was last told (and the first
+/// time): its advert on a node that takes links carries them, and it registers again at once. TURN's entry calls this
+/// after each pass, right after call media's.
+pub(crate) fn turn_changed(factory: &ExecutionContextFactory) {
+    let Some(media) = running(factory) else {
+        return;
+    };
+    let urls = turn_urls(factory);
+    {
+        let mut told = lock(&media.shared.told_turn);
+        if told.as_ref() == Some(&urls) {
+            return;
+        }
+        *told = Some(urls.clone());
+    }
+    if let Some(started) = media.shared.advertised {
+        let advert = moqui_core::edge::media::advert(factory).filter(|advert| advert.started_ms == started);
+        if let Some(mut advert) = advert {
+            advert.turn_urls = urls;
+            moqui_core::edge::media::set_advert(factory, Some(advert));
+        }
+    }
+    media.shared.nudge.poke();
+}
+
+/// A wake-up for the media node's registration: a poke ends its wait at once.
+#[derive(Default)]
+struct Nudge {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Nudge {
+    fn poke(&self) {
+        *lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
+
+    /// The pokes so far.
+    fn count(&self) -> u64 {
+        *lock(&self.count)
+    }
+
+    /// Wait up to `wait` for a poke after `seen`; the pokes so far.
+    fn wait(&self, seen: u64, wait: Duration) -> u64 {
+        let deadline = std::time::Instant::now().checked_add(wait);
+        let mut count = lock(&self.count);
+        while *count == seen {
+            let left = deadline.map_or(wait, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
+            if left.is_zero() {
+                break;
+            }
+            count = moqui_lib::sync::wait_timeout(&self.changed, count, left).0;
+        }
+        *count
+    }
+}
+
+/// What a media node (its engine: the socket, the driver, ICE-TCP and the registration), its runs and its stop share.
+struct Shared {
+    generation: u64,
+    factory: Weak<ExecutionContextFactory>,
+    /// The settings it was started for: a start for the same takes it over ([`Shared::takes_over`]).
+    config: MediaConfig,
+    /// The media socket's bound address, and the address browsers are told.
+    bound: SocketAddr,
+    public: SocketAddr,
+    /// Ends the driver and the registration (ICE-TCP has a stop of its own, which the node's stop sets too).
+    stop: Arc<AtomicBool>,
+    /// It takes no new call: it registers draining.
+    draining: AtomicBool,
+    nudge: Nudge,
+    /// TURN's URLs as it was last told them ([`turn_changed`]); none before the first.
+    told_turn: Mutex<Option<Vec<String>>>,
+    /// On a node that takes links, when the advert it set was made: cleared at its stop only while it is its own.
+    advertised: Option<i64>,
+    /// It registers its own row (not a dedicated edge node), so its stop ends the calls on it.
+    registers: bool,
+    /// Its own driver's channel, which ICE-TCP opened later is told on ([`Command::Tcp`]): never the process's lookup
+    /// ([`command`]), which in a process of several servers may hold another factory's node.
+    commands: SyncSender<Command>,
+    /// The writing half of each ICE-TCP connection, which its listener's thread fills and the driver writes through.
+    streams: tcp::Streams,
+    /// The ICE-TCP listener's bound address, from when it opened until the node's stop.
+    tcp: Mutex<Option<SocketAddr>>,
+    /// The registry's runs that hold it ([`MediaNode`]): a run's stop stops it only while no newer run took it over.
+    /// Counted, not read off its `Arc`, which [`MediaSlot`] holds too (plans/archive/Runtime-Config.md RC8-c, RC11-c).
+    runs: AtomicUsize,
+    threads: Mutex<Option<Threads>>,
+}
+
+struct Threads {
+    driver: JoinHandle<()>,
+    register: Option<JoinHandle<()>>,
+    /// ICE-TCP, once it opened and the driver was told of it.
+    tcp: Option<TcpThread>,
+}
+
+/// ICE-TCP's accept thread and the stop its connections' threads share, its own, so a listener the driver could not be
+/// told of stops alone; the node's stop sets it too.
+struct TcpThread {
+    accept: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+/// Why ICE-TCP did not open while the node stops.
+const TCP_STOPPING: &str = "ICE-TCP did not open: call media is stopping";
+
+impl Shared {
+    /// Whether a start for `config` may take this node over to open what it lacks: the same settings, and its stop has
+    /// not begun (a stop leaves [`MediaSlot`] before anything else, so a draining node is not found there).
+    fn takes_over(&self, config: &MediaConfig) -> bool {
+        self.config == *config && !self.draining.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
+    }
+
+    /// The runs that hold it now.
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::Acquire)
+    }
+
+    /// A run lets go of it: the runs that still hold it.
+    fn let_go(&self) -> usize {
+        self.runs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    /// Open ICE-TCP while its port is set and it is not open, at the start or for a later pass (plans/archive/Runtime-Config.md
+    /// RC11-c), all with the threads held: a stop that took them already leaves it closed, and one that comes later
+    /// joins its thread. Bound and served, then told to the driver on the node's own channel, so the legs that join from
+    /// now on are offered it, and kept as open only once the driver was told; a listener it could not be told of is
+    /// stopped and joined, so a later pass tries again. Why it did not open, else none (also when it is not set).
+    fn open_missing(&self) -> Option<String> {
+        let port = self.config.tcp_port?;
+        let mut held = lock(&self.threads);
+        let Some(threads) = held.as_mut() else {
+            return Some(TCP_STOPPING.to_string());
+        };
+        if threads.tcp.is_some() {
+            return None;
+        }
+        let listener = match std::net::TcpListener::bind((self.config.bind.ip(), port)) {
+            Ok(listener) => listener,
+            Err(err) => return Some(format!("media-server@tcp-port {port} did not bind: {err}")),
+        };
+        let local = listener.local_addr().map_or(port, |at| at.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = match tcp::start(
+            listener,
+            Arc::clone(&self.streams),
+            self.commands.clone(),
+            Arc::clone(&stop),
+        ) {
+            Ok(accept) => accept,
+            Err(err) => return Some(format!("ICE-TCP did not start: {err}")),
+        };
+        let told = Command::Tcp {
+            addr: SocketAddr::new(self.public.ip(), local),
+            streams: Arc::clone(&self.streams),
+        };
+        // with the threads held: the driver drains its queue without them, and ends only once a stop that took them has
+        // begun (or it is gone, and the send fails at once), so this waits only while its queue is full
+        if self.commands.send(told).is_err() {
+            stop.store(true, Ordering::Release);
+            if accept.join().is_err() {
+                tracing::error!("Call media's ICE-TCP thread panicked as it stopped");
+            }
+            return Some(TCP_STOPPING.to_string());
+        }
+        threads.tcp = Some(TcpThread { accept, stop });
+        *lock(&self.tcp) = Some(SocketAddr::new(self.bound.ip(), local));
+        None
+    }
+
+    /// Leave [`MediaSlot`] while it is this node's: SIP and TURN find no media from now on.
+    fn leave_slot(&self) {
+        let Some(factory) = self.factory.upgrade() else {
+            return;
+        };
+        let slot = factory.extension(|_| MediaSlot::default());
+        let mut now = lock(&slot.0);
+        if now.as_ref().is_some_and(|now| now.generation == self.generation) {
+            *now = None;
+        }
+    }
+
+    /// Stop now: the driver, ICE-TCP and the registration end (the media ports are let go and the node's row goes),
+    /// the driver's channel and the advert go while they are this node's, and the calls on it end. Once.
+    fn finish(&self) {
+        let Some(threads) = lock(&self.threads).take() else {
+            return;
+        };
+        self.leave_slot();
         self.stop.store(true, Ordering::Release);
-        let _ = command(Command::Stop);
-        if let Some(t) = self.register.take() {
-            let _ = t.join();
+        if let Some(tcp) = &threads.tcp {
+            tcp.stop.store(true, Ordering::Release);
         }
-        if let Some(t) = self.pairings.take() {
-            let _ = t.join();
+        self.nudge.poke();
+        {
+            let mut channel = lock(media());
+            if channel
+                .as_ref()
+                .is_some_and(|(generation, _)| *generation == self.generation)
+            {
+                if let Some((_, sender)) = channel.take() {
+                    // ends its wait at once; the flag ends it otherwise
+                    let _ = sender.try_send(Command::Stop);
+                }
+            }
         }
-        if let Some(t) = self.driver.take() {
-            let _ = t.join();
+        for thread in [
+            threads.register,
+            threads.tcp.map(|tcp| tcp.accept),
+            Some(threads.driver),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if thread.join().is_err() {
+                tracing::error!("A call media thread panicked as it stopped");
+            }
         }
-        if let Some(t) = self.tcp.take() {
-            let _ = t.join();
+        *lock(&self.tcp) = None;
+        let Some(factory) = self.factory.upgrade() else {
+            return;
+        };
+        if let Some(started) = self.advertised {
+            if moqui_core::edge::media::advert(&factory).is_some_and(|advert| advert.started_ms == started) {
+                moqui_core::edge::media::set_advert(&factory, None);
+            }
         }
-        self.turn.take();
-        *lock(media()) = None;
+        if self.registers {
+            end_calls(&factory);
+        }
+    }
+}
+
+/// End the calls on this node's media now that its row is gone, as a lost media node's calls end (`expire#Calls`,
+/// `CerMediaNodeLost`), so their participants are told the call ended rather than wait for the next cleanup.
+fn end_calls(factory: &Arc<ExecutionContextFactory>) {
+    let ran = factory.service_pools().call(|| {
+        let _authz = ExecutionContext::with_current(ExecutionContext::disable_authz);
+        moqui_core::service::sync(EXPIRE_SERVICE, &std::collections::BTreeMap::new()).map(|_| ())
+    });
+    if let Err(err) = ran {
+        tracing::warn!(
+            "Call media stopped, but its calls were not ended now (the next cleanup ends them): {}",
+            err.message()
+        );
+    }
+}
+
+/// The calls' cleanup, which ends a stopped media node's calls.
+const EXPIRE_SERVICE: &str = "org.moqui.call.CallServices.expire#Calls";
+
+/// How long a media node's stop waits for a SIP engine stopping in the same pass to finish first.
+const SIP_FIRST_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a new media node waits for TURN's entry, in the same pass, to tell it TURN's URLs before its first
+/// registration ([`turn_changed`]); past this it registers without them.
+const FIRST_REGISTER_WAIT: Duration = Duration::from_secs(2);
+
+/// A run of a media node, as the listener registry holds it: the node it started, or took over to open the ICE-TCP port
+/// an earlier start of the same settings could not (plans/archive/Runtime-Config.md RC11-c), as TURN takes its server over. Its
+/// stop ([`MediaNode::begin_stop`]) keeps the node's calls through the grace on a thread of its own
+/// ([`stop::GraceStop`]), unless a newer run holds the node, which goes on with it; dropped, it stops the node at once
+/// when it was the node's last run.
+pub(crate) struct MediaNode {
+    shared: Arc<Shared>,
+    stop: stop::GraceStop,
+    /// Its stop stopped the node: no newer run held it ([`Shared::runs`]).
+    stopped: bool,
+    /// It started the node, rather than taking over one that ran.
+    pub(crate) fresh: bool,
+    /// The media socket's bound address.
+    pub(crate) bound: SocketAddr,
+    /// The address browsers are told.
+    pub(crate) public: SocketAddr,
+    /// Why ICE-TCP did not open at this start, when its port is set and it did not.
+    pub(crate) tcp_failed: Option<String>,
+}
+
+impl MediaNode {
+    /// A run that holds `shared` from now on, which it started (`fresh`) or took over.
+    fn holding(shared: Arc<Shared>, tcp_failed: Option<String>, fresh: bool) -> Self {
+        shared.runs.fetch_add(1, Ordering::AcqRel);
+        MediaNode {
+            bound: shared.bound,
+            public: shared.public,
+            shared,
+            stop: stop::GraceStop::default(),
+            stopped: false,
+            fresh,
+            tcp_failed,
+        }
+    }
+
+    /// The node's ICE-TCP listener's bound address, from when it opened until the node's stop.
+    pub(crate) fn tcp(&self) -> Option<SocketAddr> {
+        *lock(&self.shared.tcp)
+    }
+
+    /// Begin to stop, unless a newer run took the node over (it holds it too): that run goes on with it. Else it takes no
+    /// new call from now on and SIP and TURN find no media, its calls go on for `grace` (none: at once), then its ports
+    /// are let go and its calls end. A second begin with no grace ends the grace now.
+    pub(crate) fn begin_stop(&mut self, grace: Option<Duration>) {
+        if !self.stopped {
+            if self.shared.runs() > 1 {
+                return;
+            }
+            self.stopped = true;
+            self.shared.leave_slot();
+            self.shared.draining.store(true, Ordering::Release);
+            self.shared.nudge.poke();
+        }
+        let shared = Arc::clone(&self.shared);
+        self.stop.begin("moqui-rtc-stop", grace, move || {
+            // a SIP engine stopping in the same pass hangs its calls up first: its phone legs are in this media
+            crate::sip::wait_stopped(SIP_FIRST_WAIT);
+            shared.finish();
+        });
+    }
+
+    /// What ends the grace now, while its stop stops the node.
+    pub(crate) fn end_now_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.stopped.then(|| self.stop.end_now_handle())
+    }
+
+    /// Wait up to `wait` for its stop to have let its ports go and ended its calls; at once for a run whose stop left
+    /// the node to a newer run.
+    pub(crate) fn finished(&self, wait: Duration) -> bool {
+        !self.stopped || self.stop.finished(wait)
+    }
+}
+
+/// Dropped, it lets go of the node, and stops it at once when its stop stopped it (the grace ended now) or no other run
+/// holds it (the registry's close, a run dropped with no stop); a run whose node a newer run holds stops nothing.
+impl Drop for MediaNode {
+    fn drop(&mut self) {
+        let others = self.shared.let_go();
+        if self.stopped || others == 0 {
+            let shared = Arc::clone(&self.shared);
+            self.stop.end(move || shared.finish());
+        }
     }
 }
 
@@ -273,7 +718,7 @@ pub(crate) struct MediaConfig {
 /// # Errors
 ///
 /// Why call media cannot start: a setting that does not parse (an empty port is a retired value the boot refuses).
-fn media_config_from(property: &dyn Fn(&str) -> String) -> Result<Option<MediaConfig>, String> {
+pub(crate) fn media_config_from(property: &dyn Fn(&str) -> String) -> Result<Option<MediaConfig>, String> {
     if !moqui_core::context::conf_env::switch_on(&property("media-server@enabled")) {
         return Ok(None);
     }
@@ -354,7 +799,15 @@ pub(crate) fn listen_targets(conf: &moqui_lib::node::MNode) -> Vec<crate::port_c
             Proto::Tcp,
         ));
     }
-    if let Ok(Some(turn)) = turn::settings(&setting, config.bind, config.public, &[]) {
+    // the secret is not a port: a generated one is still CHANGEME in the merged conf here
+    let turn_setting = |selector: &str| {
+        if selector == turn::SECRET {
+            "port check".to_string()
+        } else {
+            setting(selector)
+        }
+    };
+    if let Ok(Some((turn, _))) = turn::settings(&turn_setting, config.bind, config.public) {
         if let Some(port) = turn.port {
             targets.push(Target::optional(
                 TURN_LISTENER,
@@ -393,313 +846,162 @@ pub(crate) fn listen_targets(conf: &moqui_lib::node::MNode) -> Vec<crate::port_c
     targets
 }
 
-/// Starts the media node while `media-server@enabled` is true, and records it and its TURN server in the startup report. A
-/// node that cannot start is logged; the server starts without calls.
-pub(crate) fn start(factory: &Arc<ExecutionContextFactory>) -> Option<RtcNode> {
-    use moqui_core::startup::{Section, State};
-    let node = start_node(factory);
-    let report = moqui_core::startup::report(factory);
-    // a start that recorded nothing returned early on an error it logged
-    report.record_default(
-        Section::Listener,
-        LISTENER,
-        State::failed("see the call media error above"),
-    );
-    // a TURN row nothing recorded: each path records its own, so only one that returned early on an error it logged;
-    // recorded through the listener record when it is missing, so an Off row says any upgrade warning
-    if !report
-        .entries()
-        .iter()
-        .any(|entry| entry.section == Section::Listener && entry.name == TURN_LISTENER)
-    {
-        moqui_core::startup::listener(
-            factory,
-            TURN_LISTENER,
-            State::off(if node.is_some() {
-                "media-server/turn-server@enabled is false"
-            } else {
-                "call media is not running"
-            }),
-        );
-    }
-    node
-}
-
-fn start_node(factory: &Arc<ExecutionContextFactory>) -> Option<RtcNode> {
-    use moqui_core::startup::{listener, State};
-    let setting = |selector: &str| moqui_core::context::conf_env::setting_on(factory, selector);
-    let config = match media_config_from(&setting) {
-        Ok(Some(_)) if moqui_core::edge::front_refuses(factory, "media-server@enabled", true) => {
-            listener(factory, LISTENER, State::off(moqui_core::edge::FRONT_ONLY));
-            listener(factory, TURN_LISTENER, State::off(moqui_core::edge::FRONT_ONLY));
-            return None;
-        }
-        Ok(Some(config)) => config,
-        Ok(None) => {
-            listener(factory, LISTENER, State::off("media-server@enabled is false"));
-            listener(factory, TURN_LISTENER, State::off("call media is not running"));
-            return None;
-        }
-        Err(err) => {
-            tracing::error!("Call media did not start, the server starts without it: {err}");
-            listener(factory, LISTENER, State::failed(err));
-            listener(factory, TURN_LISTENER, State::off("call media is not running"));
-            return None;
-        }
-    };
-    if let Some(busy) = crate::port_check::busy(LISTENER) {
-        listener(factory, LISTENER, State::Skipped(busy));
-        listener(factory, TURN_LISTENER, State::off("call media is not running"));
-        return None;
-    }
-    if config.public.ip().is_unspecified() {
-        tracing::error!(
-            "Call media did not start: media-server@host {} binds every address; set media-server@public-address to the one browsers reach",
-            config.bind
-        );
-        return None;
-    }
-    let socket = match UdpSocket::bind(config.bind) {
-        Ok(socket) => socket,
-        Err(err) => {
-            tracing::error!(
-                "Call media did not start, the media port {} did not bind: {err}",
-                config.bind
-            );
-            return None;
-        }
-    };
-    let bound = socket.local_addr().unwrap_or(config.bind);
-    let public = if config.public.port() == 0 {
-        SocketAddr::new(config.public.ip(), bound.port())
-    } else {
-        config.public
-    };
-    let (tx, rx) = sync_channel(COMMAND_QUEUE);
-    *lock(media()) = Some(tx.clone());
-    recorder::sweep(factory.runtime_dir());
-    let stop = Arc::new(AtomicBool::new(false));
-    let own = own_node(factory);
-    // ICE-TCP, when its port is set: a listener that does not bind is logged, and the UDP media goes on
-    let streams: tcp::Streams = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let mut tcp_public = None;
-    let mut tcp_thread = None;
-    if let Some(port) = config.tcp_port {
-        match std::net::TcpListener::bind((config.bind.ip(), port)) {
-            Ok(listener) => {
-                let local = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                match tcp::start(listener, Arc::clone(&streams), tx.clone(), Arc::clone(&stop)) {
-                    Ok(handle) => {
-                        tcp_public = Some(SocketAddr::new(public.ip(), local));
-                        tcp_thread = Some(handle);
-                    }
-                    Err(err) => tracing::error!("ICE-TCP did not start: {err}"),
-                }
+impl MediaNode {
+    /// Take over the node of `factory` that runs for `config`, opening ICE-TCP if it is set and not open (a pass after a
+    /// start whose ICE-TCP port did not bind, plans/archive/Runtime-Config.md RC11-c), its calls going on; or, with none running,
+    /// bind the media socket for `config` and start the driver, ICE-TCP while its port is set and the registration. An
+    /// ICE-TCP port that does not open is named in [`MediaNode::tcp_failed`] and the UDP media goes on. The node is what
+    /// [`running`] answers from now on. A dedicated edge node registers no row, and a node that takes links advertises
+    /// it in its link Hello.
+    ///
+    /// # Errors
+    ///
+    /// A node of other settings runs, which must stop first (the driver's channel is the process's one); the media socket
+    /// did not bind (with the port check's text), or the driver's thread did not start.
+    pub(crate) fn start(factory: &Arc<ExecutionContextFactory>, config: &MediaConfig) -> Result<MediaNode, String> {
+        if let Some(now) = running(factory) {
+            if !now.shared.takes_over(config) {
+                return Err(format!(
+                    "call media runs already, on {} with other settings, and stops before it starts again",
+                    now.bound
+                ));
             }
-            Err(err) => tracing::error!("ICE-TCP did not start, media-server@tcp-port {port} did not bind: {err}"),
+            let tcp_failed = now.shared.open_missing();
+            return Ok(MediaNode::holding(now.shared, tcp_failed, false));
         }
-    }
-    // the embedded TURN server, while its switch is on: one that does not start is logged, and calls go on without it
-    let turn_node = match turn::settings(&setting, bound, public, &[]) {
-        Ok(Some(settings)) => match crate::port_check::busy(TURN_LISTENER) {
-            Some(busy) => {
-                listener(factory, TURN_LISTENER, State::Skipped(busy));
-                None
-            }
-            None => start_turn(factory, settings),
-        },
-        Ok(None) => {
-            // through the listener record, so the Off row says any upgrade warning (plans/Runtime-Config.md §8.2)
-            listener(
-                factory,
-                TURN_LISTENER,
-                State::off("media-server/turn-server@enabled is false"),
-            );
-            None
-        }
-        Err(err) => {
-            tracing::error!("TURN did not start, calls go on without it: {err}");
-            listener(factory, TURN_LISTENER, State::failed(err));
-            None
-        }
-    };
-    let turn_urls = turn_node
-        .as_ref()
-        .map(|(node, settings)| turn::urls(settings, &node.bound))
-        .unwrap_or_default()
-        .join(",");
-    let turn_arc = turn_node.map(|(node, _)| node);
-    let revoke: Option<driver::Revoke> = turn_arc.clone().map(|node| {
-        let revoke: driver::Revoke = Box::new(move |leg: &str| node.revoke(leg));
-        revoke
-    });
-    let driver = {
-        let factory = Arc::clone(factory);
-        let stop = Arc::clone(&stop);
-        let own = own.clone();
-        let tcp = tcp_public.map(|addr| (addr, Arc::clone(&streams)));
-        std::thread::Builder::new()
-            .name("moqui-rtc-media".to_string())
-            .spawn(move || driver::run(&factory, socket, public, own, rx, tcp, revoke, &stop))
-    };
-    let driver = match driver {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::error!("Call media did not start, its thread did not start: {err}");
-            *lock(media()) = None;
-            return None;
-        }
-    };
-    // an edge node registers no row: its local node keeps it from the link, which advertises it (E7). An all-in-one
-    // node (E12) does both: its own calls' row, and the advert for its paired node's
-    let settings = moqui_core::edge::settings(factory);
-    let advertised = settings.takes_links();
-    if advertised {
-        let advert = moqui_core::edge::media::MediaAdvert {
-            media_address: public.to_string(),
-            turn_urls: turn_urls
-                .split(',')
-                .filter(|url| !url.is_empty())
-                .map(str::to_string)
-                .collect(),
-            started_ms: moqui_core::user::now_millis(),
+        let target = crate::port_check::Target::optional(
+            LISTENER,
+            "media-server@port",
+            config.bind.ip(),
+            config.bind.port(),
+            crate::port_check::Proto::Udp,
+        );
+        let socket = UdpSocket::bind(config.bind).map_err(|err| crate::port_check::explain(&target, &err))?;
+        let bound = socket.local_addr().unwrap_or(config.bind);
+        let public = if config.public.port() == 0 {
+            SocketAddr::new(config.public.ip(), bound.port())
+        } else {
+            config.public
         };
-        moqui_core::edge::media::set_advert(factory, Some(advert));
-    }
-    let register = if settings.edge_node() {
-        None
-    } else {
-        let factory = Arc::clone(factory);
-        let stop = Arc::clone(&stop);
-        std::thread::Builder::new()
-            .name("moqui-rtc-register".to_string())
-            .spawn(move || register_loop(&factory, &own, public, &turn_urls, &stop))
-            .ok()
-    };
-    // a local node's legs are signed with its pairing's secret: the TURN server takes the active pairings only (E16)
-    let pairings = match (&turn_arc, settings.takes_links()) {
-        (Some(turn), true) => {
-            let (factory, stop, turn) = (Arc::clone(factory), Arc::clone(&stop), Arc::clone(turn));
+        let generation = next_generation();
+        let (tx, rx) = sync_channel(COMMAND_QUEUE);
+        // what earlier runs left in the recording spool, at the process's first start only: a recorder of a node stopped
+        // while the server runs may still be storing its last segment from there
+        static SWEPT: AtomicBool = AtomicBool::new(false);
+        if !SWEPT.swap(true, Ordering::AcqRel) {
+            recorder::sweep(factory.runtime_dir());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let own = own_node(factory);
+        let revoke: driver::Revoke = {
+            let factory = Arc::downgrade(factory);
+            Box::new(move |leg: &str| {
+                if let Some(factory) = factory.upgrade() {
+                    revoke_turn(&factory, leg);
+                }
+            })
+        };
+        let driver = {
+            let factory = Arc::clone(factory);
+            let stop = Arc::clone(&stop);
+            let own = own.clone();
             std::thread::Builder::new()
-                .name("moqui-turn-pairings".to_string())
-                .spawn(move || pairings_loop(&factory, &turn, &stop))
-                .ok()
-        }
-        _ => None,
-    };
-    *lock(&factory.extension(|_| RtcAddress::default()).0) = Some(bound);
-    listener(
-        factory,
-        LISTENER,
-        State::on(format!(
-            "udp {bound}{}, advertised as {public}",
-            tcp_public
-                .map(|tcp| format!(", ICE-TCP tcp {}", SocketAddr::new(bound.ip(), tcp.port())))
-                .unwrap_or_default()
-        )),
-    );
-    Some(RtcNode {
-        stop,
-        driver: Some(driver),
-        register,
-        pairings,
-        tcp: tcp_thread,
-        turn: turn_arc,
-        advertised: advertised.then(|| Arc::downgrade(factory)),
-    })
-}
-
-/// The embedded TURN server, recorded in the startup report; one that does not start is logged, and calls go on
-/// without it.
-fn start_turn(
-    factory: &Arc<ExecutionContextFactory>,
-    settings: turn::TurnSettings,
-) -> Option<(Arc<turn::TurnNode>, turn::TurnSettings)> {
-    use moqui_core::startup::{listener, State};
-    match turn::start(factory.runtime_dir(), &settings) {
-        Ok(node) => {
-            listener(
-                factory,
-                TURN_LISTENER,
-                State::on(turn::urls(&settings, &node.bound).join(", ")),
-            );
-            Some((Arc::new(node), settings))
-        }
-        Err(err) => {
-            tracing::error!("TURN did not start, calls go on without it: {err}");
-            listener(factory, TURN_LISTENER, State::failed(err));
-            None
-        }
-    }
-}
-
-/// How often the TURN server's pairings are read again: a new pairing's TURN credentials are taken, and a revoked
-/// one's refused, within this.
-const PAIRINGS_EVERY: Duration = Duration::from_secs(1);
-
-/// On a node that takes links: the active pairings to the TURN server now and whenever they change, until `stop`. A
-/// read that fails keeps the ones before (logged once until one works).
-fn pairings_loop(factory: &Arc<ExecutionContextFactory>, turn: &turn::TurnNode, stop: &AtomicBool) {
-    let mut held: Option<std::collections::HashMap<String, String>> = None;
-    let mut failing = false;
-    let mut next = std::time::Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        if std::time::Instant::now() >= next {
-            next = std::time::Instant::now() + PAIRINGS_EVERY;
-            let read = factory.entity().map_or_else(
-                || Err(moqui_core::context::Error::new("no entity facade")),
-                |facade| {
-                    factory
-                        .service_pools()
-                        .call(move || Ok(moqui_core::edge::media::active_pairings(&facade)?))
-                },
-            );
-            match read {
-                Ok(now) => {
-                    failing = false;
-                    let now: std::collections::HashMap<String, String> = now.into_iter().collect();
-                    if held.as_ref() != Some(&now) {
-                        turn.set_pairings(now.clone());
-                        held = Some(now);
-                    }
-                }
-                Err(err) if !failing => {
-                    failing = true;
-                    tracing::error!(
-                        "TURN: the active pairings were not read, the last ones hold: {}",
-                        err.message()
-                    );
-                }
-                Err(_) => {}
+                .name("moqui-rtc-media".to_string())
+                .spawn(move || driver::run(&factory, socket, public, own, rx, Some(revoke), &stop))
+        };
+        let driver = match driver {
+            Ok(handle) => handle,
+            Err(err) => return Err(format!("its thread did not start: {err}")),
+        };
+        // an edge node registers no row: its local node keeps it from the link, which advertises it (E7). An all-in-one
+        // node (E12) does both: its own calls' row, and the advert for its paired node's
+        let settings = moqui_core::edge::settings(factory);
+        let advertised = settings.takes_links().then(|| {
+            let advert = moqui_core::edge::media::MediaAdvert {
+                media_address: public.to_string(),
+                turn_urls: turn_urls(factory),
+                started_ms: moqui_core::user::now_millis(),
+            };
+            let started = advert.started_ms;
+            moqui_core::edge::media::set_advert(factory, Some(advert));
+            started
+        });
+        let shared = Arc::new(Shared {
+            generation,
+            factory: Arc::downgrade(factory),
+            config: config.clone(),
+            bound,
+            public,
+            stop: Arc::clone(&stop),
+            draining: AtomicBool::new(false),
+            nudge: Nudge::default(),
+            told_turn: Mutex::new(None),
+            advertised,
+            registers: !settings.edge_node(),
+            commands: tx.clone(),
+            streams: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            tcp: Mutex::new(None),
+            runs: AtomicUsize::new(0),
+            threads: Mutex::new(Some(Threads {
+                driver,
+                register: None,
+                tcp: None,
+            })),
+        });
+        // ICE-TCP, when its port is set, told to the driver before any frame can come (the channel is not yet the
+        // process's, and the node not yet registered): one that does not open is named, and the UDP media goes on
+        let tcp_failed = shared.open_missing();
+        *lock(media()) = Some((generation, tx));
+        if !settings.edge_node() {
+            let (on_thread, factory_of) = (Arc::clone(&shared), Arc::clone(factory));
+            let register = std::thread::Builder::new()
+                .name("moqui-rtc-register".to_string())
+                .spawn(move || register_loop(&factory_of, &own, public, &on_thread))
+                .ok();
+            // no run holds the node yet, so nothing has stopped it and taken its threads
+            if let Some(threads) = lock(&shared.threads).as_mut() {
+                threads.register = register;
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        *lock(&factory.extension(|_| MediaSlot::default()).0) = Some(MediaNow {
+            generation,
+            bound,
+            public,
+            shared: Arc::clone(&shared),
+        });
+        Ok(MediaNode::holding(shared, tcp_failed, true))
     }
 }
 
-fn register_loop(
+/// The node's registration: at once with TURN's URLs (once TURN's entry has told them, within [`FIRST_REGISTER_WAIT`]),
+/// again every [`REGISTER_EVERY`] and whenever it is nudged (TURN's URLs changed, it began to drain), and last its row's
+/// removal as it stops.
+fn register_loop(factory: &Arc<ExecutionContextFactory>, own: &str, public: SocketAddr, shared: &Shared) {
+    let mut seen = shared.nudge.count();
+    if lock(&shared.told_turn).is_none() {
+        seen = shared.nudge.wait(seen, FIRST_REGISTER_WAIT);
+    }
+    while !shared.stop.load(Ordering::Acquire) {
+        let draining = shared.draining.load(Ordering::Acquire);
+        register(factory, own, public, &turn_urls(factory).join(","), draining, false);
+        seen = shared.nudge.wait(seen, REGISTER_EVERY);
+    }
+    register(factory, own, public, "", true, true);
+}
+
+fn register(
     factory: &Arc<ExecutionContextFactory>,
     own: &str,
     public: SocketAddr,
     turn_urls: &str,
-    stop: &AtomicBool,
+    draining: bool,
+    stopping: bool,
 ) {
-    let mut next = std::time::Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        if std::time::Instant::now() >= next {
-            register(factory, own, public, turn_urls, false);
-            next = std::time::Instant::now() + REGISTER_EVERY;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    register(factory, own, public, turn_urls, true);
-}
-
-fn register(factory: &Arc<ExecutionContextFactory>, own: &str, public: SocketAddr, turn_urls: &str, stopping: bool) {
     let parameters = std::collections::BTreeMap::from([
         ("instanceId".to_string(), Value::string(own)),
         ("mediaAddress".to_string(), Value::string(public.to_string())),
         ("turnUrls".to_string(), Value::string(turn_urls)),
+        ("draining".to_string(), Value::Bool(draining)),
         ("stopping".to_string(), Value::Bool(stopping)),
     ]);
     let ran = factory.service_pools().call(move || {
