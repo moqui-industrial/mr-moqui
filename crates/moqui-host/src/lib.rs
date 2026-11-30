@@ -631,7 +631,7 @@ pub fn start_server(
 /// port, `webapp-list/webapp[webroot]@http-listen-enabled` and `@http-listen-port`, `@http-bind`,
 /// `cluster-member@https-port` and the rest; plans/archive/Runtime-Config.md §3.2), the embedded cluster in `db/embedded`, and
 /// the framework from `MOQUI_FRAMEWORK` or beside the runtime. For a program that hosts the node itself, such as the desktop app
-/// (plans/Mobile-Desktop.md, configuration 2). Drop the returned server to stop it and the postmaster.
+/// (plans/archive/Mobile-Desktop.md, configuration 2). Drop the returned server to stop it and the postmaster.
 ///
 /// # Errors
 ///
@@ -641,7 +641,7 @@ pub fn start_embedded(runtime_dir: &std::path::Path) -> Result<Server, moqui_lib
 }
 
 /// [`start_embedded`], with `ports` false for a node with no HTTP or cluster port at all: the host reaches it in
-/// process only ([`Server::in_process`]), as the desktop app's window does (plans/Mobile-Desktop.md, configuration 2).
+/// process only ([`Server::in_process`]), as the desktop app's window does (plans/archive/Mobile-Desktop.md, configuration 2).
 /// The other listeners (SSH, SMTP, calls) open only as their properties ask, as on any node.
 ///
 /// # Errors
@@ -2315,9 +2315,9 @@ fn boot_server_factory(
     // the chat bridges' delivery worker (plans/archive/Comms-Framework.md §4.1), after the cluster so its leases name the instance;
     // its first round picks up what a crash left
     moqui_core::service::chat_bridge::start(&factory);
-    // the chat push worker (plans/Comms-Messaging.md §7.3), the same way: its first round takes what a crash left
+    // the chat push worker (plans/archive/Comms-Messaging.md §7.3), the same way: its first round takes what a crash left
     moqui_core::service::chat_push::start(&factory);
-    // the chat expiry worker (plans/Comms-Messaging.md §18.3 phase 16): disappearing messages at their time
+    // the chat expiry worker (plans/archive/Comms-Messaging.md §18.3 phase 16): disappearing messages at their time
     moqui_core::service::chat_expiry::start(&factory);
     moqui_core::startup::integration(
         &factory,
@@ -2451,6 +2451,9 @@ impl Drop for ServeProcess {
         self.facade.take();
         self.sim.take();
         self.db.take();
+        // The last line of a shutdown, after the listeners, telemetry and database have stopped: on stderr, as the
+        // telemetry exporter that carries the log has shut down already.
+        eprintln!("Moqui server shutdown complete");
     }
 }
 

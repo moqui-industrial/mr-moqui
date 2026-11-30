@@ -736,7 +736,7 @@ production members an explicit `true` or `false` is named on one kind of member 
 every member made from a dev member writes `dev`, which stays off on a production member.
 
 **The ways back** to a server with no way in over the network. First the operator socket, on the server itself, which
-needs no listener: `moqui operator listeners` lists them (`surface` is the same) with the services carried on each,
+needs no listener: `moqui operator listeners` lists them with the services carried on each,
 on or off (`service mcp off (off while llm-facade@enabled is off)`, `(not in this build)`), and `moqui operator listener
 <name> on|off [--reason TEXT] [--now] [--port N] [--host H] [--access open|login|key] [--no-persist]` switches one as
 `set#Listener` does, for root and the socket's group, with no lockout guard (the socket is itself a way back) and the
@@ -1548,9 +1548,17 @@ moqui operator secret put NAME           # keep a secret (echo off, stdin, or --
 moqui operator secret list               # the kept secrets' names, kinds and generations
 moqui operator secret rm NAME
 moqui operator listeners                 # each listener: state, address, since when and why, connections
+moqui operator surface                   # the role report: build, listeners, integrations, key files, privileged accounts
 moqui operator listener HTTPS on         # the way back to a server with every listener off (--reason to turn one off)
 moqui operator listener HTTPS on --service dav   # a service carried on a listener (the names listeners prints)
 ```
+
+**The role report** (`moqui operator surface`, Sealed-Secrets §3.9): for the serving node, the build's package and
+features and what it leaves out, each listener as `listeners` prints it, each integration and its state, each key file
+on disk (a TLS private key in `runtime/cert`, `db/edge_member_key`, a QZ Tray `qz-private-key.pem`: a usable key
+on disk, whose secret belongs in the seal's store), the names of secrets `runtime/.env` still sets (never a value),
+and the accounts in privileged groups. Compare it with what the node's role needs; a manager reads the same report
+over its link (`surface-report`).
 
 **Methods** (`seal@method`, or `init --method`):
 
@@ -1637,6 +1645,7 @@ No secret is in `runtime/.env` or the runtime directory ([Sealed-Secrets](../pla
 |---|---|---|
 | Bootstrap secrets, needed before the database opens: `entity-facade@crypt-pass` and `@crypt-pass-old`, each datasource's `password` (the embedded Postgres superuser's is the transactional datasource's), a cluster member's own edge key (`edge-member-key`) | `seal.json`, sealed under a key derived from the root key | `init` makes the crypt pass, the first start the embedded password and the edge key; an operator puts the others |
 | Every other secret: the generated keys (`session-config@cookie-key`, `ssh-server@host-key`, `git-server@lfs-token-key`, the cluster TLS pair, `edge@link-key`, `acme@account-key`, `push/web@vapid-key`, the DKIM key, ...), what pairing and the edge setup write, and what an operator puts | the `moqui.security.SecretValue` table, AES-256-GCM under the SecretValue data key with the name and generation as associated data | Made on first use; shared by every member of a cluster through the database |
+| The keyring's data keys (the encrypted entity fields' key first) | `moqui.security.SecretKeyring` rows, each wrapped under the keyring key, which `seal.json` keeps under the root key, with the newest generation of each purpose | Made on first use; a row dropped or put back is refused (below) |
 | ACME certificates' keys | their `AcmeCertificate` row, encrypted | Served from memory; only `fullchain.pem` is written |
 | An operator's own TLS key | the secret `tls-key/<name>` beside `runtime/cert/<name>.crt` | `moqui operator secret put tls-key/<name> --file <key>`; a key file still serves, and is named in a warning |
 
@@ -1651,6 +1660,13 @@ echo off, from standard input (a whole PEM piped in), or with `--file`, and is n
 kinds and generations only. A script's `System.getProperty` answers no name the store keeps. Admin's write-only fields
 (connections, OAuth providers) keep their own encrypted rows. Code reads a secret by its handle
 (`ExecutionContextFactory::secret`, `conf_env::secret`), a value cleared when dropped.
+
+`seal.json` names the newest generation of each keyring purpose, so a database whose key rows were dropped or put back
+to older ones is refused. A database that holds no key row and no encrypted value (a new one, or `./moq clean-dev`,
+which keeps the seal) has its keys made again, with a warning. One that lost its key rows but holds encrypted values is
+refused until the `SecretKeyring` rows come back from a backup (with the database's own backup they do), or an
+operator accepts the loss: `moqui operator keyring-reset field --accept` makes a new key above every generation, and
+the values under the lost key read as `_DECRYPT_FAILED_`.
 
 The embedded Postgres password is handed to the cluster's tools in their environment (`PGPASSWORD`) only while they run
 (`moqui save-db` and `load-save` read it from the runtime's seal too), and initdb reads it from a new owner-only file
@@ -2752,7 +2768,7 @@ every package; the manager's end needs `instances` too). The instance opens no p
   restart, drain and undrain, put-secret (`moqui operator secret put`'s rules), deploy-component (Component-Deploy's
   deploy: with no signature the manager's own, the pinned link standing for the permission, so the instance needs no
   attestation secret; M3's deploys and rollbacks send it), export-seal (the recovery
-  bundle, wrapped values only) and surface-report (Sealed-Secrets S12: "not built"). On the manager each is checked
+  bundle, wrapped values only) and surface-report (the role report of `moqui operator surface`, as JSON). On the manager each is checked
   against the instance's environment and the caller: INSTANCE_ADMIN, and a member of the environment's approver group
   when it names one. On the instance they run as the link's one identity, which runs only these commands: a command it
   does not know is refused, and nothing on the link runs an arbitrary service.

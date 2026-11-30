@@ -60,7 +60,7 @@ inline script and no inline event handler, and the settings are a data block:
 
 The settings are built in `includes/QvtConfig.js`, which `qapps.xml` runs. `/qapps/clientConfig` answers the same as JSON
 for a client that signs in by key and has no `/qapps` page (the desktop app's bundled shell,
-[Mobile-Desktop](../../plans/Mobile-Desktop.md#configuration-3-offline-capable-client-of-a-remote-server)): for the runtime build, with no `sessionToken` and an empty `pageTraceId`, and with `server` `{name,
+[Mobile-Desktop](../../plans/archive/Mobile-Desktop.md#configuration-3-offline-capable-client-of-a-remote-server)): for the runtime build, with no `sessionToken` and an empty `pageTraceId`, and with `server` `{name,
 moquiVersion, clientApi}` (`clientApi` is the version of what that client reads and calls: 2 added
 `renewClientDevice`, 3 Compose's `clientRef`). `qvt.start(config)` takes
 settings given to it in place of the data block.
@@ -1352,7 +1352,7 @@ the same caller (a user, or for an outside call the same number) called in the 3
 (`ChatPushServices.filter#RingUsers`; when that check fails, everyone rings, logged).
 
 **Chat push.** A chat message reaches the devices of the members who should hear of it through the chat push worker
-(`service/chat_push.rs`, `org.moqui.chat.ChatPushServices`; [Comms-Messaging](../../plans/Comms-Messaging.md) §7), not
+(`service/chat_push.rs`, `org.moqui.chat.ChatPushServices`; [Comms-Messaging](../../plans/archive/Comms-Messaging.md) §7), not
 `send#WebPush`: `append#Event` writes a `ChatPushJob` in the message's transaction, and after the commit the worker
 applies the room's level (All; Mentions, also for a muted room: the user's mentions, replies and thread replies;
 Nothing), leaves out a user who has read it, holds the pushes of a user on do not disturb until it ends (one summary

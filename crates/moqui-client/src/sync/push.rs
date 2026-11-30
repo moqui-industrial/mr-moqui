@@ -13,7 +13,7 @@
  */
 
 //! The chat pushes of an account's `/notws`, which the host holds for its pages (`sockets.rs`), written into its store
-//! too (plans/Mobile-Desktop.md §6, MD4), so what came while the app ran is there offline. The frames are those
+//! too (plans/archive/Mobile-Desktop.md §6, MD4), so what came while the app ran is there offline. The frames are those
 //! `ChatServices.xml` documents ("The pushes"):
 //!
 //! - `chatRoom:<id>`, kind `event`: a new event. A message (or a pin, or another event the timeline lists) is kept and
@@ -30,7 +30,7 @@
 //! - `chatUser:<me>`, kind `room`, action `left`: the room and its events forgotten. A room joined or changed carries
 //!   no row; the next room list brings it.
 //! - `chatRoom:<id>`, kind `expired` (`before`, `eventSeqList`): disappearing messages went on the server
-//!   (plans/Comms-Messaging.md phase 16); those listed, and every event of the room due by `before`, go here too with
+//!   (plans/archive/Comms-Messaging.md phase 16); those listed, and every event of the room due by `before`, go here too with
 //!   the room's kept pages (`offline::expire_room`). Each room push first sweeps what is due by this device's clock.
 //!
 //! A push that comes twice (the shell's socket and an app window's) changes nothing the second time: one at or below
@@ -149,7 +149,7 @@ fn room_push(store: &Store, me: &str, room: &str, message: &Value) -> Result<(),
             let Some(fields) = message["fields"].as_object() else {
                 return Ok(());
             };
-            // a view-once message opened by someone (plans/Comms-Messaging.md phase 16): what could open it leaves the
+            // a view-once message opened by someone (plans/archive/Comms-Messaging.md phase 16): what could open it leaves the
             // disk (the page asks the server again once online, and the room's feed reads the message again)
             if fields.get("viewOnceChanged").and_then(Value::as_bool) == Some(true) {
                 change_event(store, room, seq, |target| {

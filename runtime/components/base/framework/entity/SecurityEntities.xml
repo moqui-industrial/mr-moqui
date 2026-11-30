@@ -854,12 +854,12 @@ along with this software (see the LICENSE.md file). If not, see
         <description>A device a user gets pushes on, by provider (pushProviderEnumId). PushWeb: a browser's Web Push
             subscription (the Push API's PushSubscription). A browser has one endpoint; storing it for another user moves
             it, so pushes never cross an account switch. Logout deletes it. PushFcm: a native app's Firebase Cloud
-            Messaging registration (register#PushDevice, plans/Mobile-Desktop.md §5), its token in endpoint, tied to the
+            Messaging registration (register#PushDevice, plans/archive/Mobile-Desktop.md §5), its token in endpoint, tied to the
             device key it was registered with (loginKey): revoking the key deletes it, renewing the key moves it to the new
             key, and one whose key has ended is deleted at the next push. Either one the push service answers as gone
             (Web Push 404 or 410, FCM UNREGISTERED or INVALID_ARGUMENT), or one that fails repeatedly, gets a disabledDate
             and is not sent to again; the chat push worker deletes an FCM registration FCM answers as gone. PushUnified: a
-            native app's UnifiedPush distributor endpoint (plans/Comms-Messaging.md §7.4, a phone without Google Play),
+            native app's UnifiedPush distributor endpoint (plans/archive/Comms-Messaging.md §7.4, a phone without Google Play),
             registered as an FCM token is and pushed to as Web Push is. A native app gives its push public key and auth
             secret at register#PushDevice, so what is pushed to it is encrypted to it (RFC 8291) on FCM too. The counts
             and dates after failureCount are the device's push health (the System Push Health screen).</description>
@@ -1129,6 +1129,23 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="secretName" type="text-medium" is-pk="true"/>
         <field name="generation" type="number-integer"/>
         <field name="sealedValue" type="text-very-long"/>
+    </entity>
+
+    <entity entity-name="SecretKeyring" package="moqui.security" use="configuration" cache="never">
+        <description>A data key of this server's keyring (plans/Sealed-Secrets.md §3.1, S1): one version of one
+            purpose's key, such as "field" for the encrypted entity fields. The key is wrapped with AES-256-GCM under the
+            keyring key, which seal.json keeps wrapped by the root key, with the key id, purpose, state and generation as
+            associated data: a row whose state or purpose a writer of the database changes does not open, and seal.json
+            names the newest generation of each purpose, so a row dropped or put back is seen. A state is active (new
+            values are written under it), decrypt-only (until the rewrap moves every value off it) or retired. Opened only
+            by the server's own code (moqui_core::seal::keyring); a find gives ciphertext.</description>
+        <field name="keyId" type="id" is-pk="true"/>
+        <field name="purpose" type="id"/>
+        <field name="generation" type="number-integer"/>
+        <field name="state" type="id"/>
+        <field name="wrappedKey" type="text-medium"/>
+        <field name="createdDate" type="date-time"/>
+        <field name="retiredDate" type="date-time"/>
     </entity>
 
 </entities>

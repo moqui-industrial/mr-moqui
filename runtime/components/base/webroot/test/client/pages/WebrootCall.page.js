@@ -1,4 +1,4 @@
-// The call store's rules of a call's flow (js/WebrootCall.js; plans/Comms-Messaging.md §8.3 items 1-7, phase 4), in the
+// The call store's rules of a call's flow (js/WebrootCall.js; plans/archive/Comms-Messaging.md §8.3 items 1-7, phase 4), in the
 // page with no media and no server: where a call shows, the prompt when the other side's video comes or goes, Move to
 // this device's choice and its push, and the quick text of a declined call (an encrypted room's sealed, never plain).
 const call = moqui.call;
@@ -263,7 +263,7 @@ test("call waiting: a refused hold keeps the call and answers nothing; a held le
     }
 });
 
-// plans/Comms-Messaging.md §8.3 items 4, 5 and 7, the mobile app's side: the speaker button chooses the native call's
+// plans/archive/Comms-Messaging.md §8.3 items 4, 5 and 7, the mobile app's side: the speaker button chooses the native call's
 // route, the app's picture-in-picture shows the video only, and Telecom's hold and resume reach the call
 test("the mobile app's native call: its audio routes, picture-in-picture, Telecom's hold, and the held call left", async () => {
     reset();
@@ -487,6 +487,24 @@ test("another's snapshot asks the presenter first, and the one taken over is tol
         moqui.confirmAction = prior.confirm; moqui.notifyMessages = prior.notify;
         call.snapshotBoard = prior.snapshot; call.nameOf = prior.nameOf;
         preview.remove();
+        Object.assign(state, {stage: {kind: null, callLegId: null, requests: []}, stageRevision: -1});
+        reset();
+    }
+});
+
+test("a stage change moves the call's revision with no new view: the call's actions send the revision it moved to", async () => {
+    reset();
+    try {
+        Object.assign(state, {current: "SR", legId: "ME", stageRevision: -1, shareMode: "CsmAnyone", sharing: false});
+        state.calls.SR = {callSessionId: "SR", revision: 30, participants: []};
+        call.stageFrame({rtc: "stage", callSessionId: "SR", revision: 32, shareModeEnumId: "CsmAnyone",
+            stage: {kind: "screen", callLegId: "BOB", requests: []}});
+        assert.equal(state.calls.SR.revision, 32, "Add person, transfer, hold and merge are not refused as stale");
+        call.stageFrame({rtc: "stage", callSessionId: "SR", revision: 31, shareModeEnumId: "CsmAnyone",
+            stage: {kind: "screen", callLegId: "BOB", requests: []}});
+        assert.equal(state.calls.SR.revision, 32, "an older stage frame does not move it back");
+    } finally {
+        delete state.calls.SR;
         Object.assign(state, {stage: {kind: null, callLegId: null, requests: []}, stageRevision: -1});
         reset();
     }
@@ -747,15 +765,19 @@ test("an encrypted call's native share: the app gets the screen leg's own keys a
     const sends = [], delivered = [];
     moqui.crypto = {onToDevice: () => () => {}, devicesOf: async () => [],
         sendToDevices: async (targets, type, content) => { sends.push({targets, type, content}); return {sent: 1, devices: targets}; }};
-    const roster = (bobGeneration) => ({callSessionId:"EK", status:"active", participants:[
+    const roster = (bobGeneration, screen = true) => ({callSessionId:"EK", status:"active", participants:[
         {userId:"ann", legs:[{callLegId:"ME", status:"answered", deviceId:"DA", keyIndex:1, keyGeneration:1},
-            {callLegId:"SCR", status:"answered", type:"screen", deviceId:"DA", keyIndex:3, keyGeneration:1}]},
+            ...(screen ? [{callLegId:"SCR", status:"answered", type:"screen", deviceId:"DA", keyIndex:3, keyGeneration:1}] : [])]},
         {userId:"bob", legs:[{callLegId:"BOB", status:"answered", deviceId:"DB", keyIndex:2, keyGeneration:bobGeneration}]}]});
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     try {
         keys.begin("EK", "ME");
+        keys.onView(roster(1, false));
+        await keys.rotate();
+        sends.length = 0;
         keys.onView(roster(1));
         await keys.addSender("SCR", async (k) => { delivered.push({...k, at: sends.length}); });
+        assert.equal(sends[0].content.callLegId, "SCR", "send the first screen key before replacing the existing page key");
         await wait(300);
         await keys.rotate();
         const own = sends.filter((s) => s.content.callLegId === "ME"), screen = sends.filter((s) => s.content.callLegId === "SCR");

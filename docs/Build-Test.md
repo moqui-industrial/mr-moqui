@@ -530,7 +530,7 @@ sccache outside `./moq` too, set `RUSTC_WRAPPER=sccache` in the shell.
 
 `./moq desktop` runs, and `./moq desktop build` bundles, the desktop app in `crates/moqui-desktop`: a node, or a client of a
 remote server, in a Tauri 3 (alpha) window on Chromium (CEF). It is not a workspace member, so the server builds need none of this. What it is and
-how it runs are in its [README](../crates/moqui-desktop/README.md) and [Mobile-Desktop](../plans/Mobile-Desktop.md).
+how it runs are in its [README](../crates/moqui-desktop/README.md) and [Mobile-Desktop](../plans/archive/Mobile-Desktop.md).
 
 Prerequisites, beyond those of the server build:
 
@@ -620,6 +620,7 @@ scripts/check-android.sh                     # clippy for both Android targets: 
 scripts/android-smoke.sh                     # when asked, not in test-all: ready line, frame check, relaunch
 scripts/android-maps-offline.sh              # acceptance MapsOfflinePackage, when asked: offline map packages
 scripts/android-location-share.sh            # acceptance LocationShareWalk's phone half, when asked: live location
+scripts/android-screen-share.sh              # the native screen share walk, when asked: server, Chromium, two passes
 # For debug sign-in, start this server in a separate terminal (plain HTTP is off by default; --http-port turns it on).
 moqui_conf__webapp_list__webapp__WEBROOT__http_bind=127.0.0.1 \
 moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=false ./moq run --http-port 8080
@@ -725,7 +726,7 @@ In the Play Console, once:
   (TLS); the user can delete it by signing out on a shared device or removing the account. No backup is made
   (`allowBackup` off).
 - **Remote code:** the app shows the user's server's screens in its WebView; whether that is fine under Play's device
-  and network abuse policy is a decision for the release ([Mobile-Desktop §9](../plans/Mobile-Desktop.md), Android,
+  and network abuse policy is a decision for the release ([Mobile-Desktop §9](../plans/archive/Mobile-Desktop.md), Android,
   open).
 
 ## The moq script

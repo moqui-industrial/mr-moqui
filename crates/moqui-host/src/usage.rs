@@ -556,10 +556,15 @@ proofs and their results. A passing feature filed under no requirement fails the
 says what the specs may assume of the server: fixtures with --serve, whose server made the suite's
 fixtures, else deployment, where no fixture user signs in and a spec takes an account from --param.
 
+--compare runs the specs of test/compare instead, which run each step on a Moqui Java server
+(--param java=URL) and on the run's server and fail where the answers differ, after the masks and
+the reviewed differences of the component's test/compare/rules.json (docs/dev/JS-Test-Client.md).
+
   moqui test-client framework
   moqui test-client framework --serve
   moqui test-client framework --proofs --serve
   moqui test-client framework --proofs --server https://test.example.com --param user=auditor
+  moqui test-client framework --compare --serve --param java=http://localhost:8080
   moqui test-client framework --spec SecurityAuthn --param user=john.doe
   moqui test-client runtime/components/addon/my-site/test/client --server https://test.example.com
   moqui test-client --server http://localhost:8081 --wait 120 --junit build/test-results
@@ -581,6 +586,8 @@ Options:
                                   across test/ and test/acceptance/.
   --proofs                        Run the security proofs of test/proofs in place of test/client,
                                   and write the summary by requirement (proofs.json, proofs.md).
+  --compare                       Run the specs of test/compare in place of test/client: each step
+                                  on the Java server of --param java=URL and on this run's server.
   --profile fixtures|deployment   What the specs may assume of the server (the profile global):
                                   fixtures with --serve, else deployment; needsFixtures(what) skips
                                   a feature in the deployment profile.
@@ -847,9 +854,17 @@ moqui operator <command> [--socket PATH]
                              A new entity-facade@crypt-pass needs --force; the old one becomes crypt-pass-old
     secret list              The kept secrets' names, kinds (bootstrap or value) and generations
     secret rm NAME           Remove a kept secret (not a crypt pass or a datasource password)
+    keyring-reset PURPOSE --accept
+                             Accept the loss of the keyring's PURPOSE keys (field, ...) that the database no longer
+                             holds: a new active key is made and recorded in seal.json, and values written under
+                             the lost keys stay unreadable. Restore the SecretKeyring rows from a backup instead
+                             where there is one
     listeners                Each listener of the serving server: its state, address, since when and why, its
                              connections, what waits for a restart and its last error, and the services carried
-                             on it, each on or off (surface is the same)
+                             on it, each on or off
+    surface                  The role report (plans/Sealed-Secrets.md 3.9): the build's package, features and
+                             what it leaves out, the listeners, the integrations, the key files on disk, the
+                             secrets runtime/.env still sets (names only) and the accounts in privileged groups
     listener NAME on|off [--reason TEXT] [--now] [--port N] [--host H] [--access open|login|key]
              [--service S [--service-value V]] [--confirm-public-http] [--confirm-dependents] [--no-persist]
                              Turn a listener (HTTP, HTTPS, gRPC, SSH, SMTP, XMPP, SIP, \"Call media\", TURN) on or
@@ -1239,7 +1254,7 @@ pub fn command_usage(command: &str) -> Error {
         "operator" => {
             "moqui operator status | init [--method M | --take-shares | --from FILE] | unseal [--recovery] | seal \
              | rekey --method M | rotate-root | export-seal FILE | secret put NAME [--file PATH] [--force] | secret list \
-             | secret rm NAME | listeners | listener NAME on|off [--reason TEXT] [--now] [--port N] [--host H] \
+             | secret rm NAME | keyring-reset PURPOSE --accept | listeners | listener NAME on|off [--reason TEXT] [--now] [--port N] [--host H] \
              [--access M] [--service S [--service-value V]] [--confirm-public-http] [--confirm-dependents] \
              [--no-persist] [--socket PATH]"
         }

@@ -20,7 +20,7 @@
 //! there, and the two SFUs' relay messages go between them with the same latency, as the host's cluster send to one
 //! node carries them. [`Net::link_up`] false cuts the leg node off from the origin, datagrams and messages both.
 //!
-//! The network tests of plans/Comms-Messaging.md §8.4 (`network_tests.rs`) shape each client's link with an
+//! The network tests of plans/archive/Comms-Messaging.md §8.4 (`network_tests.rs`) shape each client's link with an
 //! [`Impairment`] each way ([`Client::up`], [`Client::down`]): random and burst loss, jitter that reorders, a capacity,
 //! extra delay and a cut (an outage). A client may also move: [`Net::rebind`] gives it a new public address behind a
 //! NAT without its knowing, [`Net::move_to`] a new interface (Wi-Fi to mobile data) with an ICE restart, and
@@ -199,6 +199,8 @@ pub struct Client {
     pub keyframe_asked: bool,
     /// The keyframe requests (PLI or FIR) this client got.
     pub keyframe_requests: usize,
+    /// The latest REMB received from the SFU.
+    pub remb_bps: Option<u64>,
     frame: u64,
     /// The audio level each audio frame carries, in negative dBov (0 loudest).
     pub audio_level: i8,
@@ -390,6 +392,7 @@ impl Net {
             last_audio: HashMap::new(),
             keyframe_asked: true,
             keyframe_requests: 0,
+            remb_bps: None,
             frame: 0,
             audio_level: -30,
             screen_mid: None,
@@ -900,6 +903,9 @@ impl Net {
                                 }
                                 c.last_audio.insert(from, d.data.to_vec());
                             }
+                        }
+                        Event::EgressBitrateEstimate(str0m::bwe::BweKind::Remb { estimate, .. }) => {
+                            c.remb_bps = Some(estimate.as_u64());
                         }
                         Event::KeyframeRequest(_) => {
                             c.keyframe_asked = true;

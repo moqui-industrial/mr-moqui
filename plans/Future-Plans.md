@@ -34,8 +34,9 @@ is left, by stream; the designs are in the archived plan and the interface guide
   from a calendar, and users' own schedules in the screens; queue skills, priorities, callbacks and reports.
 - **Chat bridges** ([Chat-Bridges](../docs/interfaces/Chat-Bridges.md)): external actors' mentions, read markers, typing
   and presence; native endpoints (C3, C6).
-- **SMS** ([SMS](../docs/interfaces/SMS.md)): group texts; calls through an IVR menu or a queue linked to the number
-  pair's room (who sees the room is a decision to make: the number's routes reach no queue agents).
+- **SMS** ([SMS](../docs/interfaces/SMS.md)): calls through an IVR menu or a queue linked to the number pair's room (who
+  sees the room is a decision to make: the number's routes reach no queue agents). Group texts are built
+  ([Comms-Messaging](archive/Comms-Messaging.md) phase 9).
 - **Encrypted chat** ([Chat-Keys](../docs/interfaces/Chat-Keys.md)): secret storage of the cross-signing keys (a restored
   device is not cross-signed); MSC4268 key bundles for members who join later; Create from on an encrypted message with
   the user's consent; a decrypted file's blob URL freed when its message scrolls out; a recent sign-in check that a
@@ -48,6 +49,65 @@ is left, by stream; the designs are in the archived plan and the interface guide
   updates, IM Advanced XEP-0398, XEP-0153, XEP-0048, XEP-0049 and XEP-0223); MUC configuration, moderation and private
   messages; reactions in the archive; offline delivery outside MAM; XEP-0184 receipts; stanzas between XMPP sessions on
   different nodes; revoking an XMPP user's TURN credential.
+
+**Messaging** (from [Comms-Messaging](archive/Comms-Messaging.md), archived 2026-11-29 with its phases 0 to 22 built).
+The next batch, the phases' follow-ups, the SIM texts, the default phone app, the Android contacts sync and the
+iMessage adapter, is [Comms-Messaging2](Comms-Messaging2.md); the checks on a phone and with live providers are in
+[Testing-Needed](Testing-Needed.md#comms-on-a-phone). After them:
+- **Signal adapter** ([its §13.3](archive/Comms-Messaging.md#133-per-network)): a linked device, as Signal Desktop
+  is, through `signal-cli` (GPL-3, Java) in daemon mode over JSON-RPC; an adapter `signal.rs` with a bridge type
+  `CbtSignal`, each Signal chat and group a room of the bridge's owner, behind a cargo feature and marked experimental;
+  a call shows "open Signal". The server decrypts and stores bridged messages, and the room says so ("Your server can
+  read them"); Signal can change its protocol or unlink a device idle for a few weeks. Left out of Comms-Messaging2 on
+  2026-11-30 for those reasons. Decided for when it is built ([Comms-Messaging2 §7](Comms-Messaging2.md#7-decisions)):
+  MR Moqui does not bundle `signal-cli`, the operator installs and runs it as a service at an address the bridge names,
+  and a System screen shows its health.
+- **History imports** ([its §15](archive/Comms-Messaging.md#15-moving-history-in)): GroupMe's whole history (phase 14
+  catches a room up from its last message only), the old XMPP account's archive (MAM) or an export, and an export of a
+  user's own history again. Each idempotent on an outside id. The SIM and iMessage backfills come with their pieces in
+  Comms-Messaging2, Signal's with its adapter.
+- **Encrypted polls and events together**: answers as encrypted messages, counted on the devices; until then an
+  encrypted room has neither (decided 2026-11-18). Needs its design.
+- **GIF search**, once a provider is chosen (stickers are local only, decided 2026-11-17).
+- **Personal RCS** ([§16.4](archive/Comms-Messaging.md#164-phased-plan) RCS phase 3, experimental): a Google Messages
+  for Web bridge, `mautrix-gmessages` behind the Matrix appservice API (C6c above) or a separate AGPL sidecar on
+  `libgm`, with `gmessages.rs` behind a cargo feature, its pairing screen and health. It needs a phone that keeps the
+  number on its SIM with Google Messages (§13.4 choice B or C), the ToS and AGPL risks accepted, and plaintext stored on
+  the server ([§19.4](archive/Comms-Messaging.md#194-open-rcs) Q5 to Q7). Watch items (RCS phase 4): the EU DMA Article
+  6(7) eligibility terms (draft due 2027-02-01), Android 18's Messages APIs, GrapheneOS's RCS client, providers' RBM
+  typing events and onboarding countries.
+- **Business RCS beyond phases 10 and 13**: Telnyx RCS and its capability lookup (optional); the person's typing in;
+  carousels and provider content from the composer; calendar, location and share-location suggestions (Sinch);
+  linking a reply to the card it answers. Taking it live is the operator's decision on §19.4 Q1 to Q4: a brand agent's
+  name rather than the user's number, the vetting and launch fees, the use case, the countries.
+- **Contacts beyond the sync** ([§14.8](archive/Comms-Messaging.md#148-android-contacts-app)): a Contacts screen in the
+  app with each person's networks, a one-time import of the phone's other contacts with duplicates merged, favorites
+  and groups as CardDAV categories, sharing a contact as a vCard message, caller names from `call-context` for every
+  kind of call and text, and writing a phase 22 merge into the app's contacts.
+- **Other networks' questions** ([§19.3](archive/Comms-Messaging.md#193-open-other-networks)): whether a phone keeps a
+  SIM line after the port; stories, if wanted.
+- **What the phases left out**, each listed in its entry of [§18.3](archive/Comms-Messaging.md#183-the-phases):
+  - Encrypted chat: search on the device (in memory over what it decrypted, decided 2026-11-16), dehydrated devices,
+    Matrix secret storage, signing in a new device by QR from another, revoking stale devices, turning a room's
+    encryption on or off (phase 12); a phone notification's text in an encrypted room only if daily use asks for it.
+  - Block and spam: a provider's report API, Telnyx's lookup, learned weights; hiding a blocked number in group texts
+    and rooms; a blocked person's reactions, votes and read markers; calls judged as spam (phase 11).
+  - GroupMe: edits, deletes and replies out; typing, read receipts, polls, events, galleries, other reactions, video and
+    files; the whole roster; OAuth; WebSocket; bots (phase 14).
+  - Scheduled send: recurring messages and reminders, snooze, notes, scheduling a forward, poll or voice note, the
+    terminal and XMPP, the rail's mark (phase 15).
+  - Disappearing messages: a timer from reading, per message, a user default, custom durations; clearing a shown
+    notification; view-once for files and voice notes; scrubbing backups (phase 16).
+  - Invites: guests without an account and sign-up from a link; links in direct, record and phone rooms; an in-app QR
+    scanner; a push for requests; bans; Android App Links (phase 17).
+  - Text members: one short code for many rooms; group MMS to members; edits, reactions and files to them; history for a
+    new member; quiet hours (phase 18).
+  - Events: in encrypted rooms (above), recurring, answers by text, a place limit and waiting list, GroupMe's native
+    events, floating times (phase 19).
+  - Stickers and location: map images and geocoding, saving another's sticker, vector stickers, imported packs,
+    GroupMe's location attachment out (phase 20); Check In is in [Maps](#maps).
+  - One-time codes and photos: Copy on the desktop and the web, codes in mail, autofill, video compression, a
+    remembered Original (phase 21).
 
 **Whiteboards and screen share** (from [Comms-Whiteboard](archive/Comms-Whiteboard.md), archived 2026-11-25; its §9):
 - **Process editing on a board** (its §7): a bound board over a structured model (a HEMP story, a BOSS flow map, a
@@ -73,6 +133,30 @@ and reputation scoring for mail, internal mail, public forms and outside chat, i
 the plan's [Later row](Edge-Node2.md#5-phases): a PASS read cache on the edge node, monitoring over the link, sealing
 queued items, media cascading between a local node and the edge node, the voicemail fallback following rules and
 schedules, QUIC and DANE.
+
+## Desktop and mobile apps
+
+From [Mobile-Desktop](archive/Mobile-Desktop.md), archived 2026-11-30, with MD1 to MD6 built. What is open for the first
+release is in [Remaining-Work](Remaining-Work.md#desktop-and-mobile-apps), and the exit checks in
+[Testing-Needed](Testing-Needed.md#desktop-and-mobile-apps-for-v010). After it:
+
+- **iOS** (MD7): MT1 and MT2 again, with PushKit, CallKit and APNs (the server's push has FCM only, `service/fcm.rs`),
+  and the Keychain for the device keys; offline map packages and live location sharing with it (see [Maps](#maps)).
+  Check WKWebView's media permissions and `RTCRtpScriptTransform` for encrypted calls
+  ([§5](archive/Mobile-Desktop.md#5-calls-rust-and-mobile)).
+- **A selected local runtime in the client** (MD7): packaged definitions and services run through `moqui-core` in the
+  client on a local database, beside the server that stays the system of record, for a small real workflow with
+  authorization and verified transaction behavior; the browser host's SQLite savepoints are not `requires-new`
+  ([§4, Later](archive/Mobile-Desktop.md#later-a-selected-local-runtime-in-the-client), [§6](archive/Mobile-Desktop.md#6-offline-behavior-and-data-ownership)).
+  The wasm browser host's login flow is in Remaining-Work.
+- **A Rust native audio client**: str0m, Opus and `sframe` as the SFU uses them, with capture and playback (AAudio or
+  Oboe on Android), for calls without the WebView (a ring answered with no page) and where a WebView has no WebRTC.
+- **Android Telecom**: self-managed `ConnectionService` calls are deprecated at API 36 in favor of the `CallControl` API
+  (Jetpack Core-Telecom); move with the native audio client (`CallManager.kt`). A small Kotlin adapter for Bluetooth and
+  speaker routing (`CallEndpoint`) if Telecom's default proves not enough on a phone.
+- **https App Links** for the Android app (tauri-plugin-deep-link), beside the custom-scheme intent filters.
+- **Capacitor** (MT4) is not run: MT3 found no gap that favors it ([Android track](archive/Mobile-Desktop.md#android-track-md6)).
+  Reopen it only if the phone's checks find one.
 
 ## Services and ports
 
@@ -117,7 +201,10 @@ After v0.1.0 ([§4.1](archive/Vault-Instances.md#41-the-model), [§4.6](archive/
   ([Dogfood §15](Dogfood.md#15-later), D19).
 - **Major version upgrades** of Postgres, MySQL and OpenSearch, each its kind's own procedure (a minor version is a
   container replacement, built).
-- **Autofill**: a browser extension, and system autofill in the desktop and mobile apps.
+- **Autofill**: a browser extension, and system autofill in the desktop and mobile apps: planned in
+  [Autofill-Tools](Autofill-Tools.md), with web tabs in the desktop app, the Moqui tools around the page, and passkeys;
+  the checks for new releases of the app's Chromium, MR Moqui and installed components in
+  [Release-Checks](Release-Checks.md).
 - **Attachments in a vault**: files encrypted with their item.
 - **Dynamic credentials** made for one lease and dropped after it, as Vault's database engine makes them.
 
@@ -236,7 +323,7 @@ Binary request/response and WebSocket document subscriptions using FlatBuffers `
 Replace `seed`, `seed-initial`, `install`, `demo` with explicit ownership and sensitivity: seed (code-owned), configuration, secrets (deployment references only), transactions (PII needs fake replacements or exclusion), and a dev export that filters sensitive fields. Reuses the existing loader/writer and component ordering. Status: idea list; needs design before work.
 
 ## Cross-platform usability ([Usability.md](proposals/Usability.md), 15 lines)
-Keep business behavior in `moqui-core`; platform hosts supply processes, storage, networking and lifecycle; desktop (native, webview or browser), embedded/POS, and browser-local WASM (built, see [Wasm](archive/Wasm.md)) with remote or local-only operation. Native-widget rendering would need a backend separate from the HTML/Vue macros. Status: direction only; the concrete desktop and mobile plan is [Mobile-Desktop](Mobile-Desktop.md).
+Keep business behavior in `moqui-core`; platform hosts supply processes, storage, networking and lifecycle; desktop (native, webview or browser), embedded/POS, and browser-local WASM (built, see [Wasm](archive/Wasm.md)) with remote or local-only operation. Native-widget rendering would need a backend separate from the HTML/Vue macros. Status: direction only; the desktop and Android apps are built ([Mobile-Desktop](archive/Mobile-Desktop.md), archived), and what comes after them is under [Desktop and mobile apps](#desktop-and-mobile-apps).
 
 ## Non-SQL entity datasources (no document yet)
 Java serves a `<datasource object-factory="...">` group from a store that is not SQL: `ElasticDatasourceFactory` (Elastic or OpenSearch, about 1,200 lines in `org.moqui.impl.entity.elastic`) for the `logging` group, and `OrientDatasourceFactory`, which Java's own conf leaves commented out and which is not planned here. Today the `DatasourceFactory` trait and registry ([`crates/moqui-entity/src/entity/datasource.rs`](../crates/moqui-entity/src/entity/datasource.rs)) open only a SQL `EntityGroup` (a driver and a dialect), and a datasource whose factory is not registered is logged and its entities use the `transactional` group. An Elastic store would also need a non-SQL route through find, count, iterator and value writes, built on the existing `search` client. Low priority: in Java only `TestNoSqlEntity` uses `group="logging"` by default (moving `ArtifactHit` there is commented out), and a second SQL database for a group already works through `inline-jdbc`. Status: proposal only.

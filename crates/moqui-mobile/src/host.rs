@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The mobile app as the client core's host (plans/Mobile-Desktop.md §4 "Remote applications and authentication"): one
+//! The mobile app as the client core's host (plans/archive/Mobile-Desktop.md §4 "Remote applications and authentication"): one
 //! webview, `main`, that shows the bundled shell (`moqui-shell`) or a page of the current account's server
 //! (`moqui-app`), never both. Remote apps navigate it to the app origin; the shell comes back by the page's back button
 //! (`client_show_shell`), Android's back, or a sign-out or switch.
@@ -490,7 +490,7 @@ impl MobileHost {
         log::info!("moqui-mobile: the room {room} opens in the shell");
     }
 
-    /// A number the phone's dialer handed over (plans/Comms-Messaging.md §9.1): filled in on the Dialer of the account
+    /// A number the phone's dialer handed over (plans/archive/Comms-Messaging.md §9.1): filled in on the Dialer of the account
     /// that calls ([`crate::dial::DialAccounts::choose`]), where the user presses Call; nothing is placed by itself. The
     /// current account when it can call (or none can: its Dialer says why), the one that can when only one can (made
     /// current), else the current one's Dialer asks which ([`Self::dial_choice`]). Not on the main thread.

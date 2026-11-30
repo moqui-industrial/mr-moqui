@@ -212,7 +212,7 @@ pub struct SfuConfig {
     pub max_relays_per_room: usize,
     /// The relay links this node may have, all rooms together.
     pub max_relays: usize,
-    /// Whether a leg's audio may carry RED (RFC 2198, plans/Comms-Messaging.md §8.3 item 8): when the leg's offer has
+    /// Whether a leg's audio may carry RED (RFC 2198, plans/archive/Comms-Messaging.md §8.3 item 8): when the leg's offer has
     /// it, its browser sends each Opus frame again in the next packet, and the SFU does the same on what it forwards to
     /// the leg, so a lost packet loses no audio. A frame lost on the way in is recovered here and goes out again. An
     /// end-to-end encrypted call's page leaves RED out of its offers and answers (`WebrootCall.js`), since its
@@ -221,7 +221,7 @@ pub struct SfuConfig {
     /// How long a leg's peer holds its audio back, waiting for an earlier packet that is late, before it forwards what
     /// it has. Audio is never sent again, so a packet lost on the way in held the leg's audio for everyone until 15
     /// packets (300 ms) had come behind it, str0m's default; a packet later than this is dropped, as one lost, and the
-    /// subscribers' browsers conceal it (plans/Comms-Messaging.md §8.4, `network_tests.rs`).
+    /// subscribers' browsers conceal it (plans/archive/Comms-Messaging.md §8.4, `network_tests.rs`).
     pub audio_reorder_wait: Duration,
 }
 
@@ -996,14 +996,51 @@ impl Sfu {
             }
             self.deadlines.pop_first();
             self.deadline_of.remove(&id);
-            if let Some(p) = self.peers.get_mut(&id) {
-                p.handle_input(Input::Timeout(now));
-                p.tick(&config, now);
-                self.pending.insert(id);
+            let Some(peer) = self.peers.get_mut(&id) else { continue };
+            peer.handle_input(Input::Timeout(now));
+            let refresh_screen_cap = peer.tick(&config, now) && peer.screen_of.is_some();
+            self.pending.insert(id);
+            if !refresh_screen_cap {
+                continue;
+            }
+            if let Some(bitrate) = self.screen_bitrate_cap(id) {
+                if let Some(publisher) = self.peers.get_mut(&id) {
+                    publisher.request_screen_bitrate(bitrate);
+                }
             }
         }
         self.look_for_speakers(now);
         self.drive(now);
+    }
+
+    /// Refresh a cap only while all eligible viewers want less than high. The phone expires an old
+    /// cap after a few missed refreshes, including when a high-quality viewer joins or requests high.
+    fn screen_bitrate_cap(&self, id: PeerId) -> Option<Bitrate> {
+        let publisher = self.peers.get(&id)?;
+        let room = self.rooms.get(&publisher.key.room)?;
+        if room.screen_leg.as_ref() != Some(&publisher.key.leg) || (!room.guest_screen_only && !room.taps.is_empty()) {
+            return None;
+        }
+        let layer = room
+            .peers
+            .iter()
+            .filter_map(|peer| self.peers.get(peer))
+            .filter(|peer| {
+                peer.relay.is_some()
+                    || (peer.screen_of.is_none()
+                        && publisher.screen_of.as_ref() != Some(&peer.key.leg)
+                        && (!room.guest_screen_only || peer.guest_video_recipient))
+            })
+            .filter_map(|peer| {
+                // The relay's local subscription does not express all of its remote viewers' needs.
+                if peer.relay.is_some() {
+                    Some(Layer::High)
+                } else {
+                    peer.wanted_layer(&publisher.key.leg)
+                }
+            })
+            .max()?;
+        (layer != Layer::High).then(|| Bitrate::kbps(self.config.layer_kbps[layer.index()]))
     }
 
     /// Keeps `id`'s deadline: the earlier of its str0m timeout and its next look at the layers.

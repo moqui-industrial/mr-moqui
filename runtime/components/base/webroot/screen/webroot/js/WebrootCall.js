@@ -14,7 +14,7 @@
  * layers (rids l, m, h); the SFU sends each subscriber the one that fits. After the socket comes back, or the SFU says the
  * media was lost, the page joins again, which takes the leg's next generation and fences the old connection.
  *
- * On a bad network (plans/Comms-Messaging.md §8.3 items 8-15, "The network" below): a lost path or a network change
+ * On a bad network (plans/archive/Comms-Messaging.md §8.3 items 8-15, "The network" below): a lost path or a network change
  * restarts ICE on the same connection before any new join; getStats gives the quality icon (m-call-network) and "Your
  * network is weak"; an encrypted call leaves RED out, and every call asks DTX of its Opus. A one-to-one call of two
  * users of this server goes peer to peer when its view says direct, signaled with rtc peer frames, and moves to the
@@ -25,7 +25,7 @@
  * sends and decrypts what it receives in an RTCRtpScriptTransform worker; a browser that cannot is refused, with a notice,
  * and never joins without encryption.
  *
- * The desktop client's main window (its shell, plans/Mobile-Desktop.md §4) shows the comms app's Call and Dialer screens
+ * The desktop client's main window (its shell, plans/archive/Mobile-Desktop.md §4) shows the comms app's Call and Dialer screens
  * with these components, precompiled (WebrootCall.render.js, loaded with this file), and owns the calls, with the crypto
  * device of the encrypted ones: an app window rings silently and opens a call it answers, joins, returns to or starts in
  * the main window (moquiDesktop.openInShell), and never ends the main window's call. While the server is out of reach
@@ -111,12 +111,12 @@
         contextOf: {},
         // W8: why this browser cannot take part in an end-to-end encrypted call: {callSessionId, reasonCode, message}
         e2eeNotice: null,
-        // the network (plans/Comms-Messaging.md §8.3 items 10-15): the media path of the current call, direct (peer to
+        // the network (plans/archive/Comms-Messaging.md §8.3 items 10-15): the media path of the current call, direct (peer to
         // peer) or relay (the media server), and its quality from getStats: {level: good, fair or poor, loss, rtt,
         // jitter (seconds), weak: the uplink is the cause}
         path: null,
         network: null,
-        // the call's flow and screen (plans/Comms-Messaging.md §8.3 items 1-7, phase 4): the call shown in the side panel
+        // the call's flow and screen (plans/archive/Comms-Messaging.md §8.3 items 1-7, phase 4): the call shown in the side panel
         // on a desktop (its callSessionId); the picture-in-picture window ("window": Document Picture-in-Picture);
         // the prompt when another person turns their video on or off ({legId, name, on}); the call this page put on hold to
         // answer another ({callSessionId, legId, video, name}); the call that moved to the user's other device
@@ -129,7 +129,7 @@
         outputs: [],
         cameras: [],
         facing: "user",
-        // the mobile app's native call (plans/Comms-Messaging.md §8.3 items 4, 5): its audio route through Telecom
+        // the mobile app's native call (plans/archive/Comms-Messaging.md §8.3 items 4, 5): its audio route through Telecom
         // ({route, routes}: earpiece, speaker, wired, bluetooth), and the app in picture-in-picture
         hostAudio: null,
         hostPip: false
@@ -494,7 +494,7 @@
             if (call.vm && call.vm.setUrl) call.vm.setUrl(call.callUrl(callSessionId));
         },
 
-        // ==== The call's flow and screen (plans/Comms-Messaging.md §8.3 items 1-7, phase 4) ====
+        // ==== The call's flow and screen (plans/archive/Comms-Messaging.md §8.3 items 1-7, phase 4) ====
 
         // ---- where a call shows: the side panel beside the screen on a desktop, the call screen (full screen) on a phone ----
         wide() {
@@ -584,7 +584,7 @@
             });
         },
 
-        // ---- the mobile app's native call (plans/Comms-Messaging.md §8.3 items 4, 5, 7) ----
+        // ---- the mobile app's native call (plans/archive/Comms-Messaging.md §8.3 items 4, 5, 7) ----
         // its audio route and routes (the host tells each change; the speaker button chooses)
         setHostAudio(audio) {
             state.hostAudio = audio && Array.isArray(audio.routes) ? { route: audio.route || null, routes: audio.routes.slice() } : null;
@@ -859,7 +859,7 @@
         textTo(chatRoomId, userId, text) {
             const base = call.chatBase();
             // a page that cannot encrypt (no crypto, or a desktop app window) asks for the plain direct room, so no encrypted
-            // room is made that it cannot write in (plans/Comms-Messaging.md §6.5); one that can takes the default
+            // room is made that it cannot write in (plans/archive/Comms-Messaging.md §6.5); one that can takes the default
             const canSeal = !!(moqui.chat && moqui.chat.sealMessage && moqui.crypto && !(moqui.crypto.elsewhere && moqui.crypto.elsewhere()));
             const roomOf = chatRoomId ? Promise.resolve(chatRoomId)
                 : moqui.request(base + "/createDirect", { method: "POST", params: canSeal ? { userIds: userId } : { userIds: userId, encrypted: "false" } })
@@ -1754,6 +1754,10 @@
             if (state.stage.callLegId!==frame.stage.callLegId || state.stage.kind!==frame.stage.kind || state.stage.inkEpoch!==frame.stage.inkEpoch ||
                 (state.stage.inkMode && frame.stage.inkMode==="off")) call.clearInk();
             state.stageRevision = frame.revision;
+            // a stage change moves the call's revision and pushes no new view: the call's actions (add, transfer, hold,
+            // merge) send the view's revision, which the server would refuse as stale until the next view came
+            const view = state.calls[state.current];
+            if (view && frame.revision > Number(view.revision || 0)) view.revision = frame.revision;
             const old=state.stage;
             state.stage = frame.stage;
             // the one taken over is told who took the stage (a host's Stop is no take over: the stage is then empty)
@@ -2363,7 +2367,7 @@
             if (c.lines.length > 4) c.lines.splice(0, c.lines.length - 4);
         },
 
-        // ==== The network (plans/Comms-Messaging.md §8.3 items 8-15, phase 5; docs/interfaces/WebRTC.md "On a bad
+        // ==== The network (plans/archive/Comms-Messaging.md §8.3 items 8-15, phase 5; docs/interfaces/WebRTC.md "On a bad
         // network" and "The direct path"). Kept to these functions so the call screen's own work stays apart. ====
 
         // ---- audio: RED and DTX (item 8) ----
@@ -3035,7 +3039,7 @@
         template: '<audio ref="audio" autoplay></audio>'
     };
 
-    // The network of the call this page is in (plans/Comms-Messaging.md §8.3 item 14): a quality icon from getStats
+    // The network of the call this page is in (plans/archive/Comms-Messaging.md §8.3 item 14): a quality icon from getStats
     // (moqui.call.sample), "Reconnecting" while the path is restarted or joined again, and "Your network is weak" when
     // this side's uplink is the cause; the tooltip has the numbers, the media server's estimate and the path.
     components["m-call-network"] = {
@@ -3086,7 +3090,7 @@
     function fillIn(text, values) {
         return String(text).replace(/\{(\w+)\}/g, (all, key) => (values && values[key] != null ? String(values[key]) : all));
     }
-    // The call's E2EE label (plans/Comms-Messaging.md §6.2): moqui.chat.e2eeLabel's call states (call-encrypted, call-phone,
+    // The call's E2EE label (plans/archive/Comms-Messaging.md §6.2): moqui.chat.e2eeLabel's call states (call-encrypted, call-phone,
     // call), with the short text of the call's header; the same words where the chat store is not loaded (a guest's page).
     function callLabel(view) {
         const e2ee = !!(view && view.e2ee);
@@ -3703,7 +3707,7 @@
             '</q-item-section></q-item></q-list>' +
             "</div>"
     };
-    // The call screen in its compact layout (plans/Comms-Messaging.md §8.3 item 2): full screen on a phone, the same in the
+    // The call screen in its compact layout (plans/archive/Comms-Messaging.md §8.3 item 2): full screen on a phone, the same in the
     // side panel of a desktop. Voice: the other person's big avatar; video: their video large and the self view in a
     // corner; a screen share takes the stage. The controls: mute, speaker (where the browser chooses its output), video
     // on and off (voice to video and back, item 3), flip, add people, hang up; picture-in-picture and the rest in the

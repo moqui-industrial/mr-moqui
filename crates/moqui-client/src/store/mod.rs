@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! An account's data on the device, for reading and writing with no network (plans/Mobile-Desktop.md §6, MD4): the
+//! An account's data on the device, for reading and writing with no network (plans/archive/Mobile-Desktop.md §6, MD4): the
 //! cached answers of the server, chat rooms and their events, mail folders, threads and messages, the outbox of
 //! operations waiting to be sent, drafts, and the files the outbox and drafts send.
 //!
@@ -28,7 +28,7 @@
 //! write: the read times that order eviction are kept in memory and written in one unit now and then (every
 //! [`READS_HELD`] reads, before a trim, and when the store is dropped); a crash loses only some of that order.
 //!
-//! A chat event that disappears (its `expireDate`, plans/Comms-Messaging.md phase 16) is kept with its due time and
+//! A chat event that disappears (its `expireDate`, plans/archive/Comms-Messaging.md phase 16) is kept with its due time and
 //! removed when it comes ([`Store::expire_chat_events`]), or when the server says it went. Deleted rows are overwritten
 //! (`secure_delete`), so no expired message stays in the file's free pages.
 //!
@@ -73,7 +73,7 @@ const MIGRATIONS: &[&str] = &[
     // size cap counts them (its text and a fixed overhead). chat_range: the seq ranges of a room's timeline (thread_seq
     // 0) or of a thread that the store holds whole, from the server's pages; low 0 is the timeline's start, head 1 a
     // range that reached the latest event and is kept up by pushes while the socket stays up. chat_event.expire_ms: the
-    // event's expireDate, when a disappearing message's is due (plans/Comms-Messaging.md phase 16).
+    // event's expireDate, when a disappearing message's is due (plans/archive/Comms-Messaging.md phase 16).
     "CREATE TABLE answer (
         key TEXT PRIMARY KEY,
         body BLOB NOT NULL,
@@ -333,7 +333,7 @@ impl Store {
     }
 
     /// Run `body` as one unit: all of its writes are kept, or none when it returns an error (or panics). A local change
-    /// and its outbox operation go together this way (plans/Mobile-Desktop.md §6). Units nest: an inner unit's error
+    /// and its outbox operation go together this way (plans/archive/Mobile-Desktop.md §6). Units nest: an inner unit's error
     /// undoes only the inner writes, and the outer unit may go on.
     ///
     /// # Errors
