@@ -45,10 +45,12 @@ mod bootstrap;
 pub mod export;
 pub mod file;
 pub mod keyring;
+pub mod memory;
 pub mod methods;
 mod recovery;
 pub mod rotate;
 pub mod secrets;
+pub mod v2_only;
 
 pub use file::SealFile;
 pub use methods::{Method, MethodKind};
@@ -78,6 +80,49 @@ pub struct SealConf {
     pub database_identity: Value,
     /// The `kms` and `transit` methods' settings (S11), from the conf files only.
     pub cloud: methods::CloudConf,
+    /// `seal@zone` (plans/Sealed-Secrets.md §1, S6): the zone `init` records, from the conf files only. Once
+    /// `seal.json` exists its zone wins.
+    pub zone: Zone,
+}
+
+/// A node's zone (plans/Sealed-Secrets.md §1): each zone has its own keyring, and an outer node holds no inner key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Zone {
+    /// BOSS: the system of record.
+    Inner,
+    /// PASS or an edge node, facing the internet.
+    Outer,
+    /// Both in one process, with one keyring (a seal written before zones is one).
+    #[default]
+    AllInOne,
+}
+
+impl Zone {
+    /// The zone a conf or seal.json names: `inner`, `outer` or `all-in-one`.
+    ///
+    /// # Errors
+    ///
+    /// Another name.
+    pub fn parse(name: &str) -> Result<Self, Error> {
+        match name {
+            "inner" => Ok(Self::Inner),
+            "outer" => Ok(Self::Outer),
+            "" | "all-in-one" => Ok(Self::AllInOne),
+            other => Err(Error::new(format!(
+                "the zone {other:?} is not inner, outer or all-in-one"
+            ))),
+        }
+    }
+
+    /// Its name, as the conf and seal.json write it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Inner => "inner",
+            Self::Outer => "outer",
+            Self::AllInOne => "all-in-one",
+        }
+    }
 }
 
 impl SealConf {
@@ -171,6 +216,7 @@ impl SealConf {
             purpose: conf_attribute(conf, PURPOSE),
             database_identity: database_identity(conf),
             cloud,
+            zone: Zone::parse(&protected("seal@zone")).map_err(|err| Error::new(format!("seal@zone: {err}")))?,
         })
     }
 
@@ -187,6 +233,7 @@ impl SealConf {
             purpose: purpose.to_string(),
             database_identity: Value::Null,
             cloud: methods::CloudConf::default(),
+            zone: Zone::AllInOne,
         }
     }
 
@@ -235,7 +282,7 @@ pub fn test_run() -> bool {
 }
 
 /// The root key: 256 random bits, in memory only while unsealed, cleared when dropped. `Debug` shows nothing of it.
-pub struct RootKey(Zeroizing<[u8; 32]>);
+pub struct RootKey(Box<Zeroizing<[u8; 32]>>);
 
 impl RootKey {
     /// A new random key.
@@ -244,8 +291,10 @@ impl RootKey {
     ///
     /// The system has no random bytes.
     pub fn random() -> Result<Self, Error> {
-        let mut key = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(key.as_mut()).map_err(|err| Error::new(format!("no random bytes for a root key: {err}")))?;
+        let mut key = Box::new(Zeroizing::new([0_u8; 32]));
+        getrandom::fill(key.as_mut().as_mut())
+            .map_err(|err| Error::new(format!("no random bytes for a root key: {err}")))?;
+        memory::lock_pages(key.as_ref().as_ref());
         Ok(Self(key))
     }
 
@@ -258,7 +307,9 @@ impl RootKey {
         let array: [u8; 32] = bytes
             .try_into()
             .map_err(|_| Error::new(format!("a root key is 32 bytes, not {}", bytes.len())))?;
-        Ok(Self(Zeroizing::new(array)))
+        let key = Box::new(Zeroizing::new(array));
+        memory::lock_pages(key.as_ref().as_ref());
+        Ok(Self(key))
     }
 
     /// The key's bytes, for a method that wraps it.
@@ -796,6 +847,16 @@ impl Keeper {
         if kind == MethodKind::Dev && conf.production() {
             return Err(dev_refused());
         }
+        if let Some(recorded) = inner.file.as_ref().map(SealFile::zone) {
+            if recorded != conf.zone {
+                tracing::warn!(
+                    "seal@zone names {}, but this runtime's seal.json records {}: the recorded zone is used; a node \
+                     moves to another zone only with a new seal (plans/Sealed-Secrets.md §1)",
+                    conf.zone.name(),
+                    recorded.name()
+                );
+            }
+        }
         if inner.operator_sealed {
             return Ok(Start::Waiting(
                 "sealed by `moqui operator seal`: waiting for `moqui operator unseal`".to_string(),
@@ -984,6 +1045,9 @@ impl Keeper {
             )),
             // made with the seal too, so the bundle exported at init opens the keyring's rows (S1)
             keyring: Some(keyring::initial(&root)),
+            v2_only: std::collections::BTreeSet::new(),
+            // fixed here: an outer node never takes another zone's seal (S6)
+            zone: Some(conf.zone.name().to_string()),
         };
         if !file::stage(&self.path, &seal)?.commit_new(&held)? {
             // another process made this runtime's seal first: use that one
@@ -1079,6 +1143,7 @@ impl Keeper {
         }
         self.unsealed.store(true, Ordering::SeqCst);
         self.changed.notify_all();
+        crate::security_events::note(crate::security_events::UNSEAL, "the root key is open");
     }
 
     /// One unseal step: an automatic method's unseal, a passphrase, or a share.
@@ -1261,6 +1326,10 @@ impl Keeper {
             inner.entering = None;
             inner.operator_sealed = true;
             was_ephemeral = inner.ephemeral;
+            crate::security_events::note(
+                crate::security_events::SEAL,
+                "the root key and the opened secrets are dropped",
+            );
             inner.ephemeral = false;
             if inner.held_shares.take().is_some() {
                 tracing::error!(

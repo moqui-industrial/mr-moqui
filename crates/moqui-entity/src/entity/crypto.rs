@@ -56,6 +56,14 @@ pub struct CryptConfig {
     pub algorithm: String,
 }
 
+/// The pass phrase is cleared when the config drops (plans/Sealed-Secrets.md §3.5): a facade's crypt pass and every copy
+/// of it leave no plain text behind in freed memory.
+impl Drop for CryptConfig {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pass);
+    }
+}
+
 /// Leaves out the pass phrase.
 impl std::fmt::Debug for CryptConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -299,6 +307,8 @@ const PASS_KEY_SALT: &[u8] = b"moqui-entity field-key";
 #[derive(Clone)]
 pub struct FieldKeys {
     active: (String, Key32),
+    /// [`key_tag`] of the active key, which its writes are counted under.
+    active_tag: [u8; 8],
     others: Vec<(String, Key32)>,
 }
 
@@ -320,8 +330,10 @@ impl FieldKeys {
     pub fn new(id: impl Into<String>, key: Key32) -> Result<Self, Error> {
         let id = id.into();
         check_key_id(&id)?;
+        let active_tag = key_tag(&key);
         Ok(Self {
             active: (id, key),
+            active_tag,
             others: Vec::new(),
         })
     }
@@ -418,17 +430,158 @@ fn field_subkey(data_key: &Key32, ad: &FieldAd<'_>) -> Key32 {
     hkdf_sha256(data_key.as_bytes(), V2_DOMAIN, label.as_bytes())
 }
 
+/// The blind index of `plain` in the field `entity`.`field` under the active key version (plans/Sealed-Secrets.md
+/// §3.2, Blind index): `<keyId>:` and a base64url HMAC-SHA256, the field's own column holds it.
+#[must_use]
+pub fn blind_index(keys: &FieldKeys, entity: &str, field: &str, plain: &str) -> String {
+    let (id, data_key) = (&keys.active.0, &keys.active.1);
+    blind_index_under(id, data_key, entity, field, plain)
+}
+
+/// The blind index of `plain` under every key version held, the active one first: a find by value compares the
+/// column with each, so a row written under a version a rewrap has not moved yet is still found.
+#[must_use]
+pub fn blind_indexes(keys: &FieldKeys, entity: &str, field: &str, plain: &str) -> Vec<String> {
+    std::iter::once(&keys.active)
+        .chain(keys.others.iter())
+        .map(|(id, data_key)| blind_index_under(id, data_key, entity, field, plain))
+        .collect()
+}
+
+/// The key of a field's blind index under one data key version: HKDF with the label `field-index:<entity>.<field>`,
+/// apart from the key its values are encrypted under, and from every other field's.
+fn blind_index_under(id: &str, data_key: &Key32, entity: &str, field: &str, plain: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let label = format!("field-index:{entity}.{field}");
+    let index_key = hkdf_sha256(data_key.as_bytes(), V2_DOMAIN, label.as_bytes());
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(index_key.as_bytes()) else {
+        unreachable!("HMAC takes a key of any length")
+    };
+    mac.update(&aead::associated_data(&[
+        b"moqui-field-index v1",
+        entity.as_bytes(),
+        field.as_bytes(),
+        plain.as_bytes(),
+    ]));
+    format!("{id}:{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+/// The HMAC of an encrypted field's value for its line in the decrypt log (plans/Sealed-Secrets.md §3.10): HMAC-SHA256
+/// under a key derived from the active field data key with the label `audit`, apart from every field's own key and
+/// blind index, over the entity, the field and the value, prefixed with the key version, so a known value can be
+/// matched in the log without the log holding it.
+#[must_use]
+pub fn audit_hmac(keys: &FieldKeys, entity: &str, field: &str, plain: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let (id, data_key) = (&keys.active.0, &keys.active.1);
+    let audit_key = hkdf_sha256(data_key.as_bytes(), V2_DOMAIN, b"audit");
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(audit_key.as_bytes()) else {
+        unreachable!("HMAC takes a key of any length")
+    };
+    mac.update(&aead::associated_data(&[
+        b"moqui-audit v1",
+        entity.as_bytes(),
+        field.as_bytes(),
+        plain.as_bytes(),
+    ]));
+    format!("{id}:{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
 /// Whether `stored` is in the `v2` format.
 #[must_use]
 pub fn is_v2(stored: &str) -> bool {
     stored.starts_with(V2_PREFIX)
 }
 
+/// Whether `text` is a whole `v2` envelope as [`seal_v2`] writes one: `v2:<key id>:` then a 96-bit nonce
+/// and at least a tag, both base64url. A value a caller gives that only starts with `v2:` is not one, so it is sealed as
+/// text; one that is, and does not open for its row, is refused rather than sealed again (plans/Sealed-Secrets.md §3.10).
+#[must_use]
+pub fn looks_sealed(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(V2_PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, ':');
+    let (Some(id), Some(nonce), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    // a keyring version (`field.2`) or a crypt pass's (`p` and hex)
+    let key_id = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+    key_id
+        && URL_SAFE_NO_PAD
+            .decode(nonce)
+            .is_ok_and(|nonce| nonce.len() == aead::NONCE_LEN)
+        && URL_SAFE_NO_PAD.decode(body).is_ok_and(|body| body.len() >= 16)
+}
+
+/// A short tag of `key` that names it among keys of one id: a write count is kept under its key id and this tag, so the
+/// keyring adds it only to the row whose key it is, not to a row of the same id in another keyring (two facades of a
+/// process, a restore). A truncated SHA-256 of a fixed label and the key: it gives nothing of the key.
+#[must_use]
+pub fn key_tag(key: &Key32) -> [u8; 8] {
+    let mut hash = <Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hash, b"moqui write count tag v1");
+    sha2::Digest::update(&mut hash, key.as_bytes());
+    let digest = sha2::Digest::finalize(hash);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&digest[..8]);
+    tag
+}
+
+/// Values sealed under one key version since the counts were last taken ([`take_write_counts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteCount {
+    pub key_id: String,
+    /// [`key_tag`] of the key the values were sealed under.
+    pub tag: [u8; 8],
+    pub count: u64,
+}
+
+/// The values sealed under each key version since the counts were last taken ([`take_write_counts`]), by key id and
+/// [`key_tag`]: the keyring adds them to its rows, so the Keys screen warns well before a version nears the nonce limit
+/// of a random 96-bit nonce (about 2^32 values, plans/Sealed-Secrets.md §6). Each field has a subkey of its own, so the
+/// count of a version is an upper bound of any one key's.
+type Writes = std::collections::HashMap<(String, [u8; 8]), u64>;
+static WRITES: std::sync::LazyLock<std::sync::Mutex<Writes>> = std::sync::LazyLock::new(Default::default);
+
+fn note_write(id: &str, tag: [u8; 8]) {
+    let mut writes = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match writes.get_mut(&(id.to_string(), tag)) {
+        Some(count) => *count = count.saturating_add(1),
+        None => {
+            writes.insert((id.to_string(), tag), 1);
+        }
+    }
+}
+
+/// The write counts noted since they were last taken, and none noted from now.
+#[must_use]
+pub fn take_write_counts() -> Vec<WriteCount> {
+    std::mem::take(&mut *WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        .into_iter()
+        .map(|((key_id, tag), count)| WriteCount { key_id, tag, count })
+        .collect()
+}
+
+/// Put back counts [`take_write_counts`] gave that could not be kept, so they are added the next time.
+pub fn restore_write_counts(counts: Vec<WriteCount>) {
+    let mut writes = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for WriteCount { key_id, tag, count } in counts {
+        let held = writes.entry((key_id, tag)).or_insert(0);
+        *held = held.saturating_add(count);
+    }
+}
+
 /// `plain` sealed as `v2:<keyId>:<nonce>:<ciphertext and tag>` under the active key: AES-256-GCM with a random 96-bit
-/// nonce and `ad` as associated data.
+/// nonce and `ad` as associated data. Counted for the key version ([`take_write_counts`]).
 #[must_use]
 pub fn seal_v2(keys: &FieldKeys, ad: &FieldAd<'_>, plain: &str) -> String {
     let (id, data_key) = (&keys.active.0, &keys.active.1);
+    note_write(id, keys.active_tag);
     let sealed = aead::seal(&field_subkey(data_key, ad), &ad.parts(id), plain.as_bytes(), &mut OsRng);
     let (nonce, body) = sealed.split_at(aead::NONCE_LEN);
     format!(

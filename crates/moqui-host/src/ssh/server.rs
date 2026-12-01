@@ -744,7 +744,16 @@ fn password_login(username: &str, secret: &str, client_ip: &str) -> Result<(Perm
         let _ = moqui_core::web::take_auth_failure();
         moqui_core::user::with_client_ip(client_ip, || moqui_core::user::login_user(username, secret))?;
     }
-    if moqui_core::user::current_user_id()?.is_none_or(|id| id.is_empty()) {
+    // the account password's row of the factor table: a second factor that waits is refused, SSH does not ask
+    let pending = moqui_core::user::current_user_id()?.is_none_or(|id| id.is_empty());
+    let path = if by_app_password {
+        moqui_core::user::signin_core::path::APP_PASSWORDS
+    } else {
+        moqui_core::user::signin_core::path::SSH_PASSWORD
+    };
+    if moqui_core::user::signin_core::after_password(path, pending)
+        != moqui_core::user::signin_core::AfterPassword::SignedIn
+    {
         return Err(CoreError::new("a second factor is required, which SSH does not take"));
     }
     let by = if by_app_password {
@@ -777,11 +786,8 @@ fn permissions_of(factory: &ExecutionContextFactory, username: &str) -> Result<O
     let facade = factory
         .entity()
         .ok_or_else(|| CoreError::new("the entity facade is not installed"))?;
-    let Some(account) = facade
-        .find("moqui.security.UserAccount")?
-        .eq("username", Value::string(username))
-        .one()?
-    else {
+    // by the username's canonical form, as every sign-in (plans/Sealed-Secrets.md §3.6)
+    let Some(account) = moqui_core::user::canonical::find_account(&facade, username, false)? else {
         return Ok(None);
     };
     let user_id = account
@@ -1691,11 +1697,8 @@ fn key_belongs_to(factory: &ExecutionContextFactory, fingerprint: &str, username
     let facade = factory
         .entity()
         .ok_or_else(|| CoreError::new("the entity facade is not installed"))?;
-    let Some(account) = facade
-        .find("moqui.security.UserAccount")?
-        .eq("username", Value::string(username))
-        .one()?
-    else {
+    // by the username's canonical form, as every sign-in (plans/Sealed-Secrets.md §3.6)
+    let Some(account) = moqui_core::user::canonical::find_account(&facade, username, false)? else {
         return Ok(false);
     };
     let user_id = account

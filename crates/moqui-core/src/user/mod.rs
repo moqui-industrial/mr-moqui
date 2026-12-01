@@ -16,6 +16,7 @@
 //! artifact authorization.
 
 mod authz;
+pub mod canonical;
 pub mod device;
 mod factor;
 mod filter;
@@ -25,20 +26,23 @@ pub(crate) mod policy;
 mod preference;
 pub mod session;
 mod setup;
+pub mod signin_core;
 mod system;
 mod totp;
 mod visit;
+pub mod withhold;
 
 pub use setup::{initial_admin_allowed, initial_admin_local, log_initial_admin_setup};
 pub use system::as_system;
 pub(crate) use system::system_scope_allowed;
 
-pub use authz::{authorize, authorize_own, authorize_own_unrecorded, context_entered, group_permits, permitted_own};
+pub use authz::{authorize, authorize_own, authorize_own_unrecorded, authorize_unrecorded, context_entered};
 pub use authz::{current_user_groups, held_beyond};
 pub(crate) use authz::{
-    denied, entity_permitted, is_authz_entity, is_permitted, note_entity_write, AuthInfo, Permit, RegisteredAuthz,
-    StackAuthz,
+    denied, denied_by_record, entity_permitted, is_authz_entity, is_permitted, note_entity_write, AuthInfo, Permit,
+    RegisteredAuthz, StackAuthz,
 };
+pub use authz::{group_permits, permitted_own};
 #[cfg(test)]
 pub(crate) use factor::totp_code_now;
 pub use factor::{
@@ -54,7 +58,7 @@ pub(crate) use login::login_user_local;
 pub(crate) use login::note_recent_auth;
 pub use login::stamp_value;
 pub(crate) use login::stop_key_location_shares;
-pub use login::{account_may_sign_in, user_account_closed, username_account_closed};
+pub use login::{account_may_sign_in, account_open, user_account_closed, username_account_closed};
 pub use login::{app_password_key, credential_user, APP_PASSWORD_SCOPES};
 pub use login::{
     apply_header_keys, change_password, check_old_password, get_device_key, get_login_key, header_login_session,
@@ -80,7 +84,6 @@ pub use preference::{
     current_user_external, get_preference, get_preference_for, get_preferences, has_permission, is_external_user,
     is_in_group, set_preference, user_group_ids, user_has_permission, EXTERNAL_USER, EXTERNAL_WITHHELD,
 };
-pub use session::derived_cookie_key;
 pub(crate) use session::Memory;
 pub use session::{
     bind, csrf_token, current_log_actor, current_user_id, current_username, end_request, end_user_sessions,
@@ -90,6 +93,7 @@ pub use session::{
     time_zone, verify_session_cookie, visit_id, visitor_id, HttpLogIdentity, SessionCookies, SessionGuard,
     SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, VISITOR_COOKIE_NAME,
 };
+pub use session::{derived_cookie_key, purpose_keys};
 pub use session::{login_key_id, login_key_kind};
 pub use visit::record_visit;
 

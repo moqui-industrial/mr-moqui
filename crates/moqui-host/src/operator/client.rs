@@ -109,8 +109,12 @@ pub fn dispatch(args: &[String]) -> Result<(), Error> {
             println!("Export the recovery bundle again: moqui operator export-seal <file>");
             Ok(())
         }
-        ["rotate-root"] => {
-            let mut request = json!({"command": "rotate-root"});
+        ["rotate-root", options @ ..] => {
+            let force = options.contains(&"--force");
+            if options.iter().any(|option| *option != "--force") {
+                return Err(crate::usage::command_usage("operator"));
+            }
+            let mut request = json!({"command": "rotate-root", "force": force});
             let status = call(&socket, json!({"command": "status"}))?;
             if status["status"]["method"] == "passphrase" {
                 request["passphrase"] = Value::String(read_secret("Passphrase: ")?.to_string());
@@ -160,6 +164,104 @@ pub fn dispatch(args: &[String]) -> Result<(), Error> {
                 println!("Removed the secret {name}.");
             } else {
                 println!("There is no secret {name}.");
+            }
+            Ok(())
+        }
+        ["rotate", purpose, options @ ..] => {
+            let emergency = options.contains(&"--emergency");
+            let force = options.contains(&"--force");
+            if options
+                .iter()
+                .any(|option| *option != "--emergency" && *option != "--force")
+            {
+                return Err(crate::usage::command_usage("operator"));
+            }
+            let answer = call(
+                &socket,
+                json!({"command": "rotate", "name": purpose, "emergency": emergency, "force": force}),
+            )?;
+            for rotated in answer["rotated"].as_array().into_iter().flatten() {
+                let previous: Vec<&str> = rotated["previous"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if rotated["pending"] == Value::Bool(true) {
+                    let waiting: Vec<&str> = rotated["waitingFor"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    println!(
+                        "{}: {} is pending until every live member loaded it (waiting for {}); their heartbeats make \
+                         it active",
+                        rotated["purpose"].as_str().unwrap_or_default(),
+                        rotated["keyId"].as_str().unwrap_or_default(),
+                        waiting.join(", ")
+                    );
+                    continue;
+                }
+                println!(
+                    "{}: {} is active{}{}",
+                    rotated["purpose"].as_str().unwrap_or_default(),
+                    rotated["keyId"].as_str().unwrap_or_default(),
+                    if previous.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; before it: {}", previous.join(", "))
+                    },
+                    if rotated["rewrapStarted"] == Value::Bool(true) {
+                        "; the rewrap started"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            let failed: Vec<&str> = answer["failed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for failure in &failed {
+                eprintln!("Not rotated: {failure}");
+            }
+            if let Some(ended) = answer["sessionsEnded"].as_u64() {
+                println!("Every session ended: {ended}");
+            }
+            let external: Vec<&str> = answer["external"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !external.is_empty() {
+                println!("Change these credentials at their providers, then here (moqui operator secret put):");
+                for name in external {
+                    println!("  {name}");
+                }
+            }
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::new("some purposes were not rotated"))
+            }
+        }
+        ["ssh-host-key", action] => {
+            let answer = call(&socket, json!({"command": "ssh-host-key", "name": action}))?;
+            for (label, field) in [("Host key", "current"), ("Next host key", "next")] {
+                match answer[field].as_str() {
+                    Some(fingerprint) => println!("{label}: {fingerprint}"),
+                    None if *action == "status" && field == "next" => println!("{label}: none"),
+                    None => {}
+                }
+            }
+            if *action == "next" {
+                println!("Add it to the clients' known_hosts, then switch with `moqui operator ssh-host-key switch`.");
+            } else if *action == "switch" {
+                println!("The SSH listener takes it at its next bind: `moqui operator listener ssh off`, then `on`.");
             }
             Ok(())
         }

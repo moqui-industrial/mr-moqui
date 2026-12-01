@@ -653,6 +653,8 @@ impl ExecutionContextFactory {
         self.pools.shutdown();
         // before telemetry stops, so what they log on the way out is kept; before the host stops the database
         self.background.wait(super::background::BACKGROUND_WAIT);
+        // the decrypt log's held lines, written while the database is still open
+        crate::secret_log::flush();
         crate::telemetry::for_factory(self).shutdown();
         self.shutdown_tools();
     }
@@ -1055,6 +1057,8 @@ impl ExecutionContextFactory {
     ///
     /// The server is sealed, or the store cannot be read or written.
     pub fn secret(&self, selector: &str) -> Result<Option<zeroize::Zeroizing<String>>, Error> {
+        // the use log of secret handles: counted per caller, handle and minute (plans/Sealed-Secrets.md §3.10)
+        crate::secret_log::note_use(selector);
         if let Some(found) = self
             .conf_value_files(selector)
             .filter(|found| !crate::seal::secrets::left_to_store(&found.value))
@@ -1270,10 +1274,39 @@ impl ExecutionContextFactory {
 }
 
 /// The agent and run an execution context works for ([`ExecutionContext::agent_origin`]).
+///
+/// An origin whose `agent_id` is empty ([`AgentOrigin::narrowing_only`]) carries only a narrowing: the async or queued
+/// work of a narrowed context that works for no agent run. [`ExecutionContext::set_agent_origin`] applies its
+/// narrowing and keeps no origin, so nothing reads it as an agent's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentOrigin {
     pub agent_id: String,
     pub run_id: Option<String>,
+    /// What the run's user turned off for agents ([`crate::user::withhold`]). [`ExecutionContext::set_agent_origin`]
+    /// sets it on the context's session, after the login, and the context's async and queued work carries it: it is
+    /// filled from the session when the work is submitted and set again on the worker's context after its login.
+    pub withheld: Option<std::sync::Arc<crate::user::withhold::Withheld>>,
+    /// The scope of the narrow credential the work was started under (plans/Sealed-Secrets.md §3.6 "Credential
+    /// scope"): [`ExecutionContext::set_agent_origin`] sets its floor on the context, so no narrowing set later there
+    /// widens past it.
+    pub floor_scope: Option<String>,
+}
+
+impl AgentOrigin {
+    /// An origin that carries only `withheld`, for work of a narrowed context with no agent origin.
+    pub fn narrowing_only(withheld: std::sync::Arc<crate::user::withhold::Withheld>) -> Self {
+        Self {
+            agent_id: String::new(),
+            run_id: None,
+            withheld: Some(withheld),
+            floor_scope: crate::user::withhold::floor_scope(),
+        }
+    }
+
+    /// Whether this origin carries only a narrowing ([`Self::narrowing_only`]).
+    pub fn is_narrowing_only(&self) -> bool {
+        self.agent_id.is_empty()
+    }
 }
 
 /// One thread's execution context. It is not `Send`: it stays on the thread that made it.
@@ -1348,8 +1381,22 @@ impl ExecutionContext {
         self.state.agent_origin.borrow().clone()
     }
 
+    /// Set the agent run this context works for. An origin with a narrowing ([`AgentOrigin::withheld`]) sets it on this
+    /// context's session too, as [`crate::user::withhold::set_withheld`] does: call this after the context's login (a
+    /// login as another user drops it) and with nothing on the artifact stack (a frame already there keeps the
+    /// authorization it was decided with; it is set anyway and an error logged). An origin without a narrowing, one
+    /// whose narrowing is empty (a user who turned nothing off), and `None` leave the session's narrowing as it is
+    /// ([`crate::user::withhold::scoped_withheld`] lifts it). An origin that carries only a narrowing
+    /// ([`AgentOrigin::narrowing_only`]) is not kept as an origin.
     pub fn set_agent_origin(&self, origin: Option<AgentOrigin>) {
-        *self.state.agent_origin.borrow_mut() = origin;
+        if let Some(scope) = origin.as_ref().and_then(|origin| origin.floor_scope.as_deref()) {
+            crate::user::withhold::apply_credential_floor(self, scope);
+        }
+        let withheld = origin.as_ref().and_then(|origin| origin.withheld.clone());
+        if let Some(withheld) = withheld.filter(|held| !held.is_empty()) {
+            crate::user::withhold::narrow_context(self, Some(withheld));
+        }
+        *self.state.agent_origin.borrow_mut() = origin.filter(|origin| !origin.is_narrowing_only());
     }
 
     /// The listener this context's work came over, as its host set it ([`Self::set_listener_origin`]); a served
@@ -1432,20 +1479,15 @@ impl ExecutionContext {
         // A frame of an isolated check asks whether the user may (a menu item, a link), it is not a use: Java's isAccess.
         let is_access = !self.state.artifacts.borrow().in_isolated_check();
         // The decision reads entities, which push their own frames, so no borrow is held here.
-        let (permitted, info) = crate::user::is_permitted(
-            artifact_type,
-            name,
-            action,
-            &crate::user::Permit {
-                requires_authz: authz == Authz::Required,
-                authz_disabled,
-                count_tarpit: tarpit == Tarpit::Count && !self.tarpit_disabled(),
-                is_access,
-                parameters,
-            },
-            last.as_ref(),
-            ancestor_deny,
-        )?;
+        let permit = crate::user::Permit {
+            requires_authz: authz == Authz::Required,
+            authz_disabled,
+            count_tarpit: tarpit == Tarpit::Count && !self.tarpit_disabled(),
+            is_access,
+            parameters,
+        };
+        let (permitted, info) =
+            crate::user::is_permitted(artifact_type, name, action, &permit, last.as_ref(), ancestor_deny)?;
         if !permitted {
             if is_access {
                 tracing::warn!(stack = %self.state.artifacts.borrow().names(), "artifact authorization failed");
@@ -1801,7 +1843,7 @@ impl ExecutionContext {
     }
 
     /// Another handle to this context's state, for the thread-local slot.
-    fn handle(&self) -> ExecutionContext {
+    pub(crate) fn handle(&self) -> ExecutionContext {
         ExecutionContext {
             state: Rc::clone(&self.state),
         }

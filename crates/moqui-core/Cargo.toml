@@ -33,6 +33,7 @@ getrandom = { workspace = true }
 # hashes compared in constant time.
 zeroize = { workspace = true }
 subtle = { workspace = true }
+unicode-normalization = { workspace = true }
 # The seal's AEAD, Argon2id, HKDF and Shamir shares (plans/archive/Vault-Instances.md §3.2), shared with the vaults.
 moqui-vault = { workspace = true, features = ["std"] }
 # The script engine, safe Rust (plans/archive/Script-Engine-Oxide.md).
@@ -77,6 +78,10 @@ aes-gcm = { workspace = true, optional = true }
 # fs: statvfs, for the filesystems of the resource readings (context/resources.rs). process: the effective uid, which a
 # seal credential file must not belong to (seal/methods/mod.rs).
 rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# mm: mlock of the root key's page (seal/memory.rs, plans/Sealed-Secrets.md §3.5). No crate is added.
+rustix = { workspace = true, features = ["mm"] }
 
 # Default on. The browser build (crates/moqui-browser, plans/archive/Wasm.md) turns them all off so no
 # socket, TLS (aws-lc), or blocking-HTTP code is linked. The packages (docs/Build-Test.md) pick them through moqui-host.

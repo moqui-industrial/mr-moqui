@@ -70,8 +70,16 @@ along with this software (see the LICENSE.md file). If not, see
         (plans/Sealed-Secrets.md §3.2: a v2 value is read with the primary key it is bound to) -->
     <entity entity-name="TestSecret" package="moqui.test">
         <field name="fooId" type="id" is-pk="true"/>
-        <field name="secretText" type="text-medium" encrypt="true"/>
+        <field name="secretText" type="text-long" encrypt="true" enable-audit-log="true"/>
         <field name="lookupToken" type="text-medium" encrypt="true" index="blind"/>
+    </entity>
+    <!-- the decrypt log's modes (plans/Sealed-Secrets.md §3.10): a line each, required, counted, and with an HMAC -->
+    <entity entity-name="TestAuditedSecret" package="moqui.test">
+        <field name="auditedId" type="id" is-pk="true"/>
+        <field name="loggedText" type="text-medium" encrypt="true"/>
+        <field name="requiredText" type="text-medium" encrypt="true" audit="required"/>
+        <field name="countedText" type="text-medium" encrypt="true" audit="count"/>
+        <field name="tokenText" type="text-medium" encrypt="true" audit-hmac="true"/>
     </entity>
     <view-entity entity-name="FooAndSecret" package="moqui.test">
         <member-entity entity-alias="T1" entity-name="moqui.test.Foo"/>
@@ -79,6 +87,7 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="fooId"/></member-entity>
         <alias-all entity-alias="T1"/>
         <alias name="secretText" entity-alias="T2"/>
+        <alias name="lookupToken" entity-alias="T2"/>
     </view-entity>
     <entity entity-name="TestNoSqlEntity" package="moqui.test" sequence-bank-size="100" use="logging" group="logging" cache="never">
         <field name="testId" type="id" is-pk="true"/>

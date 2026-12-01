@@ -258,10 +258,12 @@ fn agent_screen_sessions_hold_writes_sync_in_and_follow() {
     an_edit_in_screen_is_the_users_own_save(&factory, address);
     an_edit_in_screen_left_is_abandoned(&factory, address);
     no_approval_for_what_the_user_may_not_do(&factory);
+    an_unchanged_press_is_said_back_once(&factory);
     a_held_write_previews_in_the_sim(&factory);
     a_destructive_service_previews_before_its_card(&factory);
     a_header_login_session_never_decides(&factory, address);
     a_preview_reaches_nothing_outside_the_sim(&factory);
+    narrowed_sessions_and_sims(&factory, sessions.as_ref());
 }
 
 /// A save is held, the row unchanged; the held request with a tampered field is refused, with the approved hash it
@@ -459,7 +461,7 @@ fn synced_and_followed(sessions: &dyn ScreenSessions) {
         }],
         dialogs: Vec::new(),
     };
-    assert!(sessions.sync(&id, OWNER, &state).unwrap().is_empty());
+    assert!(sessions.sync(&id, OWNER, &state, None).unwrap().is_empty());
     let look = sessions.command(&id, OWNER, &command()).unwrap();
     assert!(look.text.contains("Typed"), "{}", look.text);
     assert_eq!(look.state.values["EditEnumType"]["description"], "Typed");
@@ -902,7 +904,7 @@ fn an_edit_in_screen_is_the_users_own_save(factory: &Arc<ExecutionContextFactory
     let result = screen_result(factory, &run_id);
     assert!(
         result.contains("saved this write themselves")
-            && result.contains("Description: Saved by the user (you proposed Proposed)"),
+            && result.contains("Description: \"Saved by the user\" (you proposed \"Proposed\")"),
         "{result}"
     );
 }
@@ -962,6 +964,85 @@ fn no_approval_for_what_the_user_may_not_do(factory: &Arc<ExecutionContextFactor
     let result = screen_result(factory, &run_id);
     assert!(result.contains("not allowed to run updateEnumType"), "{result}");
     assert!(row_of(factory, "moqui.agent.AgentApproval", "runId", &run_id).is_none());
+}
+
+/// A press of the edit form that shows no change is said back once with its filled fields and proposes nothing; the
+/// same press again goes on to its approval (the mark kept with the conversation's screen state).
+fn an_unchanged_press_is_said_back_once(factory: &Arc<ExecutionContextFactory>) {
+    set_description(factory, "Before");
+    let press = |id: &str| {
+        fake::Reply::steps(vec![
+            Step::Tool {
+                id: id.to_string(),
+                name: "screen".to_string(),
+                arguments: json!({"go": format!("{PATH}/Edit"), "do": "Save"}).to_string(),
+                pieces: 1,
+            },
+            Step::Finish("tool_calls".to_string()),
+        ])
+    };
+    fake::clear(ENDPOINT);
+    fake::script(ENDPOINT, vec![press("u1"), press("u2"), fake::Reply::text("Done.")]);
+    let context = factory.new_context();
+    let _entered = context.enter();
+    let started = moqui_llm::run::start_run(
+        factory,
+        &moqui_llm::run::StartRequest {
+            user_id: OWNER.to_string(),
+            text: "Save the form".to_string(),
+            surface: moqui_llm::prompt::Surface::Drawer,
+            ..moqui_llm::run::StartRequest::default()
+        },
+    )
+    .unwrap();
+    let run_id = started.run_id;
+    assert_eq!(
+        moqui_llm::run::wait_for(factory, &run_id, WAIT).unwrap(),
+        RunState::InputRequired,
+        "the second press waits for its approval"
+    );
+    let results: BTreeMap<String, String> = {
+        let _authz = context.disable_authz();
+        factory
+            .entity()
+            .unwrap()
+            .find("moqui.agent.AgentToolCall")
+            .unwrap()
+            .eq("runId", Value::string(&run_id))
+            .list()
+            .unwrap()
+            .values()
+            .iter()
+            .map(|row| {
+                (
+                    row.get("providerCallId").map(to_plain_string).unwrap_or_default(),
+                    row.get("resultSummary").map(to_plain_string).unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let first = &results["u1"];
+    assert!(
+        first.contains("show no change from what it came with (Description)")
+            && first.contains("updateEnumType was not proposed"),
+        "{first}"
+    );
+    let (kind, approval_id) = pause_of(factory, &run_id);
+    assert!(!approval_id.is_empty(), "the second press is an approval: {kind}");
+    let reject = ScriptedApproval {
+        kind: "reject".to_string(),
+        feedback: "Leave it.".to_string(),
+        ..ScriptedApproval::default()
+    };
+    assert_eq!(
+        answer_approval(factory, &run_id, OWNER, &reject),
+        ApprovalApplied::Applied
+    );
+    assert_eq!(
+        moqui_llm::run::wait_for(factory, &run_id, WAIT).unwrap(),
+        RunState::Completed
+    );
+    assert_eq!(description(factory), "Before");
 }
 
 /// The card's Preview effects runs the held write in the sim: the row it would change, against production, and
@@ -1224,4 +1305,103 @@ fn a_preview_reaches_nothing_outside_the_sim(factory: &Arc<ExecutionContextFacto
         assert!(sent.is_empty(), "the preview published a notification");
     }
     let _ = std::fs::remove_file(&kept);
+}
+
+/// What a user turned off for agents (Assist settings) narrows the agent's screen session and its sims: the drawer's
+/// sync-in, from the user's own request, renders as the conversation's runs would, so what the session shows the agent
+/// next was never rendered with more; a command of a narrowed step renders narrowed on the request pool; a sim run from
+/// a narrowed context is as narrowed.
+fn narrowed_sessions_and_sims(factory: &Arc<ExecutionContextFactory>, sessions: &dyn ScreenSessions) {
+    use moqui_core::user::withhold::{self, Withheld};
+    let context = factory.new_context();
+    let _entered = context.enter();
+    let facade = factory.entity().unwrap();
+    {
+        let _authz = context.disable_authz();
+        for (entity, fields) in [
+            (
+                "moqui.agent.AgentConversation",
+                vec![
+                    ("conversationId", "AGS_NARROW"),
+                    ("userId", "AGS_VIEWER"),
+                    ("agentId", "assist"),
+                    ("surfaceEnumId", "AgsfDrawer"),
+                    ("statusId", "AgcActive"),
+                ],
+            ),
+            (
+                withhold::WITHHOLD_ENTITY,
+                vec![
+                    ("userId", "AGS_VIEWER"),
+                    ("withholdTypeEnumId", withhold::AWT_ARTIFACT_GROUP),
+                    ("withholdId", "AGENT_SCREENS_VIEW"),
+                ],
+            ),
+        ] {
+            let mut row = facade.make_value(entity).unwrap();
+            for (field, text) in fields {
+                row.set(field, Value::string(text));
+            }
+            row.create(&facade).unwrap();
+        }
+    }
+    let id = sessions
+        .open(&OpenSpec {
+            user_id: "AGS_VIEWER".to_string(),
+            username: "ags.viewer".to_string(),
+            conversation_id: "AGS_NARROW".to_string(),
+            start_path: format!("{PATH}/Other"),
+            ..spec("AGS_NARROW", true)
+        })
+        .unwrap();
+    // the user's page synced in: the Edit screen with a typed value, which the viewer turned off for agents
+    let state = BrowserState {
+        path: format!("{PATH}/Edit"),
+        parameters: BTreeMap::new(),
+        forms: vec![BrowserForm {
+            dom_id: "EditEnumType".to_string(),
+            values: BTreeMap::from([("description".to_string(), "Narrowed typed".to_string())]),
+            dirty: vec!["description".to_string()],
+        }],
+        dialogs: Vec::new(),
+    };
+    screen::sync_in(&facade, "AGS_VIEWER", "AGS_NARROW", &state).unwrap();
+    let look = sessions.command(&id, "AGS_VIEWER", &command()).unwrap();
+    assert!(
+        !look.text.contains("Narrowed typed") && !look.path.ends_with("/Edit"),
+        "the sync-in rendered what the user turned off: {}",
+        look.text
+    );
+    // a narrowed step's command renders narrowed
+    let narrowing = Arc::new(withhold::load_withheld("AGS_VIEWER").unwrap());
+    withhold::set_withheld(Some(Arc::clone(&narrowing)));
+    let went = sessions
+        .command(
+            &id,
+            "AGS_VIEWER",
+            &ScreenCommand {
+                go: Some(format!("{PATH}/Edit")),
+                ..command()
+            },
+        )
+        .unwrap();
+    assert!(!went.ok && !went.path.ends_with("/Edit"), "{}", went.text);
+    withhold::set_withheld(None);
+    sessions.close(&id);
+    // a sim run from a narrowed context is narrowed
+    let holds = || {
+        moqui_llm::approval::preview::run_in_sim(factory, "ags.viewer", "a narrowed sim", || {
+            Ok(moqui_core::user::has_permission("AgentUse").unwrap_or(false))
+        })
+        .unwrap()
+        .value
+    };
+    assert!(holds(), "not narrowed");
+    let off = Withheld {
+        permissions: ["AgentUse".to_string()].into_iter().collect(),
+        ..Withheld::default()
+    };
+    withhold::set_withheld(Some(Arc::new(off)));
+    assert!(!holds(), "the sim of a narrowed context");
+    withhold::set_withheld(None);
 }

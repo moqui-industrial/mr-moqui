@@ -578,6 +578,7 @@ fn discover_is_public_and_tools_list_is_the_callers_sorted_with_its_ttl() {
         names,
         [
             "data",
+            "discover",
             "enum_find",
             "enum_sneaky",
             "enum_type",
@@ -630,7 +631,15 @@ fn discover_is_public_and_tools_list_is_the_callers_sorted_with_its_ttl() {
         .collect();
     assert_eq!(
         names,
-        ["data", "describe_tools", "find_tools", "run_tool", "search", "skill"]
+        [
+            "data",
+            "describe_tools",
+            "discover",
+            "find_tools",
+            "run_tool",
+            "search",
+            "skill"
+        ]
     );
 }
 
@@ -1246,4 +1255,31 @@ fn a_tool_policy_that_cannot_be_read_refuses_the_request() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(!names.contains(&"enum_find"), "the never rule holds: {names:?}");
+}
+
+/// A requestState made before a rotation of the `mcp-state` key is opened under the version it was made with; one no
+/// key made is refused as tampered (plans/Sealed-Secrets.md S2).
+#[test]
+fn a_state_opens_under_any_key_that_still_verifies() {
+    let old = b"an earlier version of the state key".to_vec();
+    let new = b"the active version of the state key.".to_vec();
+    let claims = state::Claims {
+        v: state::VERSION,
+        exp: 10_000,
+        sub: "u1".into(),
+        tool: "t".into(),
+        dig: "d".into(),
+        aid: "a".into(),
+        cid: "c".into(),
+        n: "n".into(),
+    };
+    let sealed = state::seal(&old, &claims);
+    let expect = state::Expect {
+        user_id: "u1",
+        tool: "t",
+        digest: "d",
+        now: 1_000,
+    };
+    assert_eq!(state::open_any(&[new.clone(), old], &sealed, &expect), Ok(claims));
+    assert_eq!(state::open_any(&[new], &sealed, &expect), Err(state::Refused::Tampered));
 }

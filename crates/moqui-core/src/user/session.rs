@@ -39,6 +39,7 @@ use sha2::Sha256;
 
 use super::authz::AuthzCheck;
 use super::login::now_millis;
+use super::withhold::Withheld;
 use crate::context::{Error, ExecutionContext, ExecutionContextFactory};
 use crate::driver::{DbConnection, DbRow};
 use crate::entity::{cache, EntityFacade, EntityValue};
@@ -50,6 +51,20 @@ pub(crate) struct AuthzCache {
     pub(crate) groups: Option<Arc<std::collections::HashSet<String>>>,
     pub(crate) checks: Option<Arc<[Arc<AuthzCheck>]>>,
     pub(crate) tarpit: BTreeMap<String, Arc<[TarpitCheck]>>,
+    /// What the user turned off for agents, set for a run on the drawer or terminal ([`super::withhold`]). It belongs to
+    /// the logged-in user, so a login or logout drops it with the rest of this cache.
+    pub(crate) withheld: Option<Arc<Withheld>>,
+    /// What a narrow credential's sign-in withholds (plans/Sealed-Secrets.md §3.6 "Credential scope"): the sealed
+    /// permissions its scope does not hold. Every narrowing set later keeps it ([`super::withhold`]), so the async,
+    /// queued and agent work the request starts carries it; a login or logout drops it with the rest of this cache.
+    pub(crate) floor: Option<Arc<Withheld>>,
+    /// The scope of the narrow credential `floor` is of, carried with the request's async, queued and agent work.
+    pub(crate) floor_scope: Option<String>,
+    /// The permissions only `floor` added to `withheld`, which a sign-in that proved the password gives back.
+    pub(crate) floor_added: std::collections::BTreeSet<String>,
+    /// The user's checks without the narrowing of `withheld`, kept once read: a refusal asks whether the narrowing made
+    /// it ([`super::authz`] `refused`).
+    pub(crate) unnarrowed: Option<Arc<[Arc<AuthzCheck>]>>,
 }
 
 /// One tarpit rule for an artifact type, for the user's groups.
@@ -306,6 +321,13 @@ pub(crate) struct Memory {
     /// The stored (hashed) key of a key made for one service alone (`UserLoginKey.scope`) this context's user signed in
     /// with, for this request only, as `login_key_kind`: the one key such a request may end.
     scoped_key: Option<String>,
+    /// This context's user signed in by an app password, for this request only, as `login_key_kind`: a credential the
+    /// sealed permissions refuse ([`narrow_credential`], plans/Sealed-Secrets.md §3.6).
+    app_password: bool,
+    /// The scope of the narrow credential this context's user signed in with, for this request only: the route an app
+    /// password was taken for (`ai`, `ssh`, ...), or the one service a key was made for (`gateway`, `terminal`, `git`
+    /// for an access token). The sealed permissions it still holds are that scope's own ([`narrow_scope`]).
+    narrow_scope: Option<String>,
 }
 
 /// The identity of the bound web session under a request that runs as someone the session never holds: a shared
@@ -501,12 +523,18 @@ pub(crate) fn start_deferred_visit() -> Result<(), Error> {
     }
 }
 
-/// `moqui.session={id}.{mac}; HttpOnly; SameSite=Lax; Path=/`, or over `https` `__Host-moqui.session=...` with
-/// `; Secure` ([`session_cookie_name`]); never a `Domain`.
+/// `moqui.session={id}.{generation}.{mac}; HttpOnly; SameSite=Lax; Path=/`, or over `https` `__Host-moqui.session=...`
+/// with `; Secure` ([`session_cookie_name`]); never a `Domain`. The generation names the keyring's `session` version
+/// that signed it (plans/Sealed-Secrets.md S2); with no keyring (no seal) the cookie is `{id}.{mac}` under the conf's
+/// cookie key, as before the keyring.
 pub fn format_session_cookie(session_id: &str, https: bool) -> Result<String, Error> {
-    let mac = sign_session(session_id)?;
+    let (generation, mac) = sign_session(session_id)?;
+    let value = match generation {
+        Some(generation) => format!("{session_id}.{generation}.{mac}"),
+        None => format!("{session_id}.{mac}"),
+    };
     Ok(format!(
-        "{}={session_id}.{mac}{}",
+        "{}={value}{}",
         session_cookie_name(https),
         cookie_flags(https, None)
     ))
@@ -520,15 +548,17 @@ pub fn format_visitor_cookie(visitor_id: &str, https: bool) -> String {
     )
 }
 
-/// Session id when the MAC matches. Malformed values and a bad MAC are `Ok(None)`.
+/// Session id when the MAC matches under the version the cookie names (none: the key from before the keyring, while
+/// the keyring's first `session` version verifies). Malformed values, a version that no longer verifies and a bad MAC
+/// are `Ok(None)`.
 pub fn verify_session_cookie(value: &str) -> Result<Option<String>, Error> {
-    let Some((id, tag_b64)) = split_session_cookie(value) else {
+    let Some((id, generation, tag_b64)) = split_session_cookie(value) else {
         return Ok(None);
     };
     let Ok(tag) = URL_SAFE_NO_PAD.decode(tag_b64) else {
         return Ok(None);
     };
-    if mac_matches(id, &tag)? {
+    if mac_matches(id, generation, &tag)? {
         Ok(Some(id.to_string()))
     } else {
         Ok(None)
@@ -798,6 +828,8 @@ pub(crate) fn renew_after_logout() -> Result<(), Error> {
         session.login_key_id = None;
         session.device_key = None;
         session.scoped_key = None;
+        session.app_password = false;
+        session.narrow_scope = None;
         session.dirty_columns.clear();
         session.dirty_json.clear();
     });
@@ -877,6 +909,62 @@ pub fn end_user_sessions(user_id: &str, visit_ids: Option<&[String]>) -> Result<
     let facade = factory.entity().ok_or_else(|| Error::new("no entity facade"))?;
     let _authz = without_authz();
     end_sessions_using(&factory, &facade, user_id, visit_ids, delete_session_row)
+}
+
+/// End every session of every account on every server, as [`end_user_sessions`] does for one (an emergency rotation,
+/// plans/Sealed-Secrets.md §3.11): each account that holds a session row or an open visit. One account whose sessions
+/// cannot be ended is logged and the rest go on (failure tolerance). The caller's own current visit is kept. Returns
+/// the accounts and the sessions ended.
+///
+/// # Errors
+///
+/// The session rows and visits cannot be read.
+pub fn end_every_session(
+    factory: &Arc<ExecutionContextFactory>,
+    facade: &EntityFacade,
+) -> Result<(usize, usize), Error> {
+    let _authz = without_authz();
+    let mut users = BTreeSet::new();
+    for row in facade
+        .find(HTTP_SESSION)
+        .map_err(Error::from)?
+        .condition(moqui_db::sql::Condition::is_not_null("userId"))
+        .list()
+        .map_err(Error::from)?
+        .iter()
+    {
+        users.extend(row.get("userId").and_then(Value::as_str).map(str::to_string));
+    }
+    for visit in facade
+        .find(VISIT)
+        .map_err(Error::from)?
+        .condition(moqui_db::sql::Condition::is_null("thruDate"))
+        .condition(moqui_db::sql::Condition::is_not_null("userId"))
+        .list()
+        .map_err(Error::from)?
+        .iter()
+    {
+        users.extend(visit.get("userId").and_then(Value::as_str).map(str::to_string));
+    }
+    // and those this node holds live, which an eventual flush may not have written yet
+    users.extend(
+        lock_sessions(factory)
+            .sessions
+            .values()
+            .filter(|live| !live.retired)
+            .filter_map(|live| live.columns.user_id.clone()),
+    );
+    let (mut accounts, mut ended) = (0, 0);
+    for user_id in users.iter().filter(|user_id| !user_id.trim().is_empty()) {
+        match end_sessions_using(factory, facade, user_id, None, delete_session_row) {
+            Ok(count) => {
+                accounts += 1;
+                ended += count;
+            }
+            Err(err) => tracing::error!(user_id = %user_id, error = %err, "the sessions of an account were not ended"),
+        }
+    }
+    Ok((accounts, ended))
 }
 
 fn end_sessions_using(
@@ -1584,15 +1672,35 @@ pub fn remove_screen_last_parameters(to_saved: bool) {
 /// A new login starts a new session view: the CSRF token and cached authorization data are dropped.
 pub fn set_user(user_id: &str, username: &str) {
     with_session(|session| {
+        // a login again as the same user keeps what the user turned off for agents (user/withhold.rs): dropping it there
+        // would widen an agent run that logs its user in again
+        let (withheld, floor, floor_scope, floor_added) = if session.user_id.as_deref() == Some(user_id) {
+            (
+                session.authz.withheld.take(),
+                session.authz.floor.take(),
+                session.authz.floor_scope.take(),
+                std::mem::take(&mut session.authz.floor_added),
+            )
+        } else {
+            (None, None, None, std::collections::BTreeSet::new())
+        };
         session.user_id = Some(user_id.to_string());
         session.username = Some(username.to_string());
         session.anonymous = false;
         session.csrf_token = None;
-        session.authz = AuthzCache::default();
+        session.authz = AuthzCache {
+            withheld,
+            floor,
+            floor_scope,
+            floor_added,
+            ..AuthzCache::default()
+        };
         session.login_key_kind = None;
         session.login_key_id = None;
         session.device_key = None;
         session.scoped_key = None;
+        session.app_password = false;
+        session.narrow_scope = None;
         mark_column(session, Column::UserId);
     });
 }
@@ -1639,6 +1747,43 @@ pub fn login_key_kind() -> Option<super::login::LoginKeyKind> {
     with_session(|session| session.login_key_kind)
 }
 
+/// Note that this context's user just signed in by an app password.
+pub(crate) fn set_app_password_login(app_password: bool) {
+    with_session(|session| session.app_password = app_password);
+}
+
+/// Note the scope of the narrow credential this context's user just signed in with ([`narrow_scope`]).
+/// A narrow sign-in also narrows the session by its scope ([`super::withhold::set_credential_floor`]), so the work it
+/// starts carries the scope.
+pub(crate) fn set_narrow_scope(scope: Option<&str>) {
+    let scope = scope.filter(|scope| !scope.is_empty());
+    with_session(|session| session.narrow_scope = scope.map(str::to_string));
+    if let Some(scope) = scope {
+        super::withhold::set_credential_floor(scope);
+    }
+}
+
+/// The scope of the narrow credential this context's user signed in with in this request, if it signed in by one
+/// ([`narrow_credential`]): the route an app password was taken for, or the service a key was made for.
+#[must_use]
+pub fn narrow_scope() -> Option<String> {
+    with_session(|session| session.narrow_scope.clone())
+}
+
+/// Whether this context's user signed in, in this request, by a credential with a narrow scope (plans/Sealed-Secrets.md
+/// §3.6 "Credential scope"): an app password, an access token or a key made for one service. Such a sign-in is refused
+/// the sealed permissions ([`super::signin_core::sealed_permission_allowed`]); a device's key and a login key of a
+/// signed-in session are not narrow ([`super::signin_core::SCOPE_EXCEPTIONS`]).
+pub fn narrow_credential() -> bool {
+    with_session(|session| {
+        session.app_password
+            || matches!(
+                session.login_key_kind,
+                Some(super::login::LoginKeyKind::Token | super::login::LoginKeyKind::Scoped)
+            )
+    })
+}
+
 pub(crate) fn set_anonymous(anonymous: bool) {
     with_session(|session| session.anonymous = anonymous);
 }
@@ -1671,6 +1816,8 @@ pub fn clear_login() {
         session.login_key_id = None;
         session.device_key = None;
         session.scoped_key = None;
+        session.app_password = false;
+        session.narrow_scope = None;
         mark_column(session, Column::UserId);
     });
 }
@@ -1773,6 +1920,8 @@ pub(crate) fn release_scoped_hold() {
             session.login_key_kind = None;
             session.login_key_id = None;
             session.scoped_key = None;
+            session.app_password = false;
+            session.narrow_scope = None;
             if let Some(kept) = hold.kept {
                 session.csrf_token = kept.csrf_token;
                 session.locale = kept.locale;
@@ -1821,6 +1970,10 @@ pub struct Identity {
     login_key_id: Option<String>,
     device_key: Option<String>,
     scoped_key: Option<String>,
+    /// How the session's user signed in, as a local login round trip must not change it: an app password, and a narrow
+    /// credential's scope ([`narrow_scope`]), whose sealed permissions the request keeps.
+    app_password: bool,
+    narrow_scope: Option<String>,
 }
 
 pub fn identity() -> Identity {
@@ -1841,6 +1994,8 @@ pub fn identity() -> Identity {
         login_key_id: session.login_key_id.clone(),
         device_key: session.device_key.clone(),
         scoped_key: session.scoped_key.clone(),
+        app_password: session.app_password,
+        narrow_scope: session.narrow_scope.clone(),
     })
 }
 
@@ -1858,6 +2013,8 @@ pub fn restore_identity(identity: &Identity) {
         session.login_key_id.clone_from(&identity.login_key_id);
         session.device_key.clone_from(&identity.device_key);
         session.scoped_key.clone_from(&identity.scoped_key);
+        session.app_password = identity.app_password;
+        session.narrow_scope.clone_from(&identity.narrow_scope);
         mark_column(session, Column::UserId);
         mark_column(session, Column::Locale);
         mark_column(session, Column::TimeZone);
@@ -2205,6 +2362,8 @@ fn install_thread(factory: &Arc<ExecutionContextFactory>, id: &str) -> Result<()
         session.login_key_id = None;
         session.device_key = None;
         session.scoped_key = None;
+        session.app_password = false;
+        session.narrow_scope = None;
         project_known(session);
         session.bound_id = Some(id.to_string());
         session.factory = Some(Arc::clone(factory));
@@ -2678,6 +2837,8 @@ fn clear_bind() {
         session.login_key_id = None;
         session.device_key = None;
         session.scoped_key = None;
+        session.app_password = false;
+        session.narrow_scope = None;
         session.dirty_columns.clear();
         session.dirty_json.clear();
     });
@@ -3328,12 +3489,22 @@ fn cookie_flags(https: bool, max_age: Option<u64>) -> String {
     out
 }
 
-fn split_session_cookie(value: &str) -> Option<(&str, &str)> {
-    let (id, tag) = value.split_once('.')?;
-    if tag.contains('.') || !is_session_id(id) {
+/// A cookie's id, the generation of the key that signed it (none in a cookie from before the keyring) and its tag.
+fn split_session_cookie(value: &str) -> Option<(&str, Option<u64>, &str)> {
+    let (id, rest) = value.split_once('.')?;
+    if !is_session_id(id) {
         return None;
     }
-    Some((id, tag))
+    let (generation, tag) = match rest.split_once('.') {
+        Some((generation, tag)) => {
+            if tag.contains('.') || generation.is_empty() || !generation.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            (Some(generation.parse().ok()?), tag)
+        }
+        None => (None, rest),
+    };
+    Some((id, generation, tag))
 }
 
 fn is_session_id(id: &str) -> bool {
@@ -3343,25 +3514,39 @@ fn is_session_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn sign_session(id: &str) -> Result<String, Error> {
-    let key = cookie_key()?;
-    let mut mac = SessionMac::new_from_slice(&key)
-        .map_err(|_| Error::new("the session cookie key cannot be used as an HMAC key"))?;
-    mac.update(id.as_bytes());
-    Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+/// The label of the session cookie's key under a keyring `session` version.
+const SESSION_LABEL: &str = "moqui session cookie v2";
+
+/// The session cookie's keys: the keyring's `session` versions, else the conf's cookie key ([`COOKIE_KEY`]), which
+/// also verifies a cookie from before the keyring.
+fn session_keys() -> Result<crate::seal::keyring::SigningKeys, Error> {
+    crate::seal::keyring::signing_keys(crate::seal::keyring::SESSION, SESSION_LABEL, cookie_key)
 }
 
-fn mac_matches(id: &str, tag: &[u8]) -> Result<bool, Error> {
-    let key = cookie_key()?;
-    let mut mac = SessionMac::new_from_slice(&key)
+/// A session id's tag under the signing key, and the generation it names.
+fn sign_session(id: &str) -> Result<(Option<u64>, String), Error> {
+    let keys = session_keys()?;
+    let mut mac = SessionMac::new_from_slice(keys.signing_key())
+        .map_err(|_| Error::new("the session cookie key cannot be used as an HMAC key"))?;
+    mac.update(id.as_bytes());
+    Ok((keys.generation(), URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())))
+}
+
+fn mac_matches(id: &str, generation: Option<u64>, tag: &[u8]) -> Result<bool, Error> {
+    let keys = session_keys()?;
+    let Some(key) = keys.verifying_key(generation) else {
+        return Ok(false);
+    };
+    let mut mac = SessionMac::new_from_slice(key)
         .map_err(|_| Error::new("the session cookie key cannot be used as an HMAC key"))?;
     mac.update(id.as_bytes());
     // verify_slice compares the tag in constant time.
     Ok(mac.verify_slice(tag).is_ok())
 }
 
-/// A key for another signature, derived from the session cookie key ([`COOKIE_KEY`]): HMAC-SHA256 of `label` under it, so a value signed
-/// with it is never a valid session tag (the MCP server's `requestState`, `moqui_llm::mcp::state`).
+/// A key for another signature, derived from the conf's session cookie key ([`COOKIE_KEY`]): HMAC-SHA256 of `label`
+/// under it, so a value signed with it is never a valid session tag. The key of a purpose with no keyring (no seal), and
+/// one that still verifies a value signed before the keyring ([`purpose_keys`]).
 ///
 /// # Errors
 ///
@@ -3372,6 +3557,20 @@ pub fn derived_cookie_key(label: &str) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::new("the session cookie key cannot be used as an HMAC key"))?;
     mac.update(label.as_bytes());
     Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// The keys of a signing purpose of the keyring (plans/Sealed-Secrets.md S2: `pass-handle`, `email-view`,
+/// `server-grant`, `bounce-tag`, `mcp-state`) for `label`: signed under the active version, checked under each version
+/// that still verifies. With no keyring (no seal) the one key [`derived_cookie_key`] gives for `label`, which also
+/// verifies a value signed before the keyring while the purpose's first version does.
+///
+/// # Errors
+///
+/// A refused or sealed keyring, or with none a session cookie key that is not set.
+pub fn purpose_keys(purpose: &str, label: &str) -> Result<crate::seal::keyring::SigningKeys, Error> {
+    crate::seal::keyring::signing_keys(purpose, label, || {
+        derived_cookie_key(label).map(zeroize::Zeroizing::new)
+    })
 }
 
 /// The session cookie's HMAC key: the webroot webapp's `session-config` `cookie-key`, generated at the first start

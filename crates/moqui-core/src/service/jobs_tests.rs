@@ -360,3 +360,81 @@ fn a_run_started_inside_a_transaction_waits_for_its_commit() {
     };
     assert!(!text(&row, "startTime").is_empty(), "the run ended with no start");
 }
+
+/// A queued or scheduled call's parameters are stored in the database in clear, so a parameter under a secret's name
+/// with a value is refused (plans/Sealed-Secrets.md §3.10); an empty one, and names that only contain such a word, are
+/// not.
+#[test]
+fn a_stored_call_refuses_a_parameter_that_holds_a_secret() {
+    for name in [
+        "password",
+        "newPassword",
+        "clientSecret",
+        "privateKey",
+        "apiKey",
+        "smtp_password",
+        "passphrase",
+    ] {
+        assert!(super::secret_parameter_name(name), "{name}");
+    }
+    for name in [
+        "requirePasswordChange",
+        "passwordHint",
+        "secretName",
+        "keyword",
+        "orderId",
+    ] {
+        assert!(!super::secret_parameter_name(name), "{name}");
+    }
+    let mut parameters = std::collections::BTreeMap::new();
+    parameters.insert("orderId".to_string(), moqui_lib::object::Value::string("O1"));
+    parameters.insert("newPassword".to_string(), moqui_lib::object::Value::string(""));
+    assert!(super::refuse_secret_named("job x", &parameters).is_ok());
+    parameters.insert("newPassword".to_string(), moqui_lib::object::Value::string("hunter2"));
+    let err = super::refuse_secret_named("job x", &parameters).unwrap_err();
+    assert!(err.message().contains("newPassword"), "{err}");
+}
+
+/// A queued call keeps its caller's narrowing (user/withhold.rs) with its agent origin, or in an origin of its own when
+/// the caller worked for no agent run; one that does not read refuses the call, and none is no narrowing.
+#[test]
+fn a_queued_call_keeps_its_narrowing_and_refuses_one_that_does_not_read() {
+    let withheld = Arc::new(crate::user::withhold::Withheld {
+        permissions: ["P1".to_string()].into(),
+        artifact_groups: ["G1".to_string()].into(),
+        tools: ["remember".to_string()].into(),
+    });
+    for origin in [
+        crate::context::AgentOrigin {
+            floor_scope: None,
+            agent_id: "assist".to_string(),
+            run_id: Some("R1".to_string()),
+            withheld: Some(Arc::clone(&withheld)),
+        },
+        crate::context::AgentOrigin::narrowing_only(Arc::clone(&withheld)),
+    ] {
+        let call = super::QueuedCall {
+            service: String::new(),
+            parameters: BTreeMap::new(),
+            user_name: Some("ada".to_string()),
+            origin: Some(origin.clone()),
+            rules: None,
+        };
+        let text = call.to_json();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["agentWithheld"]["permissions"], serde_json::json!(["P1"]));
+        assert_eq!(json["agentWithheld"]["artifactGroups"], serde_json::json!(["G1"]));
+        assert_eq!(json["agentWithheld"]["tools"], serde_json::json!(["remember"]));
+        let back = super::QueuedCall::parse(&text).unwrap();
+        assert_eq!(back.origin, Some(origin));
+    }
+    let none = super::QueuedCall::parse(r#"{"parameters":{},"agentId":"assist"}"#).unwrap();
+    assert_eq!(none.origin.unwrap().withheld, None, "no narrowing stored is none");
+    for malformed in [
+        r#"{"parameters":{},"agentId":"assist","agentWithheld":"G1"}"#,
+        r#"{"parameters":{},"agentWithheld":{"artifactGroups":"G1"}}"#,
+        r#"{"parameters":{},"agentWithheld":{"permissions":[1]}}"#,
+    ] {
+        assert!(super::QueuedCall::parse(malformed).is_err(), "{malformed}");
+    }
+}

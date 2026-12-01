@@ -30,7 +30,7 @@ use crate::entity::{EntityFacade, EntityValue};
 
 const DEFAULT_PRIVILEGED_GROUPS: &str = "ADMIN,ADMIN_ADV,SYSMSG_RECEIVE";
 const DEFAULT_SEALED_PERMISSIONS: &str =
-    "GROOVY_SHELL_WEB,SQL_RUNNER_WEB,SSH_SHELL,TERMINAL_HOST,LOAD_RUNNER,INSTANCE_ADMIN,ADMIN_LOGIN_AS,ADMIN_PASSWORD,SearchRemote,DashboardRemote,REST_SCHEMA,LlmGatewayUse,COMPONENT_DEPLOY,CONF_EDIT,LISTENER_CONTROL,DATABASE_ADMIN,DATABASE_EXTERNAL,ADMIN_CONSTITUTION_GLOBAL,ADMIN_IDENTITY_GLOBAL,ADMIN_ACCESS_MANAGE,ADMIN_BACKUP_DOWNLOAD,GIT_CI_ADMIN,REPORT_SAVE_LOCATION,VAULT_ADMIN,VAULT_RECOVERY,AgentCodeHost,AgentCodeAdmin";
+    "GROOVY_SHELL_WEB,SQL_RUNNER_WEB,SSH_SHELL,TERMINAL_HOST,LOAD_RUNNER,INSTANCE_ADMIN,ADMIN_LOGIN_AS,ADMIN_PASSWORD,SearchRemote,DashboardRemote,REST_SCHEMA,LlmGatewayUse,COMPONENT_DEPLOY,CONF_EDIT,LISTENER_CONTROL,DATABASE_ADMIN,DATABASE_EXTERNAL,ADMIN_CONSTITUTION_GLOBAL,ADMIN_IDENTITY_GLOBAL,ADMIN_ACCESS_MANAGE,ADMIN_BACKUP_DOWNLOAD,GIT_CI_ADMIN,REPORT_SAVE_LOCATION,ENCRYPTION_REWRAP,KEY_ROTATE,VAULT_ADMIN,VAULT_RECOVERY,AgentCodeHost,AgentCodeAdmin";
 
 /// How many times `UserSecurityChecks` ran on this thread, for a load report to show the ECAs fired.
 pub fn security_checks_run() -> u64 {
@@ -67,13 +67,18 @@ pub(crate) fn assert_privileged_group_membership(facade: &EntityFacade, user_gro
     if user_group_id.is_empty() {
         return Ok(());
     }
-    if authz_disabled() {
-        return Ok(());
-    }
     if !privileged_groups().contains(user_group_id) {
         return Ok(());
     }
-    if without_authz(|| user_in_group(facade, user_group_id))? {
+    if authz_disabled() || without_authz(|| user_in_group(facade, user_group_id))? {
+        // a member of a privileged group added, changed or ended: an alert outside the server (Sealed-Secrets §3.12),
+        // not for a seed or install load's own rows
+        if !crate::entity::load_feed::seed_load_running() {
+            crate::security_events::note(
+                crate::security_events::PRIVILEGED_MEMBER,
+                &format!("a membership of the privileged group {user_group_id} is written"),
+            );
+        }
         return Ok(());
     }
     Err(crate::context::Error::of_kind(
@@ -101,7 +106,10 @@ pub(crate) fn assert_sealed_permission_grant(facade: &EntityFacade, user_permiss
     }
     Err(crate::context::Error::of_kind(
         crate::context::ErrorKind::Unauthorized,
-        format!("User is not authorized to grant permission {user_permission_id}"),
+        format!(
+            "User is not authorized to grant permission {user_permission_id}{}",
+            crate::user::withhold::permission_note(user_permission_id)
+        ),
     )
     .into())
 }
@@ -150,7 +158,8 @@ pub(crate) fn assert_sealed_group_membership(
         Some(permission_id) => Err(crate::context::Error::of_kind(
             crate::context::ErrorKind::Unauthorized,
             format!(
-                "User is not authorized to change membership of group {user_group_id}, which grants the sealed permission {permission_id}"
+                "User is not authorized to change membership of group {user_group_id}, which grants the sealed permission {permission_id}{}",
+                crate::user::withhold::permission_note(&permission_id)
             ),
         )
         .into()),
@@ -284,7 +293,10 @@ fn require_document_script(facade: &EntityFacade, what: &str) -> Result<(), Erro
     }
     Err(crate::context::Error::of_kind(
         crate::context::ErrorKind::Unauthorized,
-        format!("{what} needs the {DOCUMENT_EXPRESSION_PERMISSION} permission"),
+        format!(
+            "{what} needs the {DOCUMENT_EXPRESSION_PERMISSION} permission{}",
+            crate::user::withhold::permission_note(DOCUMENT_EXPRESSION_PERMISSION)
+        ),
     )
     .into())
 }
@@ -310,9 +322,11 @@ pub(crate) fn privileged_groups_of(factory: &crate::context::ExecutionContextFac
 /// by group and then user, the username empty when the account row is gone. The role report lists them
 /// (plans/Sealed-Secrets.md §3.9).
 ///
+/// A group or an account that cannot be read is logged and left out, and the rest are still listed.
+///
 /// # Errors
 ///
-/// The factory has no database, or a find fails.
+/// The factory has no database.
 pub fn privileged_members(
     factory: &crate::context::ExecutionContextFactory,
 ) -> Result<Vec<(String, String, String)>, Error> {
@@ -321,22 +335,35 @@ pub fn privileged_members(
         .ok_or_else(|| Error::new("the server has no database open"))?;
     let now = now_stamp();
     let mut found = Vec::new();
+    // A group or account that cannot be read is logged and left out; the other groups and members are still listed.
     for group_id in privileged_groups_of(factory) {
-        let members = facade
-            .find("moqui.security.UserGroupMember")?
-            .eq("userGroupId", Value::string(&group_id))
-            .list()?;
+        let members = match facade
+            .find("moqui.security.UserGroupMember")
+            .and_then(|find| find.eq("userGroupId", Value::string(&group_id)).list())
+        {
+            Ok(members) => members,
+            Err(err) => {
+                tracing::error!(error = %err, "the members of privileged group {group_id} could not be read");
+                continue;
+            }
+        };
         for member in members.values() {
             if !membership_open(member.get("fromDate"), member.get("thruDate"), &now) {
                 continue;
             }
             let user_id = row_text(member, "userId");
-            let username = facade
-                .find("moqui.security.UserAccount")?
-                .eq("userId", Value::string(&user_id))
-                .one()?
-                .map(|account| row_text(&account, "username"))
-                .unwrap_or_default();
+            let username = match facade
+                .find("moqui.security.UserAccount")
+                .and_then(|find| find.eq("userId", Value::string(&user_id)).one())
+            {
+                Ok(account) => account
+                    .map(|account| row_text(&account, "username"))
+                    .unwrap_or_default(),
+                Err(err) => {
+                    tracing::error!(error = %err, "the account of {user_id} in privileged group {group_id} could not be read");
+                    String::new()
+                }
+            };
             found.push((group_id.clone(), user_id, username));
         }
     }
@@ -414,6 +441,10 @@ pub(super) fn user_has_permission(facade: &EntityFacade, permission_id: &str) ->
     let Some(user_id) = current_account_id(facade)? else {
         return Ok(false);
     };
+    // turned off for agents by the session's user (user/withhold.rs): not held for this login
+    if crate::user::withhold::permission_withheld(&user_id, permission_id) {
+        return Ok(false);
+    }
     let now = now_stamp();
     let members = facade
         .find("moqui.security.UserGroupMember")?

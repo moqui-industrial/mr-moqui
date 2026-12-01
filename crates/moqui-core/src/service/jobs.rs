@@ -628,8 +628,12 @@ fn dispatch(
     }
     let queued = job_name.starts_with(QUEUE_PREFIX);
     let stored_call = field_text(job, "queuedCall");
+    // a stored call that does not read never will: the job is paused below, not tried again on every pass
+    let mut unreadable = false;
     let submitted = if queued && !stored_call.is_empty() {
-        QueuedCall::parse(&stored_call).map(|call| (call.parameters, call.user_name, call.origin, call.rules))
+        QueuedCall::parse(&stored_call)
+            .inspect_err(|_| unreadable = true)
+            .map(|call| (call.parameters, call.user_name, call.origin, call.rules))
     } else {
         job_parameters(facade, &job_name).map(|mut parameters| {
             let (user_name, origin) = if queued {
@@ -683,6 +687,9 @@ fn dispatch(
                 ("endTime", now_stamp.clone()),
             ],
         );
+        if unreadable {
+            pause_unreadable(facade, &job_name);
+        }
         return Ok(true);
     }
     tracing::info!(job = %job_name, run = %run_id, "submitted job");
@@ -745,9 +752,18 @@ fn call_json(
         root.insert("userName".into(), user_name.into());
     }
     if let Some(origin) = origin {
-        root.insert("agentId".into(), origin.agent_id.clone().into());
+        // an origin that carries only a narrowing keeps no agent
+        if !origin.is_narrowing_only() {
+            root.insert("agentId".into(), origin.agent_id.clone().into());
+        }
         if let Some(run_id) = &origin.run_id {
             root.insert("agentRunId".into(), run_id.clone().into());
+        }
+        if let Some(withheld) = &origin.withheld {
+            root.insert("agentWithheld".into(), withheld_json(withheld));
+        }
+        if let Some(scope) = &origin.floor_scope {
+            root.insert("agentFloorScope".into(), scope.clone().into());
         }
     }
     if let Some(rules) = rules {
@@ -758,6 +774,43 @@ fn call_json(
         root.insert("authz".into(), rules.authz.to_json());
     }
     serde_json::Value::Object(root).to_string()
+}
+
+/// The agent run's narrowing as a queued call keeps it (`agentWithheld`), read back by [`withheld_from_json`].
+fn withheld_json(withheld: &crate::user::withhold::Withheld) -> serde_json::Value {
+    serde_json::json!({
+        "permissions": withheld.permissions,
+        "artifactGroups": withheld.artifact_groups,
+        "tools": withheld.tools,
+    })
+}
+
+/// The narrowing [`withheld_json`] wrote: none when `agentWithheld` is missing. One that is there but malformed (not an
+/// object, a list that is not a list of ids) is an error, so the call is refused rather than run with more authority
+/// than its caller had.
+fn withheld_from_json(json: Option<&serde_json::Value>) -> Result<Option<Arc<crate::user::withhold::Withheld>>, Error> {
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let malformed = || Error::new(format!("queued call has a malformed agentWithheld: {json}"));
+    if !json.is_object() {
+        return Err(malformed());
+    }
+    let ids = |name: &str| -> Result<std::collections::BTreeSet<String>, Error> {
+        let Some(list) = json.get(name) else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        let list = list.as_array().ok_or_else(malformed)?;
+        list.iter()
+            .map(|id| id.as_str().map(str::to_string).ok_or_else(malformed))
+            .collect()
+    };
+    let withheld = crate::user::withhold::Withheld {
+        permissions: ids("permissions")?,
+        artifact_groups: ids("artifactGroups")?,
+        tools: ids("tools")?,
+    };
+    Ok((!withheld.is_empty()).then(|| Arc::new(withheld)))
 }
 
 /// The tx rules `rules` of a call by `user_name` in the agent run `origin`, as a queued call's JSON, which
@@ -790,14 +843,28 @@ impl QueuedCall {
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|err| Error::new(format!("queued call is not JSON: {err}")))?;
         let field = |name: &str| json.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
+        let withheld = withheld_from_json(json.get("agentWithheld")).inspect_err(|err| {
+            tracing::error!(error = %err, "a queued call's narrowing does not read; the call is refused");
+        })?;
+        let floor_scope = field("agentFloorScope");
+        let origin = match (field("agentId"), withheld) {
+            (Some(agent_id), withheld) => Some(crate::context::AgentOrigin {
+                agent_id,
+                run_id: field("agentRunId"),
+                withheld,
+                floor_scope,
+            }),
+            (None, Some(withheld)) => Some(crate::context::AgentOrigin {
+                floor_scope,
+                ..crate::context::AgentOrigin::narrowing_only(withheld)
+            }),
+            (None, None) => None,
+        };
         Ok(Self {
             service: String::new(),
             parameters: map_json(json.get("parameters")).unwrap_or_default(),
             user_name: field("userName"),
-            origin: field("agentId").map(|agent_id| crate::context::AgentOrigin {
-                agent_id,
-                run_id: field("agentRunId"),
-            }),
+            origin,
             rules: field("when").map(|when| QueuedRules {
                 when,
                 results: map_json(json.get("results")),
@@ -807,11 +874,43 @@ impl QueuedCall {
     }
 }
 
+/// The last words of a parameter name that holds a secret, as a call names it (`newPassword`, `clientSecret`,
+/// `privateKey`, `apiKey`, `passphrase`): a queued or scheduled call's parameters are stored in the database, in clear,
+/// so such a one is refused (plans/Sealed-Secrets.md §3.10).
+const SECRET_PARAMETER_ENDINGS: &[&str] = &["password", "secret", "privatekey", "apikey", "passphrase", "cryptpass"];
+
+/// Whether `name` is the name of a parameter that holds a secret ([`SECRET_PARAMETER_ENDINGS`]).
+pub(crate) fn secret_parameter_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-'], "");
+    SECRET_PARAMETER_ENDINGS.iter().any(|ending| name.ends_with(ending))
+}
+
+/// Refuse a stored call whose parameters give a value under a secret's name ([`secret_parameter_name`]): it would be
+/// kept in the database in clear, in `ServiceJobRun.parameters` or a queued job's parameter rows. An empty one is let
+/// through.
+fn refuse_secret_named(what: &str, parameters: &BTreeMap<String, Value>) -> Result<(), Error> {
+    for (name, value) in parameters {
+        let empty = match value {
+            Value::Null => true,
+            Value::String(text) => text.is_empty(),
+            _ => false,
+        };
+        if !empty && secret_parameter_name(name) {
+            return Err(Error::new(format!(
+                "{what}: the parameter {name} holds a secret, which is never stored in a queued or scheduled call \
+                 (plans/Sealed-Secrets.md §3.10); pass a reference to where the secret is kept instead"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Store a call the pool queue had no room for, or did not run before it stopped, as a queued job with its caller.
 /// The pass will submit it.
 pub(crate) fn persist_queued(factory: &Arc<ExecutionContextFactory>, call: &QueuedCall) -> Result<(), Error> {
     let what = format!("queued call of {}", call.service);
     crate::vault_hooks::refuse_leased(&what, &call.parameters).map_err(Error::from)?;
+    refuse_secret_named(&what, &call.parameters)?;
     if let Some(results) = call.rules.as_ref().and_then(|rules| rules.results.as_ref()) {
         crate::vault_hooks::refuse_leased(&what, results).map_err(Error::from)?;
     }
@@ -869,6 +968,7 @@ pub fn run_job_now(job_name: &str, extra: &BTreeMap<String, Value>) -> Result<St
     parameters.extend(extra.clone());
     // a value leased from a vault is never a job's stored parameter (Vault-Instances §3.7)
     crate::vault_hooks::refuse_leased(&format!("job {job_name}"), &parameters).map_err(Error::from)?;
+    refuse_secret_named(&format!("job {job_name}"), &parameters)?;
     let history_on_error = error_history_only(&job);
     let run_id = create_run(
         &facade,
@@ -1381,6 +1481,22 @@ fn finish_records(
     Ok(())
 }
 
+/// Pause a queued job whose stored call does not read, as a job past its repeat count is paused: kept to look at, and
+/// not submitted again.
+fn pause_unreadable(facade: &EntityFacade, job_name: &str) {
+    let outcome = (|| -> Result<(), Error> {
+        let mut paused = facade.make_value(SERVICE_JOB)?;
+        paused.set("jobName", Value::string(job_name));
+        paused.set("paused", Value::string("Y"));
+        paused.update(facade)?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => tracing::error!(job = job_name, "a queued call that does not read is paused"),
+        Err(err) => tracing::error!(job = job_name, error = %err, "could not pause a queued call that does not read"),
+    }
+}
+
 fn delete_queued(facade: &EntityFacade, job_name: &str) {
     let outcome = (|| -> Result<(), Error> {
         let tx = facade.transactions_for(SERVICE_JOB)?;
@@ -1491,7 +1607,12 @@ fn take_caller(parameters: &mut BTreeMap<String, Value>) -> (Option<String>, Opt
     let user_name = take(QUEUED_USERNAME);
     let agent_id = take(QUEUED_AGENT_ID);
     let run_id = take(QUEUED_RUN_ID);
-    let origin = agent_id.map(|agent_id| crate::context::AgentOrigin { agent_id, run_id });
+    let origin = agent_id.map(|agent_id| crate::context::AgentOrigin {
+        agent_id,
+        run_id,
+        withheld: None,
+        floor_scope: None,
+    });
     (user_name, origin)
 }
 

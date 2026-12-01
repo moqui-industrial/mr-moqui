@@ -330,7 +330,8 @@
         });
         // the page's media in the background (src/media.rs): a media notification with play and pause and a
         // foreground service while it plays, so the audio goes on with the app in the background or the screen off.
-        // The notification's buttons come back to the listeners of on(fn): {action, position}.
+        // The notification's buttons come back to the listeners of on(fn): {action, position}. A video (video: true,
+        // aspect: width / height) goes to picture-in-picture when the user leaves the app: pipenter and pipexit.
         const mediaListeners = [];
         Object.defineProperty(window, "__moquiMediaAction", { configurable: false, writable: false,
             value: (event) => {
@@ -344,7 +345,7 @@
             return { title: text(info.title), artist: text(info.artist), artworkUrl: text(info.artworkUrl),
                 playing: typeof info.playing === "boolean" ? info.playing : null, position: number(info.position),
                 duration: number(info.duration), rate: number(info.rate), hasNext: info.hasNext === true,
-                hasPrevious: info.hasPrevious === true };
+                hasPrevious: info.hasPrevious === true, video: info.video === true, aspect: number(info.aspect) };
         };
         const media = Object.freeze({
             start: (info) => invoke("media_session", { action: "start", info: mediaInfo(info) }),
@@ -408,6 +409,9 @@
             // the orientation of the next fullscreen: "portrait", "landscape" (the default) or "auto" (the orientation
             // before). Ask it, and wait for it, before requestFullscreen; it holds until the fullscreen ends.
             fullscreenOrientation: (orientation) => ask("fullscreen_orientation", { orientation: String(orientation || "") }),
+            // a sign-in to a known web site in the app's own screen (src/signin.rs): {cookie} (the site's session
+            // cookie) once the user signed in, null when they closed the screen
+            siteSignIn: (site) => ask("site_sign_in", { site: String(site || "") }),
             // a request to the web through the app (src/web.rs): https to the hosts the account's server publishes,
             // no cookies, no CORS; {status, headers: [[name, value]], body (text), bodyBase64 (not text), url}. For a
             // page that relays a sandboxed script's requests.

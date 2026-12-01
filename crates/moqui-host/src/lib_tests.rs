@@ -428,7 +428,8 @@ fn server_sources() -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
 /// (the workspace crates less the browser, desktop and mobile clients, and the dev components), not counting tests,
 /// `unsafe` code is in exactly the files listed here, as many times each, and each site says why it holds in a
 /// `// SAFETY:` comment just above it: detaching the process and the systemd clock (`libc` calls), `moqui test`'s
-/// effective uid, the embedded Postgres handle's one drop, the MySQL driver's connection, a leaked box its streaming
+/// effective uid, the root key's page locked out of swap (`mlock`, Linux), the embedded Postgres handle's one drop, the
+/// MySQL driver's connection, a leaked box its streaming
 /// result borrows and that only `Drop` frees, and the operator socket's inherited descriptor (sealed start); and the
 /// vault crate's browser module (`wasm.rs`, built only to wasm32, not into the server), the pointers its worker passes. Everywhere else the compiler bounds-checks every buffer and string (1.4.1)
 /// and ownership frees each allocation once with no reference left to it (1.4.3), and a new `unsafe` fails this test
@@ -437,6 +438,7 @@ fn server_sources() -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
 #[test]
 fn the_server_has_unsafe_code_only_at_the_listed_reviewed_sites() {
     let listed: std::collections::BTreeMap<&str, usize> = [
+        ("crates/moqui-core/src/seal/memory.rs", 1),
         ("crates/moqui-drivers/src/embedded.rs", 1),
         ("crates/moqui-drivers/src/mysql.rs", 4),
         ("crates/moqui-host/src/detach.rs", 3),
@@ -695,5 +697,93 @@ fn the_listening_line_names_http_then_https_then_none() {
     assert_eq!(
         super::listening_text(at("127.0.0.1:0"), None),
         "no web address: HTTP is off and HTTPS is not bound"
+    );
+}
+
+/// Secret handles (plans/Sealed-Secrets.md §3.1, S4): the server's own code reads a secret conf attribute by its handle
+/// (`conf_env::secret`, `secret_set`, `factory.secret`: a `Zeroizing` value the seal's store answers), not as a `String`
+/// through the conf shim. A call of `setting`, `setting_or_property` or `conf_value` whose selector, a literal or a
+/// `const` of the same file (else one of one value across the sources), names an attribute the conf marks secret, or
+/// one secret by its name, is a site listed here with why; a new one fails this test. A listed file may have fewer.
+#[test]
+fn a_secret_is_read_by_its_handle_or_the_site_is_listed() {
+    let listed: std::collections::BTreeMap<&str, usize> = [
+        // the session key's fingerprint, compared with the live members' (Sealed-Secrets S2 makes it a keyring check)
+        ("crates/moqui-core/src/cluster/mod.rs", 1),
+    ]
+    .into_iter()
+    .collect();
+    let (root, sources) = server_sources();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let consts_in = |text: &str| -> std::collections::BTreeMap<String, String> {
+        let mut found = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().split("const ").nth(1) else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once(": &str = \"") else {
+                continue;
+            };
+            if let Some((value, _)) = value.split_once('"') {
+                found.insert(name.trim().to_string(), value.to_string());
+            }
+        }
+        found
+    };
+    let texts: Vec<(std::path::PathBuf, String)> = sources
+        .iter()
+        .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap_or_default()))
+        .collect();
+    let mut global: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    for (_, text) in &texts {
+        for (name, value) in consts_in(text) {
+            global.entry(name).or_default().insert(value);
+        }
+    }
+    let mut found: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (path, text) in &texts {
+        let local = consts_in(text);
+        for (at, _) in text.match_indices('(') {
+            let before = &text[..at];
+            let call = before.rsplit(|c: char| !ident(c)).next().unwrap_or("");
+            if !["setting", "setting_or_property", "conf_value"].contains(&call) {
+                continue;
+            }
+            let arg = text[at + 1..].trim_start().trim_start_matches('&');
+            let selector = if let Some(literal) = arg.strip_prefix('"') {
+                literal.split('"').next().unwrap_or("").to_string()
+            } else {
+                let path_text: String = arg.chars().take_while(|c| ident(*c) || *c == ':').collect();
+                let name = path_text.rsplit("::").next().unwrap_or("");
+                match (local.get(name), global.get(name)) {
+                    (Some(value), _) => value.clone(),
+                    (None, Some(values)) if values.len() == 1 => values.iter().next().cloned().unwrap_or_default(),
+                    _ => continue,
+                }
+            };
+            if !selector.contains('@') || !moqui_core::context::conf_env::selector_secret(&selector) {
+                continue;
+            }
+            let file = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let line = text[..at].matches('\n').count() + 1;
+            found
+                .entry(file)
+                .or_default()
+                .push(format!("{line}: {call}({selector})"));
+        }
+    }
+    let unlisted: Vec<String> = found
+        .iter()
+        .filter(|(file, sites)| listed.get(file.as_str()).is_none_or(|count| sites.len() > *count))
+        .map(|(file, sites)| format!("{file}: {}", sites.join(", ")))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "a secret read as a String through the conf shim; read it by its handle (conf_env::secret), or list the site \
+         with why: {unlisted:#?}"
     );
 }

@@ -31,6 +31,7 @@ mod frame;
 pub mod gate;
 pub mod generate;
 pub(crate) mod html_text;
+pub mod index;
 pub mod info;
 pub(crate) mod menu;
 pub mod overlay;
@@ -104,6 +105,7 @@ pub use render::{
 pub use screen_test::{ScreenTest, ScreenTestRender, ScreenTestStats, TestRender};
 pub use sri::encode_html;
 pub use url::{parse_last_standalone, resolve_screen_path, ScreenUrlInfo};
+pub use urls::{PathDecision, PathRefusal};
 
 /// The default root screen, `webroot.xml`.
 pub const ROOT_SCREEN: &str = "component://webroot/screen/webroot.xml";
@@ -1175,7 +1177,7 @@ fn authenticate(request: &WebRequest, parameters: &BTreeMap<String, Value>) -> R
         if let Some((username, password)) = web::basic_credentials(header) {
             // A password login that still needs a second factor leaves nobody logged in.
             match login_user(&username, &password) {
-                Ok(()) => by_header = !user::session::session_attribute_flag(user::AUTHC_FACTOR_REQUIRED),
+                Ok(()) => by_header = basic_signed_in(),
                 Err(err) if web::is_unavailable(&err) => return Err(err),
                 Err(err) => {
                     let message = err.message().to_string();
@@ -1190,7 +1192,7 @@ fn authenticate(request: &WebRequest, parameters: &BTreeMap<String, Value>) -> R
         let password = text_of(parameters.get("authPassword"));
         if !username.is_empty() && !password.is_empty() {
             match login_user(&username, &password) {
-                Ok(()) => by_header = !user::session::session_attribute_flag(user::AUTHC_FACTOR_REQUIRED),
+                Ok(()) => by_header = basic_signed_in(),
                 Err(err) if web::is_unavailable(&err) => return Err(err),
                 Err(err) => {
                     let message = err.message().to_string();
@@ -1205,6 +1207,14 @@ fn authenticate(request: &WebRequest, parameters: &BTreeMap<String, Value>) -> R
         user::note_header_login();
     }
     Ok((login_error, by_header))
+}
+
+/// Whether a password given by HTTP Basic or the `authUsername` parameters signed the request in: with a second factor
+/// waiting, its row of the factor table (plans/Sealed-Secrets.md §3.6) leaves the request signed out.
+fn basic_signed_in() -> bool {
+    let pending = user::session::session_attribute_flag(user::AUTHC_FACTOR_REQUIRED);
+    user::signin_core::after_password(user::signin_core::path::HTTP_BASIC, pending)
+        == user::signin_core::AfterPassword::SignedIn
 }
 
 /// Walk `path` from `root` without binding a session.
@@ -1279,6 +1289,18 @@ pub fn enter_transition(factory: &ExecutionContextFactory, root: &str, path: &st
         Tarpit::Skip,
     )?;
     Ok(TransitionScope { _frames: frames })
+}
+
+/// [`path_permitted`], with the first artifact frame that refuses: the screen, the transition's single service or the
+/// transition, with the action it was checked for. Discovery names what would grant it from that frame
+/// ([`crate::user::withhold::granting_groups`]).
+///
+/// # Errors
+///
+/// Returns `ErrorKind::NotFound` when the path matches no screen or transition.
+pub fn path_decision(factory: &ExecutionContextFactory, root: &str, path: &str) -> Result<PathDecision, Error> {
+    let info = ScreenUrlInfo::parse(factory, root, path, 0)?;
+    Ok(urls::path_decision(info))
 }
 
 /// The options of a render an HTTP request asked for: a browser's, with no gate and no fence.

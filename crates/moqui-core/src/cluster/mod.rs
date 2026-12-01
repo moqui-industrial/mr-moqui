@@ -560,6 +560,9 @@ pub fn apply_remote(facade: &EntityFacade, topic: &str, message: &TopicMessage) 
             Some(factory) => crate::listeners::receive(&factory, &message.body),
             None => tracing::error!("a listener change from the cluster was not applied: this member has no factory"),
         }
+    } else if topic == notify::KEYRING_RELOAD {
+        // another member rotated, promoted or refused a key: every key held here is read again (§3.4)
+        crate::seal::keyring::reload_notice();
     } else if !notify::TOPICS.contains(&topic) {
         return Err(Error::new(format!("unknown topic {topic}")));
     }
@@ -616,6 +619,8 @@ fn apply_invalidation(facade: &EntityFacade, body: &serde_json::Value) -> Result
 ///
 /// When the entity caches cannot be cleared.
 pub fn recover_missed(factory: Option<&ExecutionContextFactory>, facade: &EntityFacade) -> Result<(), Error> {
+    // a keyring notice lost in the gap: the keys held here are read again (plans/Sealed-Secrets.md §3.4)
+    crate::seal::keyring::reload_notice();
     let cleared = crate::entity::cache::clear_all_list_caches(facade).map_err(Error::from);
     if let Some(factory) = factory {
         // an edge cluster member's host table and what it built from the replicated copies (plans/Edge-Node2.md §4.6)
@@ -707,6 +712,37 @@ pub fn is_live_cluster_member(
     Ok(live_cluster_members(factory, facade)?
         .iter()
         .any(|member| member.instance_id == instance_id))
+}
+
+/// The instance ids of the other live members of `facade`'s cluster (live by their rows and of this member's material),
+/// which a keyring rotation waits for (plans/Sealed-Secrets.md §3.4). None with no cluster; when the rows cannot be
+/// read, none, logged.
+pub fn live_peer_ids(facade: &EntityFacade) -> Vec<String> {
+    live_peers(facade).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "the live cluster members were not read");
+        Vec::new()
+    })
+}
+
+/// [`live_peer_ids`], with an error when this member is linked to a cluster and its members cannot be read: for a check
+/// that must fail closed (`rotate-root`, plans/Sealed-Secrets.md §3.3). Empty with no cluster.
+///
+/// # Errors
+///
+/// The member rows cannot be read, or the factory of the linked cluster is gone.
+pub fn live_peers(facade: &EntityFacade) -> Result<Vec<String>, Error> {
+    let Some(state) = linked_state(facade) else {
+        return Ok(Vec::new());
+    };
+    let Some(factory) = lock(&state.factory).upgrade() else {
+        return Err(Error::new("the cluster's factory is gone"));
+    };
+    let own = state.instance_id();
+    Ok(live_cluster_members(&factory, facade)?
+        .into_iter()
+        .map(|member| member.instance_id)
+        .filter(|id| *id != own)
+        .collect())
 }
 
 /// Whether this factory's cluster has other live members, as the heartbeat last read them (in memory, no database read).
@@ -1068,18 +1104,30 @@ fn ensure_instance_id(factory: &ExecutionContextFactory) -> Result<String, Error
     Ok(id)
 }
 
+/// What every member must share: its session keys and its cluster certificate. With a keyring (a seal), the session
+/// keys are the keyring's `session` versions, which members share when their seals hold one keyring (§3.4), so the
+/// fingerprint is the keyring's id; with none, the conf's `session-config@cookie-key`.
 fn configured_fingerprints() -> Result<Fingerprints, Error> {
-    let session_key = crate::context::conf_env::setting(crate::user::session::COOKIE_KEY);
-    if session_key.is_empty() || session_key.ends_with("CHANGEME") {
-        return Err(Error::new(
-            "the session cookie key (session-config cookie-key) is not configured",
-        ));
-    }
+    let session = match crate::seal::keyring::ring() {
+        Some(ring) => {
+            let keyring = ring.keeper.keyring()?;
+            sha256_hex(format!("moqui keyring {}", keyring.id).as_bytes())
+        }
+        None => {
+            let session_key = crate::context::conf_env::setting(crate::user::session::COOKIE_KEY);
+            if session_key.is_empty() || session_key.ends_with("CHANGEME") {
+                return Err(Error::new(
+                    "the session cookie key (session-config cookie-key) is not configured",
+                ));
+            }
+            sha256_hex(session_key.as_bytes())
+        }
+    };
     let cert_b64 = require_configured("cluster-member@tls-cert")?;
     let _key = require_configured("cluster-member@tls-key")?;
     let der = decode_der("cluster-member@tls-cert", &cert_b64)?;
     Ok(Fingerprints {
-        session: sha256_hex(session_key.as_bytes()),
+        session,
         cert: sha256_hex(&der),
     })
 }
@@ -1174,7 +1222,8 @@ fn reject_peer_mismatch(
         }
         if member.session_fp != fingerprints.session {
             return Err(Error::new(
-                "the session cookie key (session-config cookie-key) does not match a live cluster member",
+                "this member's keyring (seal.json, start it from the cluster's recovery bundle), or with no seal its \
+                 session cookie key (session-config cookie-key), does not match a live cluster member",
             ));
         }
         if member.cert_fp != fingerprints.cert {
@@ -1320,6 +1369,17 @@ pub fn heartbeat(factory: &ExecutionContextFactory) {
     refresh_peers(&state, factory);
     warn_loopback_peers(&state, factory);
     request_resync(&state);
+    // the keyring across members (plans/Sealed-Secrets.md §3.4): this member's loads of pending versions, and those
+    // every live member loaded made active
+    if let Some(keeper) = factory.seal_keeper() {
+        match live_cluster_members(factory, &facade) {
+            Ok(members) => {
+                let live: Vec<String> = members.into_iter().map(|member| member.instance_id).collect();
+                crate::seal::keyring::cluster_beat(&keeper, &facade, &instance_id, &live);
+            }
+            Err(err) => tracing::warn!("the keyring step of the heartbeat was skipped: {err}"),
+        }
+    }
 }
 
 /// Start a send pass for the peers that may have missed an invalidation, with nothing else queued, so they get their

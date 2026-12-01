@@ -2993,6 +2993,9 @@ module.exports = {
 const t = (text) => (moqui.l10n && moqui.l10n.localize ? moqui.l10n.localize(text) : text);
 const host = () => window.moquiDesktop;
 const fill = (text, values) => String(text).replace(/\{(\w+)\}/g, (match, key) => (values[key] == null ? '' : String(values[key])));
+// The password once it is sent: out of the field (and so out of the page's accessibility tree, which screen readers and
+// test tools read), kept only here for the second factor's step, and dropped when that step ends.
+const held = new WeakMap();
 const message = (err) => String((err && (err.message || err.error)) || err || t('Sign-in failed'));
 
 module.exports = {
@@ -3018,6 +3021,7 @@ module.exports = {
         ready() { return this.codeAsk ? !!this.code.trim() : !!(this.server.trim() && this.username.trim() && this.password && this.modeReady); },
         canCancel() { return this.asked && this.accounts.some((account) => account.id === (this.state && this.state.current) && account.signedIn); }
     },
+    beforeUnmount() { held.delete(this); },
     methods: {
         // the apps' privacy notice (docs/Privacy.md, SEC-CLI-122), before an account signs in too
         openPrivacy() { moqui.shellPrivacy(); },
@@ -3026,15 +3030,21 @@ module.exports = {
             if (!this.ready || this.busy) return;
             this.busy = true;
             this.error = '';
-            host().signIn({ server: this.server.trim(), username: this.username.trim(), password: this.password, code: this.code.trim(),
+            if (!this.codeAsk) { held.set(this, this.password); this.password = ''; }
+            host().signIn({ server: this.server.trim(), username: this.username.trim(), password: held.get(this) || '', code: this.code.trim(),
                 deviceMode: this.asksMode ? this.deviceMode : null }).then((answer) => {
                 this.busy = false;
                 // signed in: the host shows the account's shell
                 if (answer && answer.status === 'code') {
                     this.codeAsk = { text: answer.text, sendable: answer.sendable || [] };
                     this.code = '';
-                }
-            }, (err) => { this.busy = false; this.error = message(err); });
+                } else held.delete(this);
+            }, (err) => {
+                this.busy = false;
+                this.error = message(err);
+                // a refused password is typed again; a refused code keeps the password for the next code
+                if (!this.codeAsk) held.delete(this);
+            });
         },
         // the server's identity providers, for its SSO sign-in in the system browser
         findProviders() {
@@ -3054,13 +3064,13 @@ module.exports = {
                 (err) => { this.busy = false; this.error = message(err); });
         },
         cancelSso() { host().ssoCancel().then(() => { this.waiting = false; }, (err) => { this.error = message(err); }); },
-        back() { this.codeAsk = null; this.code = ''; this.sent = false; this.error = ''; },
+        back() { held.delete(this); this.codeAsk = null; this.code = ''; this.sent = false; this.error = ''; },
         cancel() { host().switchAccount(this.state.current).catch((err) => { this.error = message(err); }); },
         sendCode(factor) {
             this.busy = true;
             this.sent = false;
             this.error = '';
-            host().sendCode({ server: this.server.trim(), username: this.username.trim(), password: this.password, factor }).then(() => {
+            host().sendCode({ server: this.server.trim(), username: this.username.trim(), password: held.get(this) || '', factor }).then(() => {
                 this.busy = false;
                 this.sent = true;
             }, (err) => { this.busy = false; this.error = message(err); });
@@ -5400,6 +5410,19 @@ const composerTemplate = `
         <q-toggle v-if="canViewOnce" v-model="viewOnce" dense size="sm" icon="sym_o_looks_one" class="q-ml-xs m-chat-view-once-toggle" :label="room.t('View once')"></q-toggle>
         <span v-if="viewOnce && canViewOnce && !isEmptyHtml(body)" class="text-caption text-warning q-ml-xs self-center">{{room.t('A view-once photo has no text')}}</span>
     </div>
+    <!-- composer suggestions (Comms.md "Composer suggestions"): up to 3 drafts an app set; a tap puts one in the composer and
+        sends nothing; × hides them -->
+    <div v-if="!threadRoot && room.composerSuggests.length" class="row items-center no-wrap q-mb-xs m-chat-composer-suggestions"
+            role="group" :aria-label="room.t('Suggested replies')">
+        <div class="row no-wrap col" style="overflow-x:auto">
+            <q-btn v-for="(item, index) in room.composerSuggests" :key="index + ':' + item.text" outline rounded no-caps color="primary"
+                    class="q-mr-xs m-chat-composer-suggestion" style="min-height:48px;max-width:260px"
+                    :aria-label="room.t('Put in the message box') + ': ' + item.text" @click="takeSuggestion(index)">
+                <span class="ellipsis">{{item.text}}</span></q-btn>
+        </div>
+        <q-btn flat round icon="sym_o_close" style="min-width:48px;min-height:48px" :aria-label="room.t('Hide the suggestions')"
+                @click="room.dismissComposerSuggestions()"></q-btn>
+    </div>
     <m-rich-text ref="editor" v-model="body" :name="'chatBody' + uid" light rows="1" :enter="room.prefs.enterSends === false ? 'newline' : 'submit'"
             :label="editorLabel" :placeholder="placeholder" :mention-url="room.url('mentionUsers')" :mention-parameters="{chatRoomId: room.roomId}" @submit="send"></m-rich-text>
     <div class="row items-center no-wrap q-mt-xs m-chat-composer-actions">
@@ -5545,6 +5568,14 @@ const chatComposer = {
             const editor = this.$refs.editor && this.$refs.editor.editor;
             if (editor) editor.commands.focus('end');
         },
+        // a tap on a composer suggestion: its text goes in the composer (after a space when there is text), nothing is sent
+        takeSuggestion(index) {
+            this.room.useComposerSuggestion(index).then((text) => {
+                if (!text) return;
+                if (isEmptyHtml(this.body)) { this.body = '<p>' + moqui.chat.escapeHtml(text) + '</p>'; this.$nextTick(() => this.focus()); }
+                else this.insert(' ' + text);
+            }, () => {});
+        },
         insert(text) {
             const editor = this.$refs.editor && this.$refs.editor.editor;
             if (editor) editor.chain().focus().insertContent(text).run();
@@ -5587,6 +5618,7 @@ const chatComposer = {
             const files = this.files;
             const viewOnce = this.viewOnce && this.canViewOnce;
             this.sending = true;
+            if (!this.threadRoot) this.room.composerSuggests = [];
             this.clear();
             this.viewOnce = false;
             this.room.sendMessage({ body: isEmptyHtml(body) ? '' : body, attachmentIds: ids, files: files.filter((file) => file.chatAttachmentId),
@@ -6001,6 +6033,13 @@ const roomTemplate = `
                     <q-item v-if="encryptOffered" clickable v-close-popup class="m-chat-start-encrypted-item" @click="startEncrypted">
                         <q-item-section avatar><q-icon name="sym_o_lock"></q-icon></q-item-section>
                         <q-item-section>{{encryptedSibling ? t('Open the encrypted chat') : t('Start an encrypted chat')}}</q-item-section></q-item>
+                    <!-- the links an app adds for this member (Comms.md "Room menu links"): pages on this server -->
+                    <template v-if="menuLinks.length">
+                        <q-separator></q-separator>
+                        <q-item v-for="link in menuLinks" :key="link.path" clickable v-close-popup tag="a" :href="link.path" class="m-chat-menu-link">
+                            <q-item-section avatar><q-icon name="sym_o_open_in_new"></q-icon></q-item-section>
+                            <q-item-section>{{link.label}}</q-item-section></q-item>
+                    </template>
                     <template v-if="isMember && !single">
                         <q-separator></q-separator>
                         <q-item clickable v-close-popup @click="leave">
@@ -6816,6 +6855,8 @@ const chatRoom = {
         return {
             uid: roomCount, state: 'loading', room: null, member: null, access: {}, members: [], names: {}, block: null,
             joinUi: { links: false, requests: false, count: 0 },
+            composerSuggests: [],
+            menuLinks: [],
             events: [], hasMoreBefore: false, hasMoreAfter: false, gapBefore: false, gapAfter: false, loadingOlder: false, loadingNewer: false,
             myLastRead: 0, dividerSeq: null, highlightSeq: null, atBottom: true, newBelow: 0, holdRead: false,
             hoverKey: null, tapKey: null, sheet: { open: false, item: null, inThread: false }, editing: null, replyTo: null, side: null,
@@ -7543,6 +7584,37 @@ const chatRoom = {
             this.loadTrust();
             this.loadBlock();
             this.loadJoinCount();
+            this.loadSuggestions();
+            this.loadMenuLinks();
+        },
+        // ---- room menu links (Comms.md "Room menu links"): same-server paths only ----
+        loadMenuLinks() {
+            if (!this.isMember || noConnection()) { this.menuLinks = []; return; }
+            const roomId = this.roomId;
+            this.get('roomMenuLinks', { chatRoomId: roomId }).then((json) => {
+                if (roomId !== this.roomId) return;
+                const good = (link) => link && typeof link.label === 'string' && link.label && typeof link.path === 'string' && /^\/(?![\/\\])/.test(link.path);
+                this.menuLinks = Array.isArray(json.links) ? json.links.filter(good).slice(0, 3) : [];
+            }, () => {});
+        },
+        // ---- composer suggestions (Comms.md "Composer suggestions") ----
+        loadSuggestions() {
+            if (!this.isMember || !this.access.canPost || noConnection()) { this.composerSuggests = []; return; }
+            const roomId = this.roomId;
+            this.get('composerSuggestions', { chatRoomId: roomId }).then((json) => {
+                if (roomId === this.roomId) this.composerSuggests = Array.isArray(json.suggestions) ? json.suggestions.filter((item) => item && item.text).slice(0, 3) : [];
+            }, () => {});
+        },
+        // the text of suggestion index for the composer; the list goes (the server clears it)
+        useComposerSuggestion(index) {
+            const item = this.composerSuggests[index];
+            if (!item) return Promise.resolve(null);
+            this.composerSuggests = [];
+            return this.post('useComposerSuggestion', { chatRoomId: this.roomId, index, text: item.text }).then((json) => json.text || null);
+        },
+        dismissComposerSuggestions() {
+            this.composerSuggests = [];
+            this.post('dismissComposerSuggestions', { chatRoomId: this.roomId }).then(() => {}, () => {});
         },
         // the join requests a moderator sees (Comms-Messaging §18.3 phase 17): the banner, moved by the room's pushes
         openInvites() { if (!needsConnection()) this.joinUi.links = true; },
@@ -7808,6 +7880,8 @@ const chatRoom = {
         onRoomSignal(payload) {
             if (!payload || payload.chatRoomId !== this.roomId) return;
             if (payload.action === 'left') { this.$emit('left', this.roomId); return; }
+            if (payload.action === 'suggestions') { this.loadSuggestions(); return; }
+            if (payload.action === 'menuLinks') { this.loadMenuLinks(); return; }
             this.reloadMeta();
         },
         onVisible() { if (document.visibilityState === 'visible') this.maybeMarkRead(); },
@@ -12971,8 +13045,40 @@ module.exports = {
                                               [_directive_close_popup]
                                             ])
                                           : _createCommentVNode("", true),
-                                        (_ctx.isMember && !_ctx.single)
+                                        (_ctx.menuLinks.length)
                                           ? (_openBlock(), _createElementBlock(_Fragment, { key: 14 }, [
+                                              _createVNode(_component_q_separator),
+                                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.menuLinks, (link) => {
+                                                return _withDirectives((_openBlock(), _createBlock(_component_q_item, {
+                                                  key: link.path,
+                                                  clickable: "",
+                                                  tag: "a",
+                                                  href: link.path,
+                                                  class: "m-chat-menu-link"
+                                                }, {
+                                                  default: _withCtx(() => [
+                                                    _createVNode(_component_q_item_section, { avatar: "" }, {
+                                                      default: _withCtx(() => [
+                                                        _createVNode(_component_q_icon, { name: "sym_o_open_in_new" })
+                                                      ]),
+                                                      _: 1
+                                                    }),
+                                                    _createVNode(_component_q_item_section, null, {
+                                                      default: _withCtx(() => [
+                                                        _createTextVNode(_toDisplayString(link.label), 1)
+                                                      ]),
+                                                      _: 2
+                                                    }, 1024)
+                                                  ]),
+                                                  _: 2
+                                                }, 1032, ["href"])), [
+                                                  [_directive_close_popup]
+                                                ])
+                                              }), 128))
+                                            ], 64))
+                                          : _createCommentVNode("", true),
+                                        (_ctx.isMember && !_ctx.single)
+                                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 15 }, [
                                               _createVNode(_component_q_separator),
                                               _withDirectives((_openBlock(), _createBlock(_component_q_item, {
                                                 clickable: "",
@@ -13002,7 +13108,7 @@ module.exports = {
                                             ], 64))
                                           : _createCommentVNode("", true),
                                         (_ctx.single)
-                                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 15 }, [
+                                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 16 }, [
                                               _createVNode(_component_q_separator),
                                               _withDirectives((_openBlock(), _createBlock(_component_q_item, {
                                                 clickable: "",
@@ -17028,6 +17134,46 @@ module.exports = {
                               }, _toDisplayString(_ctx.room.t('A view-once photo has no text')), 1))
                             : _createCommentVNode("", true)
                         ]))
+                      : _createCommentVNode("", true),
+                    (!_ctx.threadRoot && _ctx.room.composerSuggests.length)
+                      ? (_openBlock(), _createElementBlock("div", {
+                          key: 3,
+                          class: "row items-center no-wrap q-mb-xs m-chat-composer-suggestions",
+                          role: "group",
+                          "aria-label": _ctx.room.t('Suggested replies')
+                        }, [
+                          _createElementVNode("div", {
+                            class: "row no-wrap col",
+                            style: {"overflow-x":"auto"}
+                          }, [
+                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.room.composerSuggests, (item, index) => {
+                              return (_openBlock(), _createBlock(_component_q_btn, {
+                                key: index + ':' + item.text,
+                                outline: "",
+                                rounded: "",
+                                "no-caps": "",
+                                color: "primary",
+                                class: "q-mr-xs m-chat-composer-suggestion",
+                                style: {"min-height":"48px","max-width":"260px"},
+                                "aria-label": _ctx.room.t('Put in the message box') + ': ' + item.text,
+                                onClick: $event => (_ctx.takeSuggestion(index))
+                              }, {
+                                default: _withCtx(() => [
+                                  _createElementVNode("span", { class: "ellipsis" }, _toDisplayString(item.text), 1)
+                                ]),
+                                _: 2
+                              }, 1032, ["aria-label", "onClick"]))
+                            }), 128))
+                          ]),
+                          _createVNode(_component_q_btn, {
+                            flat: "",
+                            round: "",
+                            icon: "sym_o_close",
+                            style: {"min-width":"48px","min-height":"48px"},
+                            "aria-label": _ctx.room.t('Hide the suggestions'),
+                            onClick: $event => (_ctx.room.dismissComposerSuggestions())
+                          }, null, 8, ["aria-label", "onClick"])
+                        ], 8, ["aria-label"]))
                       : _createCommentVNode("", true),
                     _createVNode(_component_m_rich_text, {
                       ref: "editor",

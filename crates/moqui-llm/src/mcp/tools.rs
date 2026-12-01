@@ -15,8 +15,8 @@
 //! `tools/list` and `tools/call` of the MCP server (plans/archive/LLM-A2A-Assist.md 4.16, 4.6, 4.8).
 //!
 //! The tools are the registry's, as the MCP agent is offered them on the `mcp` surface (whose one capability is
-//! `approval.link`, plus `screen` when the host has screen sessions): the read tools `screen`, `search`, `data` and
-//! `skill`, then the services an exposure opts in with `exposeMcp` that the agent's policy and role group and the
+//! `approval.link`, plus `screen` when the host has screen sessions): the read tools `screen`, `search`, `data`,
+//! `discover` and `skill`, then the services an exposure opts in with `exposeMcp` that the agent's policy and role group and the
 //! caller's own permissions let run, each by its tool name made safe for MCP (`[A-Za-z0-9_.-]`, at most 128), with
 //! the exposure's title and description (an admin renames them for local terms) and `lockVersion`; past
 //! `max-direct-tools` services, `find_tools`, `describe_tools` and `run_tool` stand for them. Sorted by name.
@@ -52,7 +52,7 @@ use moqui_core::context::{AgentOrigin, Authz, ErrorKind, ExecutionContext, Execu
 use moqui_core::entity::EntityFacade;
 
 /// The registry's tools the server lists by their own names.
-const READ_TOOLS: [&str; 4] = ["data", "screen", "search", "skill"];
+const READ_TOOLS: [&str; 5] = ["data", "discover", "screen", "search", "skill"];
 /// The lazy trio, listed instead of the services past `max-direct-tools`.
 const LAZY_TOOLS: [&str; 3] = ["describe_tools", "find_tools", "run_tool"];
 const RUN_TOOL: &str = "run_tool";
@@ -492,8 +492,10 @@ pub fn call(
     let origin = ExecutionContext::with_current(|ec| {
         let before = ec.agent_origin();
         ec.set_agent_origin(Some(AgentOrigin {
+            floor_scope: None,
             agent_id: ctx.agent.agent_id.clone(),
             run_id: None,
+            withheld: None,
         }));
         before
     })
@@ -529,8 +531,8 @@ fn fresh(ctx: &Ctx<'_>, listed: &Listed, arguments: &Json, digest: &str, meta: &
     if !meta.url_elicitation() && writes(ctx, listed, arguments) {
         return Err(missing_url_elicitation());
     }
-    let key = match state::key(ctx.factory) {
-        Ok(key) => key,
+    let key = match state::keys(ctx.factory) {
+        Ok(mut keys) => keys.swap_remove(0),
         Err(error) => {
             tracing::error!("an MCP write was refused: {error}");
             return Ok(Called::Now(tool_result(
@@ -853,8 +855,10 @@ impl CallRun {
         };
         ExecutionContext::with_current(|ec| {
             ec.set_agent_origin(Some(AgentOrigin {
+                floor_scope: None,
                 agent_id: ctx.agent.agent_id.clone(),
                 run_id: Some(self.run.run_id.clone()),
+                withheld: None,
             }));
         });
         let turn = TurnContext {
@@ -1128,7 +1132,7 @@ fn retry(
     digest: &str,
     meta: &Meta,
 ) -> Result<Called, McpError> {
-    let key = state::key(ctx.factory).map_err(|error| {
+    let keys = state::keys(ctx.factory).map_err(|error| {
         tracing::error!("an MCP retry was refused: {error}");
         McpError::invalid_params("the requestState cannot be checked on this server")
     })?;
@@ -1138,7 +1142,7 @@ fn retry(
         digest,
         now: run::now_millis(),
     };
-    let claims = state::open(&key, text, &expect).map_err(|refused| {
+    let claims = state::open_any(&keys, text, &expect).map_err(|refused| {
         tracing::warn!("an MCP requestState of {} was refused: {refused:?}", ctx.user.user_id);
         McpError::invalid_params(refused.message())
     })?;
@@ -1173,10 +1177,10 @@ fn retry(
         }
         // still undecided once the wait is over: the approval is asked again, so a client waits for its user rather than
         // retrying at once (Codex takes at most ten rounds of a call)
-        let again = input_required(ctx, &view, listed, digest, &key, true)?;
+        let again = input_required(ctx, &view, listed, digest, &keys[0], true)?;
         return Ok(Called::Wait(waiter(ctx, &claims.cid, &claims.aid, text, true, Some(again))));
     }
-    resume(ctx, listed, arguments, &claims, text, digest, &key, meta)
+    resume(ctx, listed, arguments, &claims, text, digest, &keys[0], meta)
 }
 
 /// The decided call goes on: this node takes the run, and the tool reads the decision (an approved write runs once).

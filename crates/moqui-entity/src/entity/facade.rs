@@ -201,6 +201,10 @@ pub(crate) struct Inner {
     field_keys: RwLock<Option<Arc<FieldKeys>>>,
     /// `entity-facade` `crypt-read-plain`: stored text of an encrypted field that is not ciphertext reads as its value.
     crypt_read_plain: AtomicBool,
+    /// Where each entity's "v2 only" mark is kept (the seal's file), when one is set ([`super::rewrap::V2OnlyStore`]).
+    v2_only: RwLock<Option<Arc<dyn super::rewrap::V2OnlyStore>>>,
+    /// Where each read of an encrypted field is logged, when the framework set a log ([`super::decrypt_log`]).
+    decrypt_log: RwLock<Option<Arc<dyn super::decrypt_log::DecryptLog>>>,
     sim_tx: RwLock<Option<TransactionManager>>,
     /// Starts the overlay cluster on the first `enter_sim`. The mutex also serializes that start.
     sim_starter: Mutex<Option<SimStarter>>,
@@ -220,6 +224,18 @@ pub type SimStarter = Box<dyn Fn() -> Result<TransactionManager, Error> + Send +
 #[derive(Clone)]
 pub struct EntityFacade {
     pub(crate) inner: Arc<Inner>,
+}
+
+/// [`EntityFacade::downgrade`].
+#[derive(Clone)]
+pub struct WeakEntityFacade(std::sync::Weak<Inner>);
+
+impl WeakEntityFacade {
+    /// The facade, while it lives.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<EntityFacade> {
+        self.0.upgrade().map(|inner| EntityFacade { inner })
+    }
 }
 
 impl EntityFacade {
@@ -381,6 +397,8 @@ impl EntityFacade {
                 field_key_source: RwLock::new(None),
                 field_keys: RwLock::new(None),
                 crypt_read_plain: AtomicBool::new(false),
+                v2_only: RwLock::new(None),
+                decrypt_log: RwLock::new(None),
                 sim_starter: Mutex::new(None),
                 sim_tx: RwLock::new(None),
                 slots: RwLock::new(HashMap::new()),
@@ -550,6 +568,41 @@ impl EntityFacade {
     pub fn set_field_key_source(&self, source: Arc<dyn FieldKeySource>) {
         *write(&self.inner.field_key_source) = Some(source);
         self.clear_field_keys();
+    }
+
+    /// Log each read of an encrypted field to `log` from now on (plans/Sealed-Secrets.md §3.10, A decrypt log).
+    pub fn set_decrypt_log(&self, log: Arc<dyn super::decrypt_log::DecryptLog>) {
+        *write(&self.inner.decrypt_log) = Some(log);
+    }
+
+    pub(crate) fn decrypt_log(&self) -> Option<Arc<dyn super::decrypt_log::DecryptLog>> {
+        read(&self.inner.decrypt_log).clone()
+    }
+
+    /// Keep each entity's "v2 only" mark in `store` from now on (plans/Sealed-Secrets.md §3.2, No fallback).
+    pub fn set_v2_only_store(&self, store: Arc<dyn super::rewrap::V2OnlyStore>) {
+        *write(&self.inner.v2_only) = Some(store);
+    }
+
+    /// Whether `entity` (a full name) is marked "v2 only": a value of its encrypted fields that is not `v2` is refused.
+    /// None is with no store set.
+    pub fn is_v2_only(&self, entity: &str) -> bool {
+        read(&self.inner.v2_only)
+            .as_ref()
+            .is_some_and(|store| store.is_v2_only(entity))
+    }
+
+    /// Mark `entity` "v2 only"; with no store set, nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot keep the mark.
+    pub fn mark_v2_only(&self, entity: &str) -> Result<(), Error> {
+        let store = read(&self.inner.v2_only).clone();
+        match store {
+            Some(store) => store.mark_v2_only(entity),
+            None => Ok(()),
+        }
     }
 
     /// Whether a key source is set ([`Self::set_field_key_source`]).
@@ -763,6 +816,13 @@ impl EntityFacade {
     pub fn identity(&self) -> std::sync::Weak<dyn Any + Send + Sync> {
         let inner: Arc<dyn Any + Send + Sync> = self.inner.clone();
         Arc::downgrade(&inner)
+    }
+
+    /// A handle that does not keep the facade alive: for a callback the facade's own state holds (a seal's watch),
+    /// which would otherwise keep it from ever being freed.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakEntityFacade {
+        WeakEntityFacade(Arc::downgrade(&self.inner))
     }
 
     /// Transaction manager of the default group, for work not tied to one entity (Java's transaction facade).

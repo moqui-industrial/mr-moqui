@@ -22,6 +22,8 @@ cbc = { workspace = true }
 csv = { workspace = true }
 des = { workspace = true }
 getrandom = { workspace = true }
+# the blind index of a field found by value (plans/Sealed-Secrets.md §3.2)
+hmac = { workspace = true }
 indexmap = { workspace = true }
 inventory = { workspace = true }
 jiff = { workspace = true }
@@ -32,6 +34,8 @@ pbkdf2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The crypt pass cleared when its config drops (plans/Sealed-Secrets.md §3.5).
+zeroize = { workspace = true }
 similar = { workspace = true }
 tracing = { workspace = true }
 zip = { workspace = true }

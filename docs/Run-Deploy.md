@@ -844,7 +844,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `mail-delivery@relay-host`, `mail-delivery@relay-port` | `127.0.0.1`, `10025` | On an edge node with `moqui_conf__mail_delivery__mta=postfix`, the MTA beside it that mail the local node sends is relayed to (Postfix's relay port) |
 | `mail-delivery@bounce-domain` | empty | On an edge node, the domain of the envelope sender of mail it sends out, `bounce+<item>.<tag>@` it, whose bounces the listener takes back to the message; empty sends from the message's own sender |
 | `smtp-server@internet`, `smtp-server@rspamd-url` | empty | `true` runs the SMTP listener in internet mode (port 25; `true` in `conf/edge/MoquiEdgeConf.xml`), with Rspamd's HTTP API for its spam verdict when the URL is set; its hourly limits per client address and per sender are `smtp-server` `internet-messages-per-hour` and `internet-bytes-per-hour` (1000, 1 GiB) ([Mail-Inbound](interfaces/Mail-Inbound.md#mail-in)) |
-| `mail-delivery/dkim@key`, `mail-delivery/dkim@selector`, `mail-delivery/dkim@domains` | generated, `moqui`, empty | The node's DKIM key (base64 PKCS#8, or PEM; RSA-2048 made into `runtime/.env` the first time a server needs it), its selector, and the domains signed for (empty: the hosted accounts' domains). `get#DkimRecord` gives the TXT record. A send by SMTP is signed only when the key is set or the send goes to this node's own listener |
+| `mail-delivery/dkim@key`, `mail-delivery/dkim@key-next`, `mail-delivery/dkim@selector`, `mail-delivery/dkim@domains` | generated, empty, `moqui`, empty | The node's DKIM key (base64 PKCS#8, or PEM; RSA-2048 made into the seal's store the first time a server needs it), the key being rolled in (`roll#DkimKey`), the selector (a rolled key carries its own), and the domains signed for (empty: the hosted accounts' domains). `get#DkimRecord` gives the TXT record. A send by SMTP is signed only when the key is set or the send goes to this node's own listener |
 | `smtp-server@arc-trusted-sealers` | empty | Domains whose passing ARC seal overrides a DMARC reject or quarantine on port 25, when the sealer recorded `dmarc=pass` for the From domain; empty for no ARC exception |
 | `mail-delivery@retry-seconds`, `mail-delivery@days` | `300`, `5` | On an edge node with the MTA in moqui, the first wait before a delivery is tried again (doubled each time, to 4 hours), and when a message not delivered goes back as a bounce |
 | `mail-delivery@mx-require-tls` | empty | On an edge node with the MTA in moqui, the recipient domains (comma-separated, `*` for every one) whose MX gets mail only over STARTTLS with a certificate valid for the host, as under an MTA-STS `enforce` policy whatever the domain publishes: an MX with no STARTTLS or a failed handshake or certificate is tried again later and the message bounces after `mail-delivery@days`, never sent in clear text. Empty: STARTTLS when offered, with any certificate, else clear text ([Mail-Inbound](interfaces/Mail-Inbound.md#mail-out)) |
@@ -1607,6 +1607,14 @@ settings are read from the conf files only: an environment name or `runtime/.env
 error logged. The `tpm` program is never taken
 from `seal.json`, so a restored bundle cannot name a program to run.
 
+**Zones** (`seal@zone`, plans/Sealed-Secrets.md §1, S6): `inner` for BOSS (the system of record), `outer` for PASS or
+an edge node, `all-in-one` (the default) for both in one process. The zone is recorded in `seal.json` at init and fixed
+there, as the method is: a conf that names another later is ignored and logged, and a node moves to another zone only
+with a seal of its own. Each node's seal makes its own keyring, so a value of one node's database does not open on
+another, and an outer node refuses a recovery bundle (`init --from`) of an inner or all-in-one seal, as an inner node
+refuses an outer one: an outer node never holds the root key or keyring of the system of record. `seal@zone` is read
+from the conf files only.
+
 **The first start with no `seal.json`.** A dev or test instance makes the `dev` seal by itself, so `./moq run` and the
 tests start as before. A production instance waits sealed for `moqui operator init`, unless `seal@method` names an
 automatic method (`tpm`, `kms`, `transit`): then it makes its seal and starts, and holds the recovery shares in memory, logging an error
@@ -1624,6 +1632,15 @@ crash before it leaves the old root in use), and keeps the recovery shares. Run 
 compromise. A cluster member unseals on its own with its own `seal.json`; a new member is unsealed the first time
 with a copy of the bundle and the recovery shares, then rekeyed to its own method.
 
+**`rotate-root` on a cluster.** Every member's `seal.json` holds the same root key, each wrapped under its own method,
+so `rotate-root` is refused on a member while the cluster has other live members (it names them), and also when it
+cannot tell: while the server does not serve yet, or when the members cannot be read (`--force` goes on). To rotate a
+cluster's root: run `rotate-root` on one member with the others stopped (or `rotate-root --force` on it, which rotates
+its root alone), export its recovery bundle, and on each other member restore that bundle on a clean runtime
+(`init --from`), `unseal --recovery` and `rekey` to that member's own method. A coordinated rotation across live
+members, each rewrapping the new root under its own method and acknowledging before every member switches, is not
+built (plans/Sealed-Secrets.md §3.3).
+
 **Unseal attempts.** One runs at a time. After a wrong passphrase or share the next attempt waits one second, then
 twice as long after each one more, up to `seal@unseal-max-delay-seconds` (300), and an alert is logged. A wrong share
 is refused when it is entered: `seal.json` keeps a salted hash of each.
@@ -1633,9 +1650,15 @@ is refused when it is entered: `seal.json` keeps a salted hash of each.
 once unsealed and listening. A failed automatic unseal leaves it sealed and ready with `STATUS=sealed: auto-unseal
 failed`, for the recovery shares. `seal` stops the listeners, the jobs and the embedded Postgres and says
 `STATUS=sealed` (not stopping), and the process waits sealed for `unseal`, even with an automatic method: the file
-`db/sealed-by-operator` keeps a restart, or a reboot, sealed until `unseal` too. A signal while sealed, or after the
-unseal and before the listener opens, ends the process. The unit takes the socket from `moqui-operator.socket` and sets
-`LimitCORE=0`. The server logs an error when it runs as root, since every child of it would be root too.
+`db/sealed-by-operator` keeps a restart, or a reboot, sealed until `unseal` too. The keys go at once, the field keys
+and the entity list caches with them; the requests, jobs and background work that were running then have
+`seal@drain-seconds` (30 by default, read from the conf files only) to end once the listeners and jobs stop. Work
+still running then holds what it decrypted, so the process ends with status 75, and the unit's `Restart=on-failure`
+starts it again, sealed by that file. A signal while sealed, or after the unseal and before the listener opens, ends
+the process. The unit takes the socket from `moqui-operator.socket` and sets `LimitCORE=0`; the server also turns core
+dumps off itself, and on Linux makes itself not dumpable (`PR_SET_DUMPABLE=0`, so another process of its user cannot
+read its memory) and locks the root key's page out of swap (`mlock`; a `LimitMEMLOCK` too low for it is logged). The
+server logs an error when it runs as root, since every child of it would be root too.
 
 #### Where secrets live
 
@@ -1659,7 +1682,68 @@ datasource password. Putting a secret removes a line an earlier build kept for i
 echo off, from standard input (a whole PEM piped in), or with `--file`, and is never printed: `secret list` gives names,
 kinds and generations only. A script's `System.getProperty` answers no name the store keeps. Admin's write-only fields
 (connections, OAuth providers) keep their own encrypted rows. Code reads a secret by its handle
-(`ExecutionContextFactory::secret`, `conf_env::secret`), a value cleared when dropped.
+(`ExecutionContextFactory::secret`, `conf_env::secret`), a value cleared when dropped: the chat store and channels
+media keys, the VAPID key, the DKIM key, the ACME seed, the edge link key, the cluster TLS pair, the TURN secret, the
+FCM service account, the terminal token key and `component-deploy@attestation-secret` (so one an operator puts is
+what attested deploys check) among them. A new DKIM key is made only by a running server and kept in its store, never
+in `runtime/.env`.
+
+The keyring holds a versioned key for each purpose: `field` (the encrypted entity fields), `vault-machine` (the
+vault items under machine access), and the signing keys `session`, `pass-handle`, `email-view`, `server-grant`,
+`bounce-tag`, `mcp-state`, `lfs-token` (Git LFS tokens), `channels-media` (the addresses a chat bridge's network
+fetches files at) and `xmpp-upload` (the XMPP download addresses of chat files), each made at its first use. `moqui
+operator rotate PURPOSE` (or `all`, each purpose the database holds) adds a version, active at once: the one before
+only decrypts (an encryption key, until the rewrap job moves its values; machine access seals an item again at its
+next use) or only verifies for the purpose's lifetime (a signing key: 30 days for a session, a year for an email's view
+key), and `--emergency` makes it verify nothing from then on and lists the credentials to change at their providers;
+an emergency of `session` (or of `all`) also ends every session, and one of `xmpp-upload` revokes the XMPP download
+addresses of chat files made with the refused key (each is made again at the file's next send). Each rotation, and
+each that failed, writes an audit row with no value, from the operator socket as from the Keys screen. A key refused in an emergency, or one whose window had ended at a rotation, stays refused after
+later rotations: `seal.json` keeps each signing purpose's floor.
+
+On a member of a cluster with other live members a rotation is **pending** first: the new version decrypts and
+verifies on each member that loaded it, and nothing is written or signed under it yet. Each member's heartbeat loads
+it and records the load (`moqui.security.SecretKeyringAck`), and the heartbeat that sees every live member's load makes
+it active, the one before only decrypting or verifying, and tells every member to read the keyring again
+(`keyring-reload`). `rotate` answers which members it waits for; a second rotation of the purpose waits for it; after
+ten minutes each heartbeat names the members that have not loaded it, and the Keys screen shows them; `moqui operator
+rotate PURPOSE --force` makes it active without them (a member that has not loaded it reads the keyring at its next
+heartbeat, and writes under the version before until then, which every member still decrypts). An emergency rotation
+does not wait: it is active at once, and every member takes the notice at once and stops verifying the refused
+version; a member that missed the notice reads the keyring at its next heartbeat or at a cluster recovery. A version
+made active after waiting lets the one before verify for the purpose's lifetime from then, so what the one before
+signed while it was active stays good. **Every member must run this build before a rotation:** a member on an earlier
+build refuses every keyring use while a version is pending and never loads it, so a rotation that would wait is refused
+while a live member has not marked at its heartbeat that its build knows a pending rotation (it names the members);
+upgrade them first, or `--force`, which makes the new version active at once. With no seal, these keys come from the conf as before (`session-config@cookie-key`,
+`entity-facade@crypt-pass`, `git-server@lfs-token-key` and its `-previous`, `channels@media-key`,
+`xmpp-server/upload@secret`), and with a keyring those still verify or decrypt what was signed or written under them
+before it, while the purpose's first version does.
+
+The SSH host key is rolled in two steps, since an SSH server offers one key of an algorithm: `moqui operator
+ssh-host-key next` makes the coming key and shows its fingerprint, to add to the clients' `known_hosts` first; `moqui
+operator ssh-host-key switch` then makes it the host key, which the SSH listener takes at its next bind (`moqui
+operator listener ssh off`, then `on`, or a restart); `ssh-host-key status` shows both as the listener reads them and
+makes no key. The roll works on the seal's store: while the conf files or the environment
+(`moqui_conf__ssh_server__host_key`) give the host key, the listener serves that one, so `next` and `switch` are refused
+until it is removed there. A cluster member's peers read its fingerprint from its member row, which it writes again at
+its bind.
+
+System › Security › Keys shows the inventory: each purpose's versions, the age of the active one (warned of past
+`seal@key-rotation-days`, 365 by default), the values sealed under each version of an encryption key (warned of at a
+quarter of the nonce limit), the conf's other generated keys, which are replaced by hand, and the credentials issued
+elsewhere. Rotate and Emergency there need the sealed `KEY_ROTATE` (seeded on `ADMIN_ADV`) and a recent sign-in, and
+write an audit row with no value. `component-deploy@attestation-secret-previous` takes attestations under the secret
+before while the source changes to the new one; empty it once the source has. The keys the keyring does not hold yet
+(the TURN secret, the chat store key, the edge link keys, the cluster's TLS pair) are rotated by hand as the key
+inventory in docs/security/Attack-Surface-Data.md says. The DKIM key is rolled under a second selector:
+`org.moqui.mail.EmailServices.roll#DkimKey` with `action` `next` makes the coming key under the conf's selector and the
+day (`moqui20261201`) and answers its record, to publish at `<nextSelector>._domainkey.<domain>` for each domain it
+signs for; `status` says which domains DNS answers it for, and `switch` makes it the key once every one does (`force`
+switches anyway, and is needed when no domain signs here, so DNS cannot be checked; a coming key that names no
+selector is never switched to). `next` and `switch` need the sealed `KEY_ROTATE` and a recent sign-in, as a rotation on
+the Keys screen does, and each, done or refused, writes an audit row. Keep the previous selector's record published
+for a week or so, for mail signed before the switch.
 
 `seal.json` names the newest generation of each keyring purpose, so a database whose key rows were dropped or put back
 to older ones is refused. A database that holds no key row and no encrypted value (a new one, or `./moq clean-dev`,
@@ -2403,7 +2487,9 @@ edge node as the PASS server, the local node's Edge Node wizard writes the clien
    [cluster](#cluster). Use Maximal or Enterprise: forum thumbnails need `image`, and sign-in providers need `sso`.
    The site readiness check reports what is missing. The PASS jobs are in Mantle's data (`15-seed-initial/Communications.xml`) and run
    here. Add mr-pass only if this server also serves sites itself.
-2. Register each PASS deployment: in the conf its sites and exact SSO callback (`pass-authority/client[<id>]@sites`, `@callback`), in `.env` its secret (`pass-authority/client[<id>]@secret`). The conf turns on gRPC for PASS
+2. Register each PASS deployment: in the conf its sites and exact SSO callback (`pass-authority/client[<id>]@sites`, `@callback`), its secret with `moqui operator secret put pass-authority/client[<id>]@secret`, best as its digest,
+   `sha256:<hex>` (`printf %s "$SECRET" | sha256sum`), so the authority does not hold the secret it checks (S6); the PASS
+   node keeps the secret itself (`pass@client-secret`). The conf turns on gRPC for PASS
    clients (`pass-authority@grpc-enabled`); the HTTPS listener takes the same calls over [HTTP/2](#http2), so no other
    port needs to be open.
 3. Create the sites and bind their hosts and mounts with `mantle.public.SiteServices.create#Site` and `store#Mounts`

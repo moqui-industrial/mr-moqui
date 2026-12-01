@@ -25,7 +25,7 @@ Plan [LLM-A2A-Assist2](LLM-A2A-Assist2.md) (the design is the archived [LLM-A2A-
 
 | Area | Item | Source |
 |---|---|---|
-| Live models | One live model so far: Claude Haiku 5.5 (the dev conf's `claude-haiku`), the 24 tasks of `tools` at 3 runs each; its baseline `baseline-claude-haiku.json` (Nov 12, 2026) is pass@1 0.92, pass^3 0.83, 12% wrong calls. Its weakest task is resolved dates (0 of 3: it reads the visits rather than filtering them). Not run: live embeddings, transcription and text actions (the Qwen 3.8 27B and 8B suites are in the archived LLM-A2A-Assist §8, 13.3 and 13.7). The provider stream fixtures (`llm/provider/testdata/`) are hand-written from the documented formats; replace them with recorded streams when an endpoint is at hand | 13.1, 13.3, 13.7, 13.13, 13.14 |
+| Live models | One live model so far: Claude Haiku 5.5 (the dev conf's `claude-haiku`; its key and default model in `runtime/.env` under the `moqui_conf__llm_facade__` names). The `tools` suite (26 tasks at 3 runs, Nov 30, 2026, `baseline-claude-haiku.json`): pass@1 0.96, pass^3 0.92, 12% wrong calls, approvals as expected 78 of 78 (Nov 11: 24 tasks, 0.92 and 0.83); its weakest task is resolved dates (2 of 3: it pages rather than filters). The `dev-aide` suite (6 tasks, once): 6 of 6, no baseline yet. Assist settings and `discover` were driven live in the drawer (test-client scratch specs) and the terminal pane (`tui --agent --serve`), with a limited user, approvals in both, and authorizations, permissions and tools turned off. Not run: live embeddings, transcription and text actions (the Qwen 3.8 27B and 8B suites are in the archived LLM-A2A-Assist §8, 13.3 and 13.7). The provider stream fixtures (`llm/provider/testdata/`) are hand-written from the documented formats; replace them with recorded streams when an endpoint is at hand | 13.1, 13.3, 13.7, 13.13, 13.14 |
 | Constitution | The opt-in live-model evaluation of the rules (revised and renumbered Nov 28, 2026): conflicts found and cited by rule, `hold` acknowledged only by rule id or title, `note` said once and then followed, the materiality test (no conflict raised for remote effects, no moral commentary on routine work) and the `dev` notes, in en, es and zh. And the Grok anchors the 37 references name, published with headers that let the reference dialog frame them | [Assist2 §3](LLM-A2A-Assist2.md#3-the-constitution), [Constitution](../docs/ai/Constitution.md) |
 
 ### Mail
@@ -184,6 +184,21 @@ Guide [Build-Test, Offline source release](../docs/Build-Test.md#offline-source-
 | Item | Source |
 |---|---|
 | The opt-in acceptance scenarios the high-level review proposed and nobody wrote: sustained load; prolonged delivery failures; one of two members killed mid-job, timing how long until the job runs elsewhere; TURN and SIP connection floods; downloads, requests and agents saturating together; endpoint slots on two nodes; transitions calling AI tasks under load; a purge of millions of `ServiceJobRun` rows; 25 messages of 20 MiB through mail sync | [High-Level-Review, Verification follow-ups](archive/High-Level-Review.md#verification-follow-ups) |
+
+### Stored secrets
+
+Plan [Sealed-Secrets](Sealed-Secrets.md); threat model
+[Attack-Surface-Data](../docs/security/Attack-Surface-Data.md#threat-model-stored-secrets). The TPM reboot
+`SealedStart` is under [Vaults and managed instances](#vaults-and-managed-instances).
+
+| Area | Item | Source |
+|---|---|---|
+| Memory on Linux | `PR_SET_DUMPABLE=0` and the root key's `mlock` are compiled by CI and never run here (macOS): on a Linux host, check `/proc/<pid>/status` (`VmLck`), that another process of the user cannot `ptrace` or read `/proc/<pid>/mem`, and that a crash leaves no core | `seal/memory.rs`, S5 |
+| Cluster rotation | A keyring rotation on two live members: the version stays pending until both have loaded it, an emergency stops the old version verifying on the other member at once (the `keyring-reload` notice), and `rotate-root` is refused while the other member is live. The tests simulate the second member in one process | `seal/keyring.rs`, S3 |
+| DKIM roll | `roll#DkimKey` next, the TXT record published at a real DNS provider, switch, and a receiving provider (Gmail, Outlook) passing DKIM under the new selector | `moqui-mail/src/auth.rs`, S14 |
+| SSH host key roll | `moqui operator ssh-host-key next`, the fingerprint added to an OpenSSH client's `known_hosts`, switch and rebind: the client connects with no warning | `operator/commands.rs`, S14 |
+| Incident runbook | A tabletop run of [Incident-Response](../docs/security/Incident-Response.md) on a scratch server: seal, `revoke#AllAccess`, the access report for a window, `rotate all --emergency`, the alerts reaching an outside channel | S15 |
+| Outside review | A reviewer outside the project reads what the [review packet](../docs/security/Review-Packet.md) lists; the result is published in `docs/security/` | S10 |
 
 ### Vaults and managed instances
 

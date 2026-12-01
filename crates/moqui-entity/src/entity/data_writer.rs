@@ -88,6 +88,9 @@ impl DataFileType {
     }
 }
 
+/// The keyring's entity, written first in a full backup.
+pub(crate) const KEYRING_ENTITY: &str = "moqui.security.SecretKeyring";
+
 /// A data writer: the Java builder's settings, then one of the write methods.
 #[derive(Clone)]
 pub struct EntityDataWriter {
@@ -206,10 +209,11 @@ impl EntityDataWriter {
         self
     }
 
-    /// Every entity and every field: a full backup, for a caller that holds the sealed `ADMIN_BACKUP_DOWNLOAD`. Without
+    /// Every entity and every field: a full backup, for a caller that holds the sealed `ADMIN_BACKUP_DOWNLOAD`, each
+    /// encrypted field as its stored ciphertext, which only this keyring opens (plans/Sealed-Secrets.md §3.10). Without
     /// it the entities generic access does not read (identity-admin, secret-config, audit, a view over one) are not
     /// written, and neither are the password and encrypted fields of the others (plans/archive/Security-Review-Medium.md
-    /// SEC-TLS-05).
+    /// SEC-TLS-05). No encrypted field is decrypted to write either.
     pub fn full(&mut self, full: bool) -> &mut Self {
         self.full = full;
         self
@@ -217,7 +221,7 @@ impl EntityDataWriter {
 
     fn guard(&self) -> RecordGuard {
         if self.full {
-            RecordGuard::Full
+            RecordGuard::Backup
         } else {
             RecordGuard::File
         }
@@ -230,7 +234,7 @@ impl EntityDataWriter {
 
     fn active_names(&self) -> Vec<String> {
         let mut refused = Vec::new();
-        let names = self
+        let mut names: Vec<String> = self
             .entity_names
             .iter()
             .filter(|name| !self.skip_entity_names.contains(name))
@@ -248,6 +252,14 @@ impl EntityDataWriter {
                 "Not written without a full backup (ADMIN_BACKUP_DOWNLOAD): {}",
                 refused.join(", ")
             ));
+        }
+        // a full backup carries the keyring's rows first, so a restore holds the keys before the values written under them
+        // (plans/Sealed-Secrets.md §3.10): a clean database under the same seal otherwise makes a key of its own first
+        if self.full {
+            if let Some(at) = names.iter().position(|name| name == KEYRING_ENTITY) {
+                let keyring = names.remove(at);
+                names.insert(0, keyring);
+            }
         }
         names
     }
@@ -498,7 +510,8 @@ impl EntityDataWriter {
             let mut rows = Vec::new();
             let mut count = 0_u64;
             while let Some(value) = cursor.next_value()? {
-                rows.push(value.fields().clone());
+                // never opened: a full backup carries the ciphertext, a file leaves the field out
+                rows.push(super::query_rest::ciphertext_fields(&self.facade, &value));
                 if !held && rows.len() >= CHUNK {
                     count += self.write_rows(&full_name, &rows, master, out)?;
                     rows.clear();
