@@ -232,6 +232,10 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="fromName"/>
             <parameter name="instanceId" required="true"/>
             <parameter name="sipCallId"/>
+            <parameter name="jingle" type="Boolean"><description>J5: a Jingle call through a JMP number's gateway: taken only for
+                a number whose calls are by its bridge (callsByEnumId PcbBridge) from that bridge's gateway (fromDomain, the
+                domain the federation stream authenticated); no trunk</description></parameter>
+            <parameter name="fromDomain"/>
             <parameter name="atMs" type="Long"><description>The time the call handling rules are read at (a spec's); now when empty</description></parameter>
         </in-parameters>
         <out-parameters>
@@ -330,11 +334,12 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="store" noun="VoiceTrunk">
         <description>Make a trunk, or change one (voiceTrunkId). TLS with SRTP is the default; UDP
             or TCP signaling, or plain RTP, needs a provider profile that allows them (insecureNotAllowed otherwise). An empty
-            password keeps the old one, unless the host, port, transport, username, authUsername or realm changes: then the
+            password keeps the old one, unless the host, port, transport, provider profile, username, authUsername or realm changes: then the
             stored password is cleared (passwordCleared true) unless it is given again, so it is never sent to an endpoint it
             was not entered for. algorithms: the digest algorithms the credentials answer (SHA-256, SHA-512-256, MD5),
             comma separated. inboundAddresses: addresses or ranges no wider than a /8 (IPv4) or a /32 (IPv6), so not 0.0.0.0/0
-            or ::/0 (badInboundAddress otherwise). The SIP engines reload. The VoiceAdmin permission.</description>
+            or ::/0 (badInboundAddress otherwise). A trunk of a profile whose provider takes no emergency calls (JMP) is
+            never emergencyCapable (emergencyNotOffered). The SIP engines reload. The VoiceAdmin permission.</description>
         <in-parameters>
             <parameter name="voiceTrunkId"/>
             <parameter name="name"/>
@@ -382,6 +387,14 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script>ec.context.putAll(ec.resource.script('component://framework/service/org/moqui/call/Voice.js').execute('findNumbers', context))</script></actions>
     </service>
 
+    <service verb="get" noun="TrunkPresets">
+        <description>The settings each provider profile starts a trunk with (plans/archive/JMP-Chat.md J7): presetList
+            [{providerProfileEnumId, transportEnumId, mediaEncryptionEnumId, registerFlag, emergencyCapable, port}], as
+            docs/interfaces/SIP.md says of each provider. The add dialog of System, Voice, Trunks fills from these.</description>
+        <out-parameters><parameter name="presetList" type="List"/></out-parameters>
+        <actions><script>ec.context.putAll(ec.resource.script('component://framework/service/org/moqui/call/Voice.js').execute('trunkPresets', context))</script></actions>
+    </service>
+
     <service verb="store" noun="PhoneNumber">
         <description>Add or change a number (E.164 from what is given): its trunk, the user it rings, its emergency location,
             and its messaging bridge (C4-SMS: an SMS ChatBridge its texts go through, or an RCS one, whose texts go RCS first;
@@ -397,6 +410,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="description"/>
             <parameter name="roomTextsEnabled"><description>Y: the number may carry rooms' text members (plans/archive/Comms-Messaging.md
                 §18.3 phase 18); left as it is when not given</description></parameter>
+            <parameter name="callsByEnumId"><description>J5: PcbTrunk (its trunk's SIP) or PcbBridge (Jingle through its JMP
+                bridge, which messagingBridgeId must be: reasonCode notJmp); left as it is when not given</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="phoneNumber"/>

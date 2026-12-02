@@ -30,8 +30,10 @@
 //! reported as not run ([`close_for_call`], [`expire_for_run`]). [`preview`] runs a write in the sim overlay on demand, or always for a tool configured so.
 
 pub mod handoff;
+pub(crate) mod learn;
 pub mod preview;
 pub mod steps;
+pub mod ticket;
 
 #[cfg(test)]
 mod tests;
@@ -153,6 +155,8 @@ pub const TRANSITIONS: &[(ApprovalStatus, ApprovalStatus)] = &[
     (ApprovalStatus::Executing, ApprovalStatus::UnknownOutcome),
     (ApprovalStatus::HandedOff, ApprovalStatus::Executed),
     (ApprovalStatus::HandedOff, ApprovalStatus::Expired),
+    // "Let Assist save it" (plans/archive/LLM-A2A-Assist2.md AS17)
+    (ApprovalStatus::HandedOff, ApprovalStatus::Approved),
     (ApprovalStatus::Executed, ApprovalStatus::Reverted),
 ];
 
@@ -752,7 +756,10 @@ pub enum Resumed {
 /// Returns an error when the hand-off cannot be read.
 pub fn resumed(view: &ApprovalView) -> Result<Resumed, Error> {
     if let Some((_, facade)) = factory_and_facade() {
-        if let Some(found) = handoff::of_approval(&facade, &view.approval_id)? {
+        // a watch the user returned to Assist leaves it to the approval's own status (Approved, then run once)
+        if let Some(found) = handoff::of_approval(&facade, &view.approval_id)?
+            .filter(|found| found.status != handoff::HandoffStatus::Returned)
+        {
             return Ok(found.resumed(view));
         }
     }
@@ -948,6 +955,55 @@ pub fn finish(ctx: &mut TurnContext<'_>, approval_id: &str, ok: bool, result: &J
         ApprovalStatus::Failed
     };
     settle(ctx, approval_id, &[ApprovalStatus::Executing], to, result);
+    if ok {
+        learn_from_success(ctx, approval_id);
+    }
+}
+
+/// After a write succeeded: a lesson when an earlier write of the run failed on the same anchor ([`learn`]), under the
+/// requester's memory gate; a failure is logged and the write stands.
+fn learn_from_success(ctx: &TurnContext<'_>, approval_id: &str) {
+    let (Some(run), Some((factory, facade))) = (ctx.run, factory_and_facade()) else {
+        return;
+    };
+    let _lifted = fence::lift();
+    let found = quietly(|| -> Result<_, Error> {
+        let Some(done) = load(&facade, approval_id)? else {
+            return Ok(None);
+        };
+        Ok(learn::after_success(&facade, &done)?.map(|lesson| (done.user_id.clone(), lesson)))
+    });
+    match found {
+        Ok(Some((user_id, (anchor, lesson, trigger)))) => {
+            if !lesson_gate_open(&factory, &facade, &user_id, &run.conversation_id) {
+                return;
+            }
+            if let Err(error) = crate::memory::propose_lesson(
+                &facade,
+                &user_id,
+                &anchor,
+                &lesson,
+                Some(&trigger),
+                Some(&run.conversation_id),
+            ) {
+                tracing::warn!("the write of approval {approval_id} was not kept as a lesson: {error}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!("the earlier writes of approval {approval_id}'s run could not be read: {error}"),
+    }
+}
+
+/// Whether `user_id` keeps lessons now: their memory gate (their preference, or the conversation's own) is open.
+pub(crate) fn lesson_gate_open(factory: &ExecutionContextFactory, facade: &EntityFacade, user_id: &str, conversation_id: &str) -> bool {
+    let default = crate::facade(factory).conf().assist.memory_default;
+    match crate::memory::gate(facade, user_id, Some(conversation_id), default) {
+        Ok(gate) => gate.effective(),
+        Err(error) => {
+            tracing::warn!("the memory gate of {user_id} could not be read, so no lesson was kept: {error}");
+            false
+        }
+    }
 }
 
 /// Record a conflict found before an approved write ran: the record changed since the snapshot, so nothing ran.
@@ -1004,6 +1060,9 @@ pub enum Channel {
     Policy,
     /// The user's click on a Button a canvas drew (open question 13: the click is the approval).
     Canvas,
+    /// A confirmation number from a registered mesh address inside its unlocked admin session (plans/Chat-Mesh.md
+    /// §4.5, §4.6): [`Decider::mesh`] only.
+    Mesh,
 }
 
 impl Channel {
@@ -1015,6 +1074,7 @@ impl Channel {
             Channel::Link => "link",
             Channel::Policy => "policy",
             Channel::Canvas => "canvas",
+            Channel::Mesh => "mesh",
         }
     }
 
@@ -1025,8 +1085,8 @@ impl Channel {
     }
 }
 
-/// Who decides an approval, and through what. Made only from the request in progress ([`Decider::from_request`]), or
-/// by the evaluation harness and the tests for a scripted user.
+/// Who decides an approval, and through what. Made only from the request in progress ([`Decider::from_request`]), from
+/// an unlocked mesh admin session ([`Decider::mesh`]), or by the evaluation harness and the tests for a scripted user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decider {
     user_id: String,
@@ -1034,6 +1094,32 @@ pub struct Decider {
 }
 
 impl Decider {
+    /// The holder of mesh admin session `session_id` deciding by a confirmation number from its registered address
+    /// (plans/Chat-Mesh.md §4.5, decided 2026-12-01): only while the session is open and its address has admin on
+    /// (`moqui_core::service::mesh_admin::session_holder`), so it lapses with the session; never in an agent's run's
+    /// context. The decision is the session's user's, on their own approvals.
+    ///
+    /// # Errors
+    ///
+    /// Why it may not decide.
+    pub fn mesh(facade: &EntityFacade, session_id: &str) -> Result<Self, String> {
+        let refused = || "an approval is decided over a mesh only inside an unlocked admin session".to_string();
+        if ExecutionContext::with_current(|ec| ec.agent_origin().is_some() || ec.mesh_origin().is_some())
+            .unwrap_or(true)
+        {
+            return Err(refused());
+        }
+        let now = jiff::Timestamp::now().as_millisecond();
+        match moqui_core::service::mesh_admin::session_holder(facade, session_id, now) {
+            Ok(Some((user_id, _address))) if !user_id.is_empty() => Ok(Self {
+                user_id,
+                channel: Channel::Mesh,
+            }),
+            Ok(_) => Err(refused()),
+            Err(error) => Err(format!("the mesh admin session was not read: {error}")),
+        }
+    }
+
     /// The current user deciding through the request in progress: a browser render authenticated by its session
     /// cookie whose transition presented a valid session token (the drawer, a chat card, a link; `channel` says
     /// which, the drawer by default), or the terminal client. Refused for a header-authenticated request (Basic,
@@ -1047,7 +1133,9 @@ impl Decider {
     pub fn from_request(channel: Option<Channel>) -> Result<Self, String> {
         let refused =
             || "an approval is decided only by its user in the app: a browser session or the terminal".to_string();
-        if ExecutionContext::with_current(|ec| ec.agent_origin().is_some()).unwrap_or(true) {
+        if ExecutionContext::with_current(|ec| ec.agent_origin().is_some() || ec.mesh_origin().is_some())
+            .unwrap_or(true)
+        {
             return Err(refused());
         }
         let user_id = moqui_core::user::current_user_id()
@@ -1066,6 +1154,45 @@ impl Decider {
         Ok(Self { user_id, channel })
     }
 
+    /// [`Decider::from_request`], or for a request signed in by a `login_key` (the terminal pane over `moqui tui
+    /// --server`) that carries a decider ticket given to the same user and key after they confirmed who they are
+    /// ([`ticket`], plans/archive/LLM-A2A-Assist2.md AS18): the terminal's. A key without a ticket, a ticket of another user or
+    /// key, an expired one, Basic or `api_key`, and any context an agent's run works in stay refused.
+    ///
+    /// # Errors
+    ///
+    /// Why the request may not decide.
+    pub fn from_request_or_ticket(channel: Option<Channel>, decider_ticket: Option<&str>) -> Result<Self, String> {
+        let refused = match Self::from_request(channel) {
+            Ok(decider) => return Ok(decider),
+            Err(refused) => refused,
+        };
+        let Some(decider_ticket) = decider_ticket.map(str::trim).filter(|text| !text.is_empty()) else {
+            return Err(refused);
+        };
+        if ExecutionContext::with_current(|ec| ec.agent_origin().is_some()).unwrap_or(true) {
+            return Err(refused);
+        }
+        let Some(key_hash) = key_login_hash() else {
+            return Err(refused);
+        };
+        let user_id = moqui_core::user::current_user_id()
+            .ok()
+            .flatten()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| refused.clone())?;
+        if ticket::holds(decider_ticket, &user_id, &key_hash) {
+            Ok(Self {
+                user_id,
+                channel: Channel::Tui,
+            })
+        } else {
+            Err(format!(
+                "{refused}; the terminal's confirmation is not valid for this sign-in, or it expired"
+            ))
+        }
+    }
+
     /// A scripted user's decision: the evaluation harness and the tests, never a request.
     pub(crate) fn scripted(user_id: &str, channel: Channel) -> Self {
         Self {
@@ -1081,6 +1208,16 @@ impl Decider {
     pub fn channel(&self) -> Channel {
         self.channel
     }
+}
+
+/// The hash of the `login_key` the request in progress signed in by, when it has one: the terminal pane over `moqui tui
+/// --server`, the desktop and mobile clients ([`ticket`]).
+#[must_use]
+pub fn key_login_hash() -> Option<String> {
+    moqui_core::web::current_request()
+        .and_then(|request| request.header("login_key").map(str::to_string))
+        .filter(|key| !key.is_empty())
+        .and_then(|key| moqui_core::user::hash_login_key(&key).ok())
 }
 
 /// A decision of the user.
@@ -1378,28 +1515,10 @@ fn propose_lesson_of(
     conversation_id: &str,
     feedback: &str,
 ) {
-    let default = crate::facade(factory).conf().assist.memory_default;
-    match crate::memory::gate(facade, &view.user_id, Some(conversation_id), default) {
-        Ok(gate) if gate.effective() => {}
-        Ok(_) => return,
-        Err(error) => {
-            tracing::warn!(
-                "the memory gate of {} could not be read, so no lesson was kept: {error}",
-                view.user_id
-            );
-            return;
-        }
+    if !lesson_gate_open(factory, facade, &view.user_id, conversation_id) {
+        return;
     }
-    let anchor = match view.target_kind {
-        TargetKind::Screen => view
-            .args
-            .get("path")
-            .and_then(Json::as_str)
-            .and_then(crate::memory::Anchor::parse),
-        TargetKind::Service => crate::memory::Anchor::parse(&view.target_name),
-        TargetKind::Tool | TargetKind::File => None,
-    };
-    let Some(anchor) = anchor else {
+    let Some(anchor) = learn::anchor_of(view) else {
         return;
     };
     let summary = view

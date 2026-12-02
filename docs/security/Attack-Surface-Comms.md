@@ -270,7 +270,8 @@ The SIP engine (`crates/moqui-sip` on rsipstack, host `src/sip/`) runs beside a 
 `sip` feature (Maximal, Enterprise, Debug), and only while `sip-server@enabled` is true (off by default). Each listener is
 on while its port is not empty: `sip-server@port` (UDP and TCP on `sip-server@host`, 5060 by default),
 `sip-server@tls-port` (TLS on `sip-server@tls-host`, the `runtime/cert` certificates; empty by default). Each phone leg has a UDP RTP socket in
-`sip-server@rtp-ports` on `sip-server@rtp-host`. It starts and stops while the server runs ([Runtime-Config](../../plans/archive/Runtime-Config.md)
+`sip-server@rtp-ports` on `sip-server@rtp-host` (a Jingle leg's socket also sends one STUN Binding request to
+`sip-server@stun-server`, when set, and takes only that server's answer to its transaction). It starts and stops while the server runs ([Runtime-Config](../../plans/archive/Runtime-Config.md)
 RC8, `listeners/sip.rs`), and with call media not running it is a Failed row and binds nothing: turned off, or started
 again for any changed setting (its user agent takes them all at its start), it registers draining (the voice services
 route no new call to it), refuses a new call with 503 and new dials, hangs its calls up 5 seconds later (at once with
@@ -476,8 +477,8 @@ The XMPP server (`crates/moqui-xmpp`, host `src/xmpp/`, [XMPP](../interfaces/XMP
 `xmpp` feature (Maximal, Enterprise, Debug) and only while `xmpp-server@enabled` is true (off by default), for
 `xmpp-server@domain`. Each client listener is on while its port is not written empty:
 `xmpp-server@port` (STARTTLS, required before anything else; 5222 by default) on `xmpp-server@host`, `xmpp-server@tls-port` (direct TLS; 5223 by default) on
-`xmpp-server@tls-host`, and `/xmpp-websocket` with `xmpp-server@websocket-enabled`. Local users only: no server-to-server
-(`xmpp-server@s2s-port` is declared in the default conf and no code reads it). `xmpp-server@host` defaults to `0.0.0.0`, so `xmpp-server@port`
+`xmpp-server@tls-host`, and `/xmpp-websocket` with `xmpp-server@websocket-enabled`. Federation (server to server, C3b)
+is a further public port while `xmpp-server@s2s-enabled` is true, below. `xmpp-server@host` defaults to `0.0.0.0`, so `xmpp-server@port`
 listens on every IPv4 address once XMPP is switched on. `xmpp-server@tls-host` is empty by default and then takes `xmpp-server@host`; an empty
 host is `0.0.0.0`. A direct TLS handshake and a STARTTLS handshake each have 10 seconds. A connection with nothing read
 for 600 seconds is closed, and a write the client does not take for 60 seconds ends it. It starts and stops while the
@@ -602,7 +603,67 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   then `put`), and a user's sessions run on separate workers, so two that read the same count both pass: a user with n
   sessions can get up to about n credentials for each count, bounded by the user's connections (20 an address).
 - **Push** (XEP-0357) registrations are stored, with their app server's secret encrypted; a notification has the message
-  count only, and goes nowhere until federation (C3b).
+  count only, and goes to the app server by federation while it is on, else nowhere.
+- **Federation** (C3b, `crates/moqui-xmpp/src/s2s/`, host `src/xmpp/s2s.rs`; off by default, `xmpp-server@s2s-enabled`).
+  `xmpp-server@s2s-port` (5269) takes any server's stream on `xmpp-server@s2s-host`; STARTTLS is required before
+  anything else (a stanza or dialback before it ends the stream with `policy-violation`), and the TLS handshake asks
+  for a client certificate but takes any chain, so what a certificate proves is decided once the stream names its
+  domain: SASL EXTERNAL only for a chain under the public roots (or `s2s-ca-file`'s) that names the domain as a DNS-ID,
+  else dialback (XEP-0220), which proves only control of the domain's DNS; `s2s-require-valid-certs` turns dialback
+  off both ways. Dialback keys are HMAC-SHA256 under the hashed `dialback-secret` over both domains and the stream id
+  (XEP-0185), compared in constant time; a node without the secret makes one per process. Every stanza must come
+  `from` a domain authenticated on its stream and go `to` one of ours, or the stream ends (`invalid-from`,
+  `host-unknown`, `improper-addressing`). Per remote domain a rate (`s2s-rate`, `s2s-burst`; past it a stanza is
+  dropped), a block list, and at most 16 pending dialback verifications a stream; stanza size and depth as the client
+  streams'; connections counted per source with the client ports'. Outbound, at most `s2s-max-domains` streams, idle
+  ones closed; a remote's servers come from its SRV records (or `s2s-hosts`), which another domain's owner writes, so
+  the connection goes only to public addresses (`moqui_lib::net::public_addresses`, resolved once and connected to
+  as checked) unless `s2s-allow-internal`, which still refuses link-local and cloud metadata addresses. What comes in is
+  routed by the host: the server's ping and disco#info are answered and a pending request's answer taken; any other iq
+  is refused `service-unavailable`. A message or presence to a local user goes to `XmppServices.receive#RemoteStanza`
+  (internal, `allow-remote="false"`, as authorization-off work): its `from` must be of the stream's authenticated
+  domain; refused for a domain an administrator blocked, a JID or domain the user blocked, and a sender the user's
+  `CHAT_XMPP_REMOTE` does not take (contacts by default: a roster JID or an existing conversation), and dropped without
+  an answer, so a stranger cannot tell a user exists. A taken message is stored through `ingest#Event` as the federation
+  bridge's own inbound (it sets the bridge's transport mark only around that one call); its sender is a
+  `ChatExternalUser`, never a local identity. Presence reaches a user only from a contact they subscribed to, and a
+  probe is answered only for a contact subscribed to them. A remote file link is fetched by the federation bridge's
+  adapter with the SMS adapters' guards: public addresses over HTTPS only (`s2s-allow-internal` lifts both, never for
+  link-local or metadata), three redirects, the bridge's size cap, an unsafe content type stored as
+  `application/octet-stream`. A room is reached from another server only when its owner opened it
+  (`federationEnabled`, refused for encrypted and timed rooms); a remote occupant is never a local identity, a nickname
+  clash is refused, and its messages are reflected only to the room's remote occupants. Stanzas are not logged; a
+  refusal is logged at debug with the domain and reason.
+- **A JMP number's JID on another server** (J6, `crates/moqui-xmpp/src/client.rs`, moqui-channels `jmp_client.rs`;
+  only for a bridge an administrator or the number's person made with adapter `sms-jmp-client`). The node holding the
+  bridge's lease connects out to the account's server: the host its config names or the domain's SRV targets, at public
+  addresses only unless `allowInternalAddresses`; TLS always, the certificate checked against the public roots and the
+  config's `caPem` for the account's domain; SASL refuses anything weaker than PLAIN over that TLS, and a SCRAM
+  server's signature is checked. The password is kept in the bridge's encrypted `configJson`. From the stream only the
+  gateway's messages (or carbons and archived copies of them) are taken, by the same checks as `receive#JmpStanza`; a
+  server's ping is answered, anything else is dropped.
+- **JMP's account commands** (J7, moqui-channels `jmp_commands.rs`). `JmpServices.list#Commands` and `run#Command`
+  (not remote) run only for the JMP bridge's owner or a ChatBridgeAdmin, and send only to that bridge's gateway, from
+  its number's address; the answers are data forms shown as text and fields, never markup. A result's SIP account
+  changes only that number's JMP trunk (`apply#SipAccount`, internal), with the JMP preset's transport and media and
+  never emergency-capable, so a command cannot point another number's calls elsewhere.
+- **Jingle calls of a JMP number** (J5, host `src/sip/jingle.rs`, `src/sip/jingle_media.rs`). A Jingle iq or XEP-0353
+  message to a number's address goes to the SIP engine; a proposal is always answered `proceed` (the session decides),
+  and a `session-initiate` rings only a number whose calls are by its JMP bridge, from that bridge's gateway domain (the
+  stream's authenticated domain, checked by `receive#PhoneCall`), else it is terminated `decline`; the call then meets
+  the same limits as a trunk's (concurrent calls, the route, call handling). Other actions name a session of a leg here
+  or are answered `item-not-found` (`unknown-session`). Its media is str0m's full ICE with DTLS-SRTP on a port of
+  `sip-server@rtp-ports`, so only an endpoint that completed ICE with the leg's credentials and the DTLS fingerprint in
+  the signalling exchanges audio; the remote candidates come from the gateway's stanzas.
+- **Federation behind an edge node** (J4, host `src/xmpp/edge_s2s.rs`, `src/xmpp/wire.rs`; off by default,
+  `edge@xmpp-s2s-port`). The edge node's 5269 takes any server's stream for its paired nodes' domains, with the same
+  stream checks, limits and dialback as above, under its own certificates and dialback secret. What names a JID its
+  pairing does not replicate (`xmppJids`: users not disabled, rooms open to other servers, numbers with messaging) is
+  answered `item-not-found` or dropped there, so a stranger cannot fill the queue with stanzas for invented users once
+  the set is whole; before it is, stanzas are queued and the local node decides as above. Each item names the
+  authenticated domain, and the local node's `receive#QueuedStanza` takes only the queue's own call (the edge user, an
+  item with its receipt). Outbound, `send#QueuedStanza` refuses a stanza not from the sending pairing's domains, so one
+  paired node cannot send as another. The queue's size caps and retention bound what waits for an away node.
 - **Upload files** (XEP-0363; the route's row is in
   [Attack-Surface-Routes.md](Attack-Surface-Routes.md#host-routes-and-servlets)). An upload is stored at
   `dbresource://xmpp-upload/<xmppUploadId>/<name>` (`xmpp-server/upload@root` names another root). The token is 32 random
@@ -796,6 +857,90 @@ it (`crates/moqui-host/src/channels.rs`): `POST /channels/{bridge}/webhook` and 
   its caller names. `org.moqui.SmsServices.send#SmsMessage` is `authenticate="anonymous-view"` and takes `fromNumber`
   and `userId` from its caller; its callers are `UserServices.send#AuthcCodeSms` (which maps `contactNumber` and
   `message` only) and mr-mantle's `MessageDeliveries.js`, and no transition names it.
+
+## Chat commands
+
+A user's direct room with the node's user `_NODE_` takes each line as a command ([Chat-Commands](../tools/Chat-Commands.md),
+plans/Chat-Mesh.md §4.5). `ChatCommand.secas.xml` queues each message of a room the node is a member of, and
+`ChatCommandServices.handle#NodeLine` (`type="rust"`, `allow-remote="false"`, granted to nobody) runs it after the commit,
+reading the message, its sender, the room's members and its `ChatEventExternal` origin from the database. It takes a line
+only from a local user's message in a direct room of exactly the user and the node, sent from a local session or through
+a bridge whose adapter declares `sender_verified` (a mesh radio on a trusted link); everything else gets one vague line. A registered
+command (`moqui.chat.ChatCommand`, seed rows only) runs as the user, with authorization on, under its service's own
+grants, after the node checks the row's permission. The `moqui>` command line's `service`, `entity`, `js`, `cache clear` and
+`status` run through moqui-host's `Extension::chat_command_line` with the prompt's gates (the dev tools,
+`terminal@command-line`, `SSH_SHELL`) and its place rule, asked of the sender's request when the message is sent
+(`Extension::chat_command_place`, from `queue#NodeLine`, which passes it to `handle#NodeLine`; no HTTP request, as from
+XMPP, an API key or a scheduled send, never meets it), inside the Tools app's screen as at the prompt; from a bridge they
+and `assist` run only inside the admin session of §4.6 (below). From any origin an `entity`
+find of an entity with an encrypted field is refused, and a JSON answer with a secret-named field or a field named as some
+entity's encrypted field is withheld; a plain value of a local `js` line is not filtered. Answers are kept out of snippets, pushes and the search index
+(`send#Message` `privateText`). A sender must hold `CHAT_COMMAND` or `SSH_SHELL`; a forwarded message and a message of an
+agent's run are never commands. `assist` starts an agent run as the user (`AgentServices.start#ChatCommandAssist`, granted to nobody). Every command
+and refusal is a `TerminalSession` row of kind `chat`, with the prompt's audit text (no arguments, `js` as a digest).
+`open#NodeRoom` and the framework's commands (`run#Help`, `run#Status`, `run#Jobs`) are granted to `ALL_USERS` and check
+`CHAT_COMMAND`, `SSH_SHELL` or `ADMIN_OPERATION_VIEW` themselves.
+
+### Admin commands over a mesh
+
+From a bridged sender (a registered mesh address; [Chat-Commands, Admin over a mesh](../tools/Chat-Commands.md#admin-over-a-mesh),
+plans/Chat-Mesh.md §4.6) every command waits on `chat/mesh@admin-commands` (`off` by default: none; `registered`; `admin`,
+logged at start), and the command line's commands and `assist` on the gate of `crates/moqui-core/src/service/mesh_admin.rs`,
+which holds the seven checks in one function: the instance at `admin`; `MESH_ADMIN` (sealed, `ADMIN_ADV`), and
+`SSH_SHELL` for the command line; admin turned on for that address by its user (`enable#AddressAdmin`: their own address,
+a signed-in request over IP, and a strong sign-in, a password and a second factor or SSO, in the last hour; never from an
+agent's run or a mesh line); an unlocked session of that address (`unlock <code>` through
+`validate#UserAuthcFactorCode`, which takes the code, or `unlock` alone with the trusted mark `MeshAdminTrust`, set only
+by another holder of the sealed `MESH_ADMIN_TRUST`); the replay checks passed (the adapter's `accept#Line` before it posts
+the line: not earlier than the last accepted sender timestamp, its hash not seen, an app's ` ~<counter>.<mac>` good with a
+counter past the last; the node finds the accepted line by the event id it was posted under, so a line through any other
+way in, another bridge or a forged post, meets none); a direct message over a trusted link (the adapter's
+`sender_verified`; a channel never posts as a user, a shared prefix is refused); and, for `service`, `cache clear`, `js`
+and a registered command marked `changing`, the confirmation number from the same address within
+`chat/mesh@confirm-seconds`. The receiving bridge's trusted link is checked for `unlock`, `lock` and `where` too. A
+refusal ends the session; a wrong code, a bad MAC or a wrong number doubles the wait (30 s to an hour, never a lockout),
+and every tenth tells the user and `ADMIN`; a replay (a line seen before, an earlier timestamp, a counter not past the
+last) is dropped and audited, never counted, so a recorded line cannot lock its holder out; each unlock is told to the
+user and `ADMIN`; `lock all` from any of the user's radios, or by a holder of `MESH_ADMIN_TRUST`, ends the sessions and turns admin
+off until it is turned on again over IP. `js` from a bridge runs only inside such a session, and its plain answer is
+withheld when it looks like a key or a token (a heuristic). Within a session the command line otherwise has the user's
+full authority, as the plan intends, and `js` can do what the server can. The mark is defence in depth: it closes the
+known paths to widening the session's own access, not every path a script with the server's power has. A command runs
+marked as a command over a mesh (`ExecutionContext::mesh_origin`, never cleared by a script), and the mark goes with the
+work it hands on: other contexts, async calls, worker closures, stored queued calls and outbox rows (`meshSession`), and
+an `assist` run a line started (its steps and tool calls). Under the mark, whatever the authorization: the entity layer
+refuses every write of an entity of `use="configuration"` and of `mesh_admin::GUARDED_ENTITIES` by name (the mesh
+admin entities
+and radios and a run's mark, an account's sign-in and credentials, group membership, permissions, capability bundles,
+artifact grants and filters, sign-in providers, the keyring and vault access, service jobs, the outbox, scheduled chat
+messages, and the rows that hold code: wiki spaces, database resource rows, agent code policies and scripts, webhooks,
+git rules, report definition versions, email rules, and the nontransactional entities that grant access or run later:
+drives and shares, wiki space users, git repositories, mirrors, leases, CI environments, runners and secrets,
+deployments, data sources, a managed instance's actions and shares); the resource facade refuses writes, deletes and moves of any file
+on the server's disk but under the runtime's tmp (the location resolved to its path, `..` and `scheme:` forms
+included), every `git://` location, any location with a `.` or `..` segment and, in any segment, `.env`, keys and
+certificates and any file the server runs or compiles (`.fancy` templates among them), each change of a change set
+checked; a member's `agentRef` and a conversation's service names run only when the server lists them for that use; an agent run started under the mark keeps it on its `MeshAdminRun` row for every step, tool
+call and resume; the conf is not changed or
+reloaded; SQL that changes the database and database jobs are refused; `require#RecentAuth` is not passed for disabled
+authorization; the `MeshAdminServices` writes need a signed-in request over IP; and a `service` line is a generic call.
+A sender timestamp more than 10 minutes ahead of the server is refused and not kept, so a radio whose clock ran ahead
+cannot lock its own address out. An agent's write over a mesh becomes a confirmation, decided by
+`Decider::mesh` (moqui-llm, channel `mesh`), made only from the open session of the run's address and never in an agent's
+context. The unlock code, `lock` and `where` are answered by the adapter and never posted to a room. Each session,
+command, confirmation and refusal is a `TerminalSession` row (`mesh-session`, `mesh-command`, and the node's `chat`), with
+names and targets, never arguments.
+
+| Threat | Answer |
+| --- | --- |
+| A replayed message | Single-use unlock codes (a TOTP step is used once too), the sender timestamp and line hash rules, the confirmation echo, the app's counter |
+| A stolen or copied radio (its key can be exported) | The unlock needs the person's second factor; `lock all`; notices of each unlock. For a user an admin marked trusted, only `lock all` and the notices: the mark trades this defence for access, and the dialog that grants it says so |
+| A forged sender | Direct messages are authenticated by the radios; ambiguous prefixes refused; channels never post as a user; a line not accepted by the adapter meets no replay check |
+| Someone on the radio's TCP network | Local addresses only by default; a TCP radio away from this machine verifies its senders only when an administrator trusts its network |
+| Someone reading the traffic later with a captured key | Not defended (no forward secrecy is documented): answers carry no sealed values, a confirmation names a command's target and never its arguments, and a command's arguments should not carry secrets |
+| Guessing codes from a stolen radio | The doubling wait (at most one try an hour after eight), the administrators told at ten, the session's end on any refusal |
+| Jamming or flooding | Not defended; commands have the first priority in the airtime budget |
+| A flaw in the mesh's own cryptography or its closed apps | The unlock and the app's MAC do not rest on it; registered-address identity does |
 
 ## Conf-level shell providers
 

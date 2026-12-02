@@ -64,6 +64,10 @@ use moqui_channels as _;
 // Certificates by ACME from System › Certificates (plans/Edge-Node2.md §4.8), with the HTTPS listener.
 #[cfg(feature = "axum")]
 mod acme;
+#[cfg(feature = "presenter")]
+pub mod browser_worker;
+#[cfg(feature = "presenter")]
+pub mod presenter;
 pub mod chromium;
 // The database drivers (crates/moqui-drivers), at their old path.
 pub use moqui_drivers as db;
@@ -86,9 +90,14 @@ mod vault_cmd;
 #[cfg(not(feature = "vault"))]
 #[path = "vault_cmd_off.rs"]
 mod vault_cmd;
-// What the edge link and the manager link share: the role answer, the backoff, the link key's certificate.
-#[cfg(any(feature = "edge", feature = "manage"))]
+// What the edge link and the manager link share: the role answer, the backoff, the link key's certificate (which the
+// LAN path presents too).
+#[cfg(any(feature = "edge", feature = "manage", feature = "lan"))]
 mod link;
+// The apps' LAN path (plans/Chat-Mesh.md §4.8): the link key's certificate for moqui-lan/1, the pin and local addresses
+// of the client config, and the DNS-SD responder.
+#[cfg(feature = "lan")]
+mod lan;
 // The manager link (plans/archive/Vault-Instances.md §4.4): a managed instance's dialer, and a manager's moqui-manage/1.
 mod embedded_checksum;
 mod embedded_files;
@@ -203,10 +212,10 @@ mod http;
 pub mod in_process;
 // the listener registry (plans/archive/Runtime-Config.md §3.1), where a server boots: the boot starts and stops its listeners
 // through it
-#[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
-mod listeners;
 #[cfg(all(feature = "axum", feature = "code"))]
 mod agentws;
+#[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
+mod listeners;
 #[cfg(all(feature = "axum", feature = "llm"))]
 mod llm;
 #[cfg(feature = "axum")]
@@ -496,6 +505,20 @@ impl Server {
     #[must_use]
     pub fn sip_address(&self) -> Option<std::net::SocketAddr> {
         sip::address(self.factory.as_ref()?)
+    }
+
+    /// The XMPP server's s2s port's address now (federation, `xmpp-server@s2s-enabled`), when this build has the `xmpp`
+    /// feature and its node runs with it.
+    #[must_use]
+    pub fn xmpp_s2s_address(&self) -> Option<std::net::SocketAddr> {
+        #[cfg(feature = "xmpp")]
+        {
+            self.factory.as_ref().and_then(|factory| xmpp::s2s_address(factory))
+        }
+        #[cfg(not(feature = "xmpp"))]
+        {
+            None
+        }
     }
 
     /// The XMPP listeners' addresses (STARTTLS, direct TLS) now, when this build has the `xmpp` feature and its XMPP
@@ -846,7 +869,7 @@ pub fn main() {
 /// The browser terminal's helper modes (plans/archive/Terminal-Fancy.md §7.2): when the first argument names one, run
 /// it and answer its exit status, else `None`. `term-exec` becomes the program of a host session on its pty, and
 /// answers only when it could not; `term-hold` is the holder of host sessions (`term::hold`), which outlives the
-/// server. Every binary that hosts a server calls this before anything else: [`main`], and the Desktop app's, whose
+/// server; `browser-worker` runs the presenter's browsers (plans/Assist-Presenter.md §2.2). Every binary that hosts a server calls this before anything else: [`main`], and the Desktop app's, whose
 /// node in process starts its own executable. It takes no conf and starts no runtime.
 pub fn terminal_helper(args: &[String]) -> Option<i32> {
     match args.first().map(String::as_str) {
@@ -854,6 +877,8 @@ pub fn terminal_helper(args: &[String]) -> Option<i32> {
         Some("term-exec") => Some(term::exec::term_exec()),
         #[cfg(all(feature = "tui", feature = "devtools", unix))]
         Some("term-hold") => Some(term::hold::term_hold()),
+        #[cfg(feature = "presenter")]
+        Some("browser-worker") => Some(browser_worker::main(&args[1..])),
         _ => None,
     }
 }
@@ -2366,6 +2391,9 @@ fn boot_server_factory(
     sso::install();
     #[cfg(all(feature = "axum", feature = "llm", feature = "tui"))]
     llm::screens::install(&factory);
+    // the Assist presenter's browser tool and its workers (calls/presenter@enabled)
+    #[cfg(feature = "presenter")]
+    presenter::install(&factory);
     #[cfg(feature = "print")]
     ipp::install();
     // call media (media-server@enabled), after the cluster so the node registers under its instance id; phone calls
@@ -2571,6 +2599,7 @@ pub fn build_features() -> Vec<&'static str> {
         ("devtools", cfg!(feature = "devtools")),
         ("rtc", cfg!(feature = "rtc")),
         ("speech-local", cfg!(feature = "speech-local")),
+        ("presenter", cfg!(feature = "presenter")),
         ("sip", cfg!(feature = "sip")),
         ("xmpp", cfg!(feature = "xmpp")),
         ("edge", cfg!(feature = "edge")),

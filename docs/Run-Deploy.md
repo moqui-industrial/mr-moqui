@@ -610,7 +610,8 @@ each is a Failed row naming it, and the pass that turns call media on starts the
 engine's engines are one per process, so a change of any of their settings stops the running one before the new one
 starts: call media's `port`, `host`, `tcp-port` and `public-address`, and every `sip-server` setting (its ports and
 hosts, `tls-ca-file`, `rtp-ports`, `rtp-host`, `public-address`, `domain`, `limits` and `registrar`), which its user
-agent takes at its start. Turned off or changed, call media takes no new call at once (its node drains), keeps its
+agent takes at its start; `stun-server` is read at each Jingle call's start, with no restart. Turned off or changed,
+call media takes no new call at once (its node drains), keeps its
 calls for 5 seconds (none with "end connections now" and at the process stop), then lets its ports go, removes its node
 and ends its calls as a lost media node's, so their participants see the call end; the SIP engine registers draining
 (no new call is routed to it), refuses a call that still comes (503), hangs its calls up 5 seconds later and tells the
@@ -770,6 +771,9 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `webapp-list/webapp[webroot]@trusted-proxies` | empty | Address ranges of the proxies in front ([proxies](#behind-a-proxy-or-load-balancer)) |
 | `webapp-list/webapp[webroot]@client-ip-header` | empty | The header those proxies put the client address in |
 | `webapp-list/webapp[webroot]@status-ips` | `127.0.0.1` | Addresses, besides loopback, that `/health` answers |
+| `client-lan@enabled` | `true` | The apps' LAN path: on the HTTPS listener a client offering the ALPN `moqui-lan/1` gets the certificate of `edge@link-key`, whose pin and the local addresses `/qapps/clientConfig` gives a signed-in app, so the desktop and mobile apps reach this server on the LAN when its name cannot be reached ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan)); `false` keeps them on the name. Read when HTTPS starts |
+| `client-lan@discovery` | `dev` | The DNS-SD responder for `_moqui._tcp` (this server's name and its link key's fingerprint): `dev` on a dev instance, `true` on for any purpose, `false` off; any other value, empty included, is off with an error in the log. The apps also try the addresses they remember and those announced or entered, which need no multicast. Read when HTTPS starts |
+| `client-lan@addresses` | empty | Local addresses the client config announces to the apps (a request signed in by a device key): host or host:port (the HTTPS listen port when none), comma or space separated, for a routed site network or a name on its DNS. The host's own interface addresses follow (loopback, link-local and container or VM bridges left out) only when this is set or `client-lan@discovery` is on; with neither, none is announced. The nodes behind one name may present different `edge@link-key`s (an app keeps up to eight pins) or share one |
 | `service-facade@scheduled-job-check-time` | `60` | Seconds between job checks; `0` runs no scheduled jobs |
 | `terminal@command-line`, `terminal@host-sessions` | `dev` | The browser terminal's `moqui>` command line, and programs on the server's operating system: `dev` on a dev instance, `true` on for any purpose, `false` off; any other value, empty included, is off with an error in the log ([Terminal](ui/Terminal.md#conf)) |
 | `terminal@remote` | `false` | `true` lets those be reached from other machines, over HTTPS with a recent sign-in; `moqui_conf__terminal__remote=true` in `runtime/.env` is the lightest way ([Terminal](ui/Terminal.md#who-may-open-what-and-from-where)) |
@@ -800,13 +804,27 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `media-server/turn-server@enabled`, `media-server/turn-server@port`, `media-server/turn-server@tls-port`, `media-server/turn-server@tls443-host`, `media-server/turn-server@public-host`, `media-server/turn-server@auth-secret`, `media-server/turn-server@external-urls`, ... | `false`, `3478`, empty (5349 by convention), empty; the secret generated | The embedded TURN server, on while its switch is true and call media runs (an empty port leaves that transport closed), or coturn instead ([TURN](interfaces/TURN.md)); applies while the server runs |
 | `calls/recording@enabled`, `calls/recording@ack-required`, `calls/recording@policy-revision` | `false`, `false`, `1` | Call recording by a call's host, with a notice to every leg, and whether each leg must acknowledge it ([Call recording](interfaces/Call-Recording.md)) |
 | `calls/recording@retention-days` | `90` | Recordings are deleted this long after they start; `0` keeps them |
+| `llm-facade/constitution@compact-below-tokens` | `49152` | A model whose context window is under this gets the Constitution's rule titles in its prompt and reads a rule with the `rule` tool ([Constitution](ai/Constitution.md#agent-runs)); `0` always writes the whole text |
+| `llm-facade/retention@conversation-days`, `llm-facade/retention@run-days` | `365`, `90` | Agent conversations are deleted this long after their last message, and runs with no conversation this long after they ended, with what they wrote (`clean#AgentData`, daily; [Assist](ai/Assist.md#post-archive)); `0` keeps them |
 | `calls/recording@queue-frames`, `calls/recording@segment-mb`, `calls/recording@segment-minutes`, `calls/recording@max-mb` | `4096`, `64`, `30`, `2048` | The recorder's queue, when a file is cut into the next segment, and where a recording stops |
 | `calls/recording@prompt-audio`, `calls/captions@prompt-audio` | empty | WAV files a phone leg hears after the recording and captions tones ([SIP, Notices](interfaces/SIP.md#notices)) |
 | `calls/agent@url`, `calls/agent@token`, `calls/agent@token-file` | empty | The agent bridge of voice agents in calls ([Call-Agent](interfaces/Call-Agent.md)): the speech worker's `ws://` URL, and its bearer token (a secret) or a file with it |
 | `calls/agent@services` | empty | A comma list of the services an agent user's `moqui.call.agentService` preference may name; empty asks no agent to join a call ([Call-Agent](interfaces/Call-Agent.md)) |
+| `calls/presenter@enabled` | `false` | Whether a call's host may add Assist as a presenter ([Assist, Presenter](ai/Assist.md#presenter-in-a-call)) |
+| `calls/presenter@worker-urls`, `calls/presenter@token`, `calls/presenter@token-file` | empty | The browser workers this node dials (`ws://` URLs, comma separated) and their bearer token (a secret) or a file with it; empty starts a child worker on this machine, for development |
+| `calls/presenter@server-url`, `calls/presenter@max-sessions` | empty, `2` | The origin the worker's browser opens this server at (empty: `https://localhost` and the HTTPS port); the sessions a child worker runs at once |
+| `calls/presenter@act-preview-ms`, `@idle-minutes`, `@max-minutes`, `@no-host-minutes`, `@failure-limit` | `600`, `30`, `240`, `5`, `3` | The pointer's moment before an act; the stops of an idle, long, hostless or failing presenter |
+| `calls/presenter@external-allow`, `calls/presenter@external-block` | empty | With external sites on (not built yet), the only domains reachable, and the domains refused |
 | `sip-server@enabled`, `sip-server@port`, `sip-server@host`, `sip-server@tls-port`, `sip-server@tls-host`, `sip-server@rtp-ports`, `sip-server@rtp-host`, `sip-server@public-address`, `sip-server@tls-ca-file` | `false`, `5060`, `127.0.0.1`, empty (5061 by convention), `sip-server@host`, `20000-20999`, `sip-server@host`, empty, the system bundle | Phone calls over SIP trunks ([SIP](interfaces/SIP.md)), on while its switch is true and only beside call media; an empty port leaves that transport closed; the public address is what trunks are told in Contact and SDP; applies while the server runs (a change starts the engine again, ending its calls) |
+| `sip-server@stun-server` | empty | A STUN server (`host` or `host:port`, 3478 by default) that gives a Jingle call's media a server-reflexive candidate behind a NAT ([SIP, Calls by Jingle](interfaces/SIP.md#calls-by-jingle-jmp-not-yet-verified)); none when empty; read at each call |
 | `channels@webhooks-enabled`, `channels@webhook-max-bytes` | `false`, `262144` | The chat bridges' routes a provider calls: `POST /channels/{chatBridgeId}/webhook` (its body at most this many bytes) and `GET /channels/{chatBridgeId}/media/{token}` ([SMS](interfaces/SMS.md)); the switch applies while the server runs |
 | `chat@groupme-self-service` | `true` | Whether users connect their own GroupMe account in Settings, Chat ([GroupMe](interfaces/GroupMe.md#connect)); `false` leaves it to an administrator (System, Chat Bridges) |
+| `chat@jmp-self-service` | `true` | Whether users connect the texts of their own JMP number in Settings, Chat ([SMS, JMP](interfaces/SMS.md#jmp)); `false` leaves it to an administrator |
+| `chat@jmp-client-node-max` | `50` | The JMP numbers whose JID is on another server (`sms-jmp-client`) one node signs in to at once ([SMS, JMP](interfaces/SMS.md#jmp)) |
+| `chat/mesh@tcp-public-hosts` | `false` | Whether a mesh radio's TCP host may be any address; `false` keeps it to loopback and private addresses, as a TCP companion radio has no authentication and anyone on its network can use it ([Chat-Mesh](interfaces/Chat-Mesh.md#radios)) |
+| `chat/mesh@admin-commands` | `off` | Commands from a bridged sender, a registered mesh address ([Chat-Commands, Admin over a mesh](tools/Chat-Commands.md#admin-over-a-mesh)): `off` none, `registered` the registered commands only, `admin` also the command line's commands and `assist` inside an unlocked admin session (said in the log at start); any other value is `off`, logged as an error |
+| `chat/mesh@admin-session-minutes`, `chat/mesh@confirm-seconds` | `10`, `60` | How long an admin session a registered address unlocked lasts, and how long a changing command over a mesh waits for its confirmation number |
+| `chat/mesh@helper-command` | `mr-gpl-helper` | The program that drives a radio running Meshtastic, by name on the `PATH` or by its path (a program alone: no arguments are read from it): mr-gpl-helper, GPL-3.0, installed separately and started as a process, never linked ([optional services](#optional-services), [Chat-Mesh](interfaces/Chat-Mesh.md#a-radio-running-meshtastic)) |
 | `chat@groupme-node-max` | `50` | The most GroupMe bridges one node holds the push connections of; the others go to other nodes ([GroupMe](interfaces/GroupMe.md#how-it-works)) |
 | `channels@public-url`, `channels@media-key`, `channels@media-minutes` | empty, generated, `60` | The https base a provider reaches this server at, for the files of an MMS that goes out (none without it), the key their addresses are signed with, and how long one works |
 | `channels/edge-limits@webhooks-per-minute`, `channels/edge-limits@webhooks-per-client-minute`, `channels/edge-limits@unverified-max-bytes`, `channels/edge-limits@unverified-waiting` | `600`, `120`, `32768`, `500` | On an edge node, for a bridge whose provider signs with a secret it does not hold (the local node checks them): the webhooks a minute it queues for the bridge and from one client address, the largest body, and how many of the bridge's may wait; past them 413 or 429 |
@@ -820,7 +838,10 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `xmpp-server@turn-enabled`, `xmpp-server@turn-per-hour` | `false`, `30` | External services (XEP-0215): TURN credentials for XMPP apps' calls, never to an external user, at most so many a user an hour |
 | `xmpp-server@routed-rate`, `xmpp-server@routed-burst` | `20`, `200` | The stanzas one user may send another user's sessions (Jingle, a PEP notification, a stanza to a full JID) a second and at once; past them, or past the target's queue, the sender gets `resource-constraint` and the target's session goes on |
 | `xmpp-server@scram-decoy-key` | generated | Derives the SCRAM salts of names that are no user's, so they stay the same across restarts and nodes |
-| `xmpp-server@s2s-port` | empty | Server to server (5269, federation, C3b): not built, nothing listens on it yet |
+| `xmpp-server@s2s-enabled`, `xmpp-server@s2s-port`, `xmpp-server@s2s-host`, `xmpp-server@dialback-secret` | `false`, `5269`, `xmpp-server@host`, generated | Federation, server to server (C3b, [XMPP, Federation](interfaces/XMPP.md#federation)): other servers' streams on the s2s port while its switch is on, dialback keyed by the secret; a change starts the XMPP server again |
+| `xmpp-server@s2s-rate`, `xmpp-server@s2s-burst`, `xmpp-server@s2s-max-domains`, `xmpp-server@s2s-idle-seconds` | `50`, `500`, `1000`, `600` | Stanzas a remote domain sends a second and at once, remote domains with an outbound stream at once, and the idle close |
+| `xmpp-server@s2s-through-edge` | `false` | Federate through the edge node this node is paired with: no s2s port or stream here, the stanzas on the edge queue ([XMPP](interfaces/XMPP.md#federation-behind-an-edge-node)) |
+| `xmpp-server@s2s-require-valid-certs`, `xmpp-server@s2s-ca-file`, `xmpp-server@s2s-allow-internal`, `xmpp-server@s2s-hosts` | `false`, empty, `false`, empty | Only certificates that prove a domain (no dialback); extra CAs for peers; outbound to internal addresses (never link-local or metadata); `domain=host:port` before SRV records |
 | `calls@forward-max-hops`, `calls@forward-ring-seconds` | `5`, `30` | The most forwards one phone call takes (a user's rules, a ring group's fallback; 1 to 10), and how long a forward to an outside number rings before the call goes on (10 to 120) ([SIP, Call handling](interfaces/SIP.md#call-handling)) |
 | `calls/queue@tick-seconds`, `calls@transfer-ring-seconds` | `5`, `30` | How often the SIP engine checks each call waiting in a queue (offers, the wait limit, the caller's place; 1 to 30), and how long a blind transfer's target rings before the caller goes to their voicemail (10 to 120) ([SIP, Queues](interfaces/SIP.md#queues), [Transfer and merge](interfaces/SIP.md#transfer-and-merge)) |
 | `calls@hold-music-location`, `calls/queue@prompt-location` | empty | Hold music for calls on hold and in queues without their own (WAV or Ogg Opus, looped; empty: a tone pattern; use only audio you may use), and a folder of `0.wav` to `9.wav` that speaks a queue caller's place (empty: pips) ([SIP, Queues](interfaces/SIP.md#queues)) |
@@ -830,12 +851,13 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `voicemail@pin-min-digits` | `6` | The fewest digits a new voicemail PIN has (4 to 12); four fall to the box's limit of failed tries in weeks ([Voicemail](interfaces/Voicemail.md#phone-access)) |
 | `voicemail@transcribe`, `voicemail@transcribe-language` | `false`, empty | `true` sends each voicemail to the speech provider (the model bound to `transcribe`) for its transcript, by the deployment's recording and transcription policy; the language as an ISO 639-1 code |
 | `instance@node-role` | empty | `front_edge` makes this an edge node, which takes links from paired local nodes on its HTTPS listener and has both option sets, the front (web access, ports, balancing) and the edge (delegate, queue, replicate, mail, chat, calls, SIP, PASS) ([Edge node](#a-local-server-with-an-edge-node)); `front` has the front set alone and `edge` the edge set alone, for a front node and the edge nodes behind it ([A front node](#a-front-node), [Full stack](#full-stack)); `all-in-one` makes a full server that also takes local nodes' links, routing each item by its owner ([All-in-one node](#an-all-in-one-node)). Another value is logged and means a normal node |
-| `edge@link-key` | generated | The key an edge node's links use; generated on every node, used only on an edge node. Local nodes pin it, so a new one means each must pair again |
+| `edge@link-key` | generated | The key an edge node's links use, and the key every node presents to the apps on its LAN path (`client-lan`); generated on every node. Local nodes and the apps pin it, so a new one means each local node must pair again and each app learns the new pin over the public name |
 | `edge/node@url`, `edge/node@key`, `edge/node@pin` | empty | On a local node, its edge node: the address, this node's private key (a secret) and the pin of the edge node's link key. Pairing writes them to `runtime/.env` and unpairing removes them; they are not generated |
 | `edge/node@calls-enabled` | empty (on) | On a paired local node, whether new calls have their media on the edge node's media node; `false` keeps its media row as draining, so new calls use this node's own media nodes and calls already on the edge node go on. The wizard's Apply writes it and unpairing removes it ([Edge node](#a-local-server-with-an-edge-node)) |
 | `edge/node@sip-enabled` | empty (on) | On a paired local node, whether its trunks and phones go through the edge node's SIP engine; `false` sends the replicated sets `voiceTrunks` and `voiceFallbacks` empty, so the edge node registers no trunk and answers no number from a fallback, and keeps its `SipNode` row but gives it no new call. The wizard's Apply writes it and unpairing removes it ([SIP](interfaces/SIP.md#behind-an-edge-node)) |
 | `edge@ssh-tunnel-port`, `edge@ssh-tunnel-host` | empty | On an edge node, a port whose connections go to the SSH server of the one paired local node (refused with several, and while it is away), and the address it listens on (empty for every one); applies while the server runs. With several local nodes each gets a port of its own: a `moqui.edge.EdgePort` row (System › Edge Clients › Ports), on `edge@ssh-tunnel-host` |
 | `edge@smtp-tunnel-host` | empty | On a front node, the address an `EdgePort` row of kind `smtp` listens on (empty for every one): port 25 passed to an edge cluster's members with a PROXY header naming the client ([Mail-Inbound](interfaces/Mail-Inbound.md), plans/Edge-Node2.md §4.7) |
+| `edge@xmpp-s2s-port`, `edge@xmpp-s2s-host` | empty | On an edge node, the XMPP federation port (5269) of its paired nodes' domains and the address it listens on; its paired nodes set `xmpp-server@s2s-through-edge` ([XMPP, Federation behind an edge node](interfaces/XMPP.md#federation-behind-an-edge-node)) |
 | `edge@xmpp-port`, `edge@xmpp-tls-port`, `edge@xmpp-host` | empty | On an edge node, the ports for every local node's XMPP domain, STARTTLS (5222) and direct TLS (5223), and the address they listen on (empty for every one): each connection goes to the node whose domain it names; applies while the server runs. A node's own pair of ports is an `EdgePort` row each |
 | `edge@call-legs-per-pairing` | 200 | On an edge node, the most call legs of one local node on its media node at once; 0 for no cap |
 | `edge@offline-page` | empty | On an edge node, the location of the page a terminate host shows while its node's link is down; empty for the built-in one |
@@ -1284,11 +1306,15 @@ ports, `moqui operator listener`). A firewall in front opens 8443, and 2222 to w
 | `media-server@tcp-port` (TCP) | ICE-TCP, for browsers that cannot reach the UDP media port ([TURN](interfaces/TURN.md)) | Off (empty) | `media-server@tcp-port` |
 | 3478 (`media-server/turn-server@port`, UDP and TCP), `media-server/turn-server@tls-port` (5349 by convention), 443 on `media-server/turn-server@tls443-host`; `media-server/turn-server@relay-ports` (UDP) | The embedded TURN server and its relays ([TURN](interfaces/TURN.md)) | Off (`media-server/turn-server@enabled`) | `media-server/turn-server@enabled`, `media-server/turn-server@port`, `media-server/turn-server@tls-port`, `media-server/turn-server@tls443-host`, `media-server/turn-server@host`, `media-server/turn-server@relay-ports` |
 | 5060 (`sip-server@port`, UDP and TCP), `sip-server@tls-port`; `sip-server@rtp-ports` (UDP) | SIP trunks, desk and soft phones (the registrar, with `sip-server/registrar@enabled`; `sip-server@tls-port` 5061 and `_sips._tcp` for remote phones), and the RTP of phone legs ([SIP](interfaces/SIP.md)) | Off (`sip-server@enabled`); Maximal, Enterprise and Debug only | `sip-server@enabled`, `sip-server@port`, `sip-server@host`, `sip-server@tls-port`, `sip-server@tls-host`, `sip-server@rtp-ports`, `sip-server@rtp-host`, `sip-server@public-address` |
+| `xmpp-server@s2s-port` (5269) | XMPP federation, other servers' streams with STARTTLS ([XMPP, Federation](interfaces/XMPP.md#federation)) | Off (`xmpp-server@s2s-enabled`, while XMPP is on); Maximal, Enterprise and Debug only | `xmpp-server@s2s-enabled`, `xmpp-server@s2s-port`, `xmpp-server@s2s-host` |
+| `edge@xmpp-s2s-port` (5269) | On an edge node, XMPP federation for its paired nodes' domains ([XMPP](interfaces/XMPP.md#federation-behind-an-edge-node)) | Off (empty) | `edge@xmpp-s2s-port`, `edge@xmpp-s2s-host` |
 | `xmpp-server@port` (5222), `xmpp-server@tls-port` (5223) | XMPP clients, STARTTLS and direct TLS with ALPN `xmpp-client` ([XMPP](interfaces/XMPP.md)); the WebSocket is on the HTTP listener (`/xmpp-websocket`) | Off (`xmpp-server@enabled`); Maximal, Enterprise and Debug only | `xmpp-server@enabled`, `xmpp-server@domain`, `xmpp-server@port`, `xmpp-server@host`, `xmpp-server@tls-port`, `xmpp-server@tls-host` |
 
 XMPP clients find the server by DNS: `_xmpp-client._tcp.<domain>` (5222, STARTTLS) and `_xmpps-client._tcp.<domain>`
 (5223, direct TLS, XEP-0368), both at the host's name; the certificates in `runtime/cert` must cover the domain,
-`rooms.<domain>` and `upload.<domain>` (a wildcard of the domain does). `_xmpp-server._tcp` waits for federation (C3b).
+`rooms.<domain>` and `upload.<domain>` (a wildcard of the domain does). With federation on, `_xmpp-server._tcp.<domain>`
+names the host and `xmpp-server@s2s-port` (5269), and other servers check the certificate for the domain (a public CA's,
+for SASL EXTERNAL; without one they fall back to dialback, which `s2s-require-valid-certs` on their side refuses).
 
 `/health` answers `{"ready":true}` to loopback and to the addresses in `webapp-list/webapp[webroot]@status-ips`, and 404 to everyone else.
 Through a reverse proxy whose client-ip header is believed, the client it names must be in `webapp-list/webapp[webroot]@status-ips` too:
@@ -1364,8 +1390,11 @@ new leaves; run `./moq trust-dev-cert` again to trust the new root (it removes t
 30 days of expiry, at boot and once a day while a dev server runs. A runtime with an older self-signed
 `cert/localhost.*` (an unmanaged localhost or default identity) keeps serving it, and `./moq trust-dev-cert` stops
 naming the fix: `moqui dev-cert --replace` (`./moq moqui dev-cert --replace` in a checkout) moves the pair aside into
-`cert/replaced-<time>` and issues a managed leaf; a key the seal held for that pair is replaced at the server's next
-renewal.
+`cert/replaced-<time>` and issues a managed leaf. The two leaves share one key, `cert/localhost.key` and
+`cert/default.key`, files of mode 0600 like the self-signed one's and never a secret of the seal: the intermediate's
+key is a file too and can sign another leaf for the same names, and a dev seal's key is in `.env`. Removing
+`runtime/cert` resets the leaves, and so does a lost key, such as after `./moq clean-dev`: the next start issues new
+ones.
 
 **The self-signed certificate** ([plan](../plans/archive/Runtime-Config.md), §3.3). Outside dev, with HTTPS switched on, the
 server makes a self-signed one in `runtime/cert`, `self-signed.crt` and `self-signed.key` (a
@@ -1693,12 +1722,13 @@ what attested deploys check) among them. A new DKIM key is made only by a runnin
 in `runtime/.env`.
 
 The keyring holds a versioned key for each purpose: `field` (the encrypted entity fields), `vault-machine` (the
-vault items under machine access), and the signing keys `session`, `pass-handle`, `email-view`, `server-grant`,
+vault items under machine access), `mesh-radio-key` (the mesh radios' kept private keys,
+[Chat-Mesh, Custody](interfaces/Chat-Mesh.md#custody)), and the signing keys `session`, `pass-handle`, `email-view`, `server-grant`,
 `bounce-tag`, `mcp-state`, `lfs-token` (Git LFS tokens), `channels-media` (the addresses a chat bridge's network
 fetches files at) and `xmpp-upload` (the XMPP download addresses of chat files), each made at its first use. `moqui
 operator rotate PURPOSE` (or `all`, each purpose the database holds) adds a version, active at once: the one before
 only decrypts (an encryption key, until the rewrap job moves its values; machine access seals an item again at its
-next use) or only verifies for the purpose's lifetime (a signing key: 30 days for a session, a year for an email's view
+next use, and a radio's kept key within a minute) or only verifies for the purpose's lifetime (a signing key: 30 days for a session, a year for an email's view
 key), and `--emergency` makes it verify nothing from then on and lists the credentials to change at their providers;
 an emergency of `session` (or of `all`) also ends every session, and one of `xmpp-upload` revokes the XMPP download
 addresses of chat files made with the refused key (each is made again at the file's next send). Each rotation, and
@@ -1798,6 +1828,10 @@ OpenSearch, and `podman/quadlet/` runs the single container as a systemd service
 
 ### Upgrading
 
+A Constitution document customized before the revision of Nov 28, 2026 (`runtime/conf/Constitution.json`, or an
+organization's) keeps its old rule ids and holds on every rule; reset or edit it to take the groups and levels
+([Constitution](ai/Constitution.md#which-document-applies)).
+
 1. Back up. For embedded Postgres, the backup job's latest archive, or a dump taken with the server stopped:
 
    ```sh
@@ -1836,6 +1870,7 @@ A deploy marker for the dashboards can be posted from the upgrade script ([Monit
 | OpenSearch | [Search](#search) |
 | Outbound mail | SMTP through a `moqui.basic.email.EmailServer` record; every package has it |
 | Inbound mail | IMAP polling, or the SMTP listener behind a gateway ([Mail-Inbound](interfaces/Mail-Inbound.md)); Maximal and Enterprise |
+| A radio running Meshtastic | `mr-gpl-helper`, a separate program under the GPL-3.0 that the server starts as a process (nothing of it is linked or bundled): `cargo install --git https://github.com/moqui/mr-gpl-helper` (or a release binary) on the machine whose node holds the radio, on the `PATH` or named by `chat/mesh@helper-command`. Without it the radio's row says it needs mr-gpl-helper installed, and the other radios go on ([Chat-Mesh](interfaces/Chat-Mesh.md#a-radio-running-meshtastic)). Meshtastic® is a registered trademark of Meshtastic LLC. Meshtastic software components are released under various licenses, see GitHub for details. No warranty is provided - use at your own risk |
 | SSH | On by default, on every address at `ssh-server@port` (2222) with `ssh-server@access` `open` ([TUI](ui/TUI.md), [Sync](interfaces/Sync.md), [Git-Hosting](interfaces/Git-Hosting.md)); `moqui_conf__ssh_server__enabled=false` turns it off, `moqui_conf__ssh_server__host=127.0.0.1` keeps it on the machine |
 | Plain HTTP | Off by default: `moqui_conf__webapp_list__webapp__WEBROOT__http_listen_enabled=true` (on `http-listen-port`, 8080) behind a proxy or load balancer that speaks plain HTTP to the server, with `webapp-list/webapp[webroot]@trusted-proxies` naming it ([behind a proxy](#behind-a-proxy-or-load-balancer)) |
 | The dedicated gRPC port | Off by default: the OTLP receiver and the PASS authority answer gRPC over HTTP/2 on the HTTPS port; `moqui_conf__webapp_list__webapp__WEBROOT__grpc_listen_enabled=true` opens 4317 too |

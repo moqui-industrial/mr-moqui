@@ -64,6 +64,8 @@ What other systems, devices and clients reach, and what Moqui calls.
 | [Chat-Bridges.md](interfaces/Chat-Bridges.md) | Chat actors and the bridge layer: the adapter contract, input stored before it is acknowledged, durable delivery with leases and idempotency keys, the C1 migration |
 | [SMS.md](interfaces/SMS.md) | SMS and MMS on Telnyx: setup and 10DLC, the number pair's room shared with calls and voicemail, signed webhooks, the checks before a send, opt-out, the system's texts |
 | [RCS.md](interfaces/RCS.md) | Business RCS on Twilio and Sinch (not yet tested with the provider): the brand's agent, the fallback to SMS and MMS, the path of each message, replies to a fallback text, the system's number kept on SMS |
+| [Chat-Mesh.md](interfaces/Chat-Mesh.md) | Mesh radios in Chat (not yet checked with a radio): a MeshCore radio as a bridge, channels mapped to rooms, a person's radio linked with a code and the line it sends (rooms, follow, `!` commands), fitting, delivery and its schedule, strangers |
+| [Mesh-Helper.md](interfaces/Mesh-Helper.md) | The JSON lines between mr-moqui and a helper process that drives a radio (the first, a radio running Meshtastic through mr-gpl-helper): framing, versions, commands, events, errors, the GPL boundary |
 | [GroupMe.md](interfaces/GroupMe.md) | A person's GroupMe account in Chat (not yet tested with GroupMe): connecting it in Settings or by an administrator, which groups, the push channel and its catch-up, likes, `@all`, pictures, the limits |
 | [XMPP.md](interfaces/XMPP.md) | XMPP apps on Moqui chat: the listeners and WebSocket, sign-in with app passwords (SCRAM-PLUS, SASL2, FAST), rooms as MUC, history, PEP and OMEMO, uploads, what is served |
 
@@ -83,6 +85,7 @@ What other systems, devices and clients reach, and what Moqui calls.
 | Guide | What it covers |
 |---|---|
 | [Comms.md](tools/Comms.md) | BasicComms: the Inbox, Compose, chat and the mail settings, and how an app adds to them |
+| [Chat-Commands.md](tools/Chat-Commands.md) | Commands in a user's chat room with the node: registered commands and how a component adds one, the `moqui>` command line's commands and their gates, `assist`, sender verification, cutting and `more` |
 | [Component-Deploy.md](tools/Component-Deploy.md) | Viewing the merged conf with each value's file and editing a conf file (System › Conf), reloading the conf on a running server (SIGHUP, the dev watcher), what changes live and what waits for a restart, and loading or deploying a component from git without a restart (System › Components) |
 | [Database.md](tools/Database.md) | The Tools app's Data, SQL, Schema, ETL and Database sections: the data grid, SQL runs, schema plans and jobs, ETL mappings, external databases, the conf settings and the permissions |
 | [Dev-AIDE.md](tools/Dev-AIDE.md) | The Dev AIDE on a dev instance: the tiers and the site component, the guided tools and the Workspace with git, live reload and Rebuild, the artifact index and Customizations, the entity modeler and the three-way data load, the service writer with Try in sim and ECA rules, the screen builder, new components, Dev Assist's change sets and worktrees, tasks and group servers, hosted roots, the terminal twins, and `moqui check`, `refs` and `lsp` |

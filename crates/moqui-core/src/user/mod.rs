@@ -37,7 +37,7 @@ pub use system::as_system;
 pub(crate) use system::system_scope_allowed;
 
 pub use authz::{authorize, authorize_own, authorize_own_unrecorded, authorize_unrecorded, context_entered};
-pub use authz::{current_user_groups, held_beyond};
+pub use authz::{current_user_groups, held_beyond, view_only_problem};
 pub(crate) use authz::{
     denied, denied_by_record, entity_permitted, is_authz_entity, is_permitted, note_entity_write, AuthInfo, Permit,
     RegisteredAuthz, StackAuthz,
@@ -57,6 +57,7 @@ pub(crate) use login::login_user_local;
 #[cfg(test)]
 pub(crate) use login::note_recent_auth;
 pub use login::stamp_value;
+pub use login::{make_presenter_key, sign_in_presenter_key, PRESENTER_KEY_SCOPE};
 pub(crate) use login::stop_key_location_shares;
 pub use login::{account_may_sign_in, account_open, user_account_closed, username_account_closed};
 pub use login::{app_password_key, credential_user, APP_PASSWORD_SCOPES};
@@ -163,8 +164,13 @@ pub fn as_user<T>(user_id: &str, work: impl FnOnce() -> T) -> Option<T> {
             None
         }
     }?;
+    // a command over a mesh keeps its mark in the user's context too (plans/Chat-Mesh.md §4.6)
+    let mesh = ExecutionContext::with_current(ExecutionContext::mesh_origin).flatten();
     let ctx = factory.new_context();
     let _entered = ctx.enter();
     session::set_user(user_id, &username);
+    if let Some(mesh) = mesh {
+        ctx.set_mesh_origin(&mesh);
+    }
     Some(work())
 }

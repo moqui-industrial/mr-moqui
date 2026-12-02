@@ -4,10 +4,10 @@
 # Lite, Maximal (with and without the dev tools) and Enterprise packages of the binary, the host with no features (`cargo lint-min`) and with only
 # the terminal client (the client-only build of `moqui tui --server`) and with only the SMTP listener (which shares the
 # SSH server's request worker handoff and must build without SSH) and with only phone calls (sip, with the call media it
-# joins) and with only XMPP (xmpp, without the call media), the vault crate natively and as its wasm module (whose
+# joins) and with only XMPP (xmpp, without the call media) and with only the LAN path (lan), the vault crate natively and as its wasm module (whose
 # tree must hold no getrandom), and the framework with none (what the browser build links); the entity crate alone (without the test-support the workspace's tests turn on); the report crate without
 # xlsx (as the browser links it); the dev kit without its file watcher (as Lite links it); the Tools crate alone (on
-# moqui-core with only the features it asks for); the Overture crate alone (its tests, which no host feature set builds); the drivers with no
+# moqui-core with only the features it asks for); the channels crate without mesh radios; the mesh crate with only its helper protocol; the Overture crate alone (its tests, which no host feature set builds); the drivers with no
 # database client, with their tests; the mail crate without imap (the send half alone, as Lite links it); the
 # terminal client on its own feature sets (the model alone is what moqui-core's tests link); the lib crate with only its
 # container driver and its fake engine (docker-fake), with its tests and opt-in test; then the scripted TUI
@@ -20,6 +20,9 @@ run() {
     cargo clippy "$@" -- -D warnings
 }
 run --workspace --all-targets "$@"
+# The client without its mesh feature (mesh_off.rs): the workspace's run builds it with mesh, which its own tests turn
+# on; the library alone is the build the mobile app links until CM10.
+run -p moqui-client --lib "$@"
 # The Dev package, commented out: the release build (Maximal with the dev tools) is the default now.
 # run -p moqui --no-default-features --features dev --all-targets "$@"
 run -p moqui --no-default-features --features maximal,devtools --all-targets "$@"
@@ -34,6 +37,7 @@ run -p moqui-host --no-default-features --features xmpp --all-targets "$@"
 run -p moqui-host --no-default-features --features vault --all-targets "$@"
 run -p moqui-host --no-default-features --features instances --all-targets "$@"
 run -p moqui-host --no-default-features --features manage --all-targets "$@"
+run -p moqui-host --no-default-features --features lan --all-targets "$@"
 run -p moqui-vault --no-default-features --all-targets "$@"
 run -p moqui-vault --no-default-features --features wasm --lib --target wasm32-unknown-unknown "$@"
 # The vault's browser module takes its randomness from the page: no getrandom and no wasm-bindgen in its tree
@@ -51,6 +55,9 @@ run -p moqui-report --no-default-features --all-targets "$@"
 run -p moqui-devkit --all-targets "$@"
 run -p moqui-tools --all-targets "$@"
 run -p moqui-maps --all-targets "$@"
+run -p moqui-channels --no-default-features --all-targets "$@"
+# The mesh helper protocol alone, as the helper (mr-gpl-helper) links it.
+run -p moqui-mesh --no-default-features --features helper-proto --lib "$@"
 run -p moqui-drivers --all-targets "$@"
 run -p moqui-mail --no-default-features --all-targets "$@"
 run -p moqui-tui --no-default-features --features model --all-targets "$@"

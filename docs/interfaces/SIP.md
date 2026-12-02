@@ -248,6 +248,64 @@ and SRTP for Elastic SIP Trunks); check each against the Sinch dashboard, and th
 - Its certificates are Let's Encrypt's, which the server's roots trust. Codecs: G.711 μ-law and A-law, Opus, G.729.
 - SMS goes through the Conversation API ([SMS](SMS.md#sinch)), not the trunk.
 
+### JMP (not yet verified)
+
+[JMP](https://jmp.chat/) is a personal US or Canadian number, for a person rather than a business's bulk use
+([plans/archive/JMP-Chat.md](../../plans/archive/JMP-Chat.md)). Its texts come by XMPP, not SIP; the trunk carries its calls. From
+JMP's FAQ and the Soprani.ca hub; the live check (J0) will settle the values.
+
+- At JMP, in a chat with the bot `cheogram.com`:
+  - `reset sip account` gives the username (all digits), a three-word password and a host on Bandwidth with its port
+    (the hub's example `jmp.cbcbc7.auth.bandwidth.com:5008`). Running it again changes the password, so update the
+    trunk each time.
+  - `configure calls` sends calls in to the SIP account.
+- In Moqui, the trunk:
+  - host and port as given, transport UDP, media plain RTP, profile JMP (it allows UDP and plain RTP by name, never
+    as a silent downgrade);
+  - the username and password the bot gave;
+  - register on;
+  - emergency off: JMP takes no emergency calls (911, 112, 999), and a JMP trunk cannot be marked
+    emergency-capable (`emergencyNotOffered`).
+- The leg to JMP is not encrypted (JMP says its SIP calls are not); the browser's leg is. Use TLS and SRTP instead if
+  the live check finds the host offers them.
+- **From Moqui** (J7): with the number's texts through its JMP bridge, Settings, Chat, JMP, Account lists the bot's
+  commands (XEP-0050, asked over federation from the number's address) and runs one step by step, its form a row a
+  field. A completed command whose result names a SIP account (a username, a password and a server) makes or changes
+  the number's JMP trunk with it (`JmpServices.apply#SipAccount`: the JMP preset, registering) and sets the number's
+  trunk, so `reset sip account` needs no copying. System, Voice, Trunks also starts its add dialog from a provider's
+  preset (`get#TrunkPresets`; JMP: UDP, plain RTP, registering, port 5008, not emergency-capable).
+- A home or office that needs emergency calls keeps another trunk marked emergency-capable.
+
+### Calls by Jingle (JMP, not yet verified)
+
+With no SIP account at all, a JMP number's calls can be Jingle calls through JMP's gateway
+([plans/archive/JMP-Chat.md](../../plans/archive/JMP-Chat.md) J5): its number's Calls by is "Its JMP bridge" (`callsByEnumId`
+`PcbBridge`), its Texts through its JMP bridge ([SMS, JMP](SMS.md#jmp)), and at JMP `configure calls` sends calls to
+the number's address. Over XMPP federation (`sms-jmp`) that address is the number's JID here; with the JID on another
+server (`sms-jmp-client`, [plans/JMP-Chat2.md](../../plans/JMP-Chat2.md) JC2) the calls come on the bridge's own session
+to that account, as to one of its apps. No trunk is needed. Each call is a phone leg like a trunk's (`CltPstn`; D-J8), so its
+route, call handling, voicemail, the pair room, recording and captions are the same.
+
+- **Signalling** (host `src/sip/jingle.rs`, moqui-xmpp `jingle.rs`): the gateway proposes a call (XEP-0353) to the
+  number's address and gets `proceed` from its resource `moqui` (on a bridge's session, from the session's JID: the call
+  is then this server's, and the person's other XMPP apps stop ringing); its `session-initiate` (XEP-0166, RTP XEP-0167, ICE-UDP
+  XEP-0176, DTLS XEP-0320) goes to `receive#PhoneCall` with `jingle` and the stream's domain, which takes it only for a
+  number whose calls are by its bridge and only from that bridge's gateway. The leg rings (`session-info` ringing), and
+  answering it sends `session-accept`. A call out proposes to `<outside>@<gateway>` (on a bridge's session, from the
+  node that holds it), and the gateway's `proceed` gets the `session-initiate`; a proposal not taken up in a minute is
+  retracted. `transport-info` candidates join the session; `session-terminate` ends it either way; hold
+  and resume are `session-info` with hold music, as for a trunk's caller.
+- **Media** (`src/sip/jingle_media.rs`): str0m as a full ICE agent with DTLS-SRTP on a socket from `sip-server@rtp-ports`
+  (its host candidate the engine's public address), Opus, PCMU or PCMA, decoded and resampled to the room's 48 kHz. The
+  leg is encrypted to JMP's media server, unlike its SIP calls. Behind a NAT, `sip-server@stun-server` (a STUN server,
+  `host` or `host:port`, empty by default) adds a server-reflexive candidate from the leg's own socket. DTMF is RFC 4733
+  `telephone-event` both ways (at 48 and 8 kHz), so an IVR menu's keys and a voicemail PIN work as on a trunk's call.
+- **Limits.** The SIP engine and the federation stream must be in one process (one cluster member), and a local node
+  that federates through an edge node takes no Jingle calls (the edge node refuses iqs to its JIDs); a bridge's session
+  hands its calls to the SIP engine of its own node. No emergency calls.
+- The number's texts, MMS and voicemail come through JMP's XMPP gateway, by federation or the bridge's session, not this
+  trunk ([plans/archive/JMP-Chat.md](../../plans/archive/JMP-Chat.md) J3, J6).
+
 ### Other providers
 
 The generic profile, TLS and SRTP, fits providers that take digest-registered or IP-authenticated trunks:
@@ -653,7 +711,8 @@ and limits (D-V2).
 
 Before emergency calling is enabled for a deployment, check off:
 
-1. The trunk's provider takes emergency calls, and the trunk is marked emergency-capable.
+1. The trunk's provider takes emergency calls, and the trunk is marked emergency-capable. A profile whose provider
+   takes none (JMP) cannot be.
 2. Each location's address is validated with the provider, and its provider reference recorded.
 3. Each callback number is provisioned with the provider for its location (Telnyx: emergency calling enabled on the
    number with its address).

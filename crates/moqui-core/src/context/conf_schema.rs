@@ -352,6 +352,9 @@ pub static CATALOG: &[Unit] = &[
             .attrs(&[("server-enabled", ROUTES)])
             .secrets(&[("request-state-key", Secret::Kept)]),
         single("a2a", LLM).attrs(&[("enabled", ROUTES), ("allow-origins", Class::Live)]),
+        // read by clean#AgentData each time it runs
+        single("retention", LLM).attrs(&[("run-days", Class::Live), ("conversation-days", Class::Live)]),
+        single("constitution", LLM).attrs(&[("compact-below-tokens", Class::Live)]),
         single("gateway", LLM).attrs(&[("enabled", ROUTES)]),
     ]),
     single("entity-facade", Class::Restart("the entity facade is opened at boot"))
@@ -389,6 +392,9 @@ pub static CATALOG: &[Unit] = &[
             ("xmpp-port", LISTENERS),
             ("xmpp-tls-port", LISTENERS),
             ("xmpp-host", LISTENERS),
+            // the paired nodes' XMPP federation (plans/archive/JMP-Chat.md J4)
+            ("xmpp-s2s-port", LISTENERS),
+            ("xmpp-s2s-host", LISTENERS),
             ("smtp-tunnel-host", Class::Live),
         ])
         .secrets(&[("link-key", Secret::Generated)])
@@ -419,10 +425,17 @@ pub static CATALOG: &[Unit] = &[
     single("client-sync", Class::Live),
     // the hosts the server's pages may reach through a client app, read at each client config
     single("client-pages", Class::Live),
+    // the apps' LAN path (plans/Chat-Mesh.md §4.8): its switch and DNS-SD's are read when the HTTPS listener starts;
+    // the addresses announced at each client config
+    single(
+        "client-lan",
+        Class::Restart("the LAN certificate and the DNS-SD responder start with the HTTPS listener"),
+    )
+    .attrs(&[("addresses", Class::Live)]),
     single("board", Class::Live),
     single("chat", Class::Live)
         .secrets(&[("store-key-secret", Secret::Generated)])
-        .children(&[single("stickers", Class::Live)]),
+        .children(&[single("stickers", Class::Live), single("mesh", Class::Live)]),
     single("load-runner", Class::Live),
     // Maps (plans/archive/Maps.md §4.2): read on each request, import and viewport query; the offline packages' caps and
     // how long their files are kept (package-max-bytes, package-user-max-bytes, package-concurrent-builds,
@@ -466,6 +479,8 @@ pub static CATALOG: &[Unit] = &[
         single("captions", Class::Live),
         // the agent bridge of voice agents in calls (docs/interfaces/Call-Agent.md)
         single("agent", Class::Live).secrets(&[("token", Secret::Kept)]),
+        // the Assist presenter's browser workers (plans/Assist-Presenter.md §2.2)
+        single("presenter", Class::Live).secrets(&[("token", Secret::Kept)]),
     ]),
     single("voicemail", Class::Live),
     // the settings of basic-comms and demo, set in their MoquiConf.xml (plans/archive/Conf-Paths.md §6.27)
@@ -479,7 +494,7 @@ pub static CATALOG: &[Unit] = &[
     single("database-backup", Class::Live),
     // the SIP engine's settings, each taken by its user agent at its start, so the listener registry starts the engine
     // again for a change of any (plans/archive/Runtime-Config.md RC8); a local node's caps on its edge node's blocks and alerts
-    // are read by the voice services at each report
+    // are read by the voice services at each report; the STUN server is read at each Jingle call's start
     single("sip-server", LISTENER)
         .attrs(&[
             ("enabled", LISTENERS),
@@ -492,6 +507,7 @@ pub static CATALOG: &[Unit] = &[
             ("rtp-host", LISTENERS),
             ("public-address", LISTENERS),
             ("domain", LISTENERS),
+            ("stun-server", Class::Live),
         ])
         .children(&[
             single("limits", LISTENER).attrs(&[
@@ -511,8 +527,8 @@ pub static CATALOG: &[Unit] = &[
     // the XMPP server's switch, domain and client ports, which the listener registry starts, stops or starts again with
     // a new node, and its limits, timeouts, TURN switch, decoy key and upload base and size, which it applies to the
     // next session (plans/archive/Runtime-Config.md RC8); the PEP, block, push and TURN caps are read by its services at each
-    // call; websocket-enabled is the switch of /xmpp-websocket, read on each request of it (RC9), and s2s-port is not
-    // built
+    // call; websocket-enabled is the switch of /xmpp-websocket, read on each request of it (RC9); the s2s settings are
+    // what a node is started for, so a change of one starts it again (plans/archive/JMP-Chat.md §4.2)
     single("xmpp-server", LISTENER)
         .attrs(&[
             ("enabled", LISTENERS),
@@ -529,13 +545,29 @@ pub static CATALOG: &[Unit] = &[
             ("routed-rate", LISTENERS),
             ("routed-burst", LISTENERS),
             ("scram-decoy-key", LISTENERS),
+            ("s2s-enabled", LISTENERS),
+            ("s2s-port", LISTENERS),
+            ("s2s-host", LISTENERS),
+            ("dialback-secret", LISTENERS),
+            ("s2s-rate", LISTENERS),
+            ("s2s-burst", LISTENERS),
+            ("s2s-max-domains", LISTENERS),
+            ("s2s-idle-seconds", LISTENERS),
+            ("s2s-allow-internal", LISTENERS),
+            ("s2s-ca-file", LISTENERS),
+            ("s2s-require-valid-certs", LISTENERS),
+            ("s2s-hosts", LISTENERS),
+            ("s2s-through-edge", LISTENERS),
             ("pep-max-bytes", Class::Live),
             ("block-max-jids", Class::Live),
             ("push-max-registrations", Class::Live),
             ("turn-per-hour", Class::Live),
             ("websocket-enabled", ROUTES),
         ])
-        .secrets(&[("scram-decoy-key", Secret::Generated)])
+        .secrets(&[
+            ("scram-decoy-key", Secret::Generated),
+            ("dialback-secret", Secret::Generated),
+        ])
         .children(&[single("upload", Class::Live)
             .attrs(&[("url", LISTENERS), ("max-bytes", LISTENERS)])
             .secrets(&[("secret", Secret::Generated)])]),

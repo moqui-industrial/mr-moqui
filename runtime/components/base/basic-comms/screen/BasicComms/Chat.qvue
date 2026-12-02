@@ -59,7 +59,10 @@ along with this software (see the LICENSE.md file). If not, see
     With a server that takes them once by a clientRef (clientApi 4, the host's outbox.kinds()), a message's edit, deletion,
     reaction and poll vote go through the app's outbox instead, offline too, and show under the message as waiting until
     answered, or as not made with the server's reason (Retry, Discard); when the app's changes feeds change the room's
-    messages (moqui.chat's rooms), the messages shown are read again from its store. In
+    messages (moqui.chat's rooms), the messages shown are read again from its store. With the app's own mesh radio as the
+    path (plans/Chat-Mesh.md §4.7, moqui.chat meshIn and meshLimit) a room shows what came by mesh beside its messages until
+    their events come, a queued message how it went by mesh, and the composer the mesh's limit (or that an encrypted room is
+    not carried). In
     its app windows, which hold no crypto device (the shell owns it), an encrypted room offers Open in Chat, and a room's
     encrypted call opens the room there (moqui.call). Disappearing messages (Comms-Messaging §18.3 phase 16, moqui.chat.expiry):
     a room's timer is set in its Disappearing messages dialog (the room menu, Room settings, the header's timer chip), an
@@ -116,6 +119,8 @@ along with this software (see the LICENSE.md file). If not, see
                             <q-item-section>{{t('New room')}}</q-item-section></q-item>
                         <q-item clickable v-close-popup @click="openBrowse()"><q-item-section avatar><q-icon name="sym_o_travel_explore"></q-icon></q-item-section>
                             <q-item-section>{{t('Browse rooms')}}</q-item-section></q-item>
+                        <q-item v-if="me.nodeCommands" clickable v-close-popup class="m-chat-node-room" @click="openNodeRoom()"><q-item-section avatar><q-icon name="sym_o_terminal"></q-icon></q-item-section>
+                            <q-item-section>{{t('Server commands')}}</q-item-section></q-item>
                         <q-separator></q-separator>
                         <q-item clickable v-close-popup @click="markAllRead"><q-item-section avatar><q-icon name="sym_o_done_all"></q-icon></q-item-section>
                             <q-item-section>{{t('Mark all read')}}</q-item-section></q-item>
@@ -577,6 +582,9 @@ const messageTemplate = `
             <div v-if="item.event.postback" class="row items-center no-wrap text-caption m-muted q-mt-xs m-chat-postback">
                 <q-icon name="sym_o_reply" size="14px" class="q-mr-xs"></q-icon><span class="ellipsis">{{room.t('Chose a suggestion')}}</span></div>
             <span v-if="item.edited && !room.isEditing(item)" class="text-caption m-muted">{{room.t('(edited)')}}<q-tooltip>{{item.editedText}}</q-tooltip></span>
+            <!-- filed after two apps' radios carried it with no server (plans/Chat-Mesh.md §4.7): its time, and whether its sender confirmed it -->
+            <div v-if="item.event.mesh" class="row items-center no-wrap text-caption m-muted m-chat-mesh-mark" :data-verified="item.event.mesh.verified ? 'yes' : 'no'" :data-reported="item.event.mesh.reportedFrom ? 'yes' : null">
+                <q-icon name="sym_o_cell_tower" size="14px" class="q-mr-xs"></q-icon><span class="ellipsis">{{room.meshMark(item.event.mesh, item.event)}}</span></div>
             <div v-if="item.forwardOf" class="row no-wrap q-mt-xs m-chat-forward" style="max-width:520px">
                 <div class="self-stretch bg-grey-5" style="width:3px;border-radius:2px"></div>
                 <div class="q-pl-sm" style="min-width:0">
@@ -715,7 +723,8 @@ const messageTemplate = `
                 <q-btn flat dense no-caps size="sm" :label="room.t('Discard')" @click="room.discardChange(change)"></q-btn>
             </template>
         </div>
-        <div class="m-chat-stamp text-caption m-muted">{{item.timeShort}}<span v-if="item.edited"> {{room.t('(edited)')}}</span><q-icon v-if="room.reminderOf(item)"
+        <div class="m-chat-stamp text-caption m-muted">{{item.timeShort}}<span v-if="item.edited"> {{room.t('(edited)')}}</span><q-icon v-if="item.event && item.event.mesh"
+                name="sym_o_cell_tower" size="12px" class="q-ml-xs m-chat-mesh-mark" :data-verified="item.event.mesh.verified ? 'yes' : 'no'" :data-reported="item.event.mesh.reportedFrom ? 'yes' : null"><q-tooltip>{{room.meshMark(item.event.mesh, item.event)}}</q-tooltip></q-icon><q-icon v-if="room.reminderOf(item)"
                 name="sym_o_alarm" size="12px" class="q-ml-xs m-chat-reminder"><q-tooltip>{{room.reminderText(item)}}</q-tooltip></q-icon></div>
         <div v-if="item.readers && item.readers.length && (item.mine || !room.useBubbles)" class="row justify-end items-center no-wrap q-mt-xs">
             <m-avatar v-for="reader in item.readers.slice(0, 6)" :key="reader.userId" :name="reader.name" :user-id="reader.userId" size="16px" class="q-ml-xs" tooltip></m-avatar>
@@ -770,6 +779,18 @@ const pendingTemplate = `
     </div>
 </div>`;
 const chatPending = { name: 'ChatPending', props: { item: Object, room: Object }, template: pendingTemplate };
+
+// ---- a message that came by the app's mesh radio (plans/Chat-Mesh.md §4.7), until its event comes at the next sync ----
+const meshInTemplate = `
+<div class="row no-wrap q-pl-xs q-pr-sm q-mt-sm m-chat-mesh-in" :data-source="item.source">
+    <div class="row justify-center" style="width:46px;min-width:46px"><q-icon name="sym_o_cell_tower" size="18px" class="m-muted q-mt-xs"></q-icon></div>
+    <div class="col text-body2" style="min-width:0">
+        <div v-if="item.senderName" class="text-caption text-weight-medium ellipsis">{{item.senderName}}</div>
+        <div style="white-space:pre-wrap;overflow-wrap:anywhere">{{item.text}}</div>
+        <div class="text-caption m-muted">{{room.meshInText(item)}}</div>
+    </div>
+</div>`;
+const chatMeshIn = { name: 'ChatMeshIn', props: { item: Object, room: Object }, template: meshInTemplate };
 
 // ---- rich messages (Comms-Messaging §18.3 phase 13): a text with buttons, a card, a carousel; and an answer to a button ----
 // The words of a text with its chips (a row that scrolls sideways on a phone, wrapping on a desktop), a card (its picture,
@@ -1520,6 +1541,8 @@ const composerTemplate = `
     <div class="row items-center no-wrap q-mt-xs m-chat-composer-actions">
         <!-- a person's room: the network a message goes on, and their other ways (Comms-Messaging §11.1) -->
         <m-chat-networks v-if="!threadRoot && room.person" :person="room.person" :room-id="room.roomId" :direct-encrypted="room.personEncrypted" @choose="chooseWay"></m-chat-networks>
+        <!-- the mesh's limit while it is the path (plans/Chat-Mesh.md §4.7): the bytes of this message's text -->
+        <span v-if="meshLimit != null" class="text-caption q-mr-xs m-chat-mesh-count" :class="meshUsed > meshLimit ? 'text-negative' : 'm-muted'">{{meshUsed}}/{{meshLimit}}</span>
         <q-btn flat round dense size="sm" icon="sym_o_attach_file" class="m-chat-attach" :aria-label="room.t('Attach files')" :disable="room.offline" @click="attachClick">
             <q-tooltip>{{room.offline ? room.t('Files go up when you are back online') : room.t('Attach files')}}</q-tooltip>
             <!-- on a phone (bubbles): the camera, the gallery or a file -->
@@ -1611,6 +1634,9 @@ const chatComposer = {
         draftKey() { return draftPrefix() + this.room.roomId + (this.threadRoot ? ':' + this.threadRoot : ''); },
         editorLabel() { return this.threadRoot ? t('Reply in the thread') : fill(t('Message {name}'), { name: this.room.displayName }); },
         uploading() { return this.files.some((file) => file.uploading); },
+        // the mesh's limit of this message while the mesh is the path (the room's meshPath), and the bytes it has
+        meshLimit() { return !this.threadRoot && this.room.meshPath && this.room.meshPath.state === 'limit' ? this.room.meshPath.limit : null; },
+        meshUsed() { return moqui.chat && moqui.chat.meshBytes ? moqui.chat.meshBytes(plainOf(this.body)) : 0; },
         canSend() { return !this.sending && !this.uploading && (!isEmptyHtml(this.body) || this.files.some((file) => file.chatAttachmentId))
             && !(this.viewOnce && this.canViewOnce && !isEmptyHtml(this.body)); },
         // one photo or video waiting, in a room that is not bridged (phase 16)
@@ -2254,6 +2280,7 @@ const roomTemplate = `
                         <div v-if="gapAfter && !hasMoreAfter" class="text-center text-caption m-muted q-py-sm m-chat-gap" data-gap="after">
                             <q-icon name="sym_o_cloud_off" size="14px" class="q-mr-xs"></q-icon>{{t('Newer messages load when the server can be reached')}}</div>
                         <chat-pending v-for="pending in pendingMain" :key="pending.clientRef" :item="pending" :room="self"></chat-pending>
+                        <chat-mesh-in v-for="line in meshMain" :key="'mesh-' + line.id" :item="line" :room="self"></chat-mesh-in>
                     </div>
                     <q-btn v-if="!atBottom || hasMoreAfter" round unelevated size="sm" color="primary" icon="sym_o_arrow_downward" class="absolute"
                             style="right:16px;bottom:10px" :aria-label="t('Jump to the latest')" @click="jumpToLatest">
@@ -2273,6 +2300,9 @@ const roomTemplate = `
                     <div v-if="textCostLine && access.canPost" class="text-caption m-muted q-px-xs m-chat-text-cost"><q-icon name="sym_o_sms" size="14px" class="q-mr-xs"></q-icon>{{textCostLine}}</div>
                     <q-banner v-if="offline && access.canPost" dense rounded class="text-caption m-tonal q-mb-xs m-chat-offline"><template v-slot:avatar><q-icon name="sym_o_cloud_off" color="warning"></q-icon></template>
                         {{t('You are offline. Messages wait here and go when you are back; files wait for the connection.')}}</q-banner>
+                    <!-- the app's mesh radio as the path (plans/Chat-Mesh.md §4.7): its limit, or that this room is not carried -->
+                    <div v-if="meshPath && access.canPost" class="text-caption q-px-xs m-muted m-chat-mesh-limit" :data-mesh="meshPath.state">
+                        <q-icon name="sym_o_cell_tower" size="14px" class="q-mr-xs"></q-icon>{{meshPath.text}}</div>
                     <q-banner v-if="access.isArchived" dense rounded class="text-caption m-muted"><template v-slot:avatar><q-icon name="sym_o_archive"></q-icon></template>
                         {{t('This room is archived: it is read only.')}}</q-banner>
                     <q-banner v-else-if="access.canJoin" dense rounded class="text-caption"><template v-slot:avatar><q-icon name="sym_o_visibility" color="info"></q-icon></template>
@@ -2576,6 +2606,11 @@ const roomTemplate = `
         <template v-if="isOwner">
             <m-drop-down v-model="settings.visibility" :name="'settingsVisibility' + uid" :options="visibilityOptions" :label="t('Who may join')" class="q-mt-xs"></m-drop-down>
         </template>
+        <!-- XMPP federation (plans/archive/JMP-Chat.md J2d): users of other servers may join, while this server federates -->
+        <template v-if="isOwner && me && me.xmppFederation && !sealed && !isDirect && room && room.roomTypeEnumId !== 'CrtExternal'">
+            <q-toggle v-model="settings.federated" :label="t('Open to people on other XMPP servers')" class="q-mt-sm m-chat-room-federated"></q-toggle>
+            <div class="text-caption m-muted">{{t('They join by its address from their own XMPP apps; they see what is said while they are in it. A room with disappearing messages cannot be opened.')}}</div>
+        </template>
         <div v-if="sealed" class="q-mt-sm q-pa-sm rounded-borders m-tonal text-body2 m-chat-encrypted-note"><q-icon name="sym_o_lock" class="q-mr-xs"></q-icon>{{t('Messages here are end-to-end encrypted, and that cannot be turned off. Only the devices of its members read them; the server keeps ciphertext. So this room has no server search, link previews, agents, polls, bridges, forwards or filing on records, and the terminal cannot read it. A new device reads older messages only from your key backup (Settings, My devices) or from another of your devices.')}}</div>
         <template v-if="sealed">
             <q-toggle v-model="settings.verifiedOnly" :label="t('Messages only to verified devices')" class="q-mt-sm m-chat-room-verified-only"></q-toggle>
@@ -2585,13 +2620,17 @@ const roomTemplate = `
         <template v-if="!sealed && !isDirect && (roomBridges.length || (me && me.bridgeAdmin))">
             <div class="text-subtitle2 q-mt-md">{{t('Bridges')}}</div>
             <q-list dense separator class="m-chat-room-bridges">
-                <q-item v-for="bridge in roomBridges" :key="bridge.chatRoomBridgeId">
+                <q-item v-for="bridge in roomBridges" :key="bridge.chatRoomBridgeId || ('mesh-' + bridge.chatBridgeId)">
                     <q-item-section>
                         <q-item-label>{{bridge.networkName || bridge.name}}<span v-if="bridge.externalRoomName"> · <a v-if="bridge.externalRoomUrl" :href="bridge.externalRoomUrl" target="_blank" rel="noopener noreferrer">{{bridge.externalRoomName}}</a><template v-else>{{bridge.externalRoomName}}</template></span></q-item-label>
                         <q-item-label caption>{{directionText(bridge.directionEnumId)}} · <span :class="bridge.connected ? 'text-positive' : 'text-warning'">{{bridge.connected ? t('connected') : t('not connected')}}</span></q-item-label>
                         <q-item-label caption class="m-chat-bridge-encryption" :data-encryption="bridge.encryption">{{bridgeEncryptionText(bridge.encryption)}}</q-item-label>
+                        <q-item-label v-if="bridgePolicyText(bridge)" caption class="m-chat-bridge-policy">{{bridgePolicyText(bridge)}}</q-item-label>
+                        <q-item-label v-if="bridge.meshLimited || bridge.waitingCount" caption class="text-warning m-chat-bridge-behind">{{bridgeBehindText(bridge)}}</q-item-label>
+                        <q-item-label v-if="bridge.radioWaiting" caption class="text-warning m-chat-bridge-radio-waiting">{{t('Its radio is not answering: messages wait for it')}}</q-item-label>
+                        <q-item-label v-if="bridge.newestInboundDate" caption class="m-chat-bridge-newest">{{bridgeNewestText(bridge)}}</q-item-label>
                     </q-item-section>
-                    <q-item-section v-if="me && me.bridgeAdmin" side class="row no-wrap">
+                    <q-item-section v-if="me && me.bridgeAdmin && !bridge.meshFollow" side class="row no-wrap">
                         <div class="row no-wrap">
                             <q-btn flat dense round icon="sym_o_edit" @click="editBridge(bridge)"><q-tooltip>{{t('Change')}}</q-tooltip></q-btn>
                             <q-btn flat dense round icon="sym_o_link_off" color="negative" @click="endBridge(bridge)"><q-tooltip>{{t('End')}}</q-tooltip></q-btn>
@@ -2608,6 +2647,12 @@ const roomTemplate = `
                     <m-text-line v-model="bridgeForm.externalRoomName" :name="'bridgeRoomName' + uid" :label="t('Its name there')" class="q-mt-xs"></m-text-line>
                     <m-text-line v-model="bridgeForm.externalRoomUrl" :name="'bridgeRoomUrl' + uid" :label="t('A link to it (optional)')" class="q-mt-xs"></m-text-line>
                     <m-drop-down v-model="bridgeForm.directionEnumId" :name="'bridgeDirection' + uid" :options="directionOptions" :label="t('Messages go')" class="q-mt-xs"></m-drop-down>
+                    <!-- a mesh mapping's policy (CM4): what goes on a channel's shared airtime, a digest of the rest, and its priority -->
+                    <template v-if="bridgeFormMesh">
+                        <m-drop-down v-model="bridgeForm.filterEnumId" :name="'bridgeFilter' + uid" :options="filterOptions" :label="t('What goes there')" class="q-mt-xs"></m-drop-down>
+                        <m-drop-down v-model="bridgeForm.digestMinutes" :name="'bridgeDigest' + uid" :options="digestOptions" :label="t('A digest of what is held back')" class="q-mt-xs"></m-drop-down>
+                        <m-drop-down v-model="bridgeForm.priorityEnumId" :name="'bridgePriority' + uid" :options="priorityOptions" :label="t('Priority when airtime is short')" class="q-mt-xs"></m-drop-down>
+                    </template>
                     <div class="row q-gutter-sm q-mt-sm">
                         <q-btn unelevated dense no-caps color="primary" :label="t('Save the bridge')" :loading="bridgeForm.busy"
                                 :disable="!bridgeForm.chatRoomBridgeId && (!bridgeForm.chatBridgeId || !bridgeForm.externalRoomId)" @click="saveBridge"></q-btn>
@@ -2942,7 +2987,7 @@ const chatRoom = {
         // room is shown (a dm link's unsaved message, sealed here in an encrypted room)
         rooms: { type: Array, default: () => [] }, firstMessage: String },
     emits: ['back', 'thread', 'changed', 'left', 'read', 'first-sent'],
-    components: { 'chat-message': chatMessage, 'chat-composer': chatComposer, 'chat-pending': chatPending, 'chat-message-menu': chatMessageMenu, 'chat-card-box': chatCardBox,
+    components: { 'chat-message': chatMessage, 'chat-composer': chatComposer, 'chat-pending': chatPending, 'chat-mesh-in': chatMeshIn, 'chat-message-menu': chatMessageMenu, 'chat-card-box': chatCardBox,
         'chat-when': chatWhen, 'chat-scheduled': chatScheduled, 'chat-cal-box': chatCalBox, 'chat-location-box': chatLocationBox },
     data() {
         roomCount += 1;
@@ -2968,7 +3013,8 @@ const chatRoom = {
             searchPane: { text: '', results: [], loading: false, searched: false }, addPeople: { userIds: [], busy: false },
             settings: { open: false, roomName: '', topic: '', visibility: '', busy: false },
             timerBox: { open: false, value: 0, busy: false }, onceView: { open: false, url: null, kind: null, item: null, until: 0, secured: null },
-            bridgeForm: { open: false, chatRoomBridgeId: null, chatBridgeId: null, externalRoomId: '', externalRoomName: '', externalRoomUrl: '', directionEnumId: 'CrbBoth', busy: false },
+            bridgeForm: { open: false, chatRoomBridgeId: null, chatBridgeId: null, externalRoomId: '', externalRoomName: '', externalRoomUrl: '', directionEnumId: 'CrbBoth',
+                mesh: false, filterEnumId: 'CrfAll', digestMinutes: 0, priorityEnumId: 'CrpRest', busy: false },
             markingImage:false, markupBusy:false, bridgeChoices: [], viewer: { open: false, list: [], index: 0 },
             tick: Date.now(), width: 0, dragOver: false, anchor: null, trust: null, bannerTick: 0, leftOutTick: 0,
             verifyBox: { open: false, userId: null }, problemBox: { open: false, problems: [], retry: null, busy: false }, dismissedFlows: {},
@@ -3064,10 +3110,29 @@ const chatRoom = {
             return (type === 'CrtPrivate' && this.canModerate) || type === 'CrtPublic';
         },
         textMemberCount() { return this.members.filter((person) => person.textMember).length; },
+        // radios that follow the room on a mesh (docs/interfaces/Chat-Mesh.md): they got its messages as they came
+        meshFollowed() { return this.roomBridges.some((bridge) => bridge.meshFollow); },
         textCostLine() { return moqui.chat && moqui.chat.texts ? moqui.chat.texts.costLine(this.textMemberCount) : ''; },
         roomBridges() { return (this.room && this.room.bridges) || []; },
         directionOptions() {
             return [{ value: 'CrbBoth', label: t('Both ways') }, { value: 'CrbIn', label: t('Only in: from there to here') }, { value: 'CrbOut', label: t('Only out: from here to there') }];
+        },
+        // a mesh mapping's policy (CM4, docs/interfaces/Chat-Bridges.md): only a mesh acts on it now
+        bridgeFormMesh() {
+            const form = this.bridgeForm;
+            if (form.chatRoomBridgeId) return form.mesh;
+            const chosen = this.bridgeChoices.find((choice) => choice.value === form.chatBridgeId);
+            return !!(chosen && chosen.adapterName === 'meshcore');
+        },
+        filterOptions() {
+            return [{ value: 'CrfAll', label: t('Everything') }, { value: 'CrfMentions', label: t('Mentions of people on the mesh') },
+                { value: 'CrfTagged', label: t('Messages that start with @mesh') }, { value: 'CrfNone', label: t('A digest only') }];
+        },
+        digestOptions() {
+            return [{ value: 0, label: t('None') }, { value: 15, label: t('Every 15 minutes') }, { value: 60, label: t('Hourly') }, { value: 240, label: t('Every 4 hours') }];
+        },
+        priorityOptions() {
+            return [{ value: 'CrpRest', label: t('Normal') }, { value: 'CrpTagged', label: t('As a tagged message') }, { value: 'CrpDirect', label: t('As a direct message') }];
         },
         // a bridged room (C1): what its bridges carry (an edit, a delete or a reaction one of them cannot carry is not offered)
         bridgeCaps() { return (this.room && this.room.bridgeCapabilities) || { edit: true, delete: true, reaction: true }; },
@@ -3175,6 +3240,19 @@ const chatRoom = {
         cryptoElsewhere() { return this.sealed && !!(moqui.crypto && moqui.crypto.elsewhere && moqui.crypto.elsewhere()); },
         // this page's crypto device is open: an encrypted room's trust can be asked of it
         cryptoReady() { return !!(moqui.crypto && moqui.crypto.state && moqui.crypto.state.status === 'ready'); },
+        // what came by the app's mesh radio for this room (plans/Chat-Mesh.md §4.7), until the sync brings its events
+        meshMain() { void (moqui.chat && moqui.chat.state.meshIn); return moqui.chat && moqui.chat.meshIn ? moqui.chat.meshIn(this.roomId) : []; },
+        // The mesh as the path while the app is offline with its radio linked: the limit of a message's text here, or that
+        // the room is not carried (end-to-end encrypted); null when the mesh is not the path.
+        meshPath() {
+            const chat = moqui.chat;
+            const mesh = chat && chat.state.mesh;
+            if (!mesh || !mesh.connected || !mesh.linked || !noConnection()) return null;
+            if (this.sealed) return { state: 'notCarried', text: t('This room is end-to-end encrypted: it is not carried on the mesh') };
+            const limit = chat.meshLimit(this.roomId);
+            if (limit == null) return null;
+            return { state: 'limit', limit, text: fill(t('By mesh: text only, up to {limit} bytes; a reply in a thread waits'), { limit }) };
+        },
         // the outbox's messages of this room and of the open thread (the chat store's state, so they follow other tabs)
         pendingMain() { void (moqui.chat && moqui.chat.state.outbox && moqui.chat.state.sending); return moqui.chat && moqui.chat.pendingIn ? moqui.chat.pendingIn(this.roomId, null) : []; },
         pendingThread() {
@@ -4105,9 +4183,31 @@ const chatRoom = {
         },
         pendingText(item) {
             if (item.status === 'sending') return t('Sending…');
+            // gone by the app's mesh radio (plans/Chat-Mesh.md §4.7): it is sent again, and taken once, when the server is reached
+            const mesh = item.mesh && item.mesh.state;
+            if (mesh === 'sent' || mesh === 'acked') return t('Sent by mesh');
+            if (mesh === 'peer') return fill(t('Sent by mesh to {name}, not filed yet'), { name: item.mesh.peerName || t('the other person') });
+            if (mesh === 'refused') return t('Not taken by mesh: waits for the connection');
             if (item.status === 'failed') return item.expired ? t('Not sent: its files are no longer kept') : (item.error ? t('Not sent:') + ' ' + item.error : t('Not sent'));
             if (item.status === 'held') return t('Waiting: sign in again to send it');
             return this.offline ? t('Waiting for the connection') : t('Waiting to send');
+        },
+        // A message filed after it went radio to radio (content.mesh, plans/Chat-Mesh.md §4.7): its sender's own, with the
+        // time the sender's radio stamped; or another member's report of it (reportedFrom), posted as the one who reports
+        // it, which its sender has not confirmed (the server cannot tell it from a forgery)
+        meshMark(mesh, event) {
+            const when = mesh && mesh.sentDate ? fullTime(mesh.sentDate) : '';
+            if (mesh && mesh.reportedFrom) {
+                const text = fill(t('{filer} reports {name}\'s mesh message'), { filer: (event && event.senderName) || t('Someone'),
+                    name: mesh.reportedFromName || t('the other person') });
+                return text + (when ? ', ' + fill(t('sent {when} by its sender\'s clock'), { when }) : '') + '; ' + t('not confirmed by them');
+            }
+            return when ? fill(t('By mesh, sent {when} by its sender\'s clock'), { when }) : t('By mesh');
+        },
+        meshInText(item) {
+            const time = item.heardMs ? new Date(Number(item.heardMs)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+            const how = item.source === 'peer' ? t('By mesh, not filed yet') : t('By mesh');
+            return time ? how + ' · ' + time : how;
         },
         retryPending(item) { if (moqui.chat) moqui.chat.retry(item.clientRef); },
         discardPending(item) {
@@ -4707,7 +4807,8 @@ const chatRoom = {
         },
         redact(item) {
             if (!this.queues('chat-redact') && needsConnection()) return;
-            const message = t('It is removed for everyone; the room shows that a message was removed.') + (this.textMemberCount ? ' ' + t('Text members already got it as a text.') : '');
+            const message = t('It is removed for everyone; the room shows that a message was removed.') + (this.textMemberCount ? ' ' + t('Text members already got it as a text.') : '')
+                + (this.meshFollowed ? ' ' + t('Radios that follow the room on the mesh already got it.') : '');
             // through the app's outbox it shows as waiting under the message until it is answered
             const remove = () => this.change('chat-redact', 'redact', { chatRoomId: this.roomId, eventSeq: item.eventSeq }).then((json) => {
                 if (!(json && json.queued)) this.applyRedaction(item.eventSeq);
@@ -5563,26 +5664,50 @@ const chatRoom = {
         openSettings() {
             if (needsConnection()) return;
             this.settings = { open: true, roomName: this.room.roomName || '', topic: this.room.topic || '', visibility: this.room.visibilityEnumId || '',
-                callE2ee: !!this.room.callE2eeRequired, verifiedOnly: !!this.room.verifiedDevicesOnly, busy: false };
+                callE2ee: !!this.room.callE2eeRequired, verifiedOnly: !!this.room.verifiedDevicesOnly, federated: !!this.room.federationEnabled, busy: false };
         },
         // ---- the room's bridges (C1, a bridge administrator) ----
         directionText(direction) {
             return direction === 'CrbIn' ? t('Only in') : direction === 'CrbOut' ? t('Only out') : t('Both ways');
         },
+        // a mapping's policy, where it is not the default, and a mesh's state for the room (CM4)
+        bridgePolicyText(bridge) {
+            const filter = { CrfMentions: t('Mentions only'), CrfTagged: t('Only messages that start with @mesh'), CrfNone: t('A digest only') }[bridge.filterEnumId];
+            const digest = Number(bridge.digestMinutes) > 0 ? fill(t('a digest every {minutes} min'), { minutes: bridge.digestMinutes }) : '';
+            const priority = { CrpDirect: t('priority of a direct message'), CrpTagged: t('priority of a tagged message') }[bridge.priorityEnumId];
+            return [filter, digest, priority].filter((part) => part).join(' · ');
+        },
+        bridgeBehindText(bridge) {
+            const waiting = Number(bridge.waitingCount) > 0 ? fill(t('{count} waiting to go'), { count: bridge.waitingCount }) : '';
+            return [bridge.meshLimited ? t('Its airtime is short: messages wait or come as a digest') : '', waiting].filter((part) => part).join(' · ');
+        },
+        // how old the room's newest message from the mesh is (CM8)
+        bridgeNewestText(bridge) {
+            const minutes = Math.max(0, Math.round((Date.now() - Number(bridge.newestInboundDate)) / 60000));
+            if (minutes < 1) return t('Newest from the mesh: just now');
+            if (minutes < 90) return fill(t('Newest from the mesh: {minutes} min ago'), { minutes });
+            const hours = Math.round(minutes / 60);
+            return hours < 36 ? fill(t('Newest from the mesh: {hours} h ago'), { hours }) : fill(t('Newest from the mesh: {days} days ago'), { days: Math.round(hours / 24) });
+        },
         newBridge() {
-            this.bridgeForm = { open: true, chatRoomBridgeId: null, chatBridgeId: null, externalRoomId: '', externalRoomName: '', externalRoomUrl: '', directionEnumId: 'CrbBoth', busy: false };
+            this.bridgeForm = { open: true, chatRoomBridgeId: null, chatBridgeId: null, externalRoomId: '', externalRoomName: '', externalRoomUrl: '', directionEnumId: 'CrbBoth',
+                mesh: false, filterEnumId: 'CrfAll', digestMinutes: 0, priorityEnumId: 'CrpRest', busy: false };
             moqui.request(this.url('bridgeChoices'), {}).then((result) => {
-                this.bridgeChoices = ((result.json && result.json.bridgeList) || []).map((b) => ({ value: b.chatBridgeId, label: b.name + (b.networkName ? ' (' + b.networkName + ')' : '') }));
+                this.bridgeChoices = ((result.json && result.json.bridgeList) || []).map((b) => ({ value: b.chatBridgeId, label: b.name + (b.networkName ? ' (' + b.networkName + ')' : ''),
+                    adapterName: b.adapterName || '' }));
             }, () => { this.bridgeChoices = []; });
         },
         editBridge(bridge) {
             this.bridgeForm = { open: true, chatRoomBridgeId: bridge.chatRoomBridgeId, chatBridgeId: bridge.chatBridgeId, externalRoomId: '',
-                externalRoomName: bridge.externalRoomName || '', externalRoomUrl: bridge.externalRoomUrl || '', directionEnumId: bridge.directionEnumId || 'CrbBoth', busy: false };
+                externalRoomName: bridge.externalRoomName || '', externalRoomUrl: bridge.externalRoomUrl || '', directionEnumId: bridge.directionEnumId || 'CrbBoth',
+                mesh: bridge.adapterName === 'meshcore', filterEnumId: bridge.filterEnumId || 'CrfAll', digestMinutes: Number(bridge.digestMinutes) || 0,
+                priorityEnumId: bridge.priorityEnumId || 'CrpRest', busy: false };
         },
         saveBridge() {
             const form = this.bridgeForm;
             form.busy = true;
             const params = { chatRoomId: this.roomId, externalRoomName: form.externalRoomName || '', externalRoomUrl: form.externalRoomUrl || '', directionEnumId: form.directionEnumId };
+            if (this.bridgeFormMesh) Object.assign(params, { filterEnumId: form.filterEnumId, digestMinutes: form.digestMinutes, priorityEnumId: form.priorityEnumId });
             if (form.chatRoomBridgeId) params.chatRoomBridgeId = form.chatRoomBridgeId;
             else Object.assign(params, { chatBridgeId: form.chatBridgeId, externalRoomId: form.externalRoomId });
             this.post('storeRoomBridge', params).then((json) => {
@@ -5603,6 +5728,7 @@ const chatRoom = {
         saveSettings() {
             const params = { chatRoomId: this.roomId, roomName: this.settings.roomName, topic: this.settings.topic || '' };
             if (this.isOwner && this.settings.visibility && this.settings.visibility !== this.room.visibilityEnumId) params.visibilityEnumId = this.settings.visibility;
+            if (this.isOwner && !!this.settings.federated !== !!this.room.federationEnabled) params.federationEnabled = this.settings.federated ? 'true' : 'false';
             this.settings.busy = true;
             // the calls' encryption (W8) is its own setting, saved first
             const e2ee = !this.sealed && !!this.settings.callE2ee !== !!this.room.callE2eeRequired
@@ -6432,6 +6558,15 @@ module.exports = {
                 this.scheduleRooms();
                 this.openRoom(json.chatRoomId);
             }, () => { this.newDirect.busy = false; });
+        },
+        // the user's room with the node, where a line is a command (docs/tools/Chat-Commands.md)
+        openNodeRoom() {
+            if (needsConnection()) return;
+            this.post('nodeRoom').then((json) => {
+                if (!json || !json.chatRoomId) return;
+                this.scheduleRooms();
+                this.openRoom(json.chatRoomId);
+            }, () => {});
         },
         openNewRoom() {
             if (needsConnection()) return;

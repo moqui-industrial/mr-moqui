@@ -603,6 +603,15 @@ along with this software (see the LICENSE.md file). If not, see
         ]]></script></actions>
         <default-response type="none"/>
     </transition>
+    <!-- the user's room with the node, found or made (org.moqui.chat.ChatCommandServices.open#NodeRoom; docs/tools/Chat-Commands.md):
+        Server commands in the new-chat menu -->
+    <transition name="nodeRoom">
+        <actions><script><![CDATA[
+            const out = ec.service.sync().name('org.moqui.chat.ChatCommandServices.open#NodeRoom').call() || {}
+            ec.web.sendJsonResponse(ec.message.hasError() ? {reasonCode: out.reasonCode || null} : {chatRoomId: out.chatRoomId, created: out.created})
+        ]]></script></actions>
+        <default-response type="none"/>
+    </transition>
     <!-- whether a new room of the user and these people (userIds, comma-separated) is encrypted by default: one bit
         (org.moqui.chat.ChatKeyServices.get#EncryptionDefault, which names no device), for the unsaved first message's label,
         New room's toggle and Start an encrypted chat -->
@@ -799,7 +808,8 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             ec.service.sync().name('org.moqui.chat.ChatServices.update#Room').parameters({chatRoomId: chatRoomId || '',
                 roomName: roomName != null ? roomName : null, topic: topic != null ? topic : null, visibilityEnumId: visibilityEnumId || null,
-                archived: archived === 'true' ? true : (archived === 'false' ? false : null)}).call()
+                archived: archived === 'true' ? true : (archived === 'false' ? false : null),
+                federationEnabled: federationEnabled === 'true' ? true : (federationEnabled === 'false' ? false : null)}).call()
             ec.web.sendJsonResponse(ec.message.hasError() ? {} : {messageInfos: [{type: 'success', message: ec.l10n.localize('Saved')}]})
         ]]></script></actions>
         <default-response type="none"/>
@@ -813,7 +823,7 @@ along with this software (see the LICENSE.md file). If not, see
             const refused = ec.message.hasError()
             ec.message.clearErrors()
             ec.web.sendJsonResponse({bridgeList: refused ? [] : Array.from(out.bridgeList || []).filter((b) => b.statusId !== 'CbsDisabled')
-                .map((b) => ({chatBridgeId: b.chatBridgeId, name: b.name, networkName: b.networkName || b.typeEnumId || ''}))})
+                .map((b) => ({chatBridgeId: b.chatBridgeId, name: b.name, networkName: b.networkName || b.typeEnumId || '', adapterName: b.adapterName || ''}))})
         ]]></script></actions>
         <default-response type="none"/>
     </transition>
@@ -821,7 +831,10 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             const out = ec.service.sync().name('org.moqui.chat.ChatBridgeServices.store#RoomBridge').parameters({chatRoomBridgeId: chatRoomBridgeId || null,
                 chatRoomId: chatRoomId || '', chatBridgeId: chatBridgeId || null, externalRoomId: externalRoomId || null,
-                externalRoomName: externalRoomName || null, externalRoomUrl: externalRoomUrl || null, directionEnumId: directionEnumId || null})
+                externalRoomName: externalRoomName || null, externalRoomUrl: externalRoomUrl || null, directionEnumId: directionEnumId || null,
+                // a mesh mapping's policy (CM4), when the form sends it
+                filterEnumId: filterEnumId || null, digestMinutes: digestMinutes == null || digestMinutes === '' ? null : Number(digestMinutes),
+                priorityEnumId: priorityEnumId || null})
                 .requireNewTransaction(true).disableAuthz().call() || {}
             const errors = ec.message.hasError() ? ec.message.errorsString : null
             ec.message.clearErrors()

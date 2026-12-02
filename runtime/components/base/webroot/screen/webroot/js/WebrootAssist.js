@@ -70,7 +70,8 @@
             editArguments: "Edit arguments", approveEdited: "Approve as edited", queued: "Queued", sending: "Sending", notSent: "Not sent",
             retry: "Retry", followHere: "Follow here", followingElsewhere: "Following in another tab", followOn: "Follow on this page",
             skip: "Skip", handoff: "Assist filled the form. Review it, then Save.", handoffSaved: "Saved", handoffFailed: "The save was refused; fix it and Save again",
-            working: "Working", waitingApproval: "Waiting for your approval", waitingAnswer: "Waiting for your answer", waitingHandoff: "Waiting for your save",
+            letAssistSave: "Let Assist save it", returnEdited: "Assist saves what it proposed; Save the form yourself to keep your edits.", saveAnyway: "Assist saves its values",
+            working: "Working", waitingApproval: "Waiting for your approval", waitingAnswer: "Waiting for your answer", waitingHandoff: "Waiting for your save", waitingWorker: "Waiting for a worker agent",
             thought: "Thought", step: "step", steps: "steps", tokens: "tokens", seconds: "s", cost: "cost", conflict: "changed since this was proposed",
             reviewAgain: "Review again", show: "Show", opened: "Assist opened", filled: "Assist filled", noConversations: "No conversations",
             searchConversations: "Search conversations", archive: "Archive", restore: "Restore", archived: "Archived", waiting: "Waiting for you", running: "Running", failed: "Failed", recentlyDone: "Recently done",
@@ -98,7 +99,10 @@
             memoryDays: "Days (empty: always)", forget: "Forget", remembered: "Remembered", forgotten: "Forgotten", lessonKept: "Lesson kept for", until: "until", lessons: "Lessons", noMemories: "Nothing remembered",
             noSkills: "No skills of your own", retire: "Retire", share: "Share for review", shared: "Shared", noLessons: "No lessons",
             deleteLesson: "Delete", textActions: "Assist", rewrite: "Rewrite", shorten: "Shorten", translate: "Translate", grammar: "Fix grammar",
-            replace: "Replace", insertBelow: "Insert below", discard: "Discard", proposing: "Assist is writing", textEmpty: "No text to work on",
+            replace: "Replace", insertBelow: "Insert below", discard: "Discard", language: "Language", translateAgain: "Translate again",
+            filterAll: "All", thisRecord: "This record", filterRunning: "Running", filterWaiting: "Waiting", rename: "Rename",
+            attachRecord: "Attach to this record", detachRecord: "Detach from its record", exportMarkdown: "Export as Markdown",
+            showMore: "Show more", aboutRecord: "About a record", chat: "Chat", openInPage: "Open in page", backToChat: "Back to chat", proposing: "Assist is writing", textEmpty: "No text to work on",
             textTooLong: "At most {n} characters", learned: "learned",
             settings: "Settings…", settingsTitle: "Assist settings",
             settingsNote: "Applies to Assist in the browser and the terminal from the next message. Tools turned off leave the tool list at the next conversation. An authorization turned off is that one grant: what another of your grants opens (such as the same screens in another app) stays open. MCP, A2A and chat agents keep your full access.",
@@ -638,6 +642,10 @@
             const run = assist.runOf(state, id);
             const type = event.type;
             switch (type) {
+                // a worker of this run asks the user something (plans/archive/LLM-A2A-Assist2.md AS30): its card is read with the conversation
+                case "worker.waiting":
+                    effects.push({ kind: "refresh" });
+                    break;
                 case "run.state": {
                     run.state = p.state || run.state;
                     run.statusId = p.statusId || run.statusId;
@@ -760,6 +768,12 @@
                 case "answer.references": {
                     const list = Array.isArray(p.invented) ? p.invented : p.invented ? [p.invented] : [];
                     state.references[p.messageId] = (state.references[p.messageId] || []).concat(list.map((item) => (item && typeof item === "object" ? item.href || item.text || "" : String(item))));
+                    break;
+                }
+                case "answer.chips": {
+                    // the record chips of a reply, built by the server from the records a tool showed (the same map a conversation read gives)
+                    const item = state.items.find((one) => one.messageId && one.messageId === p.messageId);
+                    if (item && p.chips && typeof p.chips === "object" && !Array.isArray(p.chips)) item.chips = Object.assign({}, item.chips || {}, p.chips);
                     break;
                 }
                 case "approval.requested": {
@@ -888,6 +902,7 @@
             if (assist.isPaused(run.state)) {
                 if (run.pauseKind === "AgpsApproval" || run.pauseKind === "approval" || run.state === "TASK_STATE_AUTH_REQUIRED") return labels.waitingApproval;
                 if (run.pauseKind === "AgpsHandoff" || run.pauseKind === "handoff") return labels.waitingHandoff;
+                if (run.pauseKind === "AgpsWorker" || run.pauseKind === "worker") return labels.waitingWorker;
                 return labels.waitingAnswer;
             }
             const live = Object.keys(state.live).map((key) => state.live[key]).find((entry) => entry.tool);
@@ -1535,8 +1550,8 @@
     // ---- the drawer in the page (assist.start; nothing below runs under Node) ----
 
     // the state the components draw
-    assist.state = reactive({ available: false, bootstrap: null, open: false, mounted: false, pane: "chat", width: 420, followOn: true,
-        convo: assist.emptyState(), draft: "", tier: null, agentId: null, tasks: null, taskCount: 0, history: { list: [], search: "", loading: false, hasMore: false },
+    assist.state = reactive({ available: false, bootstrap: null, open: false, folded: false, canvasPage: false, canvasWidth: null, mounted: false, pane: "chat", width: 420, followOn: true,
+        convo: assist.emptyState(), draft: "", tier: null, agentId: null, tasks: null, taskCount: 0, history: { list: [], search: "", loading: false, hasMore: false, filter: "all", pageIndex: 0, editing: null },
         streaming: false, polling: false, error: "", announce: "", busy: {}, canvasLoaded: false, canvasError: "",
         // 13.14: the files of the draft, the suggested prompts and response actions of the page, dictation, the panes' lists, the
         // skill editor, and the features a call the server does not have (501, 404) turned off
@@ -1593,6 +1608,11 @@
         featureOn(name) { return !!(S().available && assist.features()[name] && !S().off[name]); },
         // whether a rich-text field offers Assist's text actions (m-rich-text's toolbar)
         textActionsOn() { return assist.featureOn("textActions"); },
+        // what a Translate may target ([{code, name}], the user's language first: bootstrap features.languages)
+        textLanguages() {
+            const list = assist.features().languages;
+            return Array.isArray(list) ? list.filter((one) => one && typeof one.code === "string" && one.code) : [];
+        },
         // a call the server does not have (yet): its feature goes away rather than the drawer breaking
         turnOff(name, err) {
             if (!err || (err.status !== 501 && err.status !== 404)) return false;
@@ -1609,6 +1629,18 @@
 
         // Start in the page: the tab's id, the bootstrap (which shows the button for a user who may use Assist), the keys, the
         // URL listener, the hand-off's form answers, the AgentRun signals and the page's visibility.
+        // The labels in the user's language, once: each English label through the l10n catalog (the app mounts once the
+        // catalog is in, as the chat card's localizeTree takes it), the English kept in labelsEn. In place, so the
+        // methods that read assist.labels directly get them too; mr-l10n carries the es and zh rows.
+        localizeLabels(localize) {
+            if (!assist.labelsEn) assist.labelsEn = Object.assign({}, assist.labels);
+            if (typeof localize !== "function") return;
+            Object.keys(assist.labelsEn).forEach((key) => {
+                const text = localize(assist.labelsEn[key]);
+                assist.labels[key] = typeof text === "string" && text ? text : assist.labelsEn[key];
+            });
+        },
+
         start(vm) {
             // the page's settings say whether the user may use Assist (qapps.xml: the llm feature on and AgentUse)
             if (assist.vm || !(moqui.config && moqui.config.assist)) return;
@@ -1616,9 +1648,12 @@
             if (moqui.previewToken) return;
             assist.vm = vm;
             assist.clientId = assist.clientIdOf(storage("sessionStorage"));
+            assist.localizeLabels(moqui.l10n && moqui.l10n.localize ? (text) => moqui.l10n.localize(text) : null);
             if (vm.labels) Object.assign(assist.labels, pick(vm.labels));
             const width = Number(kept("localStorage", "ASSIST_WIDTH"));
             if (width >= 320 && width <= 720) S().width = width;
+            const canvasWidth = Number(kept("localStorage", "ASSIST_CANVAS_WIDTH"));
+            if (canvasWidth >= 320) S().canvasWidth = canvasWidth;
             S().followOn = kept("localStorage", "ASSIST_FOLLOW") !== "false";
             if (vm.urlListeners) vm.urlListeners.push((url) => assist.onUrl(url));
             assist.formAnswerOff = moqui.onFormAnswer ? moqui.onFormAnswer((answer) => assist.onFormAnswer(answer)) : null;
@@ -1672,6 +1707,8 @@
         // Show Assist in whichever form is current (§10.5): the drawer, or the float shown and raised while it is undocked.
         openDrawer(focus) {
             S().mounted = true;
+            S().folded = false;
+            S().canvasPage = false;
             const float = assist.floatOf();
             if (float) moqui.floats.focus(float.id);
             else {
@@ -1681,7 +1718,22 @@
             assist.schedulePrompts();
             if (focus) assist.focusComposer();
         },
-        closeDrawer() { S().open = false; keep("sessionStorage", "moqui.assist.open", "false"); },
+        closeDrawer() { S().open = false; S().folded = false; S().canvasPage = false; keep("sessionStorage", "moqui.assist.open", "false"); },
+        // The phone's View page pill (AS25): below 600 px the docked drawer covers the page, so while the agent shows the
+        // user a page (a navigation it applied, a hand-off's form) it folds into a bar at the bottom with the status; a tap
+        // opens it again. Never for a float, nor wider screens, where the page is beside the drawer.
+        isPhone() { return (Number(root.innerWidth) || 1024) < 600; },
+        shouldFold(type, where) {
+            const at = where || {};
+            return !!(at.phone && at.open && !at.floated && (type === "ui.navigate" || type === "handoff.started"));
+        },
+        fold(kind) { S().folded = kind || "page"; S().open = false; },
+        unfold() { S().folded = false; assist.openDrawer(); },
+        // the hand-off the pill acts on: the conversation's one still watching a form
+        watchingHandoff() {
+            const handoffs = S().convo.handoffs || {};
+            return Object.keys(handoffs).map((key) => handoffs[key]).find((one) => assist.watching(one)) || null;
+        },
         // Mod+J and the header button: open and focus the composer; from inside Assist it closes the drawer, or hides the float
         // (a hidden float is still a float: the next one shows it)
         toggle(fromKey) {
@@ -1765,9 +1817,24 @@
                 if (el && el.focus) el.focus();
             }, 60);
         },
-        setWidth(width) {
-            S().width = Math.max(320, Math.min(720, Math.round(width)));
+        // The drawer's width bounds: 320 to 720, and beside a canvas (Wide) up to 45% of the window when that is more.
+        widthLimits(viewport, wide) {
+            const max = wide ? Math.max(720, Math.round((Number(viewport) || 0) * 0.45)) : 720;
+            return { min: 320, max };
+        },
+        // the drawer's width from its handle: its own (ASSIST_WIDTH), or beside a canvas the canvas's (ASSIST_CANVAS_WIDTH)
+        setWidth(width, wide) {
+            const limits = assist.widthLimits(root.innerWidth, wide);
+            const value = Math.max(limits.min, Math.min(limits.max, Math.round(width)));
+            if (wide) { S().canvasWidth = value; keep("localStorage", "ASSIST_CANVAS_WIDTH", value); return; }
+            S().width = value;
             keep("localStorage", "ASSIST_WIDTH", S().width);
+        },
+        // the drawer's width now: beside a shown canvas the Wide one, within today's window
+        drawerWidth() {
+            if (!assist.canvasShown() || !S().canvasWidth) return S().width;
+            const limits = assist.widthLimits(root.innerWidth, true);
+            return Math.max(limits.min, Math.min(limits.max, S().canvasWidth));
         },
         setFollowOn(on) {
             S().followOn = !!on;
@@ -1834,8 +1901,15 @@
         // whether the canvas covers the page now: the drawer open on a conversation with a canvas the user has not hidden
         canvasShown() {
             const view = assist.canvasView(S().convo);
-            return !!(assist.shown() && view && !(S().convo.canvas && S().convo.canvas.hidden && !view.streaming));
+            // the drawer folded to the Canvas tab (a phone) or put aside by Open in page still shows its canvas
+            const visible = assist.shown() || S().folded === "canvas" || S().canvasPage;
+            return !!(visible && view && !(S().convo.canvas && S().convo.canvas.hidden && !view.streaming));
         },
+        // The canvas's modes (AS26), none of which moves the canvas (its frame would reload): a phone's Canvas tab folds the
+        // drawer to a bar with the Chat and Canvas tabs; Open in page puts the drawer aside while the canvas has the page,
+        // with Back to chat on its bar.
+        canvasTab() { assist.fold("canvas"); },
+        canvasPageMode() { S().canvasPage = true; S().open = false; },
         showCanvas() {
             const canvas = S().convo.canvas;
             if (canvas) canvas.hidden = false;
@@ -1935,6 +2009,7 @@
             const canvas = S().convo.canvas;
             if (!canvas) return;
             canvas.closed = true;
+            if (S().folded === "canvas" || S().canvasPage) assist.openDrawer();
             assist.canvasCall("canvasState", { closed: true }).catch(() => {});
         },
         // the page's problems once a render settles: the server maps them to the skill's sections, keeps the new ones and
@@ -2125,6 +2200,25 @@
                 assist.resume();
             }, (err) => { handoff.status = "watching"; S().error = err.errors; });
         },
+        // a hand-off's "Let Assist save it": the watch goes back to its approval, and the run saves what it proposed
+        returnHandoff(handoff) {
+            if (!assist.watching(handoff)) return Promise.resolve(null);
+            handoff.status = "returning";
+            return assist.call("returnHandoff", { handoffId: handoff.handoffId }, "POST").then((json) => {
+                handoff.status = json.status || "returned";
+                assist.resume();
+            }, (err) => { handoff.status = "watching"; S().error = err.errors; });
+        },
+        // Whether the user changed a field of a hand-off's form from the value Assist proposed (forms as gatherForms gives them).
+        handoffEdited(handoff, forms) {
+            if (!handoff || !handoff.form) return false;
+            const form = (forms || []).find((one) => one && (one.name === handoff.form || one.id === handoff.form));
+            if (!form) return false;
+            return (handoff.values || []).some((value) => {
+                const now = assist.valueText((form.values || {})[value.field]);
+                return now !== null && now !== (value.value === null || value.value === undefined ? "" : String(value.value));
+            });
+        },
         // a hand-off still waits for the user's save (a refused save keeps it watching)
         watching(handoff) { return !!handoff && (handoff.status === "watching" || handoff.status === "failed"); },
         // after the user acted on a paused run: its stream again from where it stopped
@@ -2291,14 +2385,67 @@
                 }, () => {});
             }, 300);
         },
-        loadHistory() {
+        // The params of GET conversations for the history: its search, its filter (all, record, running, waiting) and page;
+        // null for the record filter when the page names no record.
+        historyParams(history, record, pageIndex) {
+            const params = { search: history.search || null, pageSize: 50, pageIndex: pageIndex || 0 };
+            const filter = history.filter || "all";
+            if (filter === "record") {
+                if (!record || !record.entity || record.id === undefined || record.id === null || record.id === "") return null;
+                Object.assign(params, { filter, recordEntityName: record.entity, recordId: String(record.id) });
+            } else if (filter !== "all") params.filter = filter;
+            return params;
+        },
+        // the history's first page, or with more the next one after it
+        loadHistory(more) {
             const history = S().history;
+            const pageIndex = more ? (history.pageIndex || 0) + 1 : 0;
+            const params = assist.historyParams(history, assist.pageRecord(), pageIndex);
+            if (!params) { history.list = []; history.hasMore = false; history.pageIndex = 0; return Promise.resolve(null); }
             history.loading = true;
-            return assist.call("conversations", { search: history.search || null, pageSize: 50 }).then((json) => {
-                history.list = json.conversations || [];
+            return assist.call("conversations", params).then((json) => {
+                const rows = json.conversations || [];
+                history.list = more ? history.list.concat(rows) : rows;
+                history.pageIndex = pageIndex;
                 history.hasMore = !!json.hasMore;
                 history.loading = false;
             }, (err) => { history.loading = false; S().error = err.errors; });
+        },
+        // a conversation's new title (the open one's header too)
+        renameConversation(item, title) {
+            const text = String(title || "").trim();
+            if (!text || text === item.title) return Promise.resolve(null);
+            return assist.call("renameConversation", { conversationId: item.conversationId, title: text }, "POST").then((json) => {
+                item.title = json.title;
+                if (S().convo.conversationId === item.conversationId) S().convo.title = json.title;
+                return json;
+            }, (err) => { S().error = err.errors; });
+        },
+        // a conversation bound to the page's record, or with attach false taken off it
+        attachConversation(item, attach) {
+            const record = assist.pageRecord();
+            const params = { conversationId: item.conversationId, attach: attach !== false };
+            if (params.attach) {
+                if (!record || !record.entity || !record.id) return Promise.resolve(null);
+                Object.assign(params, { recordEntityName: record.entity, recordId: String(record.id) });
+            }
+            return assist.call("attachConversation", params, "POST").then((json) => {
+                item.recordEntityName = json.recordEntityName;
+                item.recordId = json.recordId;
+                return json;
+            }, (err) => { S().error = err.errors; });
+        },
+        // a conversation's transcript as a Markdown file (the server's: turns, answers and approvals, redacted)
+        exportConversation(item) {
+            return assist.call("exportConversation", { conversationId: item.conversationId }, "POST").then((json) => {
+                if (root.Blob && moqui.saveBlob) moqui.saveBlob(json.fileName || "conversation.md", new root.Blob([json.markdown || ""], { type: "text/markdown;charset=utf-8" }));
+                return json;
+            }, (err) => { S().error = err.errors; });
+        },
+        // whether a history row is bound to the page's record
+        onPageRecord(item) {
+            const record = assist.pageRecord();
+            return !!(record && item && item.recordEntityName === record.entity && String(item.recordId) === String(record.id));
         },
 
         // ---- the page ----
@@ -2432,6 +2579,7 @@
             const vm = assist.vm;
             const p = event.payload || {};
             const labels = labelsOf(vm);
+            if (assist.shouldFold(event.type, { phone: assist.isPhone(), open: S().open, floated: !!assist.floatOf() })) assist.fold();
             if (event.type === "ui.navigate") {
                 const checked = assist.safePath(p.path, p.parameters, { linkBase: vm.linkBasePath || "/qapps" });
                 if (!checked.ok) { console.warn("Assist navigation refused: " + checked.error, p.path); return null; }
@@ -2941,18 +3089,45 @@
             s() { return st(); },
             open: { get() { return st().open; }, set(value) { if (value) assist.openDrawer(); else assist.closeDrawer(); } },
             phone() { return this.$q.screen.width < 600; },
-            width() { return this.phone ? this.$q.screen.width : st().width; },
+            width() { return this.phone ? this.$q.screen.width : assist.drawerWidth(); },
             // a canvas takes the page beside the drawer, so the drawer pushes it rather than covering its right side
             overlay() { return this.$q.screen.width < 1440 && !(this.$q.screen.width >= 600 && assist.canvasShown()); },
             // the float's body while Assist floats, else null (the teleport is off: the body is in the drawer)
-            floatTarget() { return moqui.floats ? moqui.floats.target("assist", "") : null; }
+            floatTarget() { return moqui.floats ? moqui.floats.target("assist", "") : null; },
+            labels() { return labelsOf(this); },
+            // the folded drawer's bar (the View page pill): the hand-off it waits on, and the status it shows
+            handoff() { return st().folded ? assist.watchingHandoff() : null; },
+            pillText() { return this.handoff ? this.labels.handoff : (assist.statusOf(st().convo) || this.labels.assist); }
+        },
+        data() { return { confirmReturn: false }; },
+        methods: {
+            unfold() { this.confirmReturn = false; assist.unfold(); },
+            returnIt() {
+                const handoff = this.handoff;
+                if (!handoff) return;
+                if (!this.confirmReturn && assist.handoffEdited(handoff, assist.gatherForms())) { this.confirmReturn = true; return; }
+                this.confirmReturn = false;
+                assist.returnHandoff(handoff);
+            },
+            skipIt() { this.confirmReturn = false; if (this.handoff) assist.abandonHandoff(this.handoff, "skipped"); }
         },
         template:
             '<q-drawer v-model="open" side="right" bordered persistent :width="width" :breakpoint="0" :overlay="overlay" class="m-assist" id="m-assist-drawer" data-assist-drawer>' +
                 '<teleport :to="floatTarget || \'body\'" :disabled="!floatTarget">' +
                     '<m-assist-body v-if="s.mounted" :floated="!!floatTarget"></m-assist-body>' +
                 '</teleport>' +
-            '</q-drawer>'
+            '</q-drawer>' +
+            '<div v-if="s.folded && phone" id="m-assist-pill" class="m-assist-pill row items-center no-wrap q-pa-xs shadow-4 rounded-borders" data-assist-self role="status"' +
+                ' :class="$q.dark.isActive ? \'bg-grey-10\' : \'bg-white\'" style="position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 3000" @click="unfold">' +
+                '<template v-if="s.folded === \'canvas\'"><q-btn-toggle :model-value="\'canvas\'" dense unelevated no-caps class="col" toggle-color="primary" spread data-assist-canvas-tabs' +
+                    ' :options="[{label: labels.chat, value: \'chat\', attrs: {\'data-assist-tab\': \'chat\'}}, {label: labels.canvas, value: \'canvas\', attrs: {\'data-assist-tab\': \'canvas\'}}]"' +
+                    ' @update:model-value="(tab) => tab === \'chat\' && unfold()" @click.stop></q-btn-toggle></template>' +
+                '<template v-else><q-icon name="sym_o_auto_awesome" color="primary" size="sm" class="q-mx-xs"></q-icon>' +
+                '<div class="col text-caption" data-assist-pill-status><div class="ellipsis">{{pillText}}</div><div v-if="confirmReturn" class="text-warning">{{labels.returnEdited}}</div></div>' +
+                '<template v-if="handoff"><q-btn dense flat no-caps color="primary" :label="confirmReturn ? labels.saveAnyway : labels.letAssistSave" :loading="handoff.status === \'returning\'" data-assist-pill-action="return" @click.stop="returnIt"></q-btn>' +
+                    '<q-btn dense flat no-caps :label="labels.skip" :loading="handoff.status === \'abandoning\'" data-assist-pill-action="skip" @click.stop="skipIt"></q-btn></template>' +
+                '<q-btn dense flat round icon="sym_o_expand_less" :aria-label="labels.open" data-assist-pill-action="open" @click.stop="unfold"></q-btn></template>' +
+            '</div>'
     };
 
     // What is in the drawer, docked or floated (§10.5): the header, the panes, the thread, the cards and the composer. The root
@@ -2992,6 +3167,8 @@
             questions() { return Object.keys(this.convo.questions).map((key) => this.convo.questions[key]).filter((card) => card.status === "open" || card.local); },
             handoffs() { return Object.keys(this.convo.handoffs).map((key) => this.convo.handoffs[key]).filter((card) => card.status === "watching" || card.status === "failed" || card.status === "abandoning"); },
             canvasHidden() { return !!(this.convo.canvas && !this.convo.canvas.closed && this.convo.canvas.hidden); },
+            // a canvas the phone's tabs switch to: one there and not closed
+            canvasView() { return !!(assist.canvasView(this.convo) && !(this.convo.canvas && this.convo.canvas.closed)); },
             meter() { return assist.contextMeter(this.convo.context); },
             memoryOn() { return assist.featureOn("memory"); },
             skillsOn() { return assist.featureOn("saveSkill") && !st().off.skills; },
@@ -3084,11 +3261,13 @@
                 this.escHeld = false;
                 event.stopPropagation();
             },
+            canvasTab() { if (this.canvasHidden) assist.showCanvas(); assist.canvasTab(); },
             startResize(event) {
                 event.preventDefault();
                 const startX = event.clientX;
-                const startWidth = st().width;
-                const move = (e) => assist.setWidth(startWidth + (startX - e.clientX));
+                const wide = assist.canvasShown();
+                const startWidth = assist.drawerWidth();
+                const move = (e) => assist.setWidth(startWidth + (startX - e.clientX), wide);
                 const up = () => { root.document.removeEventListener("mousemove", move); root.document.removeEventListener("mouseup", up); };
                 root.document.addEventListener("mousemove", move);
                 root.document.addEventListener("mouseup", up);
@@ -3135,6 +3314,9 @@
                     '<div v-if="convo.summarizeNext" class="row items-center no-wrap q-px-sm q-pb-xs text-caption m-assist-summarize-next" id="m-assist-summarize-next">' +
                         '<q-icon name="sym_o_compress" size="xs" class="q-mr-xs"></q-icon><span class="col">{{labels.summarizeNext}}</span>' +
                         '<q-btn flat dense no-caps size="sm" color="primary" id="m-assist-summarize-undo" :label="labels.undo" @click="summarize(false)"></q-btn></div>' +
+                    '<q-btn-toggle v-if="phone && !floated && canvasView" :model-value="\'chat\'" dense unelevated no-caps spread toggle-color="primary" class="q-mx-sm q-mb-xs" data-assist-canvas-tabs' +
+                        ' :options="[{label: labels.chat, value: \'chat\', attrs: {\'data-assist-tab\': \'chat\'}}, {label: labels.canvas, value: \'canvas\', attrs: {\'data-assist-tab\': \'canvas\'}}]"' +
+                        ' @update:model-value="(tab) => tab === \'canvas\' && canvasTab()"></q-btn-toggle>' +
                     '<div v-if="canvasHidden && !isCodex" class="q-px-sm q-pb-xs"><q-btn flat dense no-caps size="sm" color="primary" icon="sym_o_dashboard" id="m-assist-show-canvas"' +
                         ' :label="labels.showCanvas + \': \' + convo.canvas.title" @click="showCanvas"></q-btn></div>' +
                     '<div v-if="!isCodex && (convo.status || elsewhere || convo.chips.length)" class="q-px-sm q-pb-xs m-assist-subheader">' +
@@ -3202,11 +3384,14 @@
             view() { return assist.canvasView(st().convo) || {}; },
             canvas() { return st().convo.canvas || {}; },
             dialect() { const found = assist.dialects.get(this.view.kind); return found ? found.component : null; },
-            problems() { return (this.canvas.problems || []).slice(0, 5); }
+            problems() { return (this.canvas.problems || []).slice(0, 5); },
+            phone() { return this.$q.screen.width < 600; }
         },
         watch: { shown: { immediate: true, handler(value) { if (value) assist.loadCanvas(); } } },
         methods: {
-            back() { assist.hideCanvas(); },
+            back() { assist.hideCanvas(); if (st().canvasPage || st().folded === "canvas") assist.openDrawer(); },
+            inPage() { assist.canvasPageMode(); },
+            backToChat() { assist.openDrawer(); },
             close() { assist.closeCanvas(); },
             onProblems(list) { if (!this.view.streaming) assist.canvasProblems(list); },
             onState(values) { if (!this.view.streaming) assist.canvasState(values); },
@@ -3222,6 +3407,8 @@
                     '<q-badge outline color="primary" class="q-ml-sm">v{{view.version}}</q-badge>' +
                     '<q-spinner-dots v-if="view.streaming || view.updating" size="18px" class="q-ml-sm" :aria-label="labels.canvasUpdating"></q-spinner-dots>' +
                     '<q-space></q-space>' +
+                    '<q-btn v-if="s.canvasPage" flat dense no-caps icon="sym_o_chat" :label="labels.backToChat" id="m-assist-canvas-chat" @click="backToChat"></q-btn>' +
+                    '<q-btn v-else-if="s.open && !phone" flat round dense icon="sym_o_open_in_full" id="m-assist-canvas-page" :aria-label="labels.openInPage" @click="inPage"><q-tooltip>{{labels.openInPage}}</q-tooltip></q-btn>' +
                     '<q-btn flat dense no-caps icon="sym_o_arrow_back" :label="labels.backToPage" id="m-assist-canvas-back" @click="back"></q-btn>' +
                     '<q-btn flat round dense icon="sym_o_close" id="m-assist-canvas-close" :aria-label="labels.closeCanvas" @click="close"></q-btn>' +
                 '</div>' +
@@ -3566,7 +3753,7 @@
     components["m-assist-card"] = {
         name: "mAssistCard",
         props: { kind: String, card: Object },
-        data() { return { rejecting: false, feedback: "", editing: false, argsText: "", argsError: "", picked: [], values: {}, free: "", customArgs: null }; },
+        data() { return { rejecting: false, feedback: "", editing: false, argsText: "", argsError: "", picked: [], values: {}, free: "", customArgs: null, confirmReturn: false }; },
         computed: {
             labels() { return labelsOf(this); },
             busy() { const b = st().busy; return !!(b["approval:" + this.card.approvalId] || b["question:" + this.card.questionId]); },
@@ -3626,7 +3813,13 @@
                 if (this.free) answer.text = this.free;
                 assist.answer(this.card, answer);
             },
-            skip() { assist.abandonHandoff(this.card, "skipped"); }
+            skip() { assist.abandonHandoff(this.card, "skipped"); },
+            // edits made in the page are not what Assist saves: said once before it goes on
+            letAssistSave() {
+                if (!this.confirmReturn && assist.handoffEdited(this.card, assist.gatherForms())) { this.confirmReturn = true; return; }
+                this.confirmReturn = false;
+                assist.returnHandoff(this.card);
+            }
         },
         template:
             '<q-card flat bordered class="m-assist-card q-mb-sm" :data-assist-card="kind" :data-status="status" :data-approval-id="card.approvalId" :data-question-id="card.questionId" :data-handoff-id="card.handoffId">' +
@@ -3683,7 +3876,9 @@
                         '<div class="text-weight-medium">{{card.lastOk === false || status === \'failed\' ? labels.handoffFailed : labels.handoff}}</div>' +
                         '<div v-for="value in handoffValues" :key="value.field" class="text-caption">{{value.label || value.field}}: <span class="m-assist-proposed">{{value.value}}</span></div>' +
                     '</q-card-section>' +
-                    '<q-card-actions class="q-pt-none q-px-sm q-pb-sm"><q-btn flat no-caps dense :label="labels.skip" :loading="status === \'abandoning\'" data-assist-action="skip" @click="skip"></q-btn></q-card-actions>' +
+                    '<div v-if="confirmReturn" class="text-caption text-warning q-px-sm q-pb-xs" data-assist-return-edited>{{labels.returnEdited}}</div>' +
+                    '<q-card-actions class="q-pt-none q-px-sm q-pb-sm"><q-btn flat no-caps dense color="primary" :label="confirmReturn ? labels.saveAnyway : labels.letAssistSave" :loading="status === \'returning\'" :disable="status === \'abandoning\'" data-assist-action="return" @click="letAssistSave"></q-btn>' +
+                        '<q-btn flat no-caps dense :label="labels.skip" :loading="status === \'abandoning\'" :disable="status === \'returning\'" data-assist-action="skip" @click="skip"></q-btn></q-card-actions>' +
                 '</template>' +
             '</q-card>'
     };
@@ -3819,28 +4014,65 @@
     // History: the user's conversations, newest first, with search; one opens in the drawer.
     components["m-assist-history"] = {
         name: "mAssistHistory",
-        computed: { labels() { return labelsOf(this); }, history() { return st().history; } },
+        computed: {
+            labels() { return labelsOf(this); },
+            history() { return st().history; },
+            hasRecord() { return !!assist.pageRecord(); },
+            filters() {
+                const labels = this.labels;
+                return [{ key: "all", label: labels.filterAll }, { key: "record", label: labels.thisRecord, disable: !this.hasRecord },
+                    { key: "running", label: labels.filterRunning }, { key: "waiting", label: labels.filterWaiting }];
+            }
+        },
         methods: {
             search() { clearTimeout(this.timer); this.timer = setTimeout(() => assist.loadHistory(), 250); },
-            openOne(item) { assist.load(item.conversationId, { pane: "chat" }).catch((err) => { st().error = err.errors; }); },
+            setFilter(key) { this.history.filter = key; assist.loadHistory(); },
+            more() { assist.loadHistory(true); },
+            openOne(item) { if (this.history.editing) return; assist.load(item.conversationId, { pane: "chat" }).catch((err) => { st().error = err.errors; }); },
             // archive a conversation (what hears its end does then: a Dev AIDE session's worktree), or restore it
             archive(item, archived) {
                 assist.call("archive", { conversationId: item.conversationId, archived }, "POST")
                     .then((json) => { item.statusId = json.statusId; }, (err) => { st().error = err.errors; });
             },
+            // rename in the row: Enter keeps, Escape or leaving the field without a change drops it
+            startRename(item) { this.history.editing = { conversationId: item.conversationId, title: item.title || "" }; },
+            endRename(item, keep) {
+                const editing = this.history.editing;
+                this.history.editing = null;
+                if (keep && editing && editing.conversationId === item.conversationId) assist.renameConversation(item, editing.title);
+            },
+            attach(item) { assist.attachConversation(item, !assist.onPageRecord(item)); },
+            exportOne(item) { assist.exportConversation(item); },
+            onRecord(item) { return assist.onPageRecord(item); },
             when(date) { return date ? new Date(date).toLocaleString() : ""; }
         },
         template:
             '<div class="m-assist-history column no-wrap" id="m-assist-history-pane">' +
-                '<div class="q-pa-sm"><q-input v-model="history.search" dense outlined clearable :placeholder="labels.searchConversations" @update:model-value="search"><template v-slot:prepend><q-icon name="sym_o_search" size="xs"></q-icon></template></q-input></div>' +
+                '<div class="q-pa-sm"><q-input v-model="history.search" dense outlined clearable :placeholder="labels.searchConversations" @update:model-value="search"><template v-slot:prepend><q-icon name="sym_o_search" size="xs"></q-icon></template></q-input>' +
+                    '<div class="row q-gutter-xs q-mt-xs" data-assist-history-filters>' +
+                        '<q-chip v-for="one in filters" :key="one.key" dense clickable :disable="one.disable" :outline="history.filter !== one.key" :color="history.filter === one.key ? \'primary\' : null"' +
+                            ' :text-color="history.filter === one.key ? \'white\' : null" :data-assist-history-filter="one.key" @click="setFilter(one.key)">{{one.label}}</q-chip>' +
+                    '</div></div>' +
                 '<q-list class="col scroll" separator dense>' +
                     '<q-item v-if="!history.loading && !history.list.length"><q-item-section class="m-muted">{{labels.noConversations}}</q-item-section></q-item>' +
                     '<q-item v-for="item in history.list" :key="item.conversationId" clickable :data-conversation-id="item.conversationId" @click="openOne(item)">' +
-                        '<q-item-section><q-item-label lines="1">{{item.title || item.conversationId}}</q-item-label><q-item-label caption>{{when(item.lastMessageDate || item.createdDate)}}{{item.statusId === \'AgcArchived\' ? \' · \' + labels.archived : \'\'}}</q-item-label></q-item-section>' +
+                        '<q-item-section>' +
+                            '<q-input v-if="history.editing && history.editing.conversationId === item.conversationId" v-model="history.editing.title" dense autofocus maxlength="200"' +
+                                ' :aria-label="labels.rename" data-assist-history-rename @click.stop @keydown.enter.prevent="endRename(item, true)" @keydown.esc.prevent="endRename(item, false)" @blur="endRename(item, true)"></q-input>' +
+                            '<q-item-label v-else lines="1">{{item.title || item.conversationId}}</q-item-label>' +
+                            '<q-item-label caption>{{when(item.lastMessageDate || item.createdDate)}}{{item.statusId === \'AgcArchived\' ? \' · \' + labels.archived : \'\'}}' +
+                                '<q-icon v-if="item.recordId" name="sym_o_link" size="xs" class="q-ml-xs" :data-assist-history-record="item.recordId"><q-tooltip>{{labels.aboutRecord}}</q-tooltip></q-icon></q-item-label></q-item-section>' +
                         '<q-item-section side><q-icon v-if="item.waiting" name="sym_o_pending_actions" color="warning" size="xs"></q-icon><q-spinner v-else-if="item.activeRunId" size="14px"></q-spinner></q-item-section>' +
                         '<q-item-section side><q-btn dense flat round size="xs" :icon="item.statusId === \'AgcArchived\' ? \'sym_o_unarchive\' : \'sym_o_archive\'" :aria-label="item.statusId === \'AgcArchived\' ? labels.restore : labels.archive" ' +
                             ':data-assist-archive="item.conversationId" @click.stop="archive(item, item.statusId !== \'AgcArchived\')"><q-tooltip>{{item.statusId === \'AgcArchived\' ? labels.restore : labels.archive}}</q-tooltip></q-btn></q-item-section>' +
+                        '<q-item-section side><q-btn dense flat round size="xs" icon="sym_o_more_vert" :aria-label="labels.menu" :data-assist-history-menu="item.conversationId" @click.stop>' +
+                            '<q-menu auto-close><q-list dense style="min-width: 200px">' +
+                                '<q-item clickable data-assist-history-action="rename" @click="startRename(item)"><q-item-section>{{labels.rename}}</q-item-section></q-item>' +
+                                '<q-item clickable :disable="!hasRecord && !onRecord(item)" data-assist-history-action="attach" @click="attach(item)"><q-item-section>{{onRecord(item) ? labels.detachRecord : labels.attachRecord}}</q-item-section></q-item>' +
+                                '<q-item clickable data-assist-history-action="export" @click="exportOne(item)"><q-item-section>{{labels.exportMarkdown}}</q-item-section></q-item>' +
+                            '</q-list></q-menu></q-btn></q-item-section>' +
                     '</q-item>' +
+                    '<q-item v-if="history.hasMore"><q-item-section><q-btn flat dense no-caps :label="labels.showMore" :loading="history.loading" data-assist-history-more @click="more"></q-btn></q-item-section></q-item>' +
                 '</q-list>' +
             '</div>'
     };

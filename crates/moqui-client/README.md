@@ -29,6 +29,21 @@ Each installed client is a device with its own login key. The host keeps the key
   `post_form` posts a report or a stop within 15 seconds (`POST_TIMEOUT`), not the proxy's ten minutes.
 - `proxy`: a page's request forwarded to the same path on the server with the key. Only plain request headers pass;
   cookies are dropped from the answer and a redirect to the server is pointed back at the app scheme.
+- `lan`: the server reached on a local address when its name cannot be reached (plans/Chat-Mesh.md §4.8): the pin
+  and local addresses learned from the client config over the name, then remembered, entered, announced and
+  DNS-SD-found addresses tried in turn with the ALPN `moqui-lan/1` and the key pinned (moqui-lib's `tls_pin`), the
+  configured name kept in `Host`, the configured address checked again every minute, and the path (`internet`,
+  `lan`, `offline`) for the shell ([Desktop-Client](../../docs/ui/Desktop-Client.md#reaching-the-server-on-the-lan)).
+- `mesh` (feature `mesh`, off by default; the desktop app's default build and the Android app turn it on, the desktop
+  with `mesh-serial` for its serial link): the account's own mesh radio, a path to its server when IP cannot reach it
+  (plans/Chat-Mesh.md §4.7): the radio on serial or TCP, or on a host app's own links (`HostRadios`: the Android app's
+  USB and Bluetooth, CM10, open only while the app is in front unless kept in the background), with its thread
+  (`radio`, polling on a timer), linking by a code sent from the radio and the command key (`link`), the outbox's chat
+  send by mesh with the `clientRef`'s short form, to the other person's radio in a direct room with no server, and the
+  command MAC (`send`, `line`), all through moqui-mesh's network trait with a driver per network opening the radio
+  (`driver`: MeshCore built in, CM13), the server's lines and the peers' messages kept in the store, the radio's key
+  kept in the key store, and the status ([Desktop-Client](../../docs/ui/Desktop-Client.md#the-mesh-radio)). `mesh_off.rs`
+  without it.
 - `socket`: `/notws`, `/callws` and the terminal's `/termws` held by the host for a page, connecting again after a
   drop with jittered waits; `/termws` carries binary frames, keeps every frame the page sent, and is never connected
   again by the host (its page attaches again with how far it got)
@@ -39,7 +54,8 @@ Each installed client is a device with its own login key. The host keeps the key
   held whole so an offline page stops at a gap; mail folders, threads and messages, replaced when re-read; the outbox
   of operations by `clientRef` (claimed atomically, ordered per target, recovered after a crash; a refusal's status and
   a conflict's server state kept); drafts; and their files beside it (`data/<account>.files/`); the cursors of the
-  server's changes feeds and the progress of chunked uploads (MD5). Past its size cap the least recently read cached
+  server's changes feeds and the progress of chunked uploads (MD5); what came by the mesh radio and the radio's
+  counter (CM9). Past its size cap the least recently read cached
   reads go; never the outbox, drafts, files, folders or cursors. Synchronous, one connection: the host shares a `Store`
   in a `Mutex`.
   `store::forget` removes an account's. A disappearing chat event keeps its due time (`expire_ms`) and goes when it

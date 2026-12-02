@@ -1063,6 +1063,7 @@ fn the_runtime_registers_its_rust_services() {
         "moqui_llm::services::abandon_agent_handoff",
         "moqui_llm::services::cancel_agent_run",
         "moqui_llm::services::check_quota",
+        "moqui_llm::services::clean_agent_data",
         "moqui_llm::services::clean_call_content",
         "moqui_llm::services::decide_agent_approval",
         "moqui_llm::services::get_agent_approval",
@@ -1074,6 +1075,7 @@ fn the_runtime_registers_its_rust_services() {
         "moqui_llm::services::preview_agent_approval",
         "moqui_llm::services::probe_model",
         "moqui_llm::services::record_agent_run_usage",
+        "moqui_llm::services::record_user_feedback",
         "moqui_llm::services::rollup_usage",
         "moqui_llm::services::set_model_capability",
         "moqui_llm::services::start_agent_run",
@@ -1092,7 +1094,9 @@ fn the_runtime_registers_its_rust_services() {
         "moqui_llm::ai_task::run_summarize",
         "moqui_llm::ai_task::run_translate",
         "moqui_llm::chat::decide_chat_card",
+        "moqui_llm::chat::decide_mesh_approval",
         "moqui_llm::chat::handle_chat_message",
+        "moqui_llm::chat_command::start_chat_command_assist",
         "moqui_llm::constitution::services::create_constitution_customization",
         "moqui_llm::constitution::services::edit_constitution_document",
         "moqui_llm::constitution::services::get_constitution",
@@ -1474,4 +1478,115 @@ fn a_quota_check_reads_one_summed_row_per_scope_and_no_call_rows() {
     assert!(calls[0].contains("SUM("), "{}", calls[0]);
     let client_used = usage::client_calls_since(&facade, "CS", now - 60_000).unwrap();
     assert_eq!(client_used.usage.total(), 90);
+}
+
+/// A runtime fallback (plans/Chat-Mesh.md §4.5): an endpoint that cannot be reached at call time is tried once more on
+/// the binding's fallback, else on a local endpoint; an answer of the model, an error status or a reply that began is
+/// never sent again.
+#[test]
+fn an_unreachable_endpoint_falls_back_to_the_bindings_fallback_or_a_local_one() {
+    use super::provider::{ErrorClass, Finish, ProviderError, Reply};
+    let conf = LlmConf::from_conf_text(
+        r#"<moqui-conf><llm-facade>
+        <endpoint id="hosted" protocol="chat-completions" url="https://hosted.example"/>
+        <endpoint id="backup" protocol="chat-completions" url="https://backup.example"/>
+        <endpoint id="local" protocol="chat-completions" url="http://127.0.0.1:1234/" local="true"/>
+        <model id="hosted-big" endpoint="hosted" name="big" tier="balanced"/>
+        <model id="backup-big" endpoint="backup" name="big" tier="balanced"/>
+        <model id="local-small" endpoint="local" name="small" tier="balanced"/>
+        <bind feature="assist" model="hosted-big" fallback="backup-big"/>
+        <bind feature="title" model="hosted-big"/>
+        <bind feature="summary" model="local-small"/>
+    </llm-facade></moqui-conf>"#,
+    )
+    .unwrap();
+    let registry = Registry::from_conf(&conf);
+    let assist = registry.resolve_feature("assist").unwrap();
+    let title = registry.resolve_feature("title").unwrap();
+    let summary = registry.resolve_feature("summary").unwrap();
+
+    let bound = registry.unreachable_fallback(&assist, false).unwrap();
+    assert_eq!(bound.model.id, "backup-big");
+    assert_eq!(bound.fell_back_from.as_deref(), Some("hosted-big"));
+    assert_eq!(bound.feature.as_deref(), Some("assist"));
+    // no fallback bound: a model on a local endpoint
+    let local = registry.unreachable_fallback(&title, false).unwrap();
+    assert_eq!(local.model.id, "local-small");
+    assert_eq!(local.fell_back_from.as_deref(), Some("hosted-big"));
+    // a local endpoint that cannot be reached has nowhere else to go
+    assert!(registry.unreachable_fallback(&summary, false).is_none());
+
+    let failed = |class: ErrorClass, status: Option<u16>| {
+        let mut reply = Reply::empty();
+        let mut error = ProviderError::new(class, "connection refused");
+        error.status = status;
+        reply.finish = Finish::Error(error);
+        reply
+    };
+    let refused = failed(ErrorClass::Network, None);
+    let fallback = crate::run::step::unreachable_fallback(&registry, &assist, &refused, false).unwrap();
+    assert_eq!(fallback.model.id, "backup-big");
+    assert!(
+        crate::run::step::unreachable_fallback(&registry, &assist, &failed(ErrorClass::Timeout, None), false).is_some()
+    );
+    // the model answered: an error status, or a refusal of the request
+    assert!(
+        crate::run::step::unreachable_fallback(&registry, &assist, &failed(ErrorClass::Server, Some(503)), false)
+            .is_none()
+    );
+    assert!(crate::run::step::unreachable_fallback(
+        &registry,
+        &assist,
+        &failed(ErrorClass::BadRequest, Some(400)),
+        false
+    )
+    .is_none());
+    // a stream that began and then stalled is not sent twice
+    let mut began = failed(ErrorClass::Timeout, None);
+    began.text = "Half an answer".to_string();
+    assert!(crate::run::step::unreachable_fallback(&registry, &assist, &began, false).is_none());
+    // an agent that keeps to local endpoints gets no hosted fallback: the local one
+    assert_eq!(
+        registry
+            .unreachable_fallback(&assist, true)
+            .map(|target| target.model.id)
+            .as_deref(),
+        Some("local-small")
+    );
+}
+
+/// A run that found an endpoint down keeps to its fallback for the rest of the run, for that endpoint only and that run
+/// only.
+#[test]
+fn a_run_keeps_to_the_fallback_of_an_endpoint_it_found_down() {
+    let conf = LlmConf::from_conf_text(
+        r#"<moqui-conf><llm-facade>
+        <endpoint id="hosted" protocol="chat-completions" url="https://hosted.example"/>
+        <endpoint id="local" protocol="chat-completions" url="http://127.0.0.1:1234/" local="true"/>
+        <model id="hosted-big" endpoint="hosted" name="big" tier="balanced"/>
+        <model id="local-small" endpoint="local" name="small" tier="balanced" context-window="8192"/>
+        <bind feature="assist" model="hosted-big"/>
+    </llm-facade></moqui-conf>"#,
+    )
+    .unwrap();
+    let registry = Registry::from_conf(&conf);
+    let hosted = registry.resolve_feature("assist").unwrap();
+    let local = registry.unreachable_fallback(&hosted, false).unwrap();
+    let down = crate::run::step::DownEndpoints::default();
+    assert!(down.recall("R1", &hosted).is_none());
+    down.remember("R1", &hosted.endpoint.id, &local);
+    let kept = down.recall("R1", &hosted).unwrap();
+    assert_eq!(kept.model.id, "local-small");
+    assert_eq!(kept.fell_back_from.as_deref(), Some("hosted-big"));
+    // the fallback model's own window, for the steps that follow
+    assert_eq!(kept.model, local.model);
+    assert!(down.recall("R2", &hosted).is_none());
+    assert!(down.recall("R1", &local).is_none());
+    // the fallback found down too: the first endpoint is not tried again, and the run goes on to the next fallback
+    let mut further = local.clone();
+    further.endpoint.id = "further".to_string();
+    further.model.id = "further-model".to_string();
+    down.remember("R1", &local.endpoint.id, &further);
+    assert_eq!(down.recall("R1", &hosted).unwrap().model.id, "further-model");
+    assert_eq!(down.recall("R1", &local).unwrap().model.id, "further-model");
 }

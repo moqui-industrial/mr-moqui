@@ -1,6 +1,10 @@
 # Chat Mesh
 
-Status 2026-11-30: plan; nothing here is built. Its decisions are in §8; the facts it rests on are checked on a radio first (CM0).
+Status 2026-12-02: CM0 to CM10 built without radios (Dec 1 to 2), against the companion protocol's document and
+MeshCore's firmware v1.18.0 (MIT) with a fake radio, each phase reviewed; every check that needs a radio is open, in
+[Testing-Needed, Chat Mesh on radios](Testing-Needed.md#chat-mesh-on-radios). The second pass (CM11 Meshtastic
+through mr-gpl-helper, CM13 to CM16) is under way; Reticulum and LXMF are not pursued (§4.10, decided Dec 2). Its decisions are in §8 and, from the build, in the sections they belong to; the facts it rests on
+are checked on a radio (CM0, results on paper in §6).
 
 Mesh is an extension of Chat: rooms and direct messages carried over a radio mesh when there is no IP network, or
 none worth using. A server, a desktop app or a phone attaches a mesh radio over USB, local TCP or Bluetooth, and Chat
@@ -13,7 +17,7 @@ those allowed run commands on it. Two uses drive it:
   hour or for weeks.
 
 The first network is MeshCore (MIT). Meshtastic follows through a helper that keeps its GPL code out of this
-repository (§4.9), and Reticulum with LXMF after that (§4.10). The name is **Mesh**, a feature of Chat ("Mesh" in
+repository (§4.9). Reticulum with LXMF was planned after that and is not pursued (§4.10). The name is **Mesh**, a feature of Chat ("Mesh" in
 Settings › Chat, a room's "Mesh" mapping), not "MeshChat": Reticulum MeshChat is an existing LXMF client, and
 "Meshtastic" may not be part of a product or feature name (§4.9).
 
@@ -49,7 +53,7 @@ From MeshCore's documents (§9), which say of themselves that they are still in 
 - **Channel.** A shared 16-byte secret (a "hashtag" channel derives it from its name). Anyone with the secret reads
   and writes; the sender's name is part of the text. About 133 characters of text, or a 165-byte data datagram with a
   16-bit application type. A radio has 1, 8 or 40 channel slots by build.
-- **Frame.** At most 172 bytes between app and radio. Over serial and TCP a frame is `<` or `>`, a 2-byte length and
+- **Frame.** At most 176 bytes between app and radio (CM0). Over serial and TCP a frame is `<` or `>`, a 2-byte length and
   the payload; over Bluetooth one characteristic write or notification is one frame.
 - **Waiting messages.** The radio keeps received messages until its app asks for them; how many, and for how long
   while no app is connected *(check)*.
@@ -58,7 +62,9 @@ From MeshCore's documents (§9), which say of themselves that they are still in 
 
 What follows from the limits: a mesh message is one or two short lines of text or a compact record. No files, no
 reactions, no typing, no read receipts, and a long message is split or cut (§4.3). Airtime is shared and, in some
-regions, limited by law (the EU's 868 MHz band has a 1% duty cycle), so every send is budgeted (§4.4).
+regions, limited by law (in the EU's 863–870 MHz band from 0.1% to 10% by sub-band, 10% at 869.4–869.65 MHz where
+MeshCore's EU preset sits; ETSI EN 300 220-2), so every send is budgeted (§4.4), by default at half the limit and
+never above 1% of the time (CM4 review).
 
 ## 2. What this builds on
 
@@ -130,7 +136,10 @@ LAN. Both are new here.
   shows the radio's preset and never changes it without being asked.
 - **TCP is local only.** The companion's TCP link is treated as unauthenticated and unencrypted *(check)*: a radio's
   host must be loopback or a private address unless a conf setting says otherwise, and the setup says that anyone on
-  that network can use the radio.
+  that network can use the radio. Decided 2026-12-01 (CM3 review): a radio's senders count as verified (§4.5) only
+  over a trusted link, a serial radio or a TCP radio on loopback; a TCP radio on another host counts only when an
+  admin turns on that radio's "trust this network", off by default, with the warning that anyone on that network can
+  take the radio over and post as any registered address.
 - **Several radios** on one server: one per bridge. Two radios on one mesh for one bridge is not supported.
 - **The clock.** A node with no internet has no NTP. The server sets its radio's clock at connect; where the server's
   own clock is unsure (no NTP since start) the Mesh section says so, and nothing in §4.6 depends on two clocks agreeing
@@ -201,6 +210,11 @@ A feature of Chat, built without a radio and usable from any chat client.
     commands for ordinary users, and each is checked by its service's authz as that user.
   - **The command line's commands**, `service`, `entity`, `js`, `cache clear`, `status`, with the grammar of the
     `moqui>` prompt: admin commands, gated by §4.6. A service call and a JS expression are both offered over a mesh.
+    From a local session they keep the terminal's own gates, its place rule included (this machine, or
+    `terminal@remote` with HTTPS and a recent sign-in), decided when the line is sent (decided 2026-12-01, CM5
+    review): a line with no request behind it (an XMPP client on an app password, an API key, a scheduled send) gets
+    the registered commands and `assist` only. An answer that would show a sealed value is refused from any origin,
+    and the node's answers are not indexed or shown in a push preview.
   - **`assist <instructions>`** hands the line to an Assist agent, which runs as the user and answers in the room
     (below).
 - **One command, one answer.** Nothing here is interactive: no shell (`sh` and host sessions are not offered over
@@ -209,14 +223,16 @@ A feature of Chat, built without a radio and usable from any chat client.
   large result says its size and offers a count or a filter instead. An answer never carries a sealed value (a key, a
   password, a token): a command that would show one is refused on a mesh.
 - **`assist`.** A run of the agent named for this (the user's choice among those they may use, else the instance's),
-  started as chat's triggered agents are ([LLM-A2A-Assist2](LLM-A2A-Assist2.md)), with the user's own authz and no
+  started as chat's triggered agents are ([LLM-A2A-Assist2](archive/LLM-A2A-Assist2.md)), with the user's own authz and no
   more. Its answer is a message like any other and is cut the same way; a run that takes long says it is working and
   answers when it ends. Over a mesh it is an admin command (§4.6).
   - **Approvals.** An approval is decided today only from a browser session ([Assist](../docs/ai/Assist.md)), on
     purpose. From the web the card shows in the drawer as now. Over a mesh, a write the agent asks for becomes §4.6's
     confirmation (`confirm 4821: update Order 1234 status`): a second, deliberate way to decide, open only inside an
-    unlocked admin session of a registered address. Design needed: the decider for it, and what an approval's summary
-    says in one line.
+    unlocked admin session of a registered address. Decided 2026-12-01: a mesh decider (a `Channel` of its own) is made
+    only from an unlocked admin session, naming its user, address and session, and lapses with the session. Its one
+    line is `confirm <n>: <the approval's summary>`, cut to fit the network; `<n>` within the confirmation window
+    approves, `no <n>` denies, and silence leaves the approval pending for the web.
   - **The model.** The server must reach a model. With the internet down that is a local one (an endpoint the
     [Gateway](../docs/ai/Gateway.md) already speaks to: llama.cpp, Ollama, LM Studio); routing to a local model when
     the usual one cannot be reached is not built and is part of this. With none, `assist` says so in one line.
@@ -268,9 +284,17 @@ Around those:
 - **Refusals are vague.** One answer for "not allowed", whatever the reason, as the terminal gives.
 - **The app adds a check.** A registered address that is an mr-moqui app (§4.7) gets a command key at linking, over
   IP; the app adds a counter and a short MAC under that key to each command, and the node requires it for that
-  address. It is beside the unlock, not in place of it. Design needed: the record's bytes.
+  address. It is beside the unlock, not in place of it. Decided 2026-12-01: the key is 32 random bytes, kept sealed on
+  the server and in the app's secret store; a command ends with ` ~<counter>.<mac>`, the counter in decimal and
+  greater than the last one accepted from that address, the MAC the first 8 bytes of HMAC-SHA256 under the key over
+  `moqui-mesh-cmd`, a zero byte, the counter as 4 bytes big-endian and the text before the suffix, in unpadded
+  base64url (11 characters).
 - **Not offered:** `sh` and host sessions (§4.5), anything that shows a sealed value, linking a new address,
-  changing a second factor, granting the trusted mark, changing this section's switches.
+  changing a second factor, granting the trusted mark, changing this section's switches. Decided 2026-12-02 (CM6
+  review): a command run from a mesh carries an origin mark a script cannot clear, and under it the writes these
+  would need are refused whatever the command (the mesh admin records, an address's admin fields and key,
+  credentials and second factors, sealed groups' members, these settings); otherwise an unlocked session has the
+  user's full admin power, as emergency administration needs.
 
 **What it defends, and what it does not:**
 
@@ -290,7 +314,9 @@ The desktop app (USB, TCP) and the Android app (USB host, Bluetooth, TCP) attach
 cannot be reached over IP.
 
 - **Linking** is §4.3's, done once while online: the app's radio becomes a registered address of its user, and the app
-  learns the server radio's key and the user's room tags.
+  learns the server radio's key and the user's room tags. The code goes from the app's own radio, as from a handheld,
+  so linking needs the server's radio in range once (decided 2026-12-02, CM9): linking a key named over IP would let
+  anyone claim another's radio, since a radio's key is in every advert it sends.
 - **Sending.** The outbox's `chat-send` (text only) goes over the radio as a direct message to the server's radio,
   with a short form of its `clientRef`. The server posts it as the user and answers with the event's sequence. When
   the IP path comes back the same operation is sent again as always and is dropped as a duplicate by its `clientRef`.
@@ -304,8 +330,17 @@ cannot be reached over IP.
 - **Android.** USB through the platform's USB host API and Bluetooth through its BLE API, both in the shell (Kotlin)
   with the codec in Rust; a foreground service keeps the radio while the app is in the background, optional and off by
   default. The permissions are asked when a radio is added.
-- **Design needed:** two apps with radios and no server in range (a direct message between two registered keys, kept
-  locally and filed on the server later), and whether the app polls the radio's waiting messages in the background.
+- **Two apps and no server** (decided 2026-12-01). At sync the server gives the app the registered mesh keys of the
+  people it shares direct rooms with. With no IP and no acknowledgement from the server's radio, a message in a
+  direct room goes to the other person's key; both apps keep it as "by mesh, not filed", and when IP returns each
+  files it into the room with its original time through a service that dedupes by sender key, sender timestamp and
+  the text's hash, so it is filed once when both sides file it. A receiver's filing is the filer's report of the
+  other's message ("Bob reports Alice's mesh message"), never posted as the other, until the sender files their own
+  copy, which replaces it (CM9 review). Only people who turned on radio-to-radio messages have their radio keys given
+  to the apps of those they share direct rooms with.
+- **Polling in the background** (decided 2026-12-01). The desktop app asks its radio for waiting messages on a timer
+  while it runs (a client setting, on by default). On Android only the optional foreground service polls; without it
+  the radio is read while the app is in the foreground.
 
 ### 4.8 LAN-only operation
 
@@ -314,13 +349,20 @@ The commonest outage is the provider down with the local network up. It needs no
 - **Finding the server.** A server (and a desktop node) answers DNS-SD on its LAN (`_moqui._tcp`, off by default in
   production, a conf setting) with its name and a fingerprint; the apps also remember the last local addresses that
   worked. An app tries, in order: its configured address, the remembered local ones, discovery.
-- **Trusting it.** The app connects only to a server whose key matches the one pinned when the account was added, as
-  the edge link pins its ends; the public certificate's name will not match a local address, so the pin is what is
-  checked. Design needed: which key the server presents on a local address (the edge link's, or one of its own), how
-  the pin is learned for an account added before this is built, and the browser's part (a page cannot pin; the PWA
-  stays on its name).
+- **Trusting it.** The app connects only to a server whose key matches the one pinned for the account, as the edge
+  link pins its ends; the public certificate's name will not match a local address, so the pin is what is checked.
+  Decided 2026-12-01:
+  - On a local address the server presents its edge link key (`edge@link-key`), chosen by its own ALPN,
+    `moqui-lan/1`, on the same listener, as the edge link's `moqui-edge/1` is. The pin is the SHA-256 of that key's
+    SPKI, the form the edge link already pins.
+  - The app learns the pin, and the server's local addresses, from a signed-in call over the public name, which
+    WebPKI checks: at sign-in, and at the next online sync for an account added before this was built. An account
+    with no pin yet never uses a local address.
+  - The browser has no part: a page cannot pin, and the PWA stays on its name.
 - **Behind an edge node.** The apps normally reach the local node through the edge node. On the LAN they reach the
-  local node directly; what the edge node did (sign-in pages, rate limits) must hold there too. Design needed.
+  local node directly. Decided 2026-12-01: the local node applies its own sign-in throttle and rate limits to
+  `moqui-lan/1` connections, as it does to any connection that reaches it, so nothing rests on the edge node there;
+  the sign-in pages are the local node's own.
 - **Wider networks that are not the internet.** A site's network across buildings, a point-to-point or HaLow link
   between sites, a community network: routed, often with no multicast, so DNS-SD does not cross them. "LAN-only" here
   means any path to the paired server that is not its public name, not one subnet: an account keeps a list of local
@@ -355,6 +397,33 @@ those protobufs. No GPL code enters this repository or a binary built from it.
   ways to carry it without a helper (legal advice on our own encoder for the wire format, a change in the project's
   licensing of its protobufs, an ask to its maintainers) against the helper's cost to operators, and record the
   outcome here.
+- **Decided 2026-12-02: the helper, built now.**
+  - **Where:** `mr-gpl-helper` (github.com/moqui/mr-gpl-helper, GPL-3.0), the home for every GPL or similarly
+    licensed dependency kept out of mr-moqui's binaries: one Rust binary with a subcommand per helper, `meshtastic`
+    first.
+  - **Install:** the operator installs it (cargo install, or a release binary), not bundled, as for `signal-cli`.
+  - **The protocol is ours.** It is mr-moqui's (CC0): `moqui-mesh`'s `helper::proto` and
+    [Mesh-Helper](../docs/interfaces/Mesh-Helper.md). The helper depends on that module, so the types have one
+    source. mr-moqui's tests use its own fake helper; the helper repository has its own fake device.
+  - **Trust:** a Meshtastic direct message is a verified sender (§4.5) only when it came PKC-encrypted (firmware
+    2.5+) from a registered key over a trusted link; a node number is never an identity.
+- **Built 2026-12-02 (CM11b), not yet run against the real helper or a radio** ([Chat-Mesh,
+  a radio running Meshtastic](../docs/interfaces/Chat-Mesh.md#a-radio-running-meshtastic)): moqui-mesh's
+  `helper::network` starts and watches the helper; the driver `drivers/meshtastic.rs` (bridge type `CbtMeshtastic`,
+  network `MnMeshtastic`), tested against a fake helper of mr-moqui's own. Decided as it was built:
+  - **A registered address is the node's public key**, and a direct message has a sender only by PKC; one without
+    PKC is from no one, heard and not taken.
+  - **A channel's sender** is shown as the node's long name as the radio heard it with its node number
+    (`Ann (!a1b2c3d4)`), unverified, since a channel message names its node in its header and not in its text.
+  - **Relayed is accepted**, logged as relayed: the mesh took it, and sending it again would most likely double a
+    message the recipient has. Not delivered is tried again, unless its reason will not change (too large, a bad
+    request, not authorised: failed); the radio's queue full is a wait.
+  - **Positions are not filed for users**: a Meshtastic position is broadcast unsigned, so anyone could claim a
+    registered radio's. The nodes heard with a position are on the Mesh radios map layer only (a registered one never).
+  - **Airtime by the radio's own share of the last hour** (`air_util_tx`), standing for the budget's window and
+    compared with its share, with the sends since the read before estimated on top; the region gives the legal limit by
+    its frequency where known (EU_868's sub-band, 10%), else the 1% default.
+  - **Not offered:** key custody (the radio keeps its key), the radio's own position and clock from here, datagrams.
 
 ### 4.10 Reticulum and LXMF
 
@@ -364,10 +433,38 @@ so one adapter reaches several carriers.
 - **Library.** With MPL, LGPL and EPL accepted for libraries (§8), FreeTAKTeam's `LXMF-rs` (EPL-2.0, with an embedded
   core) joins Beechat's `Reticulum-rs` (MIT) as a candidate; Leviculum and rsReticulum are AGPL and are not used. The
   Python reference is under a licence with use restrictions and is run only as a test peer.
+- **Decided 2026-12-02: the LXMF-rs stack.**
+  - **The stack:** FreeTAKTeam's LXMF-rs, now "Fabric": the crates `lxmf` and `reticulum-rs`; on crates.io that name
+    is FreeTAKTeam's. It carries its own Reticulum core. Beechat's crate (`reticulum`) is an alternative stack, not a
+    layer under LXMF, and has no LXMF.
+  - **Licence:** EPL-2.0 OR GPL-2.0-or-later, taken under EPL-2.0 as named exceptions.
+  - **Scope:** the server and the apps (desktop and Android) both carry LXMF.
+  - **Trust:** an LXMF message is signed by its sender's identity, so a verified sender (§4.5) rests on the signature
+    from a registered identity, not on the radio link.
+  - **Linking from our apps:** an app links its identity over IP by signing the server's challenge, so the server's
+    radio need not be in range.
 - **First step** is a spike: one of the two crates against the Python reference in a container, sending and receiving
   an LXMF message both ways, with its licence row.
 - **Risks recorded:** the network is small (some hundreds of visible nodes), its founder has stepped back, there is no
   formal specification and no external audit.
+- **Decided later on 2026-12-02: not pursued; LXMF-rs is not a dependency.**
+  - **Why.** Reticulum's author asserts that AI-assisted reimplementations of Reticulum infringe his rights.
+    LXMF-rs's own README answers that assertion, and its transport cites Python `Transport.py` line numbers in 11
+    places, which reads as a close port of code now under the Reticulum License; that licence bars use in
+    harm-capable systems and for AI training data. Getting involved in that dispute is not worth it for a
+    lower-priority network. The moqui/LXMF-rs fork made for it (bzip2 0.6 on its pure-Rust backend) was removed.
+  - **What the spike (CM12a) found, kept for a later look.** It is not merged; the local branch `lxmf-spike-shelved`
+    holds it.
+    - Rust and the Python reference (RNS 1.5.2, LXMF 0.9.6 in a container) exchanged a message each way, signed and
+      with delivery proofs, and it built for Android.
+    - It used only `lxmf`'s wire crate and `reticulum-rs-transport` with storage off, under our own router layer of
+      about 450 lines.
+    - The transport linked bzip2-sys (C), which the fork removed.
+    - A review asked, before any use: bounded event and seen-message memory, a check that a message's destination is
+      ours, a path request for unknown senders, ratchets, and the licence question above.
+  - **Not chosen instead.** Beechat's `reticulum` (MIT) has no LXMF, and its crates.io release lags its repository;
+    Leviculum and rsReticulum are AGPL.
+  - **To take it up again:** a Reticulum stack whose provenance is clear, or a resolution of the dispute.
 
 ### 4.11 Positions
 
@@ -448,10 +545,69 @@ the edge link's queue. The planned sealing of queued items and QUIC for the link
 | **CM9** | The desktop app's radio (§4.7) | A message sent with no IP arrives, and is not doubled when IP returns |
 | **CM10** | The Android app's radio: USB, then Bluetooth | The same from a phone, over each |
 | **CM11** | Meshtastic (§4.9): first the second look at a built-in alternative, then the helper or what replaced it | CM3's check against a radio running it, with no GPL crate in `cargo deny` |
-| **CM12** | The Reticulum and LXMF spike (§4.10) | A message each way with the Python reference; a go or no-go |
+| **CM12** | The Reticulum and LXMF spike (§4.10). Spike run 2026-12-02 (a go on the code), then Reticulum not pursued over the LXMF-rs licence dispute (§4.10); CM12b and CM12c are not built | A message each way with the Python reference; a go or no-go |
+| **CM13** | The network-neutral mesh layer: the server adapter and the client over `MeshNetwork` and its traits, a driver per network | Every MeshCore test unchanged |
+| **CM14** | People across networks (§4.13): mesh and XMPP addresses in People, the mesh the last way while another is up | The ranking rule |
+| **CM15** | The server's addresses sent unasked (§4.8); the app says whether the server or the network is down; the server's clock unsure (§4.2) | The address change reaching a linked app; the path rule |
+| **CM16** | An app radio's own position out (§4.11); a channel room's label; poll stubs; per-radio gauges | Each rule |
+
+**Built (first pass, Dec 2026), each with its radio check open:** CM0 on paper (§6, below); CM1 LAN-only operation;
+CM2 `moqui-mesh`; CM3 the server's adapter; CM4 policy and airtime; CM5 chat commands; CM6 admin commands over a mesh,
+with a mesh origin mark that refuses what a session must never widen; CM7 relays with origin marks; CM8 custody,
+health and positions; CM9 the desktop's radio; CM10 the Android app's radio over USB, Bluetooth and Wi-Fi.
 
 CM1 and CM5 need no radio and can start at once. CM2 to CM4 are the first usable Mesh. Each phase's commit runs its
 own tests; the full framework run is once at the end of a batch.
+
+### CM0 results on paper (2026-12-01)
+
+From companion firmware v1.18.0 (`MyMesh.cpp`, `BaseChatMesh.cpp`, the serial, Wi-Fi and multi interfaces,
+`platformio.ini`), meshcore_py and the protocol document; no radio yet. Each fixture in `moqui-mesh` names its source,
+and each is to be checked against frames recorded on a radio.
+
+- **Settled on paper.**
+  - **Framing.** `<` (app to radio) or `>` (radio to app), a 2-byte length low byte first, the payload. The same over
+    USB and TCP. The largest frame is 176 bytes. Bluetooth is one frame per write or notification on the Nordic UART
+    UUIDs, and a whole frame needs an MTU of 179.
+  - **Direct text.** 160 bytes (158 from the fourth attempt), counted in bytes; the radio may cut inside a UTF-8
+    character, so the adapter cuts first.
+  - **Channel text.** The radio sends `name: text` within 160 bytes and silently cuts the rest; "133 characters" is an
+    app's convention. A datagram is at most 165 bytes; slots are 1, 8 or 40 (device info byte 3).
+  - **Waiting messages.** In RAM only, lost on reboot, no time limit. 16 by default, 256 in the Bluetooth and Wi-Fi
+    builds of Heltec V3/V4 and RAK. When full, the oldest channel message goes; with none, **the new message is
+    dropped, direct messages included**.
+  - **Sender timestamp.** A direct message carries the sender's 4-byte timestamp, set by the sending app. Two messages
+    in one second can share one, so §4.6 item 6 is "not earlier than the last accepted, and not seen before by its
+    hash".
+  - **TCP.** Port 5000, no authentication, no TLS. A new client takes the radio from the one connected. The link can
+    run the radio's CLI (Wi-Fi password, PIN, reboot, factory reset), and the device query returns the Bluetooth PIN.
+    §4.2's local-only rule and the setup's warning are needed; a takeover is seen as a lost link.
+  - **Airtime.** The radio gives its own transmit and receive airtime (stats, protocol v8+), and the preset
+    (frequency, bandwidth, spreading factor, coding rate, power) is in its self info.
+  - **The serial crate.** `serialport` 4.10 (MPL-2.0) with default features off (no libudev): a named exception.
+- **Partly settled.**
+  - **Builds.** v1.18.0 can build one image with Bluetooth, Wi-Fi, USB and Ethernet, but the released builds are
+    still separate (`_usb`, `_ble`, `_wifi`); ESP32 Bluetooth builds also start Wi-Fi once an SSID is set; RAK4631 has
+    an Ethernet companion build.
+  - **The clock.** Setting the time refuses one earlier than the radio's; a radio whose clock runs ahead cannot be put
+    back through the companion protocol. At boot it takes its clock from its contacts' timestamps.
+- **What it changes for CM3 and CM6.**
+  - A direct message from a key that is not in the radio's contacts cannot be decrypted and is dropped: the server's
+    radio holds every registered address as a contact (marked a favourite so a full table does not evict it), and a
+    stranger reaches the node only if the radio added them from their advert.
+  - The radio's table of expected acknowledgements holds 8: the adapter keeps at most 8 direct sends in flight.
+  - Suggested timeouts: flood 500 + 16 × airtime ms; direct 500 + (6 × airtime + 250) × (hops + 1).
+  - Key export and import are in the default builds; others answer "disabled".
+  - The document is wrong in two places: a channel send is answered OK, not "sent", and the send-confirmed push
+    carries a 4-byte code and a 4-byte round trip.
+- **Open for a radio.** Whether opening the serial port resets ESP32 boards (DTR/RTS); Bluetooth's MTU in practice;
+  real timeouts and hop counts; whether the stock app's timestamps only rise; the clock across a reboot without an
+  RTC; the mesh's own replay table; every fixture against recorded frames.
+- **Reference radios.**
+  - **USB, for the server:** RAK WisBlock RAK4631 (`RAK_4631_companion_radio_usb`). It is nRF52, so opening the port
+    does not reset it, and it also has an Ethernet build.
+  - **Bluetooth, what people carry:** Seeed SenseCAP T1000-E (`t1000e_companion_radio_ble`).
+  - **TCP over Wi-Fi:** Heltec WiFi LoRa 32 V3 or V4 (`Heltec_v3_companion_radio_wifi`).
 
 ## 7. Left out
 
@@ -473,7 +629,7 @@ own tests; the full framework run is once at the end of a batch.
 
 | Decision | Choice |
 |---|---|
-| The first network | MeshCore, for its MIT licence; then Meshtastic with no GPL dependency; Reticulum and LXMF as a lower priority |
+| The first network | MeshCore, for its MIT licence; then Meshtastic with no GPL dependency; Reticulum and LXMF as a lower priority (not pursued since 2026-12-02: the LXMF-rs licence dispute, §4.10) |
 | Connections | USB and TCP for the server, the desktop app and the phone, and Bluetooth on Android (the radio a person already carries is the Bluetooth build); a headless server with a radio is a first-class use, as the comms hub |
 | The codec | Our own, with `meshcore-rs` as a reference and not a dependency (§4.1) |
 | LAN-only operation | In this plan and first (CM1), for wider private networks too, with the mesh as the locator (§4.8) |

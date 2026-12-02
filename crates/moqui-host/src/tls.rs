@@ -105,6 +105,10 @@ pub(crate) struct Material {
     /// listener binds only while ACME wants it, and then answers only its challenges (`crate::acme`); a local node's
     /// passthrough tunnel uses `config` the same way.
     pub certs: Arc<CertStore>,
+    /// The link key's certificate `config` presents for the apps' ALPN `moqui-lan/1` once the LAN path loaded it
+    /// (`crate::lan`, plans/Chat-Mesh.md §4.8).
+    #[cfg(feature = "lan")]
+    pub lan: Arc<crate::lan::LanCert>,
 }
 
 /// The webroot webapp's HTTPS listener settings: its switch and its port (plans/archive/Runtime-Config.md §3.2).
@@ -167,10 +171,21 @@ fn material_on(runtime_dir: &Path, dev: bool) -> Result<Material, Error> {
     } else {
         CertStore::serving(dir)
     });
+    #[cfg(feature = "lan")]
+    let lan = Arc::new(crate::lan::LanCert::default());
+    #[cfg(feature = "lan")]
+    let config = config_on(Arc::new(crate::lan::WebCerts {
+        inner: Arc::clone(&certs) as Arc<dyn ResolvesServerCert>,
+        lan: Arc::clone(&lan),
+    }))?;
+    #[cfg(not(feature = "lan"))]
+    let config = server_config(Arc::clone(&certs))?;
     Ok(Material {
-        config: Arc::new(server_config(Arc::clone(&certs))?),
+        config: Arc::new(config),
         grpc_config: Arc::new(config_on(certs.without_self_signed())?),
         certs,
+        #[cfg(feature = "lan")]
+        lan,
     })
 }
 
@@ -184,6 +199,9 @@ pub(crate) fn planned_port(listen: &Listen) -> Result<Option<u16>, Error> {
 /// of its own on the same certificates, chosen by the ClientHello before the handshake (`edge_link`), so a browser is
 /// never asked for a client certificate. ALPN offers `h2` then `http/1.1` ([`web_alpn`]); the connection is served as
 /// the protocol the handshake chose (`crate::http::serve`).
+// with `lan` the HTTPS listener's own goes through the LAN path's resolver ([`material`]): TURN's and XMPP's TLS and
+// the tests use this one
+#[cfg_attr(all(feature = "lan", not(any(feature = "rtc", feature = "xmpp"))), allow(dead_code))]
 pub(crate) fn server_config(store: impl Into<Arc<CertStore>>) -> Result<rustls::ServerConfig, Error> {
     let store: Arc<CertStore> = store.into();
     config_on(store)
@@ -408,6 +426,13 @@ impl CertStore {
     fn lookup(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
         let index = self.index();
         index.own(server_name).or_else(|| index.fallback(server_name))
+    }
+
+    /// The store's own certificate for `name`, never the self-signed one: what XMPP federation presents to another
+    /// server as its domain's (`xmpp/s2s.rs`), looked up at each handshake so a renewed one is taken.
+    #[cfg(feature = "xmpp")]
+    pub(crate) fn own_for(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        self.index().own(Some(name))
     }
 
     /// The store's certificates without the self-signed one, for an edge node's pairing, which a self-signed
@@ -677,8 +702,13 @@ fn scan(dir: &Path, previous: Option<&Index>, self_signed: bool) -> Index {
         let Some((cert, from)) = find_pair(dir, &name) else {
             continue;
         };
+        // a key file the dev issuer wrote for its loopback leaves is no key for the seal (dev_issuer's module doc), as
+        // the self-signed one below is not: only another key file is named in the warning
         if let KeyFrom::File(key) = &from {
-            warn_key_file(key, &name);
+            let dev_leaf = std::fs::read_to_string(key).is_ok_and(|pem| dev_issuer::manages_key(dir, &pem));
+            if !dev_leaf {
+                warn_key_file(key, &name);
+            }
         }
         let name = name.to_ascii_lowercase();
         let before = previous.and_then(|index| index.pairs.get(&name));

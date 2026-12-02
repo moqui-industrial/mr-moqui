@@ -363,12 +363,13 @@ fn merge_config_nodes(base: &MNode, over: &MNode) {
         keys(&["email-client", "oauth-provider"]),
         None,
     );
-    // chat (docs/interfaces/Chat-Keys.md), its stickers merged as one element
+    // chat (docs/interfaces/Chat-Keys.md), its stickers and mesh each merged as one element
     if let Some(over_chat) = over.first_named("chat") {
         match base.first_named("chat") {
             Some(base_chat) => {
                 base_chat.copy_attributes_from(&over_chat);
                 base_chat.merge_single_child(&over_chat, "stickers");
+                base_chat.merge_single_child(&over_chat, "mesh");
             }
             None => base.append_node(over_chat.deep_copy()),
         }
@@ -435,6 +436,8 @@ fn merge_config_nodes(base: &MNode, over: &MNode) {
         "client-sync",
         // the hosts the server's pages may reach through a client app (docs/ui/Mobile-Client.md)
         "client-pages",
+        // the apps' LAN path: its switch, DNS-SD and the addresses announced (plans/Chat-Mesh.md §4.8)
+        "client-lan",
         // load runs from Tools (plans/archive/LoadRunner.md §10)
         "load-runner",
         // maps: the outside-request switch and the import and feature limits (plans/archive/Maps.md §4.2)
@@ -865,7 +868,15 @@ fn merge_llm_facade(base: &MNode, over: &MNode) {
         None,
     );
     base_node.merge_children_by_keys(&over_node, "ai-task", keys(&[LLM, "ai-task"]), None);
-    for name in ["limits", "content-log", "screen-sessions", "mcp", "gateway"] {
+    for name in [
+        "limits",
+        "content-log",
+        "retention",
+        "constitution",
+        "screen-sessions",
+        "mcp",
+        "gateway",
+    ] {
         base_node.merge_single_child(&over_node, name);
     }
     if let Some(over_a2a) = over_node.first_named("a2a") {

@@ -97,19 +97,22 @@ pub enum Surface {
     Mcp,
     Job,
     Tui,
+    /// A call's presenter (plans/Assist-Presenter.md §2.6): a room request run as chat is, with the browser tool.
+    Presenter,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 6] = [
+    pub const ALL: [Surface; 7] = [
         Surface::Drawer,
         Surface::Chat,
         Surface::A2a,
         Surface::Mcp,
         Surface::Job,
         Surface::Tui,
+        Surface::Presenter,
     ];
 
-    /// The `enumCode`: drawer, chat, a2a, mcp, job, tui.
+    /// The `enumCode`: drawer, chat, a2a, mcp, job, tui, presenter.
     pub fn as_str(self) -> &'static str {
         match self {
             Surface::Drawer => "drawer",
@@ -118,6 +121,7 @@ impl Surface {
             Surface::Mcp => "mcp",
             Surface::Job => "job",
             Surface::Tui => "tui",
+            Surface::Presenter => "presenter",
         }
     }
 
@@ -129,6 +133,7 @@ impl Surface {
             Surface::Mcp => "AgsfMcp",
             Surface::Job => "AgsfJob",
             Surface::Tui => "AgsfTui",
+            Surface::Presenter => "AgsfPresenter",
         }
     }
 
@@ -169,6 +174,7 @@ pub struct PromptTexts {
     pub drawer: String,
     pub headless: String,
     pub chat: String,
+    pub presenter: String,
     pub job: String,
     pub small: String,
     pub language: String,
@@ -215,6 +221,7 @@ impl PromptTexts {
             drawer: read("drawer.md"),
             headless: read("headless.md"),
             chat: read("chat.md"),
+            presenter: read("presenter.md"),
             job: read("job.md"),
             small: read("small.md"),
             language: read("language.md"),
@@ -231,12 +238,13 @@ impl PromptTexts {
     }
 
     /// The surface addenda of `surface`, in order: headless surfaces get the headless addendum, chat and jobs theirs
-    /// after it.
+    /// after it, and a presenter the chat's and its own.
     pub fn addenda(&self, surface: Surface) -> Vec<&str> {
         match surface {
             Surface::Drawer | Surface::Tui => vec![&self.drawer],
             Surface::A2a | Surface::Mcp => vec![&self.headless],
             Surface::Chat => vec![&self.headless, &self.chat],
+            Surface::Presenter => vec![&self.headless, &self.chat, &self.presenter],
             Surface::Job => vec![&self.headless, &self.job],
         }
     }
@@ -833,7 +841,7 @@ pub struct TailEditor {
 /// What the tail of a user message says.
 #[derive(Clone, Debug, Default)]
 pub struct TailSpec {
-    pub now: Option<jiff::Zoned>,
+    pub now: Option<jiff::ZonedDateTime>,
     /// The first day of the user's week, such as Monday.
     pub week_start: String,
     /// The page path (with its query) and title.
@@ -1102,41 +1110,52 @@ pub fn agent_instructions(
     }
 }
 
+/// The languages a prompt names by their English name, by code: what a Translate may target (the drawer's language
+/// select, `POST textAction`'s `language`), and the names [`language_name`] gives a locale.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("ru", "Russian"),
+    ("uk", "Ukrainian"),
+    ("tr", "Turkish"),
+    ("zh", "Chinese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("ar", "Arabic"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("nb", "Norwegian"),
+    ("fi", "Finnish"),
+    ("cs", "Czech"),
+    ("vi", "Vietnamese"),
+    ("th", "Thai"),
+    ("id", "Indonesian"),
+];
+
+/// The language code of a locale (`de_DE` → `de`, `no` → `nb`) when [`LANGUAGES`] has it.
+#[must_use]
+pub fn language_code(locale: &str) -> Option<&'static str> {
+    let code = locale.trim().split(['_', '-']).next().unwrap_or_default().to_ascii_lowercase();
+    let code = if code == "no" { "nb".to_string() } else { code };
+    LANGUAGES.iter().find(|(known, _)| *known == code).map(|(known, _)| *known)
+}
+
 /// The language name of a locale (`de_DE` → German), else the locale itself; English with none.
 pub fn language_name(locale: Option<&str>) -> String {
     let Some(locale) = locale.map(str::trim).filter(|locale| !locale.is_empty()) else {
         return "English".to_string();
     };
-    let code = locale.split(['_', '-']).next().unwrap_or(locale).to_ascii_lowercase();
-    let name = match code.as_str() {
-        "en" => "English",
-        "de" => "German",
-        "fr" => "French",
-        "es" => "Spanish",
-        "it" => "Italian",
-        "pt" => "Portuguese",
-        "nl" => "Dutch",
-        "pl" => "Polish",
-        "ru" => "Russian",
-        "uk" => "Ukrainian",
-        "tr" => "Turkish",
-        "zh" => "Chinese",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "ar" => "Arabic",
-        "he" => "Hebrew",
-        "hi" => "Hindi",
-        "sv" => "Swedish",
-        "da" => "Danish",
-        "nb" | "no" => "Norwegian",
-        "fi" => "Finnish",
-        "cs" => "Czech",
-        "vi" => "Vietnamese",
-        "th" => "Thai",
-        "id" => "Indonesian",
-        _ => return locale.to_string(),
-    };
-    name.to_string()
+    language_code(locale)
+        .and_then(|code| LANGUAGES.iter().find(|(known, _)| *known == code))
+        .map_or_else(|| locale.to_string(), |(_, name)| (*name).to_string())
 }
 
 /// The size of one part of a request.
@@ -1222,7 +1241,7 @@ pub fn sample_tail(surface: Surface, page: Option<&str>, time_zone: Option<&str>
         .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
         .unwrap_or(jiff::tz::TimeZone::UTC);
     build_tail(&TailSpec {
-        now: Some(jiff::Timestamp::now().to_zoned(zone)),
+        now: Some(jiff::Timestamp::now().to_zoned_datetime(zone)),
         week_start: "Monday".to_string(),
         page: page
             .filter(|page| !page.is_empty())

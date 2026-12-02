@@ -27,6 +27,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:element minOccurs="0" ref="acme"/>
                 <xs:element minOccurs="0" ref="client-sync"/>
                 <xs:element minOccurs="0" ref="client-pages"/>
+                <xs:element minOccurs="0" ref="client-lan"/>
                 <xs:element minOccurs="0" ref="board"/>
                 <xs:element minOccurs="0" ref="chat"/>
                 <xs:element minOccurs="0" ref="channels"/>
@@ -1634,7 +1635,7 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:annotation><xs:documentation>The model endpoints, models and feature bindings of the agents and the LLM
             services (crates/moqui-core/src/llm, plans/archive/LLM-A2A-Assist.md section 6). LlmEndpoint, LlmModel and
             LlmFeatureBinding rows override the entries here with the same id. A component or runtime conf merges by
-            endpoint id, model id, bind feature, data-entity package and entity, user-facts service, and ai-task name; limits, content-log, screen-sessions, a2a, mcp and gateway merge
+            endpoint id, model id, bind feature, data-entity package and entity, user-facts service, and ai-task name; limits, content-log, retention, screen-sessions, a2a, mcp and gateway merge
             their attributes.</xs:documentation></xs:annotation>
         <xs:sequence>
             <xs:element name="endpoint" minOccurs="0" maxOccurs="unbounded"><xs:complexType>
@@ -1770,6 +1771,22 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="redact" type="boolean-expandable" default="true"/>
                 <xs:attribute name="redact-keys" type="xs:string"/>
                 <xs:attribute name="retention-days" type="xs:string" default="14"/>
+            </xs:complexType></xs:element>
+            <xs:element name="retention" minOccurs="0"><xs:complexType>
+                <xs:annotation><xs:documentation>How long the run engine's data is kept (clean#AgentData, the daily job
+                    clean_AgentData_daily, read when it runs): a conversation of the native engine goes conversation-days
+                    after its last message with its runs, messages and files, unless a run of it has not ended or an
+                    evaluation cites one; a run with no conversation goes run-days after it ended. The audit log,
+                    lessons, memories and usage are kept. 0 keeps them.</xs:documentation></xs:annotation>
+                <xs:attribute name="run-days" type="xs:string" default="90"/>
+                <xs:attribute name="conversation-days" type="xs:string" default="365"/>
+            </xs:complexType></xs:element>
+            <xs:element name="constitution" minOccurs="0"><xs:complexType>
+                <xs:annotation><xs:documentation>The Constitution in an agent's prompt: on a model whose context window is
+                    under compact-below-tokens the prompt carries each rule's id, title and level with the instructions,
+                    and the agent reads a rule's text and application notes with the rule tool; read when a conversation's
+                    prompt prefix is built. 0 always writes the whole text.</xs:documentation></xs:annotation>
+                <xs:attribute name="compact-below-tokens" type="xs:string" default="49152"/>
             </xs:complexType></xs:element>
             <xs:element name="screen-sessions" minOccurs="0"><xs:complexType>
                 <xs:attribute name="max" type="xs:string" default="64"/>
@@ -2405,6 +2422,27 @@ along with this software (see the LICENSE.md file). If not, see
                 the media a server page plays through the mobile app's media relay (moquiDesktop.mediaRelay).</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
+    <xs:element name="client-lan">
+        <xs:annotation><xs:documentation>The apps' LAN path (plans/Chat-Mesh.md §4.8, docs/ui/Desktop-Client.md): an app
+            that cannot reach this server by its public name connects to one of its local addresses with the ALPN
+            moqui-lan/1, and this server presents its link key (edge@link-key) there, which the app pinned from
+            /qapps/clientConfig (server.features.lan: the pin and these addresses). The browser has no part. Read when the
+            HTTPS listener starts, but addresses at each client config.</xs:documentation></xs:annotation>
+        <xs:complexType>
+            <xs:attribute name="enabled" type="xs:string" default="true"><xs:annotation><xs:documentation>The LAN
+                path: true (the link key's certificate for moqui-lan/1, the pin and addresses in the client config) or
+                false (none: an app stays on the public name).</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="discovery" type="xs:string" default="dev"><xs:annotation><xs:documentation>The DNS-SD
+                responder for _moqui._tcp on the LAN, with this server's name and its link key's fingerprint in TXT: dev
+                (on a dev instance), true (on for any purpose) or false (off); any other value, empty included, is off and
+                logged as an error. The apps also try the addresses they remember and those announced or entered, which
+                need no multicast.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="addresses" type="xs:string" default=""><xs:annotation><xs:documentation>Local addresses
+                to announce, comma or space separated: host or host:port (the HTTPS listen port when none), for a routed
+                private network or a name on a site's DNS. The host's own interface addresses (virtual ones left out)
+                follow only when this is set or discovery is on; with neither, none is announced.</xs:documentation></xs:annotation></xs:attribute>
+        </xs:complexType>
+    </xs:element>
     <xs:element name="board">
         <xs:complexType>
             <xs:attribute name="max-image-bytes" type="xs:positiveInteger" default="10485760"/>
@@ -2433,6 +2471,27 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="user-pack-max" type="non-neg-int-expandable" default="100"/>
                     <xs:attribute name="uploads-per-hour" type="non-neg-int-expandable" default="60"/>
                 </xs:complexType></xs:element>
+                <xs:element name="mesh" minOccurs="0"><xs:complexType>
+                    <xs:attribute name="tcp-public-hosts" type="boolean-expandable" default="false"><xs:annotation><xs:documentation>
+                        Whether a mesh radio's TCP host may be any address. False keeps it to loopback and private
+                        addresses: a TCP companion radio has no authentication, and anyone on its network can use
+                        it (plans/Chat-Mesh.md §4.2).</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="admin-commands" type="xs:string" default="off"><xs:annotation><xs:documentation>
+                        Commands from a bridged sender (a registered mesh address; plans/Chat-Mesh.md §4.6): off (none),
+                        registered (the registered commands only) or admin (also the command line's commands and assist,
+                        for a holder of MESH_ADMIN inside an unlocked admin session of an address they turned it on for;
+                        logged at start). Any other value is off, logged as an error.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="admin-session-minutes" type="non-neg-int-expandable" default="10"><xs:annotation><xs:documentation>
+                        How long an admin session a registered address unlocked lasts.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="confirm-seconds" type="non-neg-int-expandable" default="60"><xs:annotation><xs:documentation>
+                        How long a changing command over a mesh waits for the same address to send its confirmation
+                        number.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="helper-command" type="xs:string" default="mr-gpl-helper"><xs:annotation><xs:documentation>
+                        The program that drives a radio running Meshtastic (plans/Chat-Mesh.md §4.9): mr-gpl-helper,
+                        GPL-3.0, installed by the operator and not bundled, started as a process of its own and never
+                        linked; a name on the PATH or a path, a program alone (no arguments are read from it). Not
+                        installed, the radio's row says it needs it.</xs:documentation></xs:annotation></xs:attribute>
+                </xs:complexType></xs:element>
             </xs:sequence>
             <xs:attribute name="server-name" type="xs:string" default="localhost"/>
             <xs:attribute name="store-key-secret" type="xs:string"/>
@@ -2452,6 +2511,14 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="schedule-user-per-run" type="non-neg-int-expandable" default="20"/>
             <xs:attribute name="groupme-node-max" type="non-neg-int-expandable" default="50"/>
             <xs:attribute name="groupme-self-service" type="boolean-expandable" default="true"/>
+            <xs:attribute name="jmp-client-node-max" type="non-neg-int-expandable" default="50">
+                <xs:annotation><xs:documentation>The JMP numbers whose JID is kept on another server (adapter sms-jmp-client)
+                    one node holds a session of at once; the others go to another node of the cluster.</xs:documentation></xs:annotation>
+            </xs:attribute>
+            <xs:attribute name="jmp-self-service" type="boolean-expandable" default="true">
+                <xs:annotation><xs:documentation>Whether users connect the texts of their own JMP number (one routed to them)
+                    in Settings, Chat; false leaves it to an administrator.</xs:documentation></xs:annotation>
+            </xs:attribute>
             <xs:attribute name="view-once-days" type="non-neg-int-expandable" default="14"/>
             <xs:attribute name="expiry-round-limit" type="non-neg-int-expandable" default="2000"/>
             <xs:attribute name="contact-service" type="xs:string"/>
@@ -2616,7 +2683,19 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="host" type="xs:string" default="0.0.0.0"/>
             <xs:attribute name="tls-port" type="port-optional" default="5223"><xs:annotation><xs:documentation>The direct TLS client port; empty leaves it off.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="tls-host" type="xs:string"/>
-            <xs:attribute name="s2s-port" type="xs:string"/>
+            <xs:attribute name="s2s-enabled" type="boolean" default="false"><xs:annotation><xs:documentation>Whether federation (server to server, C3b) is on while the XMPP server runs; a change starts the node again.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-port" type="port-optional" default="5269"><xs:annotation><xs:documentation>The port other servers connect on (STARTTLS); empty leaves it closed while outbound streams still go.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-host" type="xs:string"><xs:annotation><xs:documentation>The address the s2s port binds; empty takes host.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="dialback-secret" type="xs:string"><xs:annotation><xs:documentation>A secret: the key of dialback keys (XEP-0185), the same on every node of the domain.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-rate" type="xs:string" default="50"><xs:annotation><xs:documentation>The stanzas a remote domain may send a second.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-burst" type="xs:string" default="500"><xs:annotation><xs:documentation>The stanzas a remote domain may send at once.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-max-domains" type="xs:string" default="1000"><xs:annotation><xs:documentation>The most remote domains with an outbound stream at once.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-idle-seconds" type="xs:string" default="600"><xs:annotation><xs:documentation>A stream with nothing on it this long is closed.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-allow-internal" type="boolean" default="false"><xs:annotation><xs:documentation>true lets outbound streams go to internal addresses (never link-local or a cloud metadata address): a private federation or a test.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-ca-file" type="xs:string"><xs:annotation><xs:documentation>A PEM file of CA certificates peers' certificates are checked against besides the public roots.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-hosts" type="xs:string"><xs:annotation><xs:documentation>Where remote domains' servers are before their SRV records: domain=host:port, comma separated (a private federation's servers that DNS does not name, or a test's).</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-through-edge" type="boolean" default="false"><xs:annotation><xs:documentation>true federates through the edge node this node is paired with (plans/archive/JMP-Chat.md J4): no s2s port or stream here, the stanzas both ways on the edge queue (xmppIn, xmppOut); the edge node serves the domain on edge@xmpp-s2s-port.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="s2s-require-valid-certs" type="boolean" default="false"><xs:annotation><xs:documentation>true federates only with a server whose certificate proves its domain: no dialback inbound, and no outbound stream to a server whose certificate does not prove the domain dialed.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="websocket-enabled" type="xs:string" default="false"><xs:annotation><xs:documentation>true serves XMPP over WebSocket at /xmpp-websocket on the web listeners while the XMPP server runs; otherwise it answers as a path the server does not know (404). Read on each request, so it switches while the server runs, and turned off it ends the WebSocket sessions at once (plans/archive/Runtime-Config.md 3.8).</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="resume-seconds" type="xs:string" default="300"/>
             <xs:attribute name="fast-token-days" type="xs:string" default="14"/>
@@ -2664,6 +2743,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="rtp-host" type="xs:string"/>
             <xs:attribute name="public-address" type="xs:string"/>
             <xs:attribute name="domain" type="xs:string"/>
+            <xs:attribute name="stun-server" type="xs:string"><xs:annotation><xs:documentation>A STUN server (host or host:port, 3478 by default) for a Jingle call's server-reflexive candidate behind a NAT; none when empty.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
     <xs:element name="media-server">
@@ -2703,6 +2783,24 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="token" type="xs:string"><xs:annotation><xs:documentation>The bearer token sent to the worker (a secret).</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="token-file" type="xs:string"><xs:annotation><xs:documentation>A file with the token, used when token is empty; ~/ is the home directory.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="services" type="xs:string" default=""><xs:annotation><xs:documentation>A comma list of the services an agent user's moqui.call.agentService preference may name; a preference naming another service is ignored. Empty: no agent is asked to join a call.</xs:documentation></xs:annotation></xs:attribute>
+                </xs:complexType></xs:element>
+                <xs:element minOccurs="0" name="presenter"><xs:annotation><xs:documentation>The Assist presenter: a browser worker's Chromium on a call's stage, worked by an agent (plans/Assist-Presenter.md).</xs:documentation></xs:annotation><xs:complexType>
+                    <xs:attribute name="enabled" type="xs:string" default="false"><xs:annotation><xs:documentation>Whether hosts may start a presenter; false ends live ones at the next check.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="worker-urls" type="xs:string" default=""><xs:annotation><xs:documentation>A comma list of browser workers' ws:// URLs this node dials. Empty: a child worker on this machine, for development.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="token" type="xs:string"><xs:annotation><xs:documentation>The bearer token sent to the workers (a secret).</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="token-file" type="xs:string"><xs:annotation><xs:documentation>A file with the token, used when token is empty; ~/ is the home directory.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="server-url" type="xs:string" default=""><xs:annotation><xs:documentation>The origin the worker's browser opens this server at. Empty: https://localhost and the HTTPS port.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-sessions" type="xs:string" default="2"><xs:annotation><xs:documentation>Sessions a child worker runs at once.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="act-preview-ms" type="xs:string" default="600"><xs:annotation><xs:documentation>How long the pointer shows a click's or a typed value's target before the act.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="confirm-seconds" type="xs:string" default="120"><xs:annotation><xs:documentation>How long an external submit card waits before it cancels.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="no-host-minutes" type="xs:string" default="5"><xs:annotation><xs:documentation>A presenter with no host in the call pauses, and ends after this.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="idle-minutes" type="xs:string" default="30"><xs:annotation><xs:documentation>A presenter with no request for this long ends.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-minutes" type="xs:string" default="240"><xs:annotation><xs:documentation>The longest a presenter runs.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="failure-limit" type="xs:string" default="3"><xs:annotation><xs:documentation>Failed requests in a row that pause a presenter.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="act-screenshots" type="xs:string" default="false"><xs:annotation><xs:documentation>Keep a screenshot of each act with the run.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="warm-browsers" type="xs:string" default="0"><xs:annotation><xs:documentation>Browsers a worker keeps started ahead of a session.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="external-allow" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of the only domains reachable; empty allows every public one.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="external-block" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of domains refused.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
                 <xs:element minOccurs="0" name="captions"><xs:complexType>
                     <xs:attribute name="enabled" type="xs:string" default="false"/>
@@ -3017,6 +3115,8 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="smtp-tunnel-host" type="xs:string"/>
             <xs:attribute name="xmpp-port" type="xs:string"/>
             <xs:attribute name="xmpp-tls-port" type="xs:string"/>
+            <xs:attribute name="xmpp-s2s-port" type="xs:string"><xs:annotation><xs:documentation>On an edge node, the XMPP federation port (5269) of its paired nodes' domains, empty for none (plans/archive/JMP-Chat.md J4); its paired nodes set xmpp-server@s2s-through-edge.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="xmpp-s2s-host" type="xs:string"><xs:annotation><xs:documentation>The address edge@xmpp-s2s-port listens on; empty for every address.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="xmpp-host" type="xs:string"/>
             <xs:attribute name="call-legs-per-pairing" type="xs:string"/>
             <xs:attribute name="replica-max-rows" type="non-neg-int-expandable" default="1000000">

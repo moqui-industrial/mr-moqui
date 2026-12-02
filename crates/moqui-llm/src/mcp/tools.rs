@@ -492,6 +492,7 @@ pub fn call(
     let origin = ExecutionContext::with_current(|ec| {
         let before = ec.agent_origin();
         ec.set_agent_origin(Some(AgentOrigin {
+            mesh_session: None,
             floor_scope: None,
             agent_id: ctx.agent.agent_id.clone(),
             run_id: None,
@@ -855,6 +856,7 @@ impl CallRun {
         };
         ExecutionContext::with_current(|ec| {
             ec.set_agent_origin(Some(AgentOrigin {
+                mesh_session: None,
                 floor_scope: None,
                 agent_id: ctx.agent.agent_id.clone(),
                 run_id: Some(self.run.run_id.clone()),

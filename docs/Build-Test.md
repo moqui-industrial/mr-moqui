@@ -194,6 +194,7 @@ with 0.8.5.
 
 | Crate | Fork and branch (`pr/` branch) | Change |
 |---|---|---|
+| huskarl 0.11.11 (with huskarl-core and the crypto crates) | none: upstream's own [huskarl-rs/huskarl](https://github.com/huskarl-rs/huskarl) `main` at `35639c15`, by `rev` | jiff 1 (upstream #398), so the graph has one jiff, ahead of the release upstream's #393 prepares. It also brings #392 (an explicit `null` in a registered JWT claim is refused) and #394 (a callback's `iss` must match the flow's issuer, and a flow with none, a plain OAuth 2 one, refuses a callback that carries one). Back to crates.io at that release |
 | mysql 28.0.4 | [moqui/rust-mysql-simple](https://github.com/moqui/rust-mysql-simple) `moqui/28.0.4-no-webpki` (`pr/no-webpki-0.22`) | `rustls` no longer pulls webpki 0.22 (unmaintained, links ring) for two error types: `TlsError::InvalidDnsName` holds rustls's own error, and the unused `TlsError::Pki` is gone |
 | stun-proto, stun-types 2.0.5 (through turn-server-proto) | [moqui/stun-proto](https://github.com/moqui/stun-proto) `main` (`moqui-nonce-bound`), by `[patch.crates-io]` | A change to `LongTermServerAuth`'s nonce handling, to be offered upstream. Both crates come from the fork's workspace so the graph has one stun-types |
 | yrs 0.28.2 (moqui-collab) | [moqui/y-crdt](https://github.com/moqui/y-crdt) `moqui/0.28.2-decode-bounds` (`pr/any-decode-depth`, `pr/decode-reserve-bounded`), by `[patch.crates-io]` | `Any::decode` reads at most 128 levels of maps and arrays, so a co-editing update nested deeper is refused, not a stack overflow (SEC-TLS-95); a length read from an update or a state vector reserves at most 1024 entries up front (SEC-TLS-117). Both are upstream's issue #675. The branch also carries upstream's #780 from after 0.28.2 (cherry-picked): an update that waits on blocks from a client the same update also holds now records what it waits for, so it integrates once they arrive instead of staying pending for good. Back to crates.io at a release with all three |
@@ -271,6 +272,7 @@ build, with no features of its own.
 | `vault` | host (`moqui-vault-server`) | Vaults ([Vault-Instances](../plans/archive/Vault-Instances.md) §3): personal and operational vaults, leases, machine access and recovery. The vault crypto (`moqui-vault`) is in every build, for `moqui vault` and `moqui operator` | yes | yes | yes |
 | `instances` | host (`moqui-instance`; includes `vault`) | Managed instances ([Vault-Instances](../plans/archive/Vault-Instances.md) §4): instance kinds, provisioning on Docker and Podman hosts, deploys, rotation and transit by the manager | | yes | yes |
 | `manage` | host (includes `grpc`, `moqui-vault`) | The manager link ([Vault-Instances](../plans/archive/Vault-Instances.md) §4.4): a managed instance dials its manager on ALPN `moqui-manage/1`; with `instances`, the manager's end on the HTTPS listener | yes | yes | yes |
+| `lan` | host (`mdns-sd`, `if-addrs`; includes `axum`) | The apps' LAN path ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan), plans/Chat-Mesh.md §4.8): the link key's certificate for ALPN `moqui-lan/1` on the HTTPS listener, the pin and local addresses of `/qapps/clientConfig`, and the `_moqui._tcp` DNS-SD responder (`client-lan@discovery`, `dev` by default) | yes | yes | yes |
 | `devtools` | host, moqui-devkit (`watch`) | What only development needs ([Dev-AIDE](tools/Dev-AIDE.md#loading-and-access)): the framework's file watcher that reloads changed artifacts on a dev instance, and in the binary crates the components/dev crates of `runtime/components/dev`; in Maximal (the default) and Debug | | | yes |
 | `smtp` | host (`moqui-mail`) | Outbound mail: `send#EmailMessage`, `send#EmailTemplate`, password reset and notification mail | yes | yes | yes |
 | `imap` | host (`moqui-mail`) | Inbound mail: `poll#EmailServer`, the mail client's sync, IDLE, rules and import (includes `smtp`) | | yes | yes |
@@ -920,7 +922,10 @@ Acceptance tests can be deleted freely, since nothing depends on them.
 - **Rust.** Rust has no such directory: its acceptance tests are `#[ignore = "..."]` (`cargo test-slow`, which runs
   those of the host modules its alias in `.cargo/config.toml` names: `tools_screens`, `gate2`, `tool_components`,
   `qvt_report`, `notws`, `git_storage`, `factory_restart`, `authz_revocation`, `managed_sealed_start` (the
-  framework's ManagedSealedStart, about two minutes) and `monitor_tui` (its sweep of every monitoring and report
+  framework's ManagedSealedStart, about two minutes), `lan_reach` (an app reaching its server on a local address with
+  its key pinned, Chat-Mesh CM1; DNS-SD itself, which needs multicast, is checked by hand with
+  `cargo test -p moqui-client --lib lan::tests::discovery -- --ignored`), `mesh_outbox` (an app's outbox by its mesh
+  radio to a real server's, on fake radios, and one message once IP returns, Chat-Mesh CM9) and `monitor_tui` (its sweep of every monitoring and report
   screen in the terminal); a new module of them is added there
   and here; and moqui-core's sweep of screen generation on both script engines) or opt-in `[[test]]`s (`gate3`, `gate3_browser`, `client_browser`, `tui_screens`). `./moq accept-all` runs them, and no
   regression command does.

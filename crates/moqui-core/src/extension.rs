@@ -56,6 +56,14 @@ pub struct Extension {
     /// The crate's policies for the browser terminal's `thread` kind (plans/archive/Terminal-Fancy2.md §4.7,
     /// [`crate::terminal`]): Agent Code's, who may open a thread terminal and how.
     pub terminal_policies: fn() -> Vec<std::sync::Arc<dyn crate::terminal::ThreadTerminalPolicy>>,
+    /// The host's runner of the `moqui>` command line's commands for chat commands (plans/Chat-Mesh.md §4.5,
+    /// [`crate::service::chat_command`]): moqui-host's, with the prompt's gates and audit. None in every other crate; a
+    /// build without it refuses those commands in chat.
+    pub chat_command_line: Option<crate::service::chat_command::CommandLineFn>,
+    /// The host's `moqui>` place rule for a chat command's line, asked when the message is sent (this machine, or
+    /// `terminal@remote` with HTTPS and a recent sign-in). None in every other crate: the command line is then closed to
+    /// chat.
+    pub chat_command_place: Option<crate::service::chat_command::CommandLinePlaceFn>,
 }
 inventory::collect!(Extension);
 
@@ -71,6 +79,8 @@ impl Extension {
         after_artifacts_changed: |_| {},
         chat_bridge_adapters: Vec::new,
         terminal_policies: Vec::new,
+        chat_command_line: None,
+        chat_command_place: None,
     };
 }
 
@@ -95,6 +105,8 @@ pub fn artifacts_changed(factory: &ExecutionContextFactory) {
 const LOCATIONS: &[(&str, &str)] = &[
     ("moqui_git::", "git"),
     ("moqui_collab::", "collab"),
+    // a JMP number's stanzas (crates/moqui-channels), the host's channels feature
+    ("moqui_channels::", "channels"),
     ("moqui_tools::", "tools"),
     // CalcGrid (crates/moqui-calc), linked under the host's xlsx feature
     ("moqui_calc::", "calc"),
@@ -111,6 +123,8 @@ const LOCATIONS: &[(&str, &str)] = &[
     ("moqui_mail::test_server", "smtp"),
     ("moqui_mail::push_remote_changes", "smtp"),
     ("moqui_mail::", "imap"),
+    // XMPP federation through an edge node (moqui-host src/xmpp/wire.rs), the xmpp feature
+    ("moqui_host::xmpp::", "xmpp"),
     // the host's SIP engine (moqui-host src/sip/audio.rs), the sip feature
     ("moqui_host::sip::", "sip"),
     // the host's load runs from Tools (moqui-host src/load_runner), the test-client feature

@@ -30,7 +30,9 @@ mod agent_admin;
 pub mod ai_task;
 pub mod approval;
 pub mod assist;
+pub mod browser;
 pub mod chat;
+pub mod chat_command;
 pub mod conf;
 pub mod constitution;
 pub mod conversation;
@@ -40,10 +42,13 @@ pub mod gateway;
 pub mod json_mode;
 pub mod mcp;
 pub mod memory;
+pub mod presenter;
 pub mod prompt;
 pub mod provider;
 pub mod registry;
 pub mod remote;
+pub mod feedback;
+pub mod retention;
 pub mod run;
 pub mod screen;
 mod script;
@@ -62,6 +67,8 @@ pub mod window;
 mod learn_tests;
 #[cfg(test)]
 mod members_tests;
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod tests;
 
