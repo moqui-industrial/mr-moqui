@@ -124,14 +124,14 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   for the list).
 - <a id="people-across-networks"></a>**People across networks** (plans/archive/Comms-Messaging.md §11.1, phase 22). Your rooms
   with one person on different networks are that one person: a direct chat with a user of this server, a phone number's
-  SMS and RCS rooms, a GroupMe direct conversation. They are grouped by your own changes and by the contacts you can see
+  SMS and RCS rooms, a GroupMe direct conversation, a conversation with a JID on another XMPP server. They are grouped by your own changes and by the contacts you can see
   in the apps (with Mantle: your personal contacts, your books and those shared with you, your organizations'
   directory). Each room stays a row of its own, with its network's icon and label, and shows the person's name. In a
   person's room the composer starts with a **network button**: it lists their ways, the best first (MR Moqui chat for a
   user of this server, end to end encrypted when they have a device; else the network they last wrote on; else their
-  text room with the latest message from either side, or a new text from your number; else mail), each with what it
-  encrypts. Choosing one opens that room, or starts it, with your draft added after the draft it already has; a draft
-  moved out of an encrypted chat says so, and a draft with files attached does not move (send or remove the files
+  text room with the latest message from either side, or a new text from your number; else an RCS room or an XMPP
+  conversation; else mail; the mesh last), each with what it encrypts. Choosing one opens that room, or starts it, with
+  your draft added after the draft it already has; a draft moved out of an encrypted chat says so, and a draft with files attached does not move (send or remove the files
   first). A text or GroupMe room of a user of this server offers "chat there" above the composer. The People tab starts
   with the person's **card**: Rename, Add (another conversation of theirs, a number or a mail address; a user of this
   server takes only a number or address of one of your conversations), Not this person on each address, Undo my
@@ -142,6 +142,22 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   not exist (no name or addresses from the contacts, no new chat). While the contacts cannot be asked (an hour's 60
   asks used, or the app's hook failing), Rename and Add say to try again shortly
   (`org.moqui.chat.ChatPeopleServices`, the `people` transition).
+  **Across networks** (plans/Chat-Mesh.md §4.13, CM14). A JID is an address of yours only through your own conversation
+  with it, and a person of its own until you put it with another (Add): never joined to a user or another JID by its
+  name or its server. A user of this server with a registered radio ([Chat-Mesh](../interfaces/Chat-Mesh.md#a-persons-radio))
+  whom you share a plain direct chat with has a **Mesh** way, last in the list, only where that radio follows your chat
+  (their own `to <name>` or `follow` from it) or they turned on radio to radio (Settings, Chat, Mesh); otherwise you are
+  not told they have a radio, nor if they blocked you or you them. The way is your direct chat, whose messages go to the
+  radio as `tag sender: text`, and it is usable only where the radio follows it, its server radio is connected and it is
+  not in its quiet time ("Not followed on their radio", "Not connected", "Quiet on their radio"). It is listed last and
+  never marked Best: MR Moqui chat is always a way to a user of this server, and the order never follows anyone's
+  presence or devices, which would tell you who is invisible, away or without a phone. (The mesh is the best only where
+  no other way is up by what you can already see, a bridge's or XMPP federation's status, which does not arise for a
+  user of this server.) Choosing it checks again (`open#MeshWay`, the `meshWay` transition) and opens the chat, or
+  says why not; for a radio that does not follow it, how they can. Nothing follows it for them, not even with radio to
+  radio on, which would send your chat to their radio and spend its airtime without their consent. Their radio's name
+  and fingerprint show only when they turned on radio to radio; otherwise only "Their radio". A key is never shown in
+  People; your own radios are yours in Settings, Chat, Mesh.
 - <a id="encrypted-rooms"></a>**Encrypted rooms** (C7). A new direct chat or private room is encrypted when everyone in it
   has a crypto device (Chat makes your browser's when it opens); otherwise it is plain, with the plain note. A direct chat
   you already have keeps opening; when it is plain and the other person has a device, its menu and its start offer Start
@@ -634,6 +650,17 @@ encrypted as the call is. Others cannot draw over a phone's share.
 
 **Who can present** offers **Anyone can present** (the default), **Hosts can present**, and **Ask a host to present**. Only a host can take over from a host. **Present this screen** lets signed-in members follow the presenter through the application, using their own accounts. Guests can watch when the presenter shares the tab with them. Following pauses when a member has changed a form, opened a dialog of their own, or navigated elsewhere. **Follow again** catches up. Reloading a page that was sharing a screen releases its stage. Choose the screen again to resume.
 
+**Add Assist presenter** (a host's, in the call's **More call actions**) puts Assist on the stage with a browser of its
+own, signed in to the account of the presenter profile the host picks, which only reads; pick its size, and whether
+guests may watch and whether Assist may change its size. Not in an end-to-end encrypted call. The share shows who it is
+signed in as and that it reaches only this server. Hosts and the people a host names direct it: send a request in the
+presenter panel, or mention it in the call's room; requests run one at a time, each as the person who asked, and a
+write waits for that person's approval in the room. Others **Ask the presenter**; a host approves the ask once, approves
+it and names the asker a director, or declines it. The panel shows the queue (a host drops a waiting request or cancels
+the running one), what Assist did, and **Pause**, **Resume**, **Stop presentation** (the picture leaves the stage and
+Assist pauses) and **End**. When Assist shows an application screen, **Open in my view** opens the same screen for you,
+under your own account.
+
 While sharing, **Annotation permissions** controls who may draw; the presenter always may. Unpinned marks fade after five seconds. Use the laser for
 pointing or pin a stroke to keep it visible. **Snapshot to board** creates a board with the captured frame locked and
 each stroke available to edit. Only someone who may draw on the share can ask for one, and the presenter is asked first
@@ -734,8 +761,9 @@ the framework keeps no contacts), named by the `chat@contact-service` property, 
 `STRT_CHAT_CONTACT_SERVICE` of the user's theme, as the mail contact hook (`STRT_EMAIL_CONTACT_SERVICE`) is.
 `ChatPeopleServices.find#ContactPeople` (Rust, `crates/moqui-core/src/service/contacts.rs`) calls it with authorization
 disabled, in its own transaction, with `userId` and `addressList` (`tel:+E.164`, `email:address`, `user:userId`; only
-the addresses of the user's own rooms, at most 300, at most 60 times an hour a user, its answer kept three minutes for
-the user's tabs, devices and mail lines), and it answers `contactList`, the contacts the user can see with one of them,
+the addresses of the user's own rooms, never a JID or a bridge's person, at most 300, at most 60 times an hour a user,
+its answer kept three minutes for the user's tabs, devices and mail lines), and it answers `contactList`, the contacts
+the user can see with one of them,
 each `{contactRef, name, url (a path on this server), addressList}` with its own addresses. The hook
 enforces the app's visibility itself. Without one, a user's people come from their rooms and their own changes. Mantle
 answers it (`mantle.party.ContactBookServices.find#ContactPeople`, the rules of `filter#ContactAddresses`) and IronStone
