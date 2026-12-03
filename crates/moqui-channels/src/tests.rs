@@ -2552,11 +2552,13 @@ fn a_member_mappings_room_id_reads_as_its_pair_and_its_text_names_its_sender() {
             },
         ],
         target_remote_id: None,
+        reply_to_remote_id: None,
         reaction_key: None,
         rich: None,
         location: None,
         text_form: None,
         poll: None,
+        rcs_only: None,
         attempt: 1,
     };
     let shaped = member_request(&request, 1600, 10, 5_000_000);
@@ -2568,7 +2570,8 @@ fn a_member_mappings_room_id_reads_as_its_pair_and_its_text_names_its_sender() {
     let cut = member_request(&request, 20, 10, 5_000_000);
     assert_eq!(cut.text.as_deref().map(|text| text.chars().count()), Some(20));
     assert!(cut.text.unwrap().ends_with('…'));
-    // a sender on another network is named with it (plans/Chat-Mesh.md §4.13); a text member's text carries no mark
+    // a sender on another network is named with it (plans/archive/Chat-Mesh.md §4.13); a text member's text carries no
+    // mark
     let relayed = moqui_core::service::chat_bridge::DeliveryRequest {
         sender_name: Some("Ana".to_string()),
         origin_network: Some("XMPP".to_string()),

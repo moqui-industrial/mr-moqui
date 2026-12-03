@@ -1283,6 +1283,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="image-max-concurrent" type="non-neg-int-expandable" default="2"><xs:annotation><xs:documentation>Image conversions (convert#Image) and rich-text image uploads (upload#RichTextImage) that may run at once; a decoded image may take hundreds of MB. No Java counterpart.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="sftp-max-read" type="non-neg-int-expandable" default="67108864"><xs:annotation><xs:documentation>The largest file, in bytes, the SFTP client (SftpClient getText and getBinary, poll#SystemMessageSftp) reads from a remote server; a larger one is refused. 0 is the default, 64 MiB: there is no setting for no limit. No Java counterpart.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="pinned-max-age" type="non-neg-int-expandable" default="86400"><xs:annotation><xs:documentation>Seconds a browser keeps a file sent at a pinned revision (ec.web.sendPinnedResourceResponse, a map archive's ranges) without asking again: Cache-Control private, max-age, immutable. After access is taken away the ranges a browser already has stay readable in it until then; any other is refused at once. 0 asks the server each time (private, no-cache). Read on each response. No Java counterpart.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="script-recheck" type="boolean" default="false"><xs:annotation><xs:documentation>true has a production server check its script files' modified times as a development one does (every few seconds), so a deploy of script files only takes effect with no restart; false reads each file once. Read once.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="script-module-cache" type="boolean" default="true"><xs:annotation><xs:documentation>A module ec.resource.script loads whose top level only declares gives the same value for the rest of the outermost script run, made once; false makes it again at each load. Read once.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="collab-max-state-bytes" type="xs:positiveInteger" default="8388608"><xs:annotation><xs:documentation>The most bytes a co-edited page's state may take; an update past it is refused (413). The whole state is held in memory and written again at each flush. Read on each update.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="drive-root" type="xs:string" default="dbresource://drive"><xs:annotation><xs:documentation>The location under which a new personal drive (personal/userId) and a new shared folder drive (shared/driveId) are made (FileServices ensure#PersonalDrive, create#Drive). A setting, not a user preference, so a user does not choose where their drive is. No Java counterpart.</xs:documentation></xs:annotation></xs:attribute>
@@ -2423,7 +2424,7 @@ along with this software (see the LICENSE.md file). If not, see
         </xs:complexType>
     </xs:element>
     <xs:element name="client-lan">
-        <xs:annotation><xs:documentation>The apps' LAN path (plans/Chat-Mesh.md §4.8, docs/ui/Desktop-Client.md): an app
+        <xs:annotation><xs:documentation>The apps' LAN path (plans/archive/Chat-Mesh.md §4.8, docs/ui/Desktop-Client.md): an app
             that cannot reach this server by its public name connects to one of its local addresses with the ALPN
             moqui-lan/1, and this server presents its link key (edge@link-key) there, which the app pinned from
             /qapps/clientConfig (server.features.lan: the pin and these addresses). The browser has no part. Read when the
@@ -2475,9 +2476,9 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="tcp-public-hosts" type="boolean-expandable" default="false"><xs:annotation><xs:documentation>
                         Whether a mesh radio's TCP host may be any address. False keeps it to loopback and private
                         addresses: a TCP companion radio has no authentication, and anyone on its network can use
-                        it (plans/Chat-Mesh.md §4.2).</xs:documentation></xs:annotation></xs:attribute>
+                        it (plans/archive/Chat-Mesh.md §4.2).</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="admin-commands" type="xs:string" default="off"><xs:annotation><xs:documentation>
-                        Commands from a bridged sender (a registered mesh address; plans/Chat-Mesh.md §4.6): off (none),
+                        Commands from a bridged sender (a registered mesh address; plans/archive/Chat-Mesh.md §4.6): off (none),
                         registered (the registered commands only) or admin (also the command line's commands and assist,
                         for a holder of MESH_ADMIN inside an unlocked admin session of an address they turned it on for;
                         logged at start). Any other value is off, logged as an error.</xs:documentation></xs:annotation></xs:attribute>
@@ -2487,10 +2488,11 @@ along with this software (see the LICENSE.md file). If not, see
                         How long a changing command over a mesh waits for the same address to send its confirmation
                         number.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="helper-command" type="xs:string" default="mr-gpl-helper"><xs:annotation><xs:documentation>
-                        The program that drives a radio running Meshtastic (plans/Chat-Mesh.md §4.9): mr-gpl-helper,
-                        GPL-3.0, installed by the operator and not bundled, started as a process of its own and never
-                        linked; a name on the PATH or a path, a program alone (no arguments are read from it). Not
-                        installed, the radio's row says it needs it.</xs:documentation></xs:annotation></xs:attribute>
+                        The program that drives a radio running Meshtastic (plans/archive/Chat-Mesh.md §4.9): mr-gpl-helper,
+                        GPL-3.0, not bundled, started as a process of its own and never linked. The default (or empty)
+                        looks for mr-gpl-helper beside the moqui executable first, where ./moq build puts it, then on
+                        the PATH; any other value is used as it is, a name on the PATH or a path, a program alone (no
+                        arguments are read from it). Not installed, the radio's row says it needs it.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
             </xs:sequence>
             <xs:attribute name="server-name" type="xs:string" default="localhost"/>
@@ -2511,6 +2513,10 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="schedule-user-per-run" type="non-neg-int-expandable" default="20"/>
             <xs:attribute name="groupme-node-max" type="non-neg-int-expandable" default="50"/>
             <xs:attribute name="groupme-self-service" type="boolean-expandable" default="true"/>
+            <xs:attribute name="imessage-self-service" type="boolean-expandable" default="true">
+                <xs:annotation><xs:documentation>Whether users connect their own Mac's iMessage (BlueBubbles Server) in Settings,
+                    Chat; false leaves an iMessage bridge to an administrator (plans/Comms-Messaging2.md §5).</xs:documentation></xs:annotation>
+            </xs:attribute>
             <xs:attribute name="jmp-client-node-max" type="non-neg-int-expandable" default="50">
                 <xs:annotation><xs:documentation>The JMP numbers whose JID is kept on another server (adapter sms-jmp-client)
                     one node holds a session of at once; the others go to another node of the cluster.</xs:documentation></xs:annotation>
@@ -2518,6 +2524,16 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="jmp-self-service" type="boolean-expandable" default="true">
                 <xs:annotation><xs:documentation>Whether users connect the texts of their own JMP number (one routed to them)
                     in Settings, Chat; false leaves it to an administrator.</xs:documentation></xs:annotation>
+            </xs:attribute>
+            <xs:attribute name="sim-sync" type="boolean-expandable" default="true">
+                <xs:annotation><xs:documentation>Whether users sync their phone's SIM texts to the server as rooms (the phone
+                    APK's "Texts on the server", plans/Comms-Messaging2.md §2); false refuses the phone's check-in and its
+                    texts.</xs:documentation></xs:annotation>
+            </xs:attribute>
+            <xs:attribute name="sim-send-wait-hours" type="non-neg-int-expandable" default="72">
+                <xs:annotation><xs:documentation>A text sent from another device into a synced SIM room that the phone has not
+                    sent in this many hours fails (phoneUnreachable); the user may send it again, and a late send from the
+                    phone still corrects it.</xs:documentation></xs:annotation>
             </xs:attribute>
             <xs:attribute name="view-once-days" type="non-neg-int-expandable" default="14"/>
             <xs:attribute name="expiry-round-limit" type="non-neg-int-expandable" default="2000"/>
@@ -2784,7 +2800,7 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="token-file" type="xs:string"><xs:annotation><xs:documentation>A file with the token, used when token is empty; ~/ is the home directory.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="services" type="xs:string" default=""><xs:annotation><xs:documentation>A comma list of the services an agent user's moqui.call.agentService preference may name; a preference naming another service is ignored. Empty: no agent is asked to join a call.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
-                <xs:element minOccurs="0" name="presenter"><xs:annotation><xs:documentation>The Assist presenter: a browser worker's Chromium on a call's stage, worked by an agent (plans/Assist-Presenter.md).</xs:documentation></xs:annotation><xs:complexType>
+                <xs:element minOccurs="0" name="presenter"><xs:annotation><xs:documentation>The Assist presenter: a browser worker's Chromium on a call's stage, worked by an agent (plans/archive/Assist-Presenter.md).</xs:documentation></xs:annotation><xs:complexType>
                     <xs:attribute name="enabled" type="xs:string" default="false"><xs:annotation><xs:documentation>Whether hosts may start a presenter; false ends live ones at the next check.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="worker-urls" type="xs:string" default=""><xs:annotation><xs:documentation>A comma list of browser workers' ws:// URLs this node dials. Empty: a child worker on this machine, for development.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="token" type="xs:string"><xs:annotation><xs:documentation>The bearer token sent to the workers (a secret).</xs:documentation></xs:annotation></xs:attribute>
@@ -2792,13 +2808,10 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="server-url" type="xs:string" default=""><xs:annotation><xs:documentation>The origin the worker's browser opens this server at. Empty: https://localhost and the HTTPS port.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="max-sessions" type="xs:string" default="2"><xs:annotation><xs:documentation>Sessions a child worker runs at once.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="act-preview-ms" type="xs:string" default="600"><xs:annotation><xs:documentation>How long the pointer shows a click's or a typed value's target before the act.</xs:documentation></xs:annotation></xs:attribute>
-                    <xs:attribute name="confirm-seconds" type="xs:string" default="120"><xs:annotation><xs:documentation>How long an external submit card waits before it cancels.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="no-host-minutes" type="xs:string" default="5"><xs:annotation><xs:documentation>A presenter with no host in the call pauses, and ends after this.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="idle-minutes" type="xs:string" default="30"><xs:annotation><xs:documentation>A presenter with no request for this long ends.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="max-minutes" type="xs:string" default="240"><xs:annotation><xs:documentation>The longest a presenter runs.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="failure-limit" type="xs:string" default="3"><xs:annotation><xs:documentation>Failed requests in a row that pause a presenter.</xs:documentation></xs:annotation></xs:attribute>
-                    <xs:attribute name="act-screenshots" type="xs:string" default="false"><xs:annotation><xs:documentation>Keep a screenshot of each act with the run.</xs:documentation></xs:annotation></xs:attribute>
-                    <xs:attribute name="warm-browsers" type="xs:string" default="0"><xs:annotation><xs:documentation>Browsers a worker keeps started ahead of a session.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="external-allow" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of the only domains reachable; empty allows every public one.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="external-block" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of domains refused.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
@@ -3196,6 +3209,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="dir" type="xs:string" default="runtime://log"><xs:annotation><xs:documentation>A path or runtime:// location; empty writes no files.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="max-size-mb" type="non-neg-int-expandable" default="100"><xs:annotation><xs:documentation>A file rolls over to moqui.yyyy-MM-dd.N.log (UTC) at this size or when the day changes.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="max-files" type="non-neg-int-expandable" default="30"><xs:annotation><xs:documentation>Only this many of the newest rolled files of each kind are kept.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="request-log" type="boolean" default="false"><xs:annotation><xs:documentation>true logs one info line per HTTP request (target moqui_host::request_log): method, path redacted as the request span's, status, milliseconds, user, client address and route; no query and no headers. For tracing a client's failing calls. Read once.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
 

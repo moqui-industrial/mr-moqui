@@ -651,7 +651,7 @@ pub fn start_run(factory: &Arc<ExecutionContextFactory>, request: &StartRequest)
             )
         });
         // under the mark of a command over a mesh, the conversation's active run is marked before the message is
-        // queued to it, so no step of it reads the message unmarked (plans/Chat-Mesh.md §4.6)
+        // queued to it, so no step of it reads the message unmarked (plans/archive/Chat-Mesh.md §4.6)
         let mesh_mark = ExecutionContext::with_current(ExecutionContext::mesh_origin).flatten();
         if let (Some(mark), Some(conversation_id)) = (&mesh_mark, &request.conversation_id) {
             let active = quietly(|| {
@@ -729,7 +729,7 @@ pub fn start_run(factory: &Arc<ExecutionContextFactory>, request: &StartRequest)
         quietly(|| sink.flush_logged());
     }
     // a run started, or a message queued to one, under the mark of a command over a mesh keeps the mark for its whole
-    // life, its resumes and its child runs included (plans/Chat-Mesh.md §4.6); before it is handed to the pool
+    // life, its resumes and its child runs included (plans/archive/Chat-Mesh.md §4.6); before it is handed to the pool
     if let Some(mark) = ExecutionContext::with_current(ExecutionContext::mesh_origin).flatten() {
         if !started.existing {
             quietly(|| moqui_core::service::mesh_admin::mark_run(&facade, &started.run_id, &mark))?;
@@ -1324,6 +1324,11 @@ fn resume(factory: &Arc<ExecutionContextFactory>, facade: &EntityFacade, run_id:
     // an MCP call's run has no model loop: it goes on with the client's retry of the call (MRTR), which reads the
     // decision (crate::mcp)
     if run.surface == Surface::Mcp {
+        return Ok(());
+    }
+    // a presenter run goes on at the node of its session's browser, which acts on it (plans/archive/Assist-Presenter.md
+    // §2.2)
+    if run.surface == Surface::Presenter && crate::presenter::resume_elsewhere(factory, run_id) {
         return Ok(());
     }
     let engine = engine(factory);

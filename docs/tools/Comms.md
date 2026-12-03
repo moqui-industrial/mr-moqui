@@ -111,7 +111,8 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   no direct chat with, come after Screens and never first: choosing one opens a message to them, and the direct chat is
   made only when you send it. Chat adds no key of its own. **Activity** and **Threads** are entries beside the
   filters: Activity lists your mentions, replies to you and reactions to your messages across rooms, newest first;
-  Threads the threads you started or wrote in (`find#ChatThreads`), one row each, the latest reply first. Each loads more
+  Threads the threads you started or wrote in (`find#ChatThreads`), one row each, the latest reply first (a message
+  becomes a thread with its first reply: Reply in thread stores nothing until then). Each loads more
   as it scrolls, keeps what it loaded when something new comes in at the top, and opens the message, or the thread; an
   encrypted room's text is decrypted in the page. **All** groups the rooms: Pinned, Recent, Phone (a phone number's rooms) and Bridged (rooms a bridge carries
   to another network); a group's header folds it, kept per user in this browser. Phone is a filter too, and the phone's
@@ -120,8 +121,9 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   "Email is not end-to-end encrypted" and opens the thread in the Inbox (a link: Tab and Enter reach it). A user of this
   server matches by their user account's mail address (not a mail account they own or share) and the addresses you
   added to them; an outside person by their contact's addresses and those you added. Mail stays in the Inbox: there are
-  no mail-only rows (`find#DirectChatMail` of `org.moqui.comms.ChatScreenServices`, the `mailLines` transition, one query
-  for the list).
+  no mail-only rows (`find#DirectChatMail` of `org.moqui.comms.ChatScreenServices`, the `mailLines` transition, one query a
+  person, of their own addresses (the newest few of 180 days), so a busy mailbox hides no one's line; the 40 people
+  with the latest chat messages are asked, each query in a transaction of its own).
 - <a id="people-across-networks"></a>**People across networks** (plans/archive/Comms-Messaging.md §11.1, phase 22). Your rooms
   with one person on different networks are that one person: a direct chat with a user of this server, a phone number's
   SMS and RCS rooms, a GroupMe direct conversation, a conversation with a JID on another XMPP server. They are grouped by your own changes and by the contacts you can see
@@ -142,22 +144,23 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   not exist (no name or addresses from the contacts, no new chat). While the contacts cannot be asked (an hour's 60
   asks used, or the app's hook failing), Rename and Add say to try again shortly
   (`org.moqui.chat.ChatPeopleServices`, the `people` transition).
-  **Across networks** (plans/Chat-Mesh.md §4.13, CM14). A JID is an address of yours only through your own conversation
-  with it, and a person of its own until you put it with another (Add): never joined to a user or another JID by its
-  name or its server. A user of this server with a registered radio ([Chat-Mesh](../interfaces/Chat-Mesh.md#a-persons-radio))
-  whom you share a plain direct chat with has a **Mesh** way, last in the list, only where that radio follows your chat
-  (their own `to <name>` or `follow` from it) or they turned on radio to radio (Settings, Chat, Mesh); otherwise you are
-  not told they have a radio, nor if they blocked you or you them. The way is your direct chat, whose messages go to the
-  radio as `tag sender: text`, and it is usable only where the radio follows it, its server radio is connected and it is
-  not in its quiet time ("Not followed on their radio", "Not connected", "Quiet on their radio"). It is listed last and
-  never marked Best: MR Moqui chat is always a way to a user of this server, and the order never follows anyone's
-  presence or devices, which would tell you who is invisible, away or without a phone. (The mesh is the best only where
-  no other way is up by what you can already see, a bridge's or XMPP federation's status, which does not arise for a
-  user of this server.) Choosing it checks again (`open#MeshWay`, the `meshWay` transition) and opens the chat, or
-  says why not; for a radio that does not follow it, how they can. Nothing follows it for them, not even with radio to
-  radio on, which would send your chat to their radio and spend its airtime without their consent. Their radio's name
-  and fingerprint show only when they turned on radio to radio; otherwise only "Their radio". A key is never shown in
-  People; your own radios are yours in Settings, Chat, Mesh.
+  **Across networks** (plans/archive/Chat-Mesh.md §4.13, CM14). A JID is an address of yours only through your own
+  conversation with it, and a person of its own until you put it with another (Add): never joined to a user or another
+  JID by its name or its server. A user of this server with a registered radio
+  ([Chat-Mesh](../interfaces/Chat-Mesh.md#a-persons-radio)) whom you share a plain direct chat with has a **Mesh** way,
+  last in the list, only where that radio follows your chat (their own `to <name>` or `follow` from it) or they turned
+  on radio to radio (Settings, Chat, Mesh); otherwise you are not told they have a radio, nor if they blocked you or you
+  them. The way is your direct chat, whose messages go to the radio as `tag sender: text`, and it is usable only where
+  the radio follows it, its server radio is connected and it is not in its quiet time ("Not followed on their radio",
+  "Not connected", "Quiet on their radio"). It is listed last and never marked Best: MR Moqui chat is always a way to a
+  user of this server, and the order never follows anyone's presence or devices, which would tell you who is invisible,
+  away or without a phone. (The mesh is the best only where no other way is up by what you can already see, a bridge's
+  or XMPP federation's status, which does not arise for a user of this server.) Choosing it checks again
+  (`open#MeshWay`, the `meshWay` transition) and opens the chat, or says why not; for a radio that does not follow it,
+  how they can. Nothing follows it for them, not even with radio to radio on, which would send your chat to their radio
+  and spend its airtime without their consent. Their radio's name and fingerprint show only when they turned on radio to
+  radio; otherwise only "Their radio". A key is never shown in People; your own radios are yours in Settings, Chat,
+  Mesh.
 - <a id="encrypted-rooms"></a>**Encrypted rooms** (C7). A new direct chat or private room is encrypted when everyone in it
   has a crypto device (Chat makes your browser's when it opens); otherwise it is plain, with the plain note. A direct chat
   you already have keeps opening; when it is plain and the other person has a device, its menu and its start offer Start
@@ -188,7 +191,9 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   you have not verified, or gets a new identity, your next message, edit or reaction waits: Verify them (by each name),
   or Send anyway, which lets that device read this room's messages from then on, or uses that identity here, without
   verifying them: "Send my room keys only to verified devices" still leaves such a device out. A request from another
-  person to verify shows in the room you have open (closing it says no) and on My devices. A message from a verified
+  person to verify shows in Chat in any room (an encrypted room shows it in its own dialog; closing it says no), on My
+  devices, and in the desktop and mobile app wherever no screen shows it: Accept opens My devices to compare emoji, Not
+  now says no. A message from a verified
   person's device that is not verified has a warning mark instead of the check.
 - <a id="bridged-rooms"></a>**Bridged rooms** (C1). A room an administrator connected to another network (SMS, WhatsApp,
   XMPP, Matrix and others, as their adapters come) has the network's mark in the room list and its name in the room's
@@ -206,6 +211,25 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   go both ways; other files and reactions are not sent. Only your own messages go out, from your account. Disconnect
   stops the syncing and forgets the token; the rooms keep their history. GroupMe has no end-to-end encryption, and the
   room says so. See [GroupMe](../interfaces/GroupMe.md).
+- <a id="imessage"></a>**iMessage** (not yet tested with a Mac). With BlueBubbles Server 1.9.10 or later on a Mac that stays
+  on and signed in to your Apple ID, connect it in Settings, Chat, iMessage (its https address and password; Connect asks for a recent sign-in, and a changed address needs the password again). Your
+  iMessage chats, direct and group, come in as rooms you own: text, photos and files both ways, tapbacks as reactions,
+  and with BlueBubbles' Private API also inline replies, edits, unsend and typing. Delivered and read show on what you
+  send. Texts the Mac relays from your iPhone stay on your SMS bridge. The room says it is not end-to-end encrypted here:
+  the Mac and this server read the messages. An administrator can add a Mac on the server's own network in System, Chat
+  Bridges, where its health shows. See [iMessage](../interfaces/iMessage.md).
+- <a id="sim"></a>**SIM texts** (the phone APK; not yet tried on a phone). The phone app can sync its SIM threads to the
+  server as rooms (Texts on the server, off by default for each user; `chat@sim-sync` lets a server offer it): they show
+  on the desktop and the web, and a text written there waits for the phone and goes out on its SIM ("Waiting for your
+  phone"). On the phone APK as the default texting app, Chat lists the SIM's threads among the rooms (they stay on the
+  phone); with Texts on the server on, the synced rooms replace them. A synced SIM room says "Waiting for your phone ·
+  last seen …" or "Your phone is signed out of this account", and its waiting texts so. A compose from Android (`sms:`
+  links, Share) opens the thread in Chat. See [SIM](../interfaces/SIM.md).
+- <a id="phone-app"></a>**Default phone app** (the phone APK; not yet tried on a phone). Make MR Moqui the phone app from the
+  phone check: SIM calls in and out on the app's own call screen (it works locked, offline and with no account), the
+  Dialer's line per call (a SIM, your numbers, or an MR Moqui call to a person you picked), one Recents of the SIM's and
+  the server's calls, and your Blocked list refusing calls on the SIM too. Emergency numbers always go straight to the
+  carrier. Settings, Call handling: "On the phone app: calls from numbers not in your contacts ring silently".
 - <a id="mesh"></a>**Mesh** (not yet checked with a radio). When the server has a mesh radio, Settings, Chat, Mesh
   links your own radio: Get a code (shown once), and send its 8 digits from the radio to the server's radio as a
   direct message.
@@ -221,11 +245,21 @@ menus, queues and transfers are `org.moqui.call.IvrServices`, `CallQueueServices
   administrator allows them. See [SMS](../interfaces/SMS.md). A number on an RCS bridge texts as the brand's RCS
   agent, with SMS from the number when the phone has no RCS; each message's caption and Info say when it went as SMS
   or MMS ([RCS](../interfaces/RCS.md)). Its header says "RCS Business - not end-to-end encrypted" and its banner who can
-  read it; a message the phone read says "Read on RCS"; the person sees the agent typing while you type.
+  read it; a message the phone read says "Read on RCS"; the person sees the agent typing while you type. Settings,
+  Chat, Read receipts to RCS (off by default) lets the person see that you read their message (once you have read their latest one), where the provider
+  allows it (Sinch; not Twilio). An RCS bridge can have several numbers: each person's messages come to the room on the
+  number they last texted with, and a STOP to any of them stops them all. A room with an RCS bridge can be RCS only (its menu's
+  RCS only, also in Room settings: any member of a number's room, a moderator or owner of another): a phone without
+  RCS then gets nothing, and the message says it was not delivered because it was RCS only, never sent as SMS. "As the
+  RCS bridge is set" follows the bridge. One message can choose for itself from Send's menu (right click or long press
+  on Send, or its arrow): "Send as RCS only", or "Send, SMS allowed" in an RCS only room. The terminal shows the room's
+  setting with links to change it and has "On RCS" on its send forms.
 - <a id="cards"></a>**Cards and buttons.** The composer's Card (beside Poll, not in an encrypted room) sends a card: a
   title, words, a picture and up to 4 buttons, each a reply, a link or a call; with no title and no picture it is a
   message with buttons under it. The dialog shows the text a phone without RCS gets. Apps send cards and carousels too
-  (`ChatRichServices.send#Rich`). A card goes as RCS cards on an RCS bridge and as that text (and its picture) on SMS
+  (`ChatRichServices.send#Rich`). The terminal sends words with reply buttons, or a card with up to 4, from its Card
+  or buttons form (no picture). Apps can send a text with buttons or a card without a picture straight to a number too
+  (`SmsServices.send#SmsMessage` `rich`, a campaign's texts). A card goes as RCS cards on an RCS bridge and as that text (and its picture) on SMS
   and every other bridge. Tap a reply on someone else's card to answer with its words (in a bridged room the buttons
   are the other person's to tap, on their phone); a link opens, a call dials. On a phone the buttons of a message are
   one row that scrolls sideways; on a desktop they wrap. A card is not edited.

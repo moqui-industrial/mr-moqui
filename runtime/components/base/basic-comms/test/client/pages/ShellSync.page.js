@@ -1021,9 +1021,10 @@ test("Compose keeps unsaved changes open without an identity or after storage fa
     }
 });
 
-test("a revoked key holds what waits, each saying to sign in again; a held item stops no other", async () => {
+test("a revoked key holds what waits, each saying to sign in again; a held item stops no other; a stuck one says why", async () => {
     server.online = true;
-    ops.push({ id: "h1", kind: "chat-send", state: "held", attempts: 1, createdMs: Date.now(), payload: { chatRoomId: "R1", text: "held for the key", threadRootEventSeq: null } },
+    ops.push({ id: "s1", kind: "chat-send", state: "retry", attempts: 2, error: "Server busy", createdMs: Date.now(), payload: { chatRoomId: "R1", text: "tried twice", threadRootEventSeq: null } },
+        { id: "h1", kind: "chat-send", state: "held", attempts: 1, createdMs: Date.now(), payload: { chatRoomId: "R1", text: "held for the key", threadRootEventSeq: null } },
         { id: "h2", kind: "chat-edit", state: "held", attempts: 1, createdMs: Date.now(), payload: { chatRoomId: "R1", eventSeq: 5, body: "<p>x</p>" } },
         { id: "w1", kind: "chat-send", state: "queued", attempts: 0, createdMs: Date.now() + 1, payload: { chatRoomId: "R1", text: "after it", threadRootEventSeq: null } },
         { id: "h3", kind: "mail-send", state: "held", attempts: 1, createdMs: Date.now(), payload: { clientRef: "h3", fields: { subject: "Held mail", fromValue: "acct1" } } });
@@ -1034,6 +1035,11 @@ test("a revoked key holds what waits, each saying to sign in again; a held item 
     assert.ok((await until(() => change("chat-edit", "held"), "the held edit")).textContent.includes("Edit: waiting, sign in again to send it"));
     const after = await until(() => document.querySelector(".m-chat-pending[data-client-ref='w1']"), "the next message");
     assert.equal(after.getAttribute("data-pending"), "waiting");
+    // after two tries a waiting message says why and offers Retry and Delete, never a silent "Waiting to send"
+    const stuck = await until(() => document.querySelector(".m-chat-pending[data-client-ref='s1'][data-pending='waiting']"), "the stuck message");
+    assert.ok(stuck.textContent.includes("Not sent yet: Server busy · trying again"), stuck.textContent);
+    assert.ok(stuck.textContent.includes("Retry") && stuck.textContent.includes("Delete"), stuck.textContent);
+    assert.ok(!after.textContent.includes("Retry"), after.textContent);
     await open("/qapps/BasicComms/Inbox", "mail");
     const mail = await until(() => Array.from(document.querySelectorAll(".m-inbox-outbox-item")).find((item) => item.textContent.includes("Held mail")), "the held mail");
     assert.ok(mail.textContent.includes("Waiting: sign in again to send it"));
@@ -1768,6 +1774,16 @@ test("the notification check shows the device's state, a fix for each item that 
         row("dialAccount").querySelector("button").click();
         row("contacts").querySelector("button").click();
         assert.deepEqual(fixes.slice(-2), ["callingAccounts", "contacts"]);
+        // turned off in Android's Calling accounts (disabled): said so, with the same fix; not registered (off): no row
+        state = Object.assign({}, state, { dialAccount: "disabled" });
+        await root.readPushCheck();
+        await until(() => !row("dialAccount").textContent.includes("If it is not on yet"), "the calling account turned off");
+        assert.ok(row("dialAccount").textContent.includes("Turn on MR Moqui under Calling accounts in the phone settings"));
+        row("dialAccount").querySelector("button").click();
+        assert.deepEqual(fixes.slice(-1), ["callingAccounts"]);
+        state = Object.assign({}, state, { dialAccount: "off" });
+        await root.readPushCheck();
+        await until(() => !row("dialAccount"), "not registered: no row");
         state = Object.assign({}, state, { dialAccount: "on", contacts: true });
         await root.readPushCheck();
         await until(() => !row("contacts").querySelector("button"), "the contacts allowed");
@@ -1786,6 +1802,70 @@ test("the notification check shows the device's state, a fix for each item that 
         delete desktop.pushCheck;
         delete desktop.pushCheckFix;
         delete desktop.pushTest;
+    }
+});
+
+// plans/Comms-Messaging2.md §1: the palette's Recent and Saved finds in the shell are the server's screens it opened in app
+// windows, titled and with their saved finds from their menu data (as the web's), kept in the account's storage
+test("the palette's Recent and Saved finds: the screens opened in app windows, from their menu data, kept for the account", async () => {
+    await open("/qapps/BasicComms/Chat?chatRoomId=R1", "chat");
+    answers["/qapps/menuData/Orders/FindOrder"] = () => [{ title: "Orders", pathWithParams: "/qapps/Orders", savedFinds: [] },
+        { title: "Find Order", pathWithParams: "/qapps/Orders/FindOrder", savedFinds: [{ title: "Open orders", pathWithParams: "/qapps/Orders/FindOrder?formListFindId=F1" }] }];
+    try {
+        root.setUrl("/qapps/Orders/FindOrder?statusId=open");
+        await until(() => root.paletteSavedFinds.length, "the screen's saved finds");
+        assert.deepEqual(root.paletteRecent[0], { title: "Orders - Find Order", url: "/qapps/Orders/FindOrder?statusId=open" });
+        assert.deepEqual(root.paletteSavedFinds[0], { title: "Open orders", subtitle: "Find Order", icon: "sym_o_saved_search",
+            url: "/qapps/Orders/FindOrder?formListFindId=F1" });
+        assert.equal(root.view, "chat", "the shell's own screen stays; the comms screens are not Recent");
+        assert.ok(String(localStorage.getItem(moqui.scopedKey("moqui.shell.recent"))).includes("formListFindId=F1"), "kept for the account");
+    } finally {
+        delete answers["/qapps/menuData/Orders/FindOrder"];
+        root.recentScreens = [];
+        localStorage.removeItem(moqui.scopedKey("moqui.shell.recent"));
+    }
+});
+
+// plans/Comms-Messaging2.md §1: another person's request to verify while no encrypted room shows it: the shell asks in its own
+// dialog where no screen shows it (Accept takes it and opens My devices; Not now cancels it), and leaves it to Chat, which
+// shows it outside an encrypted room too; never in two dialogs
+test("another person's request to verify: the shell's dialog where nothing shows it, Chat's outside an encrypted room, never both", async () => {
+    const crypto = moqui.crypto;
+    const kept = { verification: crypto.verification, list: crypto.state.verifications };
+    const steps = [];
+    crypto.verification = (flowId, action) => { steps.push(flowId + ":" + action); return Promise.resolve(); };
+    answers["/apps/BasicComms/Settings/Devices/peerNames"] = () => ({ nameMap: { bob: "Bob" } });
+    answers["/apps/BasicComms/Settings/Devices/devices"] = () => ({ deviceList: [] });
+    answers["/apps/BasicComms/Settings/Devices/keySettings"] = () => ({ verifiedDevicesOnly: false });
+    const flow = (flowId, extra) => Object.assign({ flowId, otherUserId: "bob", otherDeviceId: "BOBDEV", weStarted: false, phase: "requested", ready: false,
+        done: false, cancelled: false }, extra || {});
+    const asking = () => document.querySelector(".m-shell-verify-ask");
+    try {
+        await open("/qapps/BasicComms/Inbox", "mail");
+        crypto.state.verifications = [flow("V1")];
+        await until(() => asking() && asking().textContent.includes("Bob asks to verify this device"), "the shell's dialog, with their name");
+        button(asking(), "Not now").click();
+        await until(() => !asking(), "Not now closes it");
+        assert.deepEqual(steps, ["V1:cancel"], "and cancels the request");
+        crypto.state.verifications = [flow("V1", { cancelled: true }), flow("V2")];
+        await until(() => asking(), "the next request");
+        // Chat shows it itself, in a room that is not encrypted: the shell's dialog closes unanswered
+        await open("/qapps/BasicComms/Chat?chatRoomId=R1", "chat");
+        await until(() => !asking(), "the shell leaves it to Chat");
+        await until(() => document.querySelector(".m-chat-other-request[data-flow='V2']"), "Chat's dialog");
+        assert.deepEqual(steps, ["V1:cancel"], "nothing answered by the shell");
+        // Chat gone, the request still open: asked here again; Accept takes it and opens My devices, where it goes on
+        await open("/qapps/BasicComms/Inbox", "mail");
+        await until(() => asking(), "asked again once Chat is gone");
+        button(asking(), "Accept").click();
+        await until(() => root.view === "devices", "My devices");
+        assert.deepEqual(steps, ["V1:cancel", "V2:accept"]);
+        await until(() => !asking(), "not asked again on My devices");
+    } finally {
+        crypto.state.verifications = kept.list || [];
+        crypto.verification = kept.verification;
+        ["peerNames", "devices", "keySettings"].forEach((name) => { delete answers["/apps/BasicComms/Settings/Devices/" + name]; });
+        root.goHome();
     }
 });
 

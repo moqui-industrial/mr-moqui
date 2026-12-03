@@ -57,8 +57,6 @@ pub(crate) use login::login_user_local;
 #[cfg(test)]
 pub(crate) use login::note_recent_auth;
 pub use login::stamp_value;
-pub use login::{make_presenter_key, sign_in_presenter_key, PRESENTER_KEY_SCOPE};
-pub(crate) use login::stop_key_location_shares;
 pub use login::{account_may_sign_in, account_open, user_account_closed, username_account_closed};
 pub use login::{app_password_key, credential_user, APP_PASSWORD_SCOPES};
 pub use login::{
@@ -75,8 +73,10 @@ pub use login::{
 };
 pub use login::{check_counted_code, count_failed_login, take_factor_code};
 pub use login::{last_auth_millis, last_strong_auth_millis, recent_auth, strong_recent_auth};
+pub use login::{make_presenter_key, sign_in_presenter_key, PRESENTER_KEY_SCOPE};
 pub use login::{now_effective_millis, value_millis};
 pub use login::{now_effective_value, now_millis};
+pub(crate) use login::{revoke_key_app_passwords, stop_key_location_shares};
 pub(crate) use login::{AUTHC_FACTOR_REQUIRED, PRE_AUTHC_USERNAME};
 pub use moqui_entity::period::period_range;
 pub use password::{hash_login_key, hash_password, scram_sha256_verifier};
@@ -89,7 +89,8 @@ pub(crate) use session::Memory;
 pub use session::{
     bind, csrf_token, current_log_actor, current_user_id, current_username, end_request, end_user_sessions,
     end_user_visit, error_parameters, flash_messages, format_session_cookie, format_visitor_cookie, http_log_identity,
-    invalidate, is_anonymous, live_session_user_id, locale, saved_parameters, screen_history, session_attribute_values,
+    invalidate, is_anonymous, live_session_user_id, locale, presenter_mark_of, saved_parameters, screen_history,
+    session_attribute_values,
     session_attributes, session_cookie_name, set_current_log_actor, set_session_attribute, set_session_attribute_json,
     time_zone, verify_session_cookie, visit_id, visitor_id, HttpLogIdentity, SessionCookies, SessionGuard,
     SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, VISITOR_COOKIE_NAME,
@@ -164,7 +165,7 @@ pub fn as_user<T>(user_id: &str, work: impl FnOnce() -> T) -> Option<T> {
             None
         }
     }?;
-    // a command over a mesh keeps its mark in the user's context too (plans/Chat-Mesh.md §4.6)
+    // a command over a mesh keeps its mark in the user's context too (plans/archive/Chat-Mesh.md §4.6)
     let mesh = ExecutionContext::with_current(ExecutionContext::mesh_origin).flatten();
     let ctx = factory.new_context();
     let _entered = ctx.enter();

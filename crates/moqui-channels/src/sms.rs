@@ -201,8 +201,9 @@ pub struct Outgoing<'a> {
     pub text: Option<&'a str>,
     /// The files' addresses, one per attachment in order, for the provider to fetch.
     pub media_urls: &'a [String],
-    /// An RCS send ([`Channel::Rcs`]) may go as SMS or MMS from our number when the phone takes no RCS: the bridge's
-    /// `smsFallback` (true when not set). Always true for an SMS provider, where it means nothing.
+    /// An RCS send ([`Channel::Rcs`]) may go as SMS or MMS from our number when the phone takes no RCS
+    /// ([`may_fall_back`]: the message's or its room's RCS only, else the bridge's `smsFallback`, true when not set).
+    /// Always true for an SMS provider, where it means nothing.
     pub fallback: bool,
     /// An RCS send's cards and suggestions ([`rich`]), its `text` the fallback; none for an SMS provider, which sends
     /// the fallback and the first picture.
@@ -354,6 +355,10 @@ pub struct Inbound {
     pub location: Option<Location>,
     /// The payload of a suggestion the person tapped (RCS; R2's chips answer to it).
     pub postback: Option<String>,
+    /// An RCS message to the business agent, which names no number of ours: [`Self::our_number`] is the bridge's home
+    /// number, and `receive#Sms` takes the person's own number of the bridge (the one of their latest conversation
+    /// on it), so a bridge of several numbers answers each person from the number they know.
+    pub to_agent: bool,
     /// The provider account the payload names (Twilio's `AccountSid`, Sinch's `project_id/app_id`): an RCS bridge hands
     /// a text to a number of an SMS bridge only of this same account ([`SmsProvider::account_of`]).
     pub account: Option<String>,
@@ -609,6 +614,24 @@ pub trait SmsProvider: Send + Sync + Sized + 'static {
         let _ = (client, config, settings, ours, theirs);
         Ok(())
     }
+    /// Tell `theirs` that a user of ours read their message `remote_event_id` (an RCS provider's read receipt from the
+    /// business: Sinch's `read_message_event`), through `client`; nothing when the provider has none (Twilio documents
+    /// none for RCS). Nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it was not sent.
+    fn send_read(
+        &self,
+        client: &RestClient,
+        config: &Self::Config,
+        settings: &Settings,
+        theirs: &str,
+        remote_event_id: &str,
+    ) -> Result<(), String> {
+        let _ = (client, config, settings, theirs, remote_event_id);
+        Ok(())
+    }
     /// The contents this provider made for sends before `before_millis` (ours by their name: Twilio's `moqui-...`
     /// Contents), for the sweep of those no delivery keeps. None by default.
     ///
@@ -760,6 +783,18 @@ pub fn sms_fallback(config: &Json) -> bool {
     !config
         .get("smsFallback")
         .is_some_and(|value| value.as_bool() == Some(false) || value.as_str() == Some("false"))
+}
+
+/// The delivery note of an RCS only send (`ChatBridgeDelivery.deliveryNote`).
+pub const RCS_ONLY_NOTE: &str = "rcsOnly";
+
+/// Whether an RCS send of `request` may fall back to SMS or MMS (plans/Comms-Messaging2.md §1): the message's own
+/// choice, else its room's ([`DeliveryRequest::rcs_only`]), else the bridge's [`sms_fallback`].
+pub fn may_fall_back(request: &DeliveryRequest, config: &Json) -> bool {
+    match request.rcs_only {
+        Some(only) => !only,
+        None => sms_fallback(config),
+    }
 }
 
 /// Whether an HTTP error is one the provider never got: the connection could not be made.
@@ -970,7 +1005,7 @@ impl<P: SmsProvider> ChatBridgeAdapter for SmsAdapter<P> {
             group_max: u32::try_from(self.provider.group_max()).unwrap_or(u32::MAX),
             // the MMS limit of the bridge's text, which the composer fits a photo under (phase 21)
             media_max_bytes: self.settings(bridge).max_media_bytes,
-            // a text's sender is a phone number, which can be forged: no chat commands from it (plans/Chat-Mesh.md §4.5)
+            // a text's sender is a phone number, which can be forged: no chat commands from it (plans/archive/Chat-Mesh.md §4.5)
             sender_verified: false,
             text_max: 0,
             // a text to a person or a group of people, never a room another server relays: no marks (§4.13)
@@ -1052,13 +1087,39 @@ impl<P: SmsProvider> ChatBridgeAdapter for SmsAdapter<P> {
             return Ok(());
         };
         // a STOP ends every contact, a typing indicator too; and none to a person we never sent a message
-        if opted_out(&ours, &theirs)? || !messaged(&bridge.chat_bridge_id, external_room_id)? {
+        if opted_out(&bridge.chat_bridge_id, &ours, &theirs)? || !messaged(&bridge.chat_bridge_id, external_room_id)? {
             return Ok(());
         }
         let settings = self.settings(bridge);
         let config = self.provider.config(&bridge.config);
         self.provider
             .send_typing(self.client(settings.allow_internal), &config, &settings, &ours, &theirs)
+    }
+
+    fn read(&self, bridge: &BridgeInfo, external_room_id: &str, remote_event_id: &str) -> Result<(), String> {
+        if self.provider.channel() != Channel::Rcs || !read_on(&bridge.config) {
+            return Ok(());
+        }
+        // a pair only (RBM has no groups), and never a room's text member
+        if member_of(external_room_id).is_some() {
+            return Ok(());
+        }
+        let Some((ours, theirs)) = pair_of(external_room_id) else {
+            return Ok(());
+        };
+        // a STOP ends every contact, a read receipt too
+        if opted_out(&bridge.chat_bridge_id, &ours, &theirs)? {
+            return Ok(());
+        }
+        let settings = self.settings(bridge);
+        let config = self.provider.config(&bridge.config);
+        self.provider.send_read(
+            self.client(settings.allow_internal),
+            &config,
+            &settings,
+            &theirs,
+            remote_event_id,
+        )
     }
 
     fn delete_content(&self, bridge: &BridgeInfo, content_id: &str) -> Result<(), String> {
@@ -1241,10 +1302,19 @@ impl<P: SmsProvider> SmsAdapter<P> {
             theirs,
             text: words,
             media_urls: &media_urls,
-            fallback: !rcs || sms_fallback(&bridge.config),
+            fallback: !rcs || may_fall_back(request, &bridge.config),
             rich: rich.as_ref(),
             fallback_image,
         };
+        // an RCS only send says so in its Info, and a failed report of it says why (note#DeliveryReceipt); noted first,
+        // so a note the send makes (richRefused) is the one kept
+        if rcs && !out.fallback {
+            note_delivery(bridge, &request.chat_bridge_delivery_id, RCS_ONLY_NOTE, "");
+        } else if rcs && request.attempt > 1 {
+            // an earlier try was RCS only and this one may fall back (the room or the message changed): its note goes,
+            // so a failed report is not called RCS only
+            clear_delivery_note(bridge, &request.chat_bridge_delivery_id, RCS_ONLY_NOTE);
+        }
         let config = self.provider.config(&bridge.config);
         let outcome = self
             .provider
@@ -1318,7 +1388,8 @@ impl<P: SmsProvider> SmsAdapter<P> {
     /// (the payload's, the RCS bridge's and the SMS bridge's account the same), and only inside this bridge's verified
     /// webhook (its mark); else it is left, before anything is kept, and logged.
     fn handover(&self, bridge: &BridgeInfo, text: &Inbound) -> Handover {
-        if self.provider.channel() != Channel::Rcs {
+        // a message to the agent names no number of ours: it is this bridge's, whose number receive#Sms picks
+        if self.provider.channel() != Channel::Rcs || text.to_agent {
             return Handover::Here;
         }
         let read = || -> Result<Option<(BridgeInfo, bool)>, moqui_lib::error::Error> {
@@ -1554,6 +1625,21 @@ pub fn note_delivery(bridge: &BridgeInfo, delivery_id: &str, code: &str, text: &
     }
 }
 
+/// Clears the note `code` of delivery `delivery_id` when an earlier try left it (note#DeliveryContent clearNoteCode).
+fn clear_delivery_note(bridge: &BridgeInfo, delivery_id: &str, code: &str) {
+    if delivery_id.is_empty() {
+        return;
+    }
+    let parameters = BTreeMap::from([
+        ("chatBridgeId".to_string(), Value::string(&bridge.chat_bridge_id)),
+        ("chatBridgeDeliveryId".to_string(), Value::string(delivery_id)),
+        ("clearNoteCode".to_string(), Value::string(code)),
+    ]);
+    if let Err(error) = crate::call("org.moqui.chat.ChatBridgeServices.note#DeliveryContent", parameters) {
+        tracing::warn!("delivery {delivery_id}: its note {code} was not cleared: {error}");
+    }
+}
+
 /// Whether a message of ours ever reached the network for the mapping `external_room_id` of bridge `bridge_id` (an
 /// accepted delivery): a typing indicator goes only to a person we wrote to.
 fn messaged(bridge_id: &str, external_room_id: &str) -> Result<bool, String> {
@@ -1603,19 +1689,49 @@ pub fn typing_on(config: &Json) -> bool {
         .is_some_and(|value| value.as_bool() == Some(false) || value.as_str() == Some("false"))
 }
 
-/// Whether the person at `theirs` opted out of texts from `ours` (`SmsOptOut`).
-fn opted_out(ours: &str, theirs: &str) -> Result<bool, String> {
+/// An RCS bridge's `readReceipts`: true unless it is false (or the text `false`); a user still sends none until they
+/// choose to (Settings › Chat).
+pub fn read_on(config: &Json) -> bool {
+    !config
+        .get("readReceipts")
+        .is_some_and(|value| value.as_bool() == Some(false) || value.as_str() == Some("false"))
+}
+
+/// Whether the person at `theirs` opted out of texts from `ours` or from any other number of RCS bridge `bridge_id`
+/// (`SmsOptOut`): they write to one agent for all of the bridge's numbers, so a STOP to one holds for all (Sms.js
+/// `optOutNumbers`).
+fn opted_out(bridge_id: &str, ours: &str, theirs: &str) -> Result<bool, String> {
     let Some(facade) = moqui_core::context::ExecutionContext::with_current(|ec| ec.factory().entity()).flatten() else {
         return Err("no entity facade to check the opt-out".to_string());
     };
-    let row = facade
-        .find("moqui.call.SmsOptOut")
-        .and_then(|find| {
-            find.eq("phoneNumber", Value::string(ours))
+    let read = || -> Result<bool, moqui_lib::error::Error> {
+        let mut numbers = vec![ours.to_string()];
+        for row in facade
+            .find("moqui.call.PhoneNumber")?
+            .eq("messagingBridgeId", Value::string(bridge_id))
+            .disable_authz()
+            .list()?
+            .values()
+        {
+            if let Some(number) = row.get("phoneNumber").map(to_plain_string) {
+                if !numbers.contains(&number) {
+                    numbers.push(number);
+                }
+            }
+        }
+        for number in &numbers {
+            let stopped = facade
+                .find("moqui.call.SmsOptOut")?
+                .eq("phoneNumber", Value::string(number))
                 .eq("otherNumber", Value::string(theirs))
+                .eq("optedOut", Value::string("Y"))
                 .disable_authz()
-                .one()
-        })
-        .map_err(|error| format!("the opt-out was not read: {error}"))?;
-    Ok(row.is_some_and(|row| row.get("optedOut").map(to_plain_string).as_deref() == Some("Y")))
+                .count()?;
+            if stopped > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    read().map_err(|error| format!("the opt-out was not read: {error}"))
 }

@@ -90,10 +90,13 @@
     <string name="dial_not_called">This number cannot be called through MR Moqui</string>
     <string name="dial_handoff_title">Call through MR Moqui</string>
     <string name="dial_handoff_text">Tap to open %1$s in the Dialer</string>
+    <string name="ask_phone_numbers_title">Your calling account</string>
+    <string name="ask_phone_numbers_reason">On this version of Android the app can tell whether its calling account is turned on only with the phone numbers permission. The app uses it for that alone: it reads no phone number and sends nothing to the server.</string>
+    <string name="ask_calling_accounts">Calling accounts</string>
     <!-- the vault's device memory (KeyVault.authenticated, plans/archive/Vault-Instances.md V5) -->
     <string name="vault_unlock_title">Open your vault key</string>
     <string name="vault_unlock_reason">Confirm it is you to use the vault key this phone remembers</string>
-    <!-- the account's own mesh radio (MeshRadio.kt, plans/Chat-Mesh.md §4.7, CM10) -->
+    <!-- the account's own mesh radio (MeshRadio.kt, plans/archive/Chat-Mesh.md §4.7, CM10) -->
     <string name="ask_bluetooth_title">Your mesh radio</string>
     <string name="ask_bluetooth_reason">Allow nearby devices so the app can find your mesh radio over Bluetooth and connect to it. The app looks only for mesh radios, never for where you are. When the radio asks to pair, type the PIN it shows, or its default 123456.</string>
     <string name="mesh_bluetooth_refused">Bluetooth is not allowed for the app: allow nearby devices in its settings to use a Bluetooth radio</string>
@@ -108,4 +111,10 @@
     <string name="channel_mesh_radio">Mesh radio</string>
     <string name="mesh_radio_kept_title">Mesh radio connected</string>
     <string name="mesh_radio_kept_text">Kept in the background, so messages by your mesh radio still come</string>
+    <!-- the server's contact books in the phone's contacts (ContactsSync.kt, plans/Comms-Messaging2.md §4); the account
+        type itself is build.gradle.kts's resValue account_type -->
+    <string name="account_label">MR Moqui</string>
+    <string name="account_in_app">Turn the contacts sync on in the MR Moqui app</string>
+    <string name="ask_contacts_sync_title">Contacts on this phone</string>
+    <string name="ask_contacts_sync_reason">Allow contacts so the app can keep the contacts of your MR Moqui account on this phone, in sync both ways with your contact books on the server, for the phone app, the keyboard and the car. Only the contacts under the MR Moqui account are sent to the server; your other contacts stay on this phone.</string>
 </resources>

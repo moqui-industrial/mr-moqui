@@ -67,7 +67,7 @@
         DNS names, comma or space separated; *.example.com takes the subdomains of example.com. Empty allows none. -->
     <client-pages web-hosts="" media-hosts=""/>
 
-    <!-- The apps' LAN path (plans/Chat-Mesh.md §4.8, docs/ui/Desktop-Client.md "Reaching the server on the LAN"): with the
+    <!-- The apps' LAN path (plans/archive/Chat-Mesh.md §4.8, docs/ui/Desktop-Client.md "Reaching the server on the LAN"): with the
         public name out of reach (the provider down, the LAN up) an app connects to a local address of this server with
         the ALPN moqui-lan/1, and this server presents its link key (edge@link-key) there, which the app pinned from
         /qapps/clientConfig. enabled, the path (false: an app stays on the public name); discovery, the DNS-SD responder
@@ -96,7 +96,11 @@
         services a message to an agent goes to, comma separated. held-overdue-days: a held message due longer is failed
         (deviceAway); schedule-user-per-run: the most messages of one sender a run of the schedule job sends.
         groupme-node-max: the GroupMe push connections one node holds; groupme-self-service false keeps users from
-        connecting their own GroupMe. jmp-self-service false keeps users from connecting their own JMP number's texts
+        connecting their own GroupMe; imessage-self-service false keeps users from connecting their own Mac's iMessage
+        (Settings, Chat; plans/Comms-Messaging2.md §5). sim-sync false keeps users from syncing their phone's SIM texts to
+        the server (the phone APK's "Texts on the server", plans/Comms-Messaging2.md §2, docs/interfaces/SIM.md);
+        sim-send-wait-hours: a text sent from another device that the phone has not sent in this many hours fails
+        (phoneUnreachable), and the user may send it again. jmp-self-service false keeps users from connecting their own JMP number's texts
         (Settings, Chat; plans/archive/JMP-Chat.md J3). jmp-client-node-max: the JMP numbers whose JID is on another server
         (sms-jmp-client, J6) one node signs in to at once.
         view-once-days (§18.3 phase 16; ChatExpiryServices): a view-once photo or video not opened by everyone goes this
@@ -109,16 +113,17 @@
         largest picture and its longest side in pixels; pack-max, the stickers of a server pack, server-packs-max the
         server packs; user-packs-max and user-pack-max, the packs a user makes and the stickers in each; uploads-per-hour,
         the stickers a user adds an hour.
-        mesh (plans/Chat-Mesh.md §4.2, docs/interfaces/Chat-Mesh.md): tcp-public-hosts true lets a mesh radio's TCP host
+        mesh (plans/archive/Chat-Mesh.md §4.2, docs/interfaces/Chat-Mesh.md): tcp-public-hosts true lets a mesh radio's TCP host
         be any address; false (the default) keeps it to loopback and private addresses, as a TCP companion radio has no
-        authentication and anyone on its network can use it. Admin commands over a mesh (plans/Chat-Mesh.md §4.6, CM6;
+        authentication and anyone on its network can use it. Admin commands over a mesh (plans/archive/Chat-Mesh.md §4.6, CM6;
         docs/tools/Chat-Commands.md): admin-commands off (the default: no command from a bridged sender), registered (the
         registered commands only) or admin (also the command line's commands and assist, inside an unlocked admin
         session of a registered address; logged at start); any other value is off, logged as an error.
         admin-session-minutes, how long an unlocked session lasts; confirm-seconds, how long a confirmation waits for its
-        number. helper-command (plans/Chat-Mesh.md §4.9, CM11b): the program that drives a radio running Meshtastic,
-        mr-gpl-helper (GPL-3.0, installed by the operator, not bundled; started as a process, never linked), by name on
-        the PATH or by its path. -->
+        number. helper-command (plans/archive/Chat-Mesh.md §4.9, CM11b): the program that drives a radio running Meshtastic,
+        mr-gpl-helper (GPL-3.0, not bundled; started as a process, never linked). The default, or empty, looks for
+        mr-gpl-helper beside the moqui executable first (where ./moq build puts it), then on the PATH; any other value
+        is used as it is, a name on the PATH or a path. -->
     <!-- Wiki boards (Excalidraw): max-image-bytes, one image; max-images, the images of one board; max-total-image-bytes,
         the bytes of all of one board's files together; max-update-bytes and max-document-bytes, one co-editing update
         and the whole co-edited board. -->
@@ -129,7 +134,8 @@
             attachment-max-bytes="26214400" attachment-daily-bytes="1073741824" changes-keep-days="30"
             edit-window-minutes="1440" link-previews="true" link-preview-service=""
             agent-entry-services="org.moqui.agent.AgentServices.handle#ChatMessage" held-overdue-days="7"
-            schedule-user-per-run="20" groupme-node-max="50" groupme-self-service="true" jmp-self-service="true" jmp-client-node-max="50" view-once-days="14"
+            schedule-user-per-run="20" groupme-node-max="50" groupme-self-service="true" imessage-self-service="true" sim-sync="true" sim-send-wait-hours="72"
+            jmp-self-service="true" jmp-client-node-max="50" view-once-days="14"
             expiry-round-limit="2000" contact-service="" otp-keywords="" calendar-uid-domain="chat.moqui">
         <stickers root="dbresource://chat-stickers" max-bytes="524288" max-side="512" pack-max="200" server-packs-max="50"
                 user-packs-max="10" user-pack-max="100" uploads-per-hour="60"/>
@@ -375,13 +381,13 @@
     <calls ring-seconds="45" guest-joins-per-minute="20" transfer-ring-seconds="30" hold-music-location=""
             direct-path="true" forward-ring-seconds="30" forward-max-hops="5">
         <agent url="" token="" token-file="" services=""/>
-        <!-- The Assist presenter (plans/Assist-Presenter.md): enabled lets hosts start one; worker-urls, a comma list of
+        <!-- The Assist presenter (plans/archive/Assist-Presenter.md): enabled lets hosts start one; worker-urls, a comma list of
             browser workers' ws:// URLs this node dials with token (a secret) or token-file; empty starts a child worker
             on this machine (development: it runs as this node's user). server-url is the origin the worker's browser
             opens the server at (empty: https://localhost and the HTTPS port). max-sessions is the child's limit. -->
         <presenter enabled="false" worker-urls="" token="" token-file="" server-url="" max-sessions="2"
-                act-preview-ms="600" confirm-seconds="120" no-host-minutes="5" idle-minutes="30" max-minutes="240"
-                failure-limit="3" act-screenshots="false" warm-browsers="0" external-allow="" external-block=""/>
+                act-preview-ms="600" no-host-minutes="5" idle-minutes="30" max-minutes="240" failure-limit="3"
+                external-allow="" external-block=""/>
         <captions enabled="false" provider="llm" chunk-seconds="5" queue="6" workers="2" timeout-seconds="20"
                 language="" store="false" retention-days="30" prompt-audio=""/>
         <queue tick-seconds="5" prompt-location=""/>
@@ -571,7 +577,7 @@
         <metric name="moqui.security.events" attributes="moqui.security.event"/>
         <metric name="moqui.security.signin_failures" attributes="moqui.user.id"/>
         <metric name="moqui.instance.machine_access" attributes="moqui.instance.id,moqui.instance.environment,moqui.instance.action"/>
-        <!-- A node's mesh radios (plans/Chat-Mesh.md §4.12, CM16), one series per radio by its meshRadioId (at most 16, the
+        <!-- A node's mesh radios (plans/archive/Chat-Mesh.md §4.12, CM16), one series per radio by its meshRadioId (at most 16, the
              rest as one "(other)": crates/moqui-channels/src/mesh/health.rs) -->
         <metric name="moqui.mesh.radio.connected" attributes="moqui.mesh.radio"/>
         <metric name="moqui.mesh.radio.battery_volts" attributes="moqui.mesh.radio"/>
@@ -580,6 +586,7 @@
         <metric name="moqui.mesh.radio.queue_depth" attributes="moqui.mesh.radio"/>
         <metric name="moqui.mesh.radio.queue_oldest_seconds" attributes="moqui.mesh.radio"/>
         <metric name="moqui.mesh.radio.unacknowledged" attributes="moqui.mesh.radio"/>
+        <metric name="moqui.mesh.radio.heard" attributes="moqui.mesh.radio"/>
         <operations record="default" max-names="500">
             <operation service="org\.moqui\..*" record="false"/>
         </operations>
@@ -931,7 +938,9 @@
         Empty, a script on a request worker is limited to the webapp's request-timeout (300 seconds by default), and
         one on a service, job or scheduler thread is not limited, as in Java. script-module-cache: a module
         ec.resource.script loads whose top level only declares (functions, constants, other modules) gives the same value
-        for the rest of the outermost script run, made once; false makes it again at each load. drive-root: the location
+        for the rest of the outermost script run, made once; false makes it again at each load. script-recheck: true
+        has a production server check its script files' modified times as a development one does, so a deploy of script
+        files only needs no restart; false (the default) reads each file once. drive-root: the location
         under which a new personal drive (personal/userId) and a new shared folder drive (shared/driveId) are made
         (FileServices ensure#PersonalDrive, create#Drive); a setting, not a user's preference, so a user does not choose
         where their drive is. sftp-max-read: the largest file the SFTP client (SftpClient getText and getBinary, the
@@ -942,7 +951,8 @@
         other is refused at once; 0 asks each time. -->
     <resource-facade xml-actions-template-location="component://framework/template/XmlActions.groovy.ftl"
             blob-chunk-size="1048576" blob-gc-prune-days="14" dbresource-blob-threshold="65536"
-            image-max-concurrent="2" script-timeout="" script-module-cache="true" drive-root="dbresource://drive"
+            image-max-concurrent="2" script-timeout="" script-module-cache="true" script-recheck="false"
+            drive-root="dbresource://drive"
             collab-max-state-bytes="8388608" sftp-max-read="67108864" pinned-max-age="86400">
         <!-- A drive's share links (FileServices download#PublicShare and upload#PublicShare; SEC-BOS-83, SEC-FIL-06), per
             link and per requester, the counts in a window (ten minutes for a folder's zip, an hour for uploads):
@@ -1728,8 +1738,10 @@
         max-files rolled files of each kind are kept. dir: the log files, moqui.log (all events) and moqui-error.log (warn and error), in a path or runtime:// location;
         empty writes no files. level: the server log on stderr, trace, debug, info, warn or error; color: its header
         color, auto (a terminal, and not NO_COLOR), always or never, files staying plain. The level and color are read
-        before boot from -D and the environment only (moqui_conf__logging__level), then from the conf. -->
-    <logging dir="runtime://log" level="info" color="auto" max-size-mb="100" max-files="30"/>
+        before boot from -D and the environment only (moqui_conf__logging__level), then from the conf. request-log: true
+        logs one line per HTTP request (moqui_host::request_log: method, redacted path, status, time, user, client
+        address, route; no query and no headers), for tracing a client's failing calls. -->
+    <logging dir="runtime://log" level="info" color="auto" max-size-mb="100" max-files="30" request-log="false"/>
 
     <!-- The desktop and mobile apps as clients of a server (plans/archive/Mobile-Desktop.md §6, MD4): what they keep of an
         account's data for offline use. A build embeds its own in its runtime conf (device-mode personal for a person's

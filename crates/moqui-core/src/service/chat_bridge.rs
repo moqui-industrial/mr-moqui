@@ -134,16 +134,16 @@ pub struct Capabilities {
     /// no limit the adapter knows. The composer fits a compressed photo under it (plans/archive/Comms-Messaging.md §18.3 phase 21).
     pub media_max_bytes: i64,
     /// The network proves who sent a message (a mesh direct message from a registered key), so a chat command may be
-    /// taken from it (plans/Chat-Mesh.md §4.5, docs/tools/Chat-Commands.md). False for a network whose sender can be
-    /// forged or is a shared channel: SMS, GroupMe, any channel. The default is false.
+    /// taken from it (plans/archive/Chat-Mesh.md §4.5, docs/tools/Chat-Commands.md). False for a network whose sender
+    /// can be forged or is a shared channel: SMS, GroupMe, any channel. The default is false.
     pub sender_verified: bool,
     /// The most characters of text one message carries on the network; 0 for no limit the adapter knows. A chat
     /// command's answer is cut to it, with `more` for the rest.
     pub text_max: u32,
-    /// The adapter carries relay origin marks (plans/Chat-Mesh.md §4.13, [`RelayMark`]): it sends a relayed message's
-    /// [`DeliveryRequest::relay_mark`] and its input's marks are read. Only an adapter whose network rooms other servers
-    /// relay too (a mesh channel) says so; for any other a mark is neither sent nor read, so a person cannot append one
-    /// to keep a message from this server. The default is false.
+    /// The adapter carries relay origin marks (plans/archive/Chat-Mesh.md §4.13, [`RelayMark`]): it sends a relayed
+    /// message's [`DeliveryRequest::relay_mark`] and its input's marks are read. Only an adapter whose network rooms
+    /// other servers relay too (a mesh channel) says so; for any other a mark is neither sent nor read, so a person
+    /// cannot append one to keep a message from this server. The default is false.
     pub relay_marks: bool,
 }
 
@@ -162,6 +162,11 @@ pub enum WebhookVerification {
     /// and against its URL ([`webhook_public_url`]), and keeps no replay state: a queued item is verified again on each
     /// try, and the queue dedupes by the event id.
     Core { signature_header: &'static str },
+    /// As [`WebhookVerification::Core`], for a network that sends no signature but posts to a URL with a secret in its
+    /// query (BlueBubbles' webhooks, which the adapter registers as `...?secret=<webhookSecret>`): the edge node checks
+    /// only that the query parameter `parameter` is there, the size and the rate caps, and queues the request with its
+    /// URL; the local node's [`ChatBridgeAdapter::verify_webhook`] compares it.
+    CoreQuery { parameter: &'static str },
 }
 
 /// A network's encryption, as its adapter knows it. A bridged room is never end-to-end encrypted on this server: the
@@ -236,7 +241,7 @@ pub struct DeliveryRequest {
     /// The local user who sent it (none for an external actor's event); an adapter checks its own sending rules by it.
     pub sender_user_id: Option<String>,
     /// The short label of the sender's network (`XMPP`, `SMS`) when they are on another bridge than this one: a
-    /// relayed message names them by [`DeliveryRequest::sender_label`] (plans/Chat-Mesh.md §4.13).
+    /// relayed message names them by [`DeliveryRequest::sender_label`] (plans/archive/Chat-Mesh.md §4.13).
     pub origin_network: Option<String>,
     /// The origin mark of a message relayed from another bridge (`q7kab2.m3xdf5`, [`RelayMark`]), only for an adapter
     /// that declares [`Capabilities::relay_marks`], to carry in its network's metadata, else by
@@ -247,6 +252,10 @@ pub struct DeliveryRequest {
     /// The network's id of the message an edit, reaction or delete is about (of the reaction a reaction delete takes
     /// back).
     pub target_remote_id: Option<String>,
+    /// The network's id of the message a message replies to (the event's `replyToEventSeq`), when it reached or came
+    /// from this bridge; none otherwise, and the reply then goes as a plain message (iMessage's inline reply through the
+    /// Private API, plans/Comms-Messaging2.md §5).
+    pub reply_to_remote_id: Option<String>,
     pub reaction_key: Option<String>,
     /// A rich message's cards and suggestions (the event's `content.rich`, plans/archive/Comms-Messaging.md §18.3 phase 13), for
     /// an adapter that sends them (business RCS); `text` and `html` are its fallback, which every other adapter sends.
@@ -260,8 +269,12 @@ pub struct DeliveryRequest {
     pub text_form: Option<String>,
     /// A poll's question and how many options it has (the event's `content.poll` and its `ChatPollOption` rows), for an
     /// adapter that sends a short stub in place of the poll (the mesh's `[poll: <question>? (3 options)]`,
-    /// plans/Chat-Mesh.md CM16); the others send `text` as before.
+    /// plans/archive/Chat-Mesh.md CM16); the others send `text` as before.
     pub poll: Option<PollSummary>,
+    /// Whether a message goes as RCS only on an RCS bridge (plans/Comms-Messaging2.md §1): the message's own choice
+    /// (the event's `content.rcsOnly`), else its room's (`ChatRoom.rcsOnly` Y or N); none leaves it to the bridge's
+    /// `smsFallback`. Every other adapter ignores it.
+    pub rcs_only: Option<bool>,
     /// This attempt's number, from 1.
     pub attempt: i64,
 }
@@ -323,7 +336,7 @@ pub enum DeliveryOutcome {
 
 /// When a delivery that answered [`DeliveryOutcome::Retry`] is tried again, and how often: an adapter's own
 /// ([`ChatBridgeAdapter::retry_schedule`]), [`RetrySchedule::DEFAULT`] unless it says otherwise. A mesh radio out of
-/// range comes back in hours or days, so its schedule is longer (plans/Chat-Mesh.md §4.3).
+/// range comes back in hours or days, so its schedule is longer (plans/archive/Chat-Mesh.md §4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetrySchedule {
     /// The waits in milliseconds after each failed attempt, the first after the first; the last repeats.
@@ -465,6 +478,18 @@ pub trait ChatBridgeAdapter: Send + Sync {
     /// Returns why the indicator was not sent; the caller logs it and goes on.
     fn typing(&self, bridge: &BridgeInfo, external_room_id: &str) -> Result<(), String> {
         let _ = (bridge, external_room_id);
+        Ok(())
+    }
+    /// Tell the other side of `external_room_id` that a user of ours read their message `remote_event_id` (the network's
+    /// id of their latest message, asked only once the user's read marker reached it, since a network's receipt may
+    /// name no message and mark all of theirs read: `send#BridgeRead`, a network whose business sender may send read
+    /// receipts: Sinch's RCS). Nothing is kept or retried. The default sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the receipt was not sent; the caller logs it and goes on.
+    fn read(&self, bridge: &BridgeInfo, external_room_id: &str, remote_event_id: &str) -> Result<(), String> {
+        let _ = (bridge, external_room_id, remote_event_id);
         Ok(())
     }
     /// Delete a content the adapter made at the network for a send (`ChatBridgeDelivery.providerContentId`: a Twilio
@@ -799,7 +824,9 @@ fn check_bridge_token(
 
 /// `get#BridgeCapabilities`: for each bridge of `chatBridgeIdList`, `{edit, delete, reaction, idempotent, encryption,
 /// groupTexts, groupMax, adapter}` (`adapter` false when this build has no adapter for it: then nothing is supported,
-/// and its encryption is `None`; `groupMax` 0 and `groupTexts` false for a network without group texts).
+/// and its encryption is `None`; `groupMax` 0 and `groupTexts` false for a network without group texts); and
+/// `adapterMap`, each name of `adapterNameList` to whether this build has that adapter (Settings › Chat's iMessage,
+/// plans/Comms-Messaging2.md §5).
 fn get_bridge_capabilities(
     parameters: &BTreeMap<String, Value>,
     facade: &EntityFacade,
@@ -840,7 +867,18 @@ fn get_bridge_capabilities(
         .collect();
         map.insert(id, Value::Map(entry));
     }
-    Ok(BTreeMap::from([("capabilityMap".to_string(), Value::Map(map))]))
+    let names = super::shell::user_ids(parameters.get("adapterNameList"));
+    let adapters: moqui_lib::object::ValueMap = names
+        .into_iter()
+        .map(|name| {
+            let built = adapter_named(&factory, &name).is_some();
+            (name, Value::Bool(built))
+        })
+        .collect();
+    Ok(BTreeMap::from([
+        ("capabilityMap".to_string(), Value::Map(map)),
+        ("adapterMap".to_string(), Value::Map(adapters)),
+    ]))
 }
 
 /// `lookup#BridgeNumber`: what the provider of bridge `chatBridgeId` knows of `phoneNumber` (its adapter's
@@ -970,7 +1008,7 @@ pub fn start(factory: &Arc<ExecutionContextFactory>) {
     if state.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    // a server that takes admin commands over a mesh says so (plans/Chat-Mesh.md §4.6)
+    // a server that takes admin commands over a mesh says so (plans/archive/Chat-Mesh.md §4.6)
     super::mesh_admin::log_at_start(factory);
     if let Some(facade) = factory.entity() {
         let context = factory.new_context();
@@ -1742,6 +1780,11 @@ fn request_of(
             )));
         }
     }
+    // a reply's target on this network, when it has one there: never a refusal, the reply goes as a plain message
+    let reply_to_remote_id = match (kind, int_of(event, "replyToEventSeq")) {
+        (DeliveryKind::Message, Some(target)) => sent_or_external_id(facade, &room_id, target, bridge_id)?,
+        _ => None,
+    };
     let html = match kind {
         DeliveryKind::Message | DeliveryKind::Edit => content
             .get("body")
@@ -1808,6 +1851,14 @@ fn request_of(
         },
         _ => None,
     };
+    // RCS only: the message's own choice, else its room's (plans/Comms-Messaging2.md §1)
+    let rcs_only = match kind {
+        DeliveryKind::Message => match content.get("rcsOnly").and_then(serde_json::Value::as_bool) {
+            Some(only) => Some(only),
+            None => room_rcs_only(facade, &room_id)?,
+        },
+        _ => None,
+    };
     Ok(Ok(DeliveryRequest {
         chat_bridge_delivery_id: text_of(row, "chatBridgeDeliveryId").unwrap_or_default(),
         idempotency_key: text_of(row, "idempotencyKey").unwrap_or_default(),
@@ -1824,13 +1875,30 @@ fn request_of(
         relay_mark: origin.mark,
         attachments,
         target_remote_id,
+        reply_to_remote_id,
         reaction_key,
         rich,
         location,
         text_form,
         poll,
+        rcs_only,
         attempt: 0,
     }))
+}
+
+/// A room's RCS only (`ChatRoom.rcsOnly`): Y true, N false, else none.
+fn room_rcs_only(facade: &EntityFacade, room_id: &str) -> Result<Option<bool>, LibError> {
+    let room = facade
+        .find("moqui.chat.ChatRoom")?
+        .eq("chatRoomId", Value::string(room_id))
+        .select_field("rcsOnly")
+        .disable_authz()
+        .one()?;
+    Ok(match room.and_then(|row| text_of(&row, "rcsOnly")).as_deref() {
+        Some("Y") => Some(true),
+        Some("N") => Some(false),
+        _ => None,
+    })
 }
 
 /// How many options the poll of a message has; none when the message has no poll row.
@@ -1893,6 +1961,43 @@ fn remote_id_of(
                 return Ok(text_of(&dependency, "remoteEventId"));
             }
         }
+    }
+    Ok(facade
+        .find(EXTERNAL_EVENT)?
+        .eq("chatRoomId", Value::string(room_id))
+        .eq("eventSeq", Value::I64(target))
+        .eq("chatBridgeId", Value::string(bridge_id))
+        .order_by("createdDate", false)
+        .limit(1)
+        .disable_authz()
+        .list()?
+        .values()
+        .first()
+        .and_then(|row| text_of(row, "externalEventId")))
+}
+
+/// The network's id of event `target` of room `room_id` on bridge `bridge_id`, for a reply: its accepted delivery's
+/// remote id (the first part of a message the network took in several), else its external mapping on the bridge (an
+/// event that came from it). None when it never reached the network.
+fn sent_or_external_id(
+    facade: &EntityFacade,
+    room_id: &str,
+    target: i64,
+    bridge_id: &str,
+) -> Result<Option<String>, LibError> {
+    let sent = facade
+        .find(DELIVERY)?
+        .eq("chatRoomId", Value::string(room_id))
+        .eq("eventSeq", Value::I64(target))
+        .eq("chatBridgeId", Value::string(bridge_id))
+        .eq("statusEnumId", Value::string(ACCEPTED))
+        .disable_authz()
+        .list()?
+        .values()
+        .iter()
+        .find_map(|row| text_of(row, "remoteEventId"));
+    if sent.is_some() {
+        return Ok(sent);
     }
     Ok(facade
         .find(EXTERNAL_EVENT)?
@@ -2059,7 +2164,8 @@ fn push_state(room_id: &str, seq: i64) {
 mod web;
 pub use web::{
     delivery_file, media, media_at, media_token_valid, media_url, replay_finish, replay_take, replay_window_ms,
-    webhook, webhook_public_url, FetchedMedia, MediaFile, Replay, WebhookRequest, WebhookResponse, WEBHOOK_MARK,
+    webhook, webhook_public_url, FetchedMedia, MediaFile, Replay, WebhookRequest, WebhookResponse, QUERY_DIGEST_HEADER,
+    WEBHOOK_MARK,
 };
 
 #[path = "chat_bridge_edge.rs"]
@@ -2071,7 +2177,7 @@ pub use edge::{
 
 #[path = "chat_bridge_provider.rs"]
 mod provider;
-pub use provider::{CONTENT_SWEEP_AGE_MILLIS, TYPING_EVERY_MILLIS};
+pub use provider::{CONTENT_SWEEP_AGE_MILLIS, RCS_READ_PREFERENCE, TYPING_EVERY_MILLIS};
 
 #[path = "chat_bridge_relay.rs"]
 mod relay;

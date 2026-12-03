@@ -582,11 +582,13 @@ fn a_sinch_bridge_refuses_a_group_room() {
         relay_mark: None,
         attachments: Vec::new(),
         target_remote_id: None,
+        reply_to_remote_id: None,
         reaction_key: None,
         rich: None,
         location: None,
         text_form: None,
         poll: None,
+        rcs_only: None,
         attempt: 1,
     };
     match adapter.deliver(&bridge, &request) {

@@ -57,6 +57,8 @@
             value: (nonce) => { if (shellNonce === null) { shellNonce = String(nonce); nonceArrived(); } } });
     }
     const shellAsk = (cmd, args) => nonceReady.then(() => ask(cmd, Object.assign({}, args || {}, { nonce: shellNonce })));
+    // a phone command's arguments: a plain object, else none
+    const simArgs = (args) => (args && typeof args === "object" && !Array.isArray(args) ? args : {});
 
     // fetch with a body, through the host
     const pageFetch = window.fetch.bind(window);
@@ -237,9 +239,9 @@
         kinds: () => ask("outbox_kinds"),
         retry: (id) => ask("outbox_retry", { id: String(id || "") }),
         discard: (id) => ask("outbox_discard", { id: String(id || "") }),
-        // what came by the account's mesh radio, and the mesh's limit while it is the path (plans/Chat-Mesh.md §4.7):
-        // {messages: [{id, chatRoomId, source, senderName, text, sentAt, heardMs}], mesh: {connected, linked, directMax,
-        // follows, peerRooms}}
+        // what came by the account's mesh radio, and the mesh's limit while it is the path (plans/archive/Chat-Mesh.md
+        // §4.7): {messages: [{id, chatRoomId, source, senderName, text, sentAt, heardMs}], mesh: {connected, linked,
+        // directMax, follows, peerRooms}}
         mesh: () => ask("outbox_mesh"),
         on: (fn) => {
             if (typeof fn !== "function") return () => {};
@@ -468,11 +470,14 @@
             password: String(given.password || ""), factor: String(given.factor || "") }),
         signOut: (forget) => shellAsk("client_sign_out", { forget: forget === true }),
         switchAccount: (id) => shellAsk("client_switch_account", { id: String(id) }),
-        // the current account's mesh radio (plans/Chat-Mesh.md §4.7, CM10): action status, set (setting {kind: usb, ble
-        // or tcp, path (the USB device's ids, the Bluetooth address), name, host, port, background}, or null for none),
-        // link, keepKey, restoreKey or devices ({kind}: the USB devices, or the Bluetooth radios a scan finds); answers
-        // {status, linked, devices}
+        // the current account's mesh radio (plans/archive/Chat-Mesh.md §4.7, CM10): action status, set (setting {kind:
+        // usb, ble or tcp, path (the USB device's ids, the Bluetooth address), name, host, port, background}, or null
+        // for none), link, keepKey, restoreKey or devices ({kind}: the USB devices, or the Bluetooth radios a scan
+        // finds); answers {status, linked, devices}
         mesh: (action, setting) => shellAsk("client_mesh", { action: String(action || "status"), setting: setting === undefined ? null : setting }),
+        // the current account's local addresses for a routed network (plans/archive/Chat-Mesh.md §4.8): action status,
+        // or set with addresses (host:port or host); answers {entered, announced, remembered, pinned}
+        lan: (action, addresses) => shellAsk("client_lan", { action: String(action || "status"), addresses: Array.isArray(addresses) ? addresses.map(String) : null }),
         addAccount: () => shellAsk("client_add_account"),
         removeAccount: (id) => shellAsk("client_remove_account", { id: String(id) }),
         openRemote: (path) => shellAsk("client_open_remote", { path: String(path || "") }),
@@ -535,7 +540,36 @@
         contactsSearch: (term) => shellAsk("contacts_search", { term: String(term || "") })
             .then((list) => (Array.isArray(list) ? list : []), () => []),
         contactNames: (numbers) => shellAsk("contact_names", { numbers: (Array.isArray(numbers) ? numbers : []).map(String) })
-            .then((named) => (named && typeof named === "object" && !Array.isArray(named) ? named : {}), () => ({}))
+            .then((named) => (named && typeof named === "object" && !Array.isArray(named) ? named : {}), () => ({})),
+        // ... and their thumbnails as data URLs (never asks), for the avatars of phone rooms
+        contactPhotos: (numbers) => shellAsk("contact_photos", { numbers: (Array.isArray(numbers) ? numbers : []).map(String) })
+            .then((photos) => (photos && typeof photos === "object" && !Array.isArray(photos) ? photos : {}), () => ({})),
+        // the server's contact books synced into the phone's contacts (plans/Comms-Messaging2.md §4): the current account's
+        // state ({available, on, lastSync, error, message}; with offer, offer true once after a sign-in), on (after
+        // moqui.reauth.ensure(); {state}: on, unavailable, permissionDenied, reauthRequired, refused) and off
+        contactsSyncState: (offer) => shellAsk("contacts_sync_state", { offer: offer === true }),
+        contactsSyncOn: () => shellAsk("contacts_sync_enable"),
+        contactsSyncOff: () => shellAsk("contacts_sync_disable"),
+        // the phone APK's SIM texts and default phone app (plans/Comms-Messaging2.md §2, §3; the sim-sms and sim-dialer
+        // builds): each takes a plain object of arguments and answers {unavailable: true} in a build without its part.
+        // state: {sms: {built, held, syncAccount, lost}, dialer: {built, held}}; roleRequest("sms" | "dialer"): after
+        // the app's own dialog, Android's; the threads of the SIM, a page of one, a send, a read and a delete; dial: the
+        // Dialer's Call to the host first ({state: placed | goOn}); callLog: the server's page of calls merged with the
+        // phone's. The page hears the host's words as moqui.sim.told(what, json).
+        sim: Object.freeze({
+            state: () => shellAsk("sim_state"),
+            roleRequest: (role) => shellAsk("sim_role_request", { args: { role: String(role || "") } }),
+            syncSet: (args) => shellAsk("sim_sync_set", { args: simArgs(args) }),
+            importAgain: (args) => shellAsk("sim_import", { args: simArgs(args) }),
+            lines: (args) => shellAsk("sim_lines", { args: simArgs(args) }),
+            threads: (args) => shellAsk("sim_threads", { args: simArgs(args) }),
+            thread: (args) => shellAsk("sim_thread", { args: simArgs(args) }),
+            send: (args) => shellAsk("sim_send", { args: simArgs(args) }),
+            read: (args) => shellAsk("sim_read", { args: simArgs(args) }),
+            remove: (args) => shellAsk("sim_delete", { args: simArgs(args) }),
+            dial: (args) => shellAsk("sim_dial", { args: simArgs(args) }),
+            callLog: (args) => shellAsk("sim_call_log", { args: simArgs(args) })
+        })
     });
     console.info("moqui-mobile: the shell's bridge is ready");
 })();

@@ -117,15 +117,16 @@ own `/qapps`), never both:
 
 As on the desktop ([Desktop-Client](Desktop-Client.md#reaching-the-server-on-the-lan)): with the server's name out of
 reach and the phone on the server's network (its Wi-Fi, or a routed site network), requests and sockets go to a local
-address whose key matches a pin the account learned over the name, tried in the order remembered, entered,
-announced, then DNS-SD; the shell says "On the local network". The connection is moqui-client's own, so Android's
-network security config is not asked. DNS-SD needs multicast, which Android filters while no app holds a
-`WifiManager.MulticastLock`; the app takes none yet, so on the phone the remembered and announced addresses are what
-finds the server.
+address whose key matches a pin the account learned over the name, tried in the order remembered, entered, announced,
+then DNS-SD; the shell says "On the local network", and its account menu's Local network addresses keeps the entered
+ones. The connection is moqui-client's own, so Android's network security config is not asked. DNS-SD needs multicast,
+which Android filters while no app holds a `WifiManager.MulticastLock`: the app takes one (`LanMulticast.kt`, through
+`moqui_client::lan::set_multicast_hold`) for each browse of a second and a half and gives it back after, as holding it
+costs battery (`CHANGE_WIFI_MULTICAST_STATE`, granted at install). Not yet tried on a phone.
 
 ## The mesh radio
 
-The phone's own mesh radio (plans/Chat-Mesh.md §4.7, CM10) is the desktop's
+The phone's own mesh radio (plans/archive/Chat-Mesh.md §4.7, CM10) is the desktop's
 ([Desktop-Client, The mesh radio](Desktop-Client.md#the-mesh-radio)): moqui-client's `mesh` feature, with the account's
 `radio` setting, linking by a code sent from the radio, the outbox's mesh path (the app's line with the `clientRef`'s
 short form, the peer path of a direct room and its filing, the command MAC and its counter), the store's
@@ -167,14 +168,14 @@ Bluetooth and Wi-Fi.
   the first Look for radios, after the app's dialog that says why (`BLUETOOTH_SCAN` with `neverForLocation` and
   `BLUETOOTH_CONNECT` on Android 12 and later; before it the precise location, which a scan needs there). Refused, the
   dialog says so and nothing is saved.
-- **Its position** (plans/Chat-Mesh.md §4.11, CM16). With Send my position as this radio's advert on (off by default),
-  the radio advertises the phone's position from the location share's fixes while one is sent: each fix the share's
-  service hands Rust (`Native.reportLocation`) also goes to `moqui_client::mesh::device_position`, with or without a
-  network, and the radio's thread sets it with a flood advert the first time and after a move of about 110 m and five
-  minutes. Off, or with no share running, nothing is sent; while it is off, only a position this app set is cleared: the
-  app keeps the position it last set (in the account's store, across a restart), and while the radio's advert still
-  carries it the position is cleared and a flood advert says so, tried again each minute; a position another app set is
-  left alone, and clearing cannot erase the copies other radios already keep of an earlier advert.
+- **Its position** (plans/archive/Chat-Mesh.md §4.11, CM16). With Send my position as this radio's advert on (off by
+  default), the radio advertises the phone's position from the location share's fixes while one is sent: each fix the
+  share's service hands Rust (`Native.reportLocation`) also goes to `moqui_client::mesh::device_position`, with or
+  without a network, and the radio's thread sets it with a flood advert the first time and after a move of about 110 m
+  and five minutes. Off, or with no share running, nothing is sent; while it is off, only a position this app set is
+  cleared: the app keeps the position it last set (in the account's store, across a restart), and while the radio's
+  advert still carries it the position is cleared and a flood advert says so, tried again each minute; a position
+  another app set is left alone, and clearing cannot erase the copies other radios already keep of an earlier advert.
 - **In front and in the background.** Without more, the radio is open only while the app is in front: it closes when
   the activity stops (`Native.meshForeground`, `moqui_client::mesh::foreground`) and opens again when it starts, and it
   is not polled; a message whose "waiting" push came while it was closed is fetched at the next push. "Keep the radio
@@ -503,9 +504,12 @@ and `contact_names`.
   as it loads for an account (`Root.qvue` `tellDialAccount`) and tells the host (`call_dial_account`), which keeps the
   accounts that can call (`client/dial.json`) and takes the account away when none can (a sign-out too). Android lists
   it under Calling accounts, where only the user turns it on; the notification check has a row for it, which opens that
-  screen. Telecom tells the app whether it is on only with `READ_PHONE_NUMBERS`, which the app does not ask, so the row
-  (read again at each open of the check) says it is on once a number came through it, and not known again after a
-  number Telecom did not let through or a new registration. An account whose key was revoked elsewhere leaves the
+  screen. Telecom tells an app whether its own account is on with no permission before Android 12 (`getPhoneAccount`)
+  and from Android 15 (`getRegisteredPhoneAccounts`), and on 12 to 14 only with `READ_PHONE_NUMBERS` (declared for
+  those versions alone, `maxSdkVersion` 34). The row, read again at each open of the check, says `on`, `disabled`
+  (registered, not turned on) or, on 12 to 14 without the permission, `registered` (not known, and on once a number
+  came through it). There the row's Calling accounts first asks for the permission, after a dialog that says why (the
+  app reads no phone number with it), whose other button opens Calling accounts. An account whose key was revoked elsewhere leaves the
   list at the next start.
 - **A number dialed with it** (the phone's dialer, a contact's Call) reaches `CallConnectionService` as an outgoing
   call of that account: `DialAccount.dialed` hands the number to Rust (`Native.dialLink`, a nonce for it, two minutes,
@@ -532,6 +536,36 @@ and `contact_names`.
   only; they group nothing (people across networks, [Comms](../tools/Comms.md#people-across-networks)). In a person's
   room the composer's network button opens their ways as a sheet from the bottom, and the People tab's card fills the
   details pane, its Add a full-screen dialog.
+
+## The contacts sync
+
+[plans/Comms-Messaging2.md §4](../../plans/Comms-Messaging2.md); the server side in
+[Sync](../interfaces/Sync.md#the-phones-contacts-sync). Kotlin `ContactsSync`, `ContactsSyncAdapter`,
+`ContactsSyncService`, `ContactsAuthenticator`; Rust `src/contacts.rs` (on `moqui_client::carddav`), commands
+`contacts_sync_enable`, `contacts_sync_disable`, `contacts_sync_state`, `contact_photos`.
+- **On** (the phone check's "Contacts on this phone" row, or the one-time offer after a sign-in to a server with
+  `server.features.contacts`; `client/contacts.json` notes the offer until the account signs out): the page runs
+  `moqui.reauth.ensure()` (the shell loads `WebrootReAuth.js`), then `contacts_sync_enable`: `unavailable` without the
+  server's contact books, before anything is asked; READ_CONTACTS and WRITE_CONTACTS asked by `ContactsSync.ask` after
+  its reason dialog (`permissionDenied` makes nothing); `/qapps/contactsAppPassword` with the device key
+  (`reauthRequired`: the page runs `moqui.reauth.confirm()` and asks once more); the credentials in the key store as
+  `<account>.carddav`, never in AccountManager; an Android account of type `<applicationId>.account` named
+  `username@host` (`accountId` in its user data), syncing automatically, periodically (an hour with a push
+  registration, else 15 minutes) and at once.
+- **Off** (`contacts_sync_disable`): the password revoked, the entry deleted, the account removed with its contacts. A
+  sign-out does the last two with no request; the server ends the password with the device key. A revoked password
+  makes the next sync's 401, and the row says to turn the sync on again.
+- **A sync** (`ContactsSync.perform`): groups (a book each: `SOURCE_ID` href, `SYNC1` ctag, `GROUP_IS_READ_ONLY`) and raw
+  contacts (`SOURCE_ID` href, `SYNC1` etag, `SYNC2` book, `SYNC3` photo id, `SYNC4` thumbnail SHA-256, `DIRTY`,
+  `DELETED`; rows and photo of the dirty ones) go to Rust (`Native.contactsSync`), which answers a plan applied as the
+  sync adapter in batches of 100: clean where `VERSION` is unchanged, groups, deletes, cards, photos last through
+  `RawContacts.DisplayPhoto`. Read-only books' raw contacts are `RAW_CONTACT_IS_READ_ONLY`; the server wins a conflict.
+  No `CONTACTS_STRUCTURE`: the account is Android's writable fallback type.
+- **Changes:** a `contactsChanged` push (FCM in `Push.onMessage` before the chat's hand-off, UnifiedPush in
+  `Push.onOpened`) asks an expedited sync; the app coming to the front syncs an account last tried over 15 minutes ago.
+- **Names and photos:** a ring's sealed `callerNumber` and a chat push's `senderAddress` are looked up with
+  `PhoneBook.lookup` (never asking): the Telecom name, the ring notification's Person icon, the ring screen's photo, and
+  the chat notification's Person; otherwise the push's name. No page shows `contact_photos` yet (phone rooms' avatars).
 
 ## Chat notifications
 
@@ -572,6 +606,15 @@ The chat's pushes are shown by Kotlin with no WebView, also when the push starte
   account, with a conversation shortcut (Android's conversation section). An encrypted room's push has no text ("open
   the app to read it"), and previews off on the server leave it out too. The room the app shows in front (the page
   tells: `chat_room_shown`) shows none.
+- **The sender's face.** A message push carries `senderUserId` (a local sender) and, for an outside sender,
+  `senderAvatarUrl` (`ChatExternalUser.avatarUrl`, https, at most 512 bytes, left out of a payload over 2800 bytes so
+  the sealed push stays under 4096), and neither when it names no sender. The notification's person, and a direct
+  room's conversation shortcut, show the sender's initials on a color of the name as the web draws them
+  (`moqui.avatar`), always and offline; an outside sender's avatar is fetched in the background (`Avatars`: https on
+  port 443 to a public host name, no redirect or cookie, 256 KB, 5 s, kept a day per account, a failure not asked
+  again for an hour), and the notification is shown again with it, silently, while it still shows that message. The
+  server keeps no image of a local user (a theme's `STRT_AVATAR_URL` is a template the browser fills in), so a local
+  sender shows initials. A sign-out removes the account's faces.
 - **Actions.** Reply (inline) and Mark read go to the account's outbox in Rust (`chat-send`, `chat-read`) and
   `FlushWorker` sends them, so they wait for the network; a reply that cannot be queued (the account is gone) shows
   "not sent" with its text and a tap to the room. An encrypted room's Reply opens the room, since the page encrypts.
@@ -603,12 +646,13 @@ The chat's pushes are shown by Kotlin with no WebView, also when the push starte
   maker's task killer is not detected), the full-screen intent, the push service (Firebase, or the UnifiedPush
   distributor, with a Fix to pick one), whether the account's server has this device's registration, the last push
   received, a stop since, the calling account for the phone's dialer and the contacts; each item that is off has a Fix that opens its system setting (battery optimization
-  asks in place). "Send a test notification" asks the server for one (`/qapps/testClientPush`, `send#TestPush`, once a
+  asks in place; the calling account's Fix asks for the phone numbers permission first on Android 12 to 14). "Send a test notification" asks the server for one (`/qapps/testClientPush`, `send#TestPush`, once a
   device in 10 seconds) and shows the time its own push took to arrive (its ack id among the recent ones).
 - **Reminders** (plans/archive/Comms-Messaging.md phase 15). A message reminder comes as a `notification` push (topic
-  `ChatReminder`, its own tag `chat-reminder-<id>`): this app shows its title ("Reminder: Ann in Team") in the Other
-  channel and a tap opens the app, not the message. Its body (the message's start, in a plain room) and the link to the
-  message wait for the app's next change.
+  `ChatReminder`, its own tag `chat-reminder-<id>`): the app shows its title ("Reminder: Ann in Team") and its body (the
+  message's start in a plain room, else the server's words) in the Other channel, and a tap opens the room at the
+  message through a room link the app signs (`ChatRules.notificationRoom`), never the push's web `link`; a notification
+  push that names no room opens the app.
 - **Send later.** A long press on Send opens Send later, with a short vibration. In an encrypted room the app holds the
   message and sends it at its time only while its WebView runs; closed, it sends it when it next opens Chat (the
   message is then marked sent late for the sender).
@@ -824,10 +868,9 @@ system bars hidden, and Back leaves it first (the patched wry `RustWebChromeClie
 What fills each gap of MT1 and MT2 is MT3's record ([Mobile-Desktop](../../plans/archive/Mobile-Desktop.md#android-track-md6)).
 
 - The counts and presence (`setCounts`, `setPresence`) do nothing.
-- A message reminder shows its title only and opens the app, not the message (above, Reminders).
 - UnifiedPush is not checked with a distributor: the emulator has none, and its opening (the account's keys) is the
-  Rust tests'. A real distributor (ntfy) delivering to a phone is not tried yet. A chat push has no sender avatar (a
-  picture would need a fetch the push path does not make).
+  Rust tests'. A real distributor (ntfy) delivering to a phone is not tried yet. A local sender's notification shows initials
+  only: the server keeps no user image (above, The sender's face).
 - Downloads and attachments a server page opens are not saved by the host, and an event stream is answered 503.
 - A form posted by navigation is refused with 405 (above), not sent without its body; the bridge's `fetch` covers the
   webroot's requests.
@@ -841,6 +884,42 @@ What fills each gap of MT1 and MT2 is MT3's record ([Mobile-Desktop](../../plans
 - `openExternal` opens any app's own scheme a server page names, with no gesture or confirmation, as a link to that
   scheme would in a browser that asks no question.
 
+## The default phone app (phone APK)
+
+`crates/tauri-plugin-sim-dialer` ([Comms-Messaging2 §3](../../plans/Comms-Messaging2.md)): `SimInCallService` (managed
+calls only, Telecom rings) and `SimCallActivity` (native, over the lock screen, a CallStyle ring; a dual-SIM call set to
+ask every time offers the SIMs, `phoneAccountSelected`); `SimCalls.place` checks `isEmergencyNumber` first and places an
+emergency number with no account handle. Every number the Dialer hands over reaches it, whatever line was picked (one
+that does not parse is no SIM), and the keypad asks on the main thread, never behind the library. When Android refuses
+the emergency call (the role not held, so no `CALL_PHONE`), the phone's own emergency dialer opens with the number
+(`createLaunchEmergencyDialerIntent` from Android 10, else `ACTION_DIAL` to a dialer that is not the app) and the page
+says so (`sim_dial` answers `dialer`). For 30 minutes after an emergency call every incoming call rings (no Blocked prefix
+or Silence unknown callers holds it) and a ring is answer-only, as in emergency callback mode; overlay taps are not
+dropped on an emergency call's screen (the overlay defence is below Android 12 only). `SimScreeningService` reads the
+Blocked list's copy (`/qapps/phoneScreening`, refreshed at start, at the front and every 6 hours as the unique job
+`moqui-screening`); `SimDialActivity` hands DIAL to the shell's Dialer through `/dial?nonce=` with an account, else
+shows its own keypad; the role after the app's dialog. The Dialer's lines and Recents are `sim_lines` and
+`sim_call_log`; the shell's call bar hears `simCall` (`moqui-sim-told`).
+
+## The phone APK
+
+A second build, a direct download: `./moq android build --phone` (cargo feature `phone` = `sim-sms` + `sim-dialer`,
+crates `tauri-plugin-sim-sms` and `tauri-plugin-sim-dialer`, members of moqui-mobile's workspace), as `org.moqui.phone`
+"MR Moqui Phone", beside the default APK, whose id (`MOQUI_ANDROID_DEFAULT_APP_ID`) its `<queries>` names. Only this
+build merges the plugins' Android libraries, so the default APK has no SMS, call log, call or phone-state permission
+(`android_settings`). The shell's `sim_*` commands are in every build and answer `{unavailable: true}` without their
+part; the plugins reach the app through `SimHost` (`src/sim.rs`, installed by `Native.init(context, dataDir)`), their
+pushes (`sim*` kinds, `simSend`) through `Native.pluginPush`, and a compose from Android through
+`org.moqui.mobile:/sim?nonce=` to Chat (`simTo`, `simText`). The phone check shows "Default texting app", "Texts on the
+server" and "Default phone app". As the default texting app (`sim-sms`), the app lists the phone's SIM threads from Android's message store; a text
+arrives with a notification (Reply, Mark read; a one-time code hidden on the lock screen), and a text from a number on
+a Blocked list is kept but not notified. Taking the role first warns that RCS chats on this SIM fall back to SMS and
+MMS. With Texts on the server on, each thread syncs as a room, and a text written on the desktop goes out through the
+phone (a `simSend` push, or the 15-minute job). A read on the desktop does not yet clear the SIM thread's notification
+on the phone. Chat reads the SIM threads through `moquiDesktop.sim` (threads, thread, send,
+read, remove) and hears `moqui.sim.told('threads' | 'thread' | 'simChanged')`; a compose opens `Chat?simTo=&simText=`.
+Designs: [Comms-Messaging2 §2 and §3](../../plans/Comms-Messaging2.md).
+
 ## Tests
 
 - `cd crates/moqui-mobile && cargo test`: the page check, where a navigation goes, the
@@ -848,6 +927,8 @@ What fills each gap of MT1 and MT2 is MT3's record ([Mobile-Desktop](../../plans
   location's ask from the page and its reports through a stand-in poster (`location_tests.rs`), and the web request's
   and the media relay's checks (`web_tests.rs`, `media_tests.rs`, with no network).
 - `cd crates/moqui-client-tauri && cargo test`: the schemes' answer, with no network.
+- `cd crates/moqui-mobile && cargo test --workspace --features moqui-mobile/phone`: the phone APK's host (`sim.rs`,
+  `screening.rs`) and the plugin crates.
 - `scripts/check-android.sh`: clippy for both Android targets.
 - `./gradlew :app:testUniversalDebugUnitTest` in `gen/android` (`ANDROID_HOME` set): the Kotlin rules' JVM tests
   (`PackageDownloadRules`: the map download's constraints and its resume; `CallRules`: the ring's time, the audio route,

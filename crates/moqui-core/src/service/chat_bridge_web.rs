@@ -117,7 +117,39 @@ impl WebhookRequest {
             .find(|(known, _)| known == name)
             .map(|(_, value)| value.as_str())
     }
+
+    /// Whether the secret a network posted in the URL's query as `parameter` is `secret` (in constant time); for a
+    /// request an edge node queued, whose URL keeps no secret, whether its [`QUERY_DIGEST_HEADER`] is the secret's
+    /// SHA-256. That header is honoured only on a queued request: [`webhook`] drops it from a request that came here.
+    pub fn secret_matches(&self, parameter: &str, secret: &str) -> bool {
+        if secret.is_empty() {
+            return false;
+        }
+        if let Some(given) = self.query(parameter) {
+            return moqui_lib::codec::constant_time_eq(given.as_bytes(), secret.as_bytes());
+        }
+        let Some(digest) = self.header(QUERY_DIGEST_HEADER) else {
+            return false;
+        };
+        let expected = moqui_lib::codec::hex_encode(&<sha2::Sha256 as sha2::Digest>::digest(secret.as_bytes()));
+        moqui_lib::codec::constant_time_eq(digest.trim().as_bytes(), expected.as_bytes())
+    }
+
+    /// A query parameter's first value of the URL it came to, decoded ([`crate::web::form_pairs`]).
+    pub fn query(&self, name: &str) -> Option<String> {
+        let (_, query) = self.url.split_once('?')?;
+        let query = query.split('#').next().unwrap_or_default();
+        crate::web::form_pairs(query)
+            .into_iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
 }
+
+/// The header an edge node's queued webhook carries in place of a secret its network posted in the URL's query
+/// ([`super::WebhookVerification::CoreQuery`]): the secret's SHA-256 in hex, so the queue and the refused webhooks never
+/// keep the secret itself ([`WebhookRequest::secret_matches`]).
+pub const QUERY_DIGEST_HEADER: &str = "x-moqui-query-secret-sha256";
 
 /// What the route answers. `auth_failure` counts the request for the host's web protection, as a refused login does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +280,22 @@ pub struct FetchedMedia {
 /// A request to `/channels/{chatBridgeId}/webhook`, in the current context (the host's request worker): the bridge's
 /// adapter answers it. See the module notes.
 pub fn webhook(factory: &ExecutionContextFactory, bridge_id: &str, request: &WebhookRequest) -> WebhookResponse {
+    // a queued request's digest of its query's secret is the edge queue's alone: never taken from the network's request
+    let stripped;
+    let request = if request.header(QUERY_DIGEST_HEADER).is_some() {
+        stripped = WebhookRequest {
+            headers: request
+                .headers
+                .iter()
+                .filter(|(name, _)| name != QUERY_DIGEST_HEADER)
+                .cloned()
+                .collect(),
+            ..request.clone()
+        };
+        &stripped
+    } else {
+        request
+    };
     let Some(facade) = factory.entity() else {
         return WebhookResponse::text(503, "the server is starting");
     };
@@ -747,9 +795,11 @@ fn store_bridge_media(
 // ---- send#BridgeDirect ----
 
 /// `send#BridgeDirect`: one message straight to bridge `chatBridgeId`'s adapter, to `externalRoomId`, outside any room:
-/// `text`, `idempotencyKey` (made when empty), `senderUserId`. No delivery row is kept and nothing is tried again; the
-/// caller checked what the network's rules need. Out: outcome (accepted, retry, failed, uncertain), remoteEventId,
-/// reasonCode, error.
+/// `text`, `idempotencyKey` (made when empty), `senderUserId`, `rcsOnly`. `rich` (plans/Comms-Messaging2.md §1) is
+/// checked by `ChatRichServices.normalize#Rich` as an app's (its own postbacks and template) with no files, so no
+/// pictures; its text form is then the text, as a room's rich message's is. No delivery row is kept and nothing is tried
+/// again; the caller checked what the network's rules need. Out: outcome (accepted, retry, failed, uncertain),
+/// remoteEventId, reasonCode, error.
 fn send_bridge_direct(
     parameters: &BTreeMap<String, Value>,
     facade: &EntityFacade,
@@ -765,6 +815,22 @@ fn send_bridge_direct(
             ("error".to_string(), text(error)),
         ]))
     };
+    // a rich message: checked and cleaned as an app's, its text form the text (no files: a direct send has no room),
+    // refused before anything of the bridge is asked
+    let mut text = parameters
+        .get("text")
+        .filter(|value| !is_empty(value))
+        .map(to_plain_string);
+    let mut rich = None;
+    if let Some(given) = parameters.get("rich").filter(|value| !is_empty(value)) {
+        match normalize_rich(given) {
+            Ok((clean, fallback)) => {
+                rich = Some(clean);
+                text = Some(fallback);
+            }
+            Err((reason, error)) => return answer("failed", None, Some(&reason), Some(error)),
+        }
+    }
     let Some(row) = facade
         .find(BRIDGE)?
         .eq("chatBridgeId", Value::string(&bridge_id))
@@ -795,6 +861,15 @@ fn send_bridge_direct(
             Some(format!("No chat bridge adapter for {bridge_id} in this build")),
         );
     };
+    let rcs_only = match parameters.get("rcsOnly") {
+        Some(Value::Bool(only)) => Some(*only),
+        Some(value) if !is_empty(value) => match to_plain_string(value).as_str() {
+            "true" | "Y" => Some(true),
+            "false" | "N" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
     let key = param(parameters, "idempotencyKey").unwrap_or_else(|| {
         let mut bytes = [0u8; 12];
         let _ = getrandom::fill(&mut bytes);
@@ -811,10 +886,7 @@ fn send_bridge_direct(
         external_room_id: param(parameters, "externalRoomId").unwrap_or_default(),
         external_thread_id: None,
         kind: DeliveryKind::Message,
-        text: parameters
-            .get("text")
-            .filter(|value| !is_empty(value))
-            .map(to_plain_string),
+        text,
         html: None,
         sender_name: None,
         sender_user_id: param(parameters, "senderUserId"),
@@ -822,11 +894,13 @@ fn send_bridge_direct(
         relay_mark: None,
         attachments: Vec::new(),
         target_remote_id: None,
+        reply_to_remote_id: None,
         reaction_key: None,
-        rich: None,
+        rich,
         location: None,
         text_form: None,
         poll: None,
+        rcs_only,
         attempt: 1,
     };
     match std::panic::catch_unwind(AssertUnwindSafe(|| adapter.deliver(&info, &request))) {
@@ -842,6 +916,54 @@ fn send_bridge_direct(
             Some("uncertain"),
             Some("the adapter failed while it sent".to_string()),
         ),
+    }
+}
+
+/// A direct send's `rich`, by `ChatRichServices.normalize#Rich` as an app's with no files: the clean rich message and its
+/// text form, or the reason code and the error of its refusal (the refusal's errors taken, so the caller sees an
+/// outcome, as for any other failed send).
+fn normalize_rich(given: &Value) -> Result<(serde_json::Value, String), (String, String)> {
+    let parameters = BTreeMap::from([
+        ("rich".to_string(), given.clone()),
+        ("attachmentTypeList".to_string(), Value::List(Vec::new())),
+        ("allowProviderContent".to_string(), Value::Bool(true)),
+    ]);
+    let mark = crate::context::ExecutionContext::with_current(|ec| ec.message().error_mark());
+    let result = crate::service::call::sync_with(
+        "org.moqui.chat.ChatRichServices.normalize#Rich",
+        &parameters,
+        // it reads nothing: outside the caller's transaction, so its refusal marks none for rollback
+        &crate::service::call::CallOptions {
+            ignore_transaction: Some(true),
+            ..crate::service::call::CallOptions::default()
+        },
+    );
+    let errors: Vec<String> = mark
+        .and_then(|mark| crate::context::ExecutionContext::with_current(|ec| ec.message().take_errors_since(mark)))
+        .unwrap_or_default();
+    let out = match result {
+        Ok(out) => out,
+        Err(error) => return Err(("badRich".to_string(), error.to_string())),
+    };
+    let reason = out
+        .get("reasonCode")
+        .filter(|value| !is_empty(value))
+        .map(to_plain_string);
+    let clean = out.get("rich").filter(|value| !is_empty(value));
+    let fallback = out
+        .get("fallbackText")
+        .filter(|value| !is_empty(value))
+        .map(to_plain_string);
+    match (errors.is_empty(), reason, clean, fallback) {
+        (true, None, Some(clean), Some(fallback)) => Ok((moqui_lib::json::to_json(clean), fallback)),
+        (_, reason, ..) => Err((
+            reason.unwrap_or_else(|| "badRich".to_string()),
+            if errors.is_empty() {
+                "The rich message was refused".to_string()
+            } else {
+                errors.join("; ")
+            },
+        )),
     }
 }
 

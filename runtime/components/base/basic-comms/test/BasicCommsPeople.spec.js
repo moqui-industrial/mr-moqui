@@ -6,11 +6,13 @@
 // a typed address cannot probe what the hook knows; one user's changes are theirs alone; an automatic person's key stays
 // when a message comes; the ways come best first (Moqui chat, then the network they wrote on, then SMS, then mail) and a
 // blocked number is never best; the mail line of an outside person comes from the contact's address (find#DirectChatMail)
-// with the hook asked once for both; with the hook's hour used, rename and merge wait. Across networks (plans/Chat-Mesh.md
+// with the hook asked once for both; with the hook's hour used, rename and merge wait. Across networks (plans/archive/Chat-Mesh.md
 // §4.13, CM14): the mesh is a user's last way and never their best, whatever their presence; a radio's name and
 // fingerprint show only with allowPeer and a shared direct room, a key never; a radio is told of only where it follows the
 // room or allows radio to radio, and its way is usable only where it follows; a JID is a person of its own until the
-// viewer merges it. Nothing is sent, and no follow is made for anyone.
+// viewer merges it. A GroupMe direct conversation is its GroupMe user's person (ext:), the room its best way. A synced SIM
+// thread of one number is that number's person (tel:) beside its SMS room, two ways; a sender that is no number is none.
+// Nothing is sent, and no follow is made for anyone.
 // Run: ./moq test basic-comms --spec BasicCommsPeople
 const A = "CHAT_PEOPLE_SPEC_A"
 const B = "CHAT_PEOPLE_SPEC_B"
@@ -148,6 +150,8 @@ spec({
         try { sys(() => ec.resource.script("component://framework/service/org/moqui/call/CallHandling.js").execute("unblockNumber", {phoneNumber: "+15553334009"})) } catch (err) { ec.logger.warn("unblock: " + err) }
         ec.message.clearErrors()
         clearMesh()
+        clearGroupMe()
+        clearSim()
     }
 })
 
@@ -376,7 +380,7 @@ feature("with the hook's asks used, an automatic person's rename waits too", {
     }
 })
 
-// ---- People across networks (plans/Chat-Mesh.md §4.13, CM14): radios and JIDs ----
+// ---- People across networks (plans/archive/Chat-Mesh.md §4.13, CM14): radios and JIDs ----
 // M's radio follows M's direct room with A (M's own choice) and allows nothing else; P's allows radio to radio (allowPeer)
 // and follows nothing; Q's allows it too, but A shares no direct room with Q; R (who blocked A) allows it; A's own radio
 // allows nothing and follows nothing. The server's radio is a MeshRadio row written connected (no radio is opened:
@@ -630,5 +634,104 @@ feature("a JID is a person of its own, from my own conversation with it: never j
         merged.reasonCode == null
         personOf(after, rooms.jidOne).personKey == personOf(after, rooms.withM).personKey
         keys(personOf(after, rooms.jidOne)).includes("xmpp:" + JID_ONE)
+    }
+})
+
+// ---- A GroupMe direct conversation (phase 22, ChatPeople.js roomsOf): the room its adapter makes, mapped dm:<their GroupMe
+// id>, is the person of that bridge's ChatExternalUser, keyed ext:<chatExternalUserId>, named by GroupMe's name ----
+const GROUPME = "CHAT_PEOPLE_SPEC_GROUPME"
+const GROUPME_USER = "CHAT_PEOPLE_SPEC_GM_LEE"
+function clearGroupMe() {
+    sys(() => {
+        const mapped = Array.from(ec.entity.find("moqui.chat.ChatRoomBridge").condition("chatBridgeId", GROUPME).list()).map(
+            row => row.chatRoomId
+        )
+        if (mapped.length)
+            ec.entity.find("moqui.chat.ChatRoomMember").condition("chatRoomId", "in", mapped).updateAll({leftDate: new Date()})
+        ec.entity.find("moqui.chat.ChatRoomBridge").condition("chatBridgeId", GROUPME).deleteAll()
+        ec.entity.find("moqui.chat.ChatExternalUser").condition("chatBridgeId", GROUPME).deleteAll()
+        ec.entity.find("moqui.chat.ChatBridge").condition("chatBridgeId", GROUPME).deleteAll()
+    })
+}
+
+feature(
+    "a GroupMe direct conversation is the person of its bridge's GroupMe user: one person, an ext: address with GroupMe's name, the room its best way",
+    {
+        when() {
+            clearGroupMe()
+            store("moqui.chat.ChatBridge", {
+                chatBridgeId: GROUPME,
+                typeEnumId: "CbtGroupMe",
+                adapterName: "groupme",
+                name: "People spec GroupMe",
+                statusId: "CbsConnected",
+                ownerUserId: A,
+                configJson: JSON.stringify({ownerUserId: A})
+            })
+            const made =
+                sys(() =>
+                    ec.service
+                        .sync()
+                        .name("org.moqui.chat.GroupMeServices.ensure#Room")
+                        .parameters({chatBridgeId: GROUPME, externalRoomId: "dm:7700123", kind: "direct", name: "Lee"})
+                        .call()
+                ) || {}
+            store("moqui.chat.ChatExternalUser", {
+                chatExternalUserId: GROUPME_USER,
+                chatBridgeId: GROUPME,
+                externalUserId: "7700123",
+                displayName: "Lee on GroupMe"
+            })
+            return {made, out: people(A)}
+        },
+        then({made, out}) {
+            made.created
+            const lee = personOf(out, made.chatRoomId)
+            lee != null
+            keys(lee) == "ext:" + GROUPME_USER
+            lee.addresses[0].label == "Lee on GroupMe" && lee.addresses[0].network == "groupme"
+            lee.userId == null
+            lee.best.chatRoomId == made.chatRoomId && lee.best.network == "groupme"
+            // one person for it: no other person holds the room or the key
+            out.personList.filter(person => keys(person).includes("ext:" + GROUPME_USER)).length == 1
+        }
+    }
+)
+
+// ---- A synced SIM thread (plans/Comms-Messaging2.md §2, ChatPeople.js roomsOf): the room Sim.js makes, mapped by the other
+// number alone in E.164, is that number's person (tel:), with the provider's SMS room of the same number a second way; a
+// sender that is no number (x:) is no person ----
+const SIM = "CHAT_PEOPLE_SPEC_SIM"
+function clearSim() {
+    sys(() => {
+        const mapped = Array.from(ec.entity.find("moqui.chat.ChatRoomBridge").condition("chatBridgeId", SIM).list()).map(row => row.chatRoomId)
+        if (mapped.length)
+            ec.entity.find("moqui.chat.ChatRoomMember").condition("chatRoomId", "in", mapped).updateAll({leftDate: new Date()})
+        ec.entity.find("moqui.chat.ChatRoomBridge").condition("chatBridgeId", SIM).deleteAll()
+        ec.entity.find("moqui.chat.ChatBridge").condition("chatBridgeId", SIM).deleteAll()
+    })
+}
+const simRoom = externalRoomId =>
+    sys(() => ec.service.sync().name("org.moqui.chat.SimServices.ensure#Room").parameters({chatBridgeId: SIM, externalRoomId}).call()) || {}
+
+feature("a synced SIM thread of one number is that number's person beside its SMS room, two ways; a sender that is no number is no person", {
+    when() {
+        clearSim()
+        store("moqui.chat.ChatBridge", {chatBridgeId: SIM, typeEnumId: "CbtSim", adapterName: "sim", name: "People spec phone", statusId: "CbsConnected",
+            ownerUserId: A, deviceInstallId: "0123456789abcdef0123456789abcdef"})
+        const thread = simRoom(JANE)
+        const sender = simRoom("x:amazon")
+        return {thread, sender, out: people(A)}
+    },
+    then({thread, sender, out}) {
+        thread.created && sender.created
+        const jane = personOf(out, thread.chatRoomId)
+        jane != null
+        jane.personKey == personOf(out, rooms.jane).personKey
+        keys(jane).includes("tel:" + JANE)
+        // two ways: the SIM thread, with no number of ours, and the provider's SMS room from OURS
+        jane.ways.some((way) => way.kind == "room" && way.network == "sim" && way.chatRoomId == thread.chatRoomId && way.number == JANE && way.fromNumber == null)
+        jane.ways.some((way) => way.kind == "room" && way.network == "sms" && way.chatRoomId == rooms.jane && way.fromNumber == OURS)
+        personOf(out, sender.chatRoomId) == null
     }
 })

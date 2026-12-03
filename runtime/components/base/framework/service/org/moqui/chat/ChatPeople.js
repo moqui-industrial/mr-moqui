@@ -4,10 +4,11 @@
 // org.moqui.chat.ChatPeopleServices, and mailPeople for find#DirectChatMail.
 //
 // A person is one user's grouping of the addresses they reach someone by: user:userId (a user of this server), tel:+E.164
-// (an outside number: its SMS and RCS rooms), email:address, ext:chatExternalUserId (a person on a bridge's network,
+// (an outside number: its SMS, RCS and SIM rooms), email:address, ext:chatExternalUserId (a person on a bridge's network,
 // GroupMe) and xmpp:bare JID (a person on another XMPP server). The people of a user are made, each time, from:
-// 1. the user's rooms: a direct room of two (user:), a pair room of one outside number (tel:), a GroupMe direct
-//    conversation (ext:), a conversation with a JID through XMPP federation (xmpp:, plans/Chat-Mesh.md §4.13, CM14);
+// 1. the user's rooms: a direct room of two (user:), a pair room of one outside number (tel:), a synced SIM thread of one
+//    number (tel:, plans/Comms-Messaging2.md §2; a sender that is no number, x:, and a group, g:, are no one's), a GroupMe
+//    direct conversation (ext:), a conversation with a JID through XMPP federation (xmpp:, plans/archive/Chat-Mesh.md §4.13, CM14);
 // 2. the user's own rows (ChatPerson, ChatPersonAddress), which win: an address with a row is in that row's person;
 // 3. the contacts hook (find#ContactPeople, the app's contacts the user can see), asked only about the addresses of the
 //    user's rooms that have no row, which joins those it knows into one person and brings their other addresses. Its
@@ -29,11 +30,12 @@
 //   (ChatAddress) and those radios' follows of that room (MeshFollow); nothing here reaches the person;
 // - a JID is an address only through the viewer's own conversation with it, and joins another address only by the
 //   viewer's own merge: never by its name, its local part or its server (no automatic merge of different people);
-// - a user's radios (ChatAddress, plans/Chat-Mesh.md §4.13, CM14) show only to a viewer they share a direct room with,
-//   and only a radio that follows that room (their own choice) or whose user lets the people of their direct rooms write
-//   to it radio to radio (allowPeer): a radio that does neither is not told of at all. Its name and fingerprint only with
-//   allowPeer, as the client config gives those people the keys. A key is never shown here; a user's own radios are
-//   theirs in Settings, Chat, Mesh. A user the viewer blocked, or who blocked the viewer or is refused them, has none.
+// - a user's radios (ChatAddress, plans/archive/Chat-Mesh.md §4.13, CM14) show only to a viewer they share a direct
+//   room with, and only a radio that follows that room (their own choice) or whose user lets the people of their direct
+//   rooms write to it radio to radio (allowPeer): a radio that does neither is not told of at all. Its name and
+//   fingerprint only with allowPeer, as the client config gives those people the keys. A key is never shown here; a
+//   user's own radios are theirs in Settings, Chat, Mesh. A user the viewer blocked, or who blocked the viewer or is
+//   refused them, has none.
 //
 // Failure tolerance: the hook failing or skipped (the hour's asks used) leaves the people of the rooms and rows; a change
 // that needs the hook's grouping (merge, rename) is then refused, so no partial rows are written. A room whose mapping
@@ -67,7 +69,7 @@ const MAX_ROOMS = 200
 const HOOK_PER_HOUR = 60
 /** The most new texts a person's number offers (one a number of the user's). */
 const MAX_TEXT_WAYS = 3
-const NETWORKS = { CbtSms: 'sms', CbtRcs: 'rcs', CbtGroupMe: 'groupme', CbtXmpp: 'xmpp' }
+const NETWORKS = { CbtSms: 'sms', CbtRcs: 'rcs', CbtGroupMe: 'groupme', CbtXmpp: 'xmpp', CbtIMessage: 'imessage', CbtSim: 'sim' }
 /** The mesh networks of a registered radio (ChatAddress.networkEnumId), by the name an app reads. */
 const MESH_NETWORKS = { MnMeshCore: 'meshcore', MnMeshtastic: 'meshtastic' }
 /** The kinds of address the contacts hook may answer: anything else in its answer is left out. */
@@ -140,7 +142,7 @@ function normalKey(text) {
 
 /**
  * The rooms of me that are one person's, the MAX_ROOMS newest in sight (one query): each {chatRoomId, addressKey, network
- * (moqui, sms, rcs, groupme, xmpp), encrypted, fromNumber, lastMessageDate, lastInboundDate, notConnected, chatBridgeId}. A
+ * (moqui, sms, rcs, groupme, xmpp, imessage, sim), encrypted, fromNumber, lastMessageDate, lastInboundDate, notConnected, chatBridgeId}. A
  * fixed number of queries whatever the count of rooms: the rooms, the direct rooms' members, the mappings, their
  * bridges, the GroupMe people, the latest message from the other side.
  */
@@ -205,6 +207,10 @@ function roomsOf(me) {
         // mapping is its own JID, with no '/', and is no one's
         const [ours, theirs] = external.toLowerCase().split('/')
         if (room.roomTypeEnumId === 'CrtExternal' && ours && ours.includes('@') && theirs && JID.test(theirs)) addressKey = 'xmpp:' + theirs
+      } else if (network === 'sim') {
+        // a SIM thread on the user's phone (Sim.js): the other number alone, in E.164, with no number of ours (the SIM's is
+        // the phone's); a sender that is no number (x:) and a group (g:) are no person, as a group text is not
+        if (room.roomTypeEnumId === 'CrtExternal' && /^\+[0-9]{5,15}$/.test(external)) addressKey = 'tel:' + external
       } else if (room.roomTypeEnumId === 'CrtExternal') {
         const [ours, theirs] = external.split('/')
         if (ours && theirs && !theirs.includes(',') && /^\+[0-9]{5,15}$/.test(theirs)) { addressKey = 'tel:' + theirs; fromNumber = ours }
@@ -380,7 +386,7 @@ function addressOf(person, key, externalOf) {
 
 /**
  * The person's ways, in order, the best first and marked (plans/archive/Comms-Messaging.md §18.3 phase 22; the mesh,
- * plans/Chat-Mesh.md §4.13, CM14).
+ * plans/archive/Chat-Mesh.md §4.13, CM14).
  */
 function waysOf(person, context) {
   if (person.userId && context.blockedUsers.has(person.userId)) return { ways: [], best: null, blocked: true }
@@ -425,15 +431,16 @@ function waysOf(person, context) {
   // the mesh: a user's radio, through our direct room, always listed last
   const mesh = meshWayOf(person, context.mesh)
   if (mesh) ways.push(mesh)
-  // the best: Moqui chat; else the network they last wrote on; else the SMS room with the latest message from either side,
-  // else a new text; else an RCS room or an XMPP conversation; else mail
+  // the best: Moqui chat; else the network they last wrote on; else the SMS or synced SIM room with the latest message from
+  // either side (a SIM thread beside the provider's SMS rooms: the newest wins), else a new text; else an RCS room, a GroupMe
+  // direct conversation or an XMPP conversation; else mail
   let best = ways.find((way) => way.network === 'moqui' && usable(way)) || null
   if (!best) {
     const wrote = ways.filter((way) => way.kind === 'room' && way.network !== 'moqui' && usable(way) && way.lastInboundDate)
       .sort((a, b) => b.lastInboundDate - a.lastInboundDate)[0]
-    best = wrote || ways.find((way) => way.kind === 'room' && way.network === 'sms' && usable(way))
+    best = wrote || ways.find((way) => way.kind === 'room' && (way.network === 'sms' || way.network === 'sim') && usable(way))
       || ways.find((way) => way.kind === 'text' && way.network === 'sms' && usable(way))
-      || ways.find((way) => way.kind === 'room' && (way.network === 'rcs' || way.network === 'xmpp') && usable(way))
+      || ways.find((way) => way.kind === 'room' && ['rcs', 'groupme', 'xmpp'].includes(way.network) && usable(way))
       || ways.find((way) => way.kind === 'mail') || null
   }
   // the mesh is the last choice while another way is up, and the best only when none is by what the viewer can see of the
@@ -466,13 +473,13 @@ const FOLLOW_RANK = { notFollowed: 3, notConnected: 2, quiet: 1 }
 const listedRadio = (address, follow) => !!follow || address.allowPeer === 'Y'
 
 /**
- * The person's mesh way, or null (plans/Chat-Mesh.md §4.13, CM14): a user of this server with a registered radio and a
- * plain direct room of ours, reached through that room's follow on the mesh (MeshFollow: what is written there goes to
- * their radio as "tag sender: text"). Listed only for a radio that follows the room or allows radio to radio (allowPeer);
- * else there is no way, and nothing says they have a radio. Usable only where it follows the room, by their own choice
- * (`to <name>` or `follow` from it): else notFollowed, and nothing here makes the follow, which would spend their airtime
- * without their consent; a follow whose server radio is not connected is notConnected, one in its holder's quiet time
- * quiet. The radio's name and fingerprint only with allowPeer; never its key.
+ * The person's mesh way, or null (plans/archive/Chat-Mesh.md §4.13, CM14): a user of this server with a registered
+ * radio and a plain direct room of ours, reached through that room's follow on the mesh (MeshFollow: what is written
+ * there goes to their radio as "tag sender: text"). Listed only for a radio that follows the room or allows radio to
+ * radio (allowPeer); else there is no way, and nothing says they have a radio. Usable only where it follows the room,
+ * by their own choice (`to <name>` or `follow` from it): else notFollowed, and nothing here makes the follow, which
+ * would spend their airtime without their consent; a follow whose server radio is not connected is notConnected, one in
+ * its holder's quiet time quiet. The radio's name and fingerprint only with allowPeer; never its key.
  */
 function meshWayOf(person, mesh) {
   const info = person.userId ? mesh.byUser[person.userId] : null
@@ -860,7 +867,7 @@ const MESH_REFUSALS = {
 }
 
 /**
- * open#MeshWay (plans/Chat-Mesh.md §4.13, CM14), at the moment a mesh way is chosen, by the rule find#ChatPeople lists it
+ * open#MeshWay (plans/archive/Chat-Mesh.md §4.13, CM14), at the moment a mesh way is chosen, by the rule find#ChatPeople lists it
  * by: the signed-in user's plain direct room with one other user, reached on that user's radio only where a radio of
  * theirs follows it (their own `to <name>` or `follow`), its server radio is connected and it is not in its quiet time.
  * No follow is made for them: that would send this room to their radio and spend its airtime without their consent.

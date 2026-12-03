@@ -80,7 +80,7 @@ const isDeviceLeg = (leg) => leg.legTypeEnumId === 'CltSipDevice'
 const isTabLeg = (leg) => !isDeviceLeg(leg) && !['CltPstn', 'CltScreen', 'CltAgent', 'CltBrowser'].includes(leg.legTypeEnumId)
 /** A voice agent's leg (join#AgentLeg): its media is the media node's own, not a socket's. */
 const isAgentLeg = (leg) => leg.legTypeEnumId === 'CltAgent'
-/** The Assist presenter's call tab (join#BrowserLeg, plans/Assist-Presenter.md §2.4): publish-only, never a person in the call. */
+/** The Assist presenter's call tab (join#BrowserLeg, plans/archive/Assist-Presenter.md §2.4): publish-only, never a person in the call. */
 const isBrowserLeg = (leg) => leg.legTypeEnumId === 'CltBrowser'
 /** A native screen share's leg (add#ScreenLeg): it publishes the screen of its page leg's participant and ends with that leg. */
 const isScreenLeg = (leg) => leg.legTypeEnumId === 'CltScreen'
@@ -242,6 +242,14 @@ function directPath(session, legs, participants) {
   if (open.some((leg) => leg.statusId === 'ClsAnswered' && leg.legTypeEnumId !== 'CltWeb')) return false
   const people = participants.filter((p) => open.some((leg) => leg.callParticipantId === p.callParticipantId))
   if (people.length > 2 || people.some((p) => p.identityKindEnumId !== 'CikLocal' || !p.userId)) return false
+  // each person one page in the call, or two while they move it to another device (move#Call: the new leg and the leg it
+  // moves from, until finishMove closes that one), so a move stays on the direct path (plans/Comms-Messaging2.md §1)
+  const pages = open.filter((leg) => leg.statusId === 'ClsAnswered' && isTabLeg(leg))
+  for (const p of people) {
+    const own = pages.filter((leg) => leg.callParticipantId === p.callParticipantId)
+    if (own.length > 2) return false
+    if (own.length === 2 && !own.some((leg) => leg.movedFromLegId && own.some((other) => other.callLegId === leg.movedFromLegId))) return false
+  }
   if (people.some((p) => alwaysRelays(p.userId))) return false
   if (find('moqui.call.CallRecording').condition('callSessionId', session.callSessionId)
     .condition('statusId', 'in', ['CrsRecording', 'CrsPaused']).count() > 0) return false
@@ -801,7 +809,7 @@ function joinAgent(p) {
 }
 
 /**
- * Internal (join#BrowserLeg; plans/Assist-Presenter.md §2.4): the presenter's chat user, an agent member of the call's
+ * Internal (join#BrowserLeg; plans/archive/Assist-Presenter.md §2.4): the presenter's chat user, an agent member of the call's
  * room, gets an answered CltBrowser leg for its call tab, which binds it from the worker's browser as a publish-only leg.
  * Its own leg again when it has one. Never in an encrypted call (D11).
  */
@@ -850,7 +858,7 @@ function presentBrowser(p) {
 
 /**
  * Internal (notice#Presenter): the presenter's notice to every leg of the call, kept for legs that join later
- * (plans/Assist-Presenter.md §2.10); guestsView also tells the media node whether guests get the presenter's video.
+ * (plans/archive/Assist-Presenter.md §2.10); guestsView also tells the media node whether guests get the presenter's video.
  */
 function noticePresenter(p) {
   const session = p.callSessionId ? one(SESSION, { callSessionId: p.callSessionId }) : null
@@ -1153,7 +1161,7 @@ function ring(session, userIds, fromUserId, fromName, fromNumber) {
       from, video: session.video === 'Y', callKind: KIND_CODES[session.kindEnumId], chatRoomId: session.chatRoomId,
       expiresAt: ms(session.ringExpireDate), call: view(session, userId) })
   }
-  // a native app gets the call too (callSessionId, chatRoomId, fromName, video, expiresAt), to show it as an incoming call:
+  // a native app gets the call too (callSessionId, chatRoomId, fromName, callerNumber, video, expiresAt), to show it as an incoming call:
   // after the commit, so a call that rolls back rings no phone (COM-UI-032), and on do not disturb only from a person on
   // the user's allowed list or as the same person's (or number's) second call within 3 minutes (plans/archive/Comms-Messaging.md
   // §7.2 rule 4); the desk and soft phones below too. In a transaction of its own: one that fails rings everyone, logged.
@@ -1176,6 +1184,8 @@ function ring(session, userIds, fromUserId, fromName, fromNumber) {
     topic: 'IncomingCall', tag: 'call-' + session.callSessionId, ttlSeconds: ringSeconds(), urgency: 'high',
     callSessionId: session.callSessionId, chatRoomId: session.chatRoomId || null, fromName: from.name,
     video: session.video === 'Y', expiresAt: ms(session.ringExpireDate),
+    // a phone leg's caller, sealed to the app, which names them from the phone's contacts (plans/Comms-Messaging2.md §4)
+    callerNumber: fromNumber || null,
   }).registerOnCommit()
   // and their desk and soft phones (V4, SipDeviceServices); a failure leaves the tabs ringing. A phone cannot take an end-to-end
   // encrypted call (W8): it is not rung.
@@ -1456,7 +1466,9 @@ function end(p) {
  * tab, takes it to this one. A new browser leg of the same participant joins the call, answered, and names the leg it
  * moves from; that leg (and any other of the user's) leaves only once the new one's media is connected (note#MediaEvent
  * connected, finishMove), so the others hear no gap. An encrypted call is taken only by a browser that can take part, as
- * for join#Call; the new leg gets its own key index, and the roster's change rotates the keys.
+ * for join#Call; the new leg gets its own key index, and the roster's change rotates the keys. A call on the direct path
+ * stays there (directPath allows the new leg beside the one it moves from): the new leg binds direct, the other page
+ * connects to it while its connection to the old leg goes on, and the new leg's `connected` peer frame is its media event.
  */
 function move(p) {
   const me = currentUser()
@@ -1681,6 +1693,11 @@ function bindLeg(session, leg, participant, signalingNodeId, forUserId, direct) 
   }, true, null, null)
   conn.create()
   recordingChange(session.callSessionId, 'legBound', leg.callLegId)
+  // the presenter's call tab connected again: it presents again once this commits (plans/archive/Assist-Presenter.md §2.4)
+  if (replaced && isBrowserLeg(leg)) {
+    ec.service.special().name('org.moqui.agent.PresenterServices.rebound#Presenter')
+      .parameters({ callLegId: leg.callLegId }).registerOnCommit()
+  }
   // W8: a new connection of a leg (a reconnect, a reload) is a new key generation: everyone hears the roster and rotates
   if (isE2ee(session)) {
     bump(session)
@@ -1690,7 +1707,7 @@ function bindLeg(session, leg, participant, signalingNodeId, forUserId, direct) 
   return {
     isHost: participant.roleEnumId === 'CprHost',
     screenLeg: isScreenLeg(leg), screenOfLegId: isScreenLeg(leg) ? leg.screenOfLegId || null : null,
-    // the presenter's call tab: offered no tracks, its video the screen from its first packet (plans/Assist-Presenter.md §2.4)
+    // the presenter's call tab: offered no tracks, its video the screen from its first packet (plans/archive/Assist-Presenter.md §2.4)
     publishOnly: isBrowserLeg(leg),
     // a member's page may follow and send follow frames; so does the presenter's call tab, for its content tab's screens
     memberScreen: !!forUserId && (leg.legTypeEnumId === 'CltWeb' || isBrowserLeg(leg)) && participant.identityKindEnumId === 'CikLocal',
@@ -2307,21 +2324,31 @@ function history(p) {
   const pageSize = Math.min(Math.max(Number(p.pageSize) || 20, 1), 100)
   const pageIndex = Math.max(Number(p.pageIndex) || 0, 0)
   const outcome = OUTCOMES[p.outcome] || null
-  let find_ = find(USER_LOG).condition('userId', me)
-  if (outcome) find_ = find_.condition('outcomeEnumId', outcome)
-  const callListCount = find_.count()
-  let logs = find(USER_LOG).condition('userId', me)
-  if (outcome) logs = logs.condition('outcomeEnumId', outcome)
-  const rowsOf = Array.from(logs.orderBy('-logDate').offset(pageIndex * pageSize).limit(pageSize).list())
+  // the phone's Recents page by time (plans/Comms-Messaging2.md §3, One call log): only the rows before beforeDate
+  const before = ms(p.beforeDate)
+  const filtered = (query) => {
+    let out = query.condition('userId', me)
+    if (outcome) out = out.condition('outcomeEnumId', outcome)
+    if (before != null && !Number.isNaN(before)) out = out.condition('logDate', '<', new Date(before))
+    return out
+  }
+  const callListCount = filtered(find(USER_LOG)).count()
+  const rowsOf = Array.from(filtered(find(USER_LOG)).orderBy('-logDate').offset(pageIndex * pageSize).limit(pageSize).list())
   if (!rowsOf.length) return { callList: [], callListCount }
   const ids = rowsOf.map((r) => r.callSessionId)
   const sessions = new Map(Array.from(find(SESSION).condition('callSessionId', 'in', ids).list()).map((s) => [s.callSessionId, s]))
-  const people = Array.from(find(PARTICIPANT).condition('callSessionId', 'in', ids).selectField('callSessionId')
-    .selectField('userId').selectField('displayName').list())
+  const people = Array.from(find(PARTICIPANT).condition('callSessionId', 'in', ids).selectField('callParticipantId').selectField('callSessionId')
+    .selectField('userId').selectField('displayName').selectField('roleEnumId').selectField('identityKindEnumId').list())
   const names = userNames(people.map((x) => x.userId))
+  // the phone legs' numbers (a forward the call went on to left out), so the phone meets a provider call's number in its own log
+  const forwards = new Set(people.filter((x) => x.identityKindEnumId === 'CikLocal' || x.roleEnumId === 'CprForward').map((x) => x.callParticipantId))
+  const phoneLegs = Array.from(find(LEG).condition('callSessionId', 'in', ids).condition('legTypeEnumId', 'CltPstn')
+    .selectField('callSessionId').selectField('callParticipantId').selectField('phoneNumber').selectField('offeredDate').orderBy('offeredDate').list())
+    .filter((leg) => leg.phoneNumber && !forwards.has(leg.callParticipantId))
   const callList = rowsOf.map((log) => {
     const session = sessions.get(log.callSessionId) || {}
     const others = people.filter((x) => x.callSessionId === log.callSessionId && x.userId !== me)
+    const otherNumberList = [...new Set(phoneLegs.filter((leg) => leg.callSessionId === log.callSessionId).map((leg) => leg.phoneNumber))]
     return {
       callSessionId: log.callSessionId,
       outcome: OUTCOME_CODES[log.outcomeEnumId] || (session.statusId === 'CssEnded' ? 'missed' : 'ringing'),
@@ -2337,6 +2364,7 @@ function history(p) {
       unseen: log.outcomeEnumId === 'CuoMissed' && !log.seenDate,
       otherUserIdList: others.map((x) => x.userId).filter((id) => id),
       otherNames: others.map((x) => x.displayName || names[x.userId] || x.userId),
+      otherNumberList,
       url: callLink(log.callSessionId),
     }
   })
@@ -3071,6 +3099,11 @@ function mergeInto(p) {
   if (isE2ee(target) || isE2ee(source)) return { reasonCode: 'encrypted' }
   const now = ec.user.nowTimestamp
   const moved = []
+  // the source call's Assist presenter does not move: its call tab leaves, and its session ends after the commit
+  // (plans/archive/Assist-Presenter.md §2.1: one session per call, ended with it)
+  for (const leg of rows(LEG, { callSessionId: source.callSessionId, statusId: 'ClsAnswered' }).filter(isBrowserLeg)) {
+    leaveLeg(source, leg, 'CerMerged', null)
+  }
   for (const participant of participantsOf(source.callSessionId)) {
     const open = rows(LEG, { callParticipantId: participant.callParticipantId }).filter((leg) => OPEN_LEG.includes(leg.statusId))
     if (participant.userId && participant.userId === me) {

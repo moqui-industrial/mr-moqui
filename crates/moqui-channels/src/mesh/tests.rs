@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The mesh adapter (plans/Chat-Mesh.md §4.3, CM3) against fake radios on loopback (moqui-mesh's `fake`), on an
+//! The mesh adapter (plans/archive/Chat-Mesh.md §4.3, CM3) against fake radios on loopback (moqui-mesh's `fake`), on an
 //! in-memory facade: the server's radio "HQ" and a person's radio "Ann" on one fake mesh. The radio's session is
 //! stepped by the test; deliveries go through the bridge layer's round (`run#BridgeDeliveries`). Not a radio: the
 //! plan's CM3 exit check (the stock MeshCore app, the server's internet off) stays open.
@@ -995,9 +995,10 @@ impl ChatBridgeAdapter for RelayNet {
     }
 }
 
-/// A room mapped to a mesh channel and to another bridge (plans/Chat-Mesh.md §4.13, docs/interfaces/Chat-Bridges.md
-/// #relays): a channel's line goes to the other bridge once, named `Ann (Mesh)`, with its origin mark; the other
-/// bridge's message goes to the channel once, `Tina (XMPP): ...` with the mark after it, uncut; nothing goes back.
+/// A room mapped to a mesh channel and to another bridge (plans/archive/Chat-Mesh.md §4.13,
+/// docs/interfaces/Chat-Bridges.md #relays): a channel's line goes to the other bridge once, named `Ann (Mesh)`, with
+/// its origin mark; the other bridge's message goes to the channel once, `Tina (XMPP): ...` with the mark after it,
+/// uncut; nothing goes back.
 #[test]
 fn a_room_on_a_mesh_channel_and_another_bridge_relays_both_ways_once_with_its_mark() {
     let bed = bed();
@@ -1240,11 +1241,13 @@ fn a_message_is_fitted_in_parts_on_character_boundaries_with_stubs_for_files() {
             file_size: Some(1_536),
         }],
         target_remote_id: None,
+        reply_to_remote_id: None,
         reaction_key: None,
         rich: None,
         location: Some(serde_json::json!({"latitude": 1.0, "longitude": 2.0, "label": "Gate 3"})),
         text_form: None,
         poll: None,
+        rcs_only: None,
         attempt: 1,
     };
     assert_eq!(body_of(&request, false, DIRECT_MAX), "[location, Gate 3] [photo, 2 KB]");

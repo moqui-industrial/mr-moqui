@@ -60,7 +60,7 @@ along with this software (see the LICENSE.md file). If not, see
     reaction and poll vote go through the app's outbox instead, offline too, and show under the message as waiting until
     answered, or as not made with the server's reason (Retry, Discard); when the app's changes feeds change the room's
     messages (moqui.chat's rooms), the messages shown are read again from its store. With the app's own mesh radio as the
-    path (plans/Chat-Mesh.md §4.7, moqui.chat meshIn and meshLimit) a room shows what came by mesh beside its messages until
+    path (plans/archive/Chat-Mesh.md §4.7, moqui.chat meshIn and meshLimit) a room shows what came by mesh beside its messages until
     their events come, a queued message how it went by mesh, and the composer the mesh's limit (or that an encrypted room is
     not carried). In
     its app windows, which hold no crypto device (the shell owns it), an encrypted room offers Open in Chat, and a room's
@@ -68,7 +68,11 @@ along with this software (see the LICENSE.md file). If not, see
     a room's timer is set in its Disappearing messages dialog (the room menu, Room settings, the header's timer chip), an
     expiring message has a timer by its time and leaves every list here at its time (the 'expired' signal); a single photo or
     video may go view-once (the toggle on its chip), which each recipient opens once in a full-screen viewer, kept in no
-    cache, with the Android app's FLAG_SECURE while it is open. The room's call shows in the shell (Calls/Call, bundled). Brand
+    cache, with the Android app's FLAG_SECURE while it is open. The room's call shows in the shell (Calls/Call, bundled). On
+    the phone APK as the default texting app, the SIM's threads are rows too, by their last message (sim:<threadId>, opened
+    in chat-sim-thread from the phone's own store, moqui.chat.sim), but for a thread a synced room shows; a synced SIM room
+    says when its phone is waiting or signed out, and its waiting texts so; a compose from the phone (simTo, simText) opens
+    the thread of its numbers, a synced room's draft, or a new thread (plans/Comms-Messaging2.md §2). Brand
     color names and Quasar classes only (style-guide §4.8, §5); the m-* inputs for what is typed. -->
 <template><div class="m-chat-root" :class="single ? 'm-chat-single-room' : ''"><div class="m-chat row no-wrap" :style="{height: height + 'px'}">
     <!-- the rail (none in the single-room mode) -->
@@ -254,9 +258,12 @@ along with this software (see the LICENSE.md file). If not, see
 
     <!-- the room -->
     <div v-show="single || !stacked || roomId || pendingDirect" class="col column no-wrap" style="min-width:0">
-        <chat-room v-if="roomId && loaded" :key="roomId" ref="room" :bubbles="stacked || single" :single="single" :base="base" :room-id="roomId" :me="me" :prefs="prefs" :seq="seq" :thread="thread"
+        <chat-room v-if="roomId && loaded && !simOpen" :key="roomId" ref="room" :bubbles="stacked || single" :single="single" :base="base" :room-id="roomId" :me="me" :prefs="prefs" :seq="seq" :thread="thread"
                 :can-go-back="stacked && !single" :link-base="linkBase" :rooms="rooms" :first-message="firstMessage && firstMessage.roomId === roomId ? firstMessage.body : ''"
                 @back="closeRoom" @thread="setThread" @changed="scheduleRooms" @left="onLeft" @read="onRoomRead" @first-sent="firstMessage = null"></chat-room>
+        <!-- a SIM thread on the phone (sim:<threadId>, plans/Comms-Messaging2.md §2): its messages from the phone, never the server -->
+        <chat-sim-thread v-else-if="roomId && loaded && simOpen" :key="'thread:' + roomId" :room-id="roomId" :room="simRoom" :draft="simDraft && simDraft.roomId === roomId ? simDraft.text : ''"
+                :ready="simLoaded" :can-go-back="stacked && !single" @back="closeRoom" @changed="loadSimRooms" @read="onRoomRead" @deleted="onLeft" @created="onSimCreated"></chat-sim-thread>
         <!-- a dm link to people with no direct chat (the palette's People to message): an unsaved message; the direct chat is
             made with its first send, so a link followed by mistake makes nothing the other person sees -->
         <div v-else-if="pendingDirect" class="col column no-wrap m-chat-pending-direct">
@@ -316,6 +323,10 @@ along with this software (see the LICENSE.md file). If not, see
     <m-dialog :model-value="ownRequests.length > 0" :title="t('Verify your new device')" width="520" @update:model-value="(open) => { if (!open) ownRequests.forEach(dismissOwn); }">
         <div class="text-body2 q-mb-sm">{{t('Another of your devices asks to be verified, to read your encrypted messages. Accept only if you are setting it up now.')}}</div>
         <m-chat-verification v-for="flow in ownRequests" :key="flow.flowId" :flow="flow" :who="ownWho(flow)" class="q-mb-sm m-chat-own-request"></m-chat-verification>
+    </m-dialog>
+    <!-- another person asks to verify with this device while no encrypted room shows it (an encrypted room shows it itself) -->
+    <m-dialog :model-value="otherRequests.length > 0" :title="t('Verify')" width="520" @update:model-value="(open) => { if (!open) dismissOther(); }">
+        <m-chat-verification v-for="flow in otherRequests" :key="flow.flowId" :flow="flow" :who="otherWho(flow)" class="q-mb-sm m-chat-other-request"></m-chat-verification>
     </m-dialog>
     <!-- NewRoom: name, topic, private or public, members -->
     <m-dialog v-model="newRoom.open" :title="t('New room')" width="560">
@@ -499,6 +510,9 @@ const systemText = (event, nameOf) => {
         if (content.action === 'unarchived') return [fill(t('{by} took the room out of the archive'), { by }), 'sym_o_unarchive'];
         if (content.action === 'timer') return [content.seconds ? fill(t('{by} set disappearing messages to {time}'), { by, time: moqui.chat.expiry.label(content.seconds, t) })
             : fill(t('{by} turned off disappearing messages'), { by }), 'sym_o_timer'];
+        if (content.action === 'rcsOnly') return [content.rcsOnly === true ? fill(t('{by} made the room RCS only'), { by })
+            : content.rcsOnly === false ? fill(t('{by} let the room\'s messages go as SMS when RCS cannot'), { by })
+            : fill(t('{by} left RCS only to the bridge'), { by }), 'sym_o_verified'];
         return [fill(t('{by} changed the room'), { by }), 'sym_o_info'];
     }
     if (event.type === 'pin') return [fill(content.pinned ? t('{by} pinned a message') : t('{by} unpinned a message'), { by }), 'sym_o_keep'];
@@ -582,7 +596,7 @@ const messageTemplate = `
             <div v-if="item.event.postback" class="row items-center no-wrap text-caption m-muted q-mt-xs m-chat-postback">
                 <q-icon name="sym_o_reply" size="14px" class="q-mr-xs"></q-icon><span class="ellipsis">{{room.t('Chose a suggestion')}}</span></div>
             <span v-if="item.edited && !room.isEditing(item)" class="text-caption m-muted">{{room.t('(edited)')}}<q-tooltip>{{item.editedText}}</q-tooltip></span>
-            <!-- filed after two apps' radios carried it with no server (plans/Chat-Mesh.md §4.7): its time, and whether its sender confirmed it -->
+            <!-- filed after two apps' radios carried it with no server (plans/archive/Chat-Mesh.md §4.7): its time, and whether its sender confirmed it -->
             <div v-if="item.event.mesh" class="row items-center no-wrap text-caption m-muted m-chat-mesh-mark" :data-verified="item.event.mesh.verified ? 'yes' : 'no'" :data-reported="item.event.mesh.reportedFrom ? 'yes' : null">
                 <q-icon name="sym_o_cell_tower" size="14px" class="q-mr-xs"></q-icon><span class="ellipsis">{{room.meshMark(item.event.mesh, item.event)}}</span></div>
             <div v-if="item.forwardOf" class="row no-wrap q-mt-xs m-chat-forward" style="max-width:520px">
@@ -771,7 +785,7 @@ const pendingTemplate = `
             <q-spinner v-if="item.status === 'sending'" size="12px" class="q-mr-xs"></q-spinner>
             <q-icon v-else :name="item.status === 'failed' ? 'sym_o_error' : 'sym_o_schedule'" size="14px" class="q-mr-xs"></q-icon>
             <span class="ellipsis">{{room.pendingText(item)}}</span>
-            <template v-if="item.status === 'failed'">
+            <template v-if="item.status === 'failed' || room.pendingStuck(item)">
                 <q-btn v-if="!item.expired" flat dense no-caps size="sm" color="primary" :label="room.t('Retry')" class="q-ml-sm" @click="room.retryPending(item)"></q-btn>
                 <q-btn flat dense no-caps size="sm" :label="room.t('Delete')" @click="room.discardPending(item)"></q-btn>
             </template>
@@ -780,7 +794,7 @@ const pendingTemplate = `
 </div>`;
 const chatPending = { name: 'ChatPending', props: { item: Object, room: Object }, template: pendingTemplate };
 
-// ---- a message that came by the app's mesh radio (plans/Chat-Mesh.md §4.7), until its event comes at the next sync ----
+// ---- a message that came by the app's mesh radio (plans/archive/Chat-Mesh.md §4.7), until its event comes at the next sync ----
 const meshInTemplate = `
 <div class="row no-wrap q-pl-xs q-pr-sm q-mt-sm m-chat-mesh-in" :data-source="item.source">
     <div class="row justify-center" style="width:46px;min-width:46px"><q-icon name="sym_o_cell_tower" size="18px" class="m-muted q-mt-xs"></q-icon></div>
@@ -1541,7 +1555,7 @@ const composerTemplate = `
     <div class="row items-center no-wrap q-mt-xs m-chat-composer-actions">
         <!-- a person's room: the network a message goes on, and their other ways (Comms-Messaging §11.1) -->
         <m-chat-networks v-if="!threadRoot && room.person" :person="room.person" :room-id="room.roomId" :direct-encrypted="room.personEncrypted" @choose="chooseWay"></m-chat-networks>
-        <!-- the mesh's limit while it is the path (plans/Chat-Mesh.md §4.7): the bytes of this message's text -->
+        <!-- the mesh's limit while it is the path (plans/archive/Chat-Mesh.md §4.7): the bytes of this message's text -->
         <span v-if="meshLimit != null" class="text-caption q-mr-xs m-chat-mesh-count" :class="meshUsed > meshLimit ? 'text-negative' : 'm-muted'">{{meshUsed}}/{{meshLimit}}</span>
         <q-btn flat round dense size="sm" icon="sym_o_attach_file" class="m-chat-attach" :aria-label="room.t('Attach files')" :disable="room.offline" @click="attachClick">
             <q-tooltip>{{room.offline ? room.t('Files go up when you are back online') : room.t('Attach files')}}</q-tooltip>
@@ -1604,13 +1618,21 @@ const composerTemplate = `
             <!-- Send later (Comms-Messaging phase 15): a long press on a phone, a right click on a desktop -->
             <q-menu context-menu class="m-chat-send-menu" @show="room.buzz()"><q-list style="min-width:220px"><q-item clickable v-close-popup :disable="!!laterOff" class="m-chat-send-later" @click="sendLater">
                 <q-item-section avatar><q-icon name="sym_o_schedule_send"></q-icon></q-item-section>
-                <q-item-section><q-item-label>{{room.t('Send later…')}}</q-item-label><q-item-label v-if="laterOff" caption>{{laterOff}}</q-item-label></q-item-section></q-item></q-list></q-menu></q-btn>
+                <q-item-section><q-item-label>{{room.t('Send later…')}}</q-item-label><q-item-label v-if="laterOff" caption>{{laterOff}}</q-item-label></q-item-section></q-item>
+                <!-- this message's own way on the room's RCS bridge (plans/Comms-Messaging2.md §1), over the room's setting -->
+                <q-item v-if="rcsChoice" clickable v-close-popup :disable="!canSend" class="m-chat-send-rcs" :data-rcs-only="rcsChoice.rcsOnly" @click="sendRcs">
+                    <q-item-section avatar><q-icon name="sym_o_verified"></q-icon></q-item-section>
+                    <q-item-section><q-item-label>{{rcsChoice.label}}</q-item-label><q-item-label caption>{{rcsChoice.caption}}</q-item-label></q-item-section></q-item></q-list></q-menu></q-btn>
         <q-btn v-if="!room.useBubbles" dense unelevated color="primary" icon="sym_o_expand_more" class="m-chat-send-more" :aria-label="room.t('More ways to send')"
                 style="min-width:22px;padding:0 1px;margin-left:1px" :disable="sending">
             <q-tooltip>{{room.t('More ways to send')}}</q-tooltip>
             <q-menu anchor="top right" self="bottom right"><q-list style="min-width:220px"><q-item clickable v-close-popup :disable="!!laterOff" class="m-chat-send-later" @click="sendLater">
                 <q-item-section avatar><q-icon name="sym_o_schedule_send"></q-icon></q-item-section>
-                <q-item-section><q-item-label>{{room.t('Send later…')}}</q-item-label><q-item-label v-if="laterOff" caption>{{laterOff}}</q-item-label></q-item-section></q-item></q-list></q-menu></q-btn>
+                <q-item-section><q-item-label>{{room.t('Send later…')}}</q-item-label><q-item-label v-if="laterOff" caption>{{laterOff}}</q-item-label></q-item-section></q-item>
+                <!-- this message's own way on the room's RCS bridge (plans/Comms-Messaging2.md §1), over the room's setting -->
+                <q-item v-if="rcsChoice" clickable v-close-popup :disable="!canSend" class="m-chat-send-rcs" :data-rcs-only="rcsChoice.rcsOnly" @click="sendRcs">
+                    <q-item-section avatar><q-icon name="sym_o_verified"></q-icon></q-item-section>
+                    <q-item-section><q-item-label>{{rcsChoice.label}}</q-item-label><q-item-label caption>{{rcsChoice.caption}}</q-item-label></q-item-section></q-item></q-list></q-menu></q-btn>
         </template>
     </div>
     <div class="hidden"><m-file ref="picker" v-model="picked" :name="'chatFile' + uid" multiple @update:model-value="onPicked"></m-file>
@@ -1628,7 +1650,8 @@ const chatComposer = {
     props: { room: Object, threadRoot: [Number, String], placeholder: String },
     data() {
         composerCount += 1;
-        return { uid: composerCount, body: '', files: [], picked: null, sending: false, draftTimer: null, voice: null, voiceNow: 0, voiceStarting: false, viewOnce: false };
+        return { uid: composerCount, body: '', files: [], picked: null, sending: false, draftTimer: null, voice: null, voiceNow: 0, voiceStarting: false, viewOnce: false,
+            nextRcsOnly: null };
     },
     computed: {
         draftKey() { return draftPrefix() + this.room.roomId + (this.threadRoot ? ':' + this.threadRoot : ''); },
@@ -1654,6 +1677,13 @@ const chatComposer = {
         },
         hint() {
             return this.room.prefs.enterSends === false ? t('Ctrl+Enter to send') : t('Enter to send, Shift+Enter for a new line');
+        },
+        // Send's RCS item in a room with an RCS bridge: this message RCS only, or with SMS allowed where the room is RCS only
+        rcsChoice() {
+            if (!this.room.rcsBridged) return null;
+            return this.room.room && this.room.room.rcsOnly === true
+                ? { rcsOnly: false, label: t('Send, SMS allowed'), caption: t('A phone without RCS gets it as SMS or MMS') }
+                : { rcsOnly: true, label: t('Send as RCS only'), caption: t('A phone without RCS gets nothing') };
         },
         // why Send later cannot be used now (it shows disabled with this), or null
         laterOff() {
@@ -1735,12 +1765,15 @@ const chatComposer = {
             const ids = this.files.filter((file) => file.chatAttachmentId).map((file) => file.chatAttachmentId);
             const files = this.files;
             const viewOnce = this.viewOnce && this.canViewOnce;
+            // Send's RCS item: this message only
+            const rcsOnly = this.nextRcsOnly;
+            this.nextRcsOnly = null;
             this.sending = true;
             if (!this.threadRoot) this.room.composerSuggests = [];
             this.clear();
             this.viewOnce = false;
             this.room.sendMessage({ body: isEmptyHtml(body) ? '' : body, attachmentIds: ids, files: files.filter((file) => file.chatAttachmentId),
-                threadRoot: this.threadRoot || null, viewOnce }).then(() => {
+                threadRoot: this.threadRoot || null, viewOnce, rcsOnly }).then(() => {
                 this.sending = false;
                 this.$nextTick(() => this.focus());
             }, () => {
@@ -1749,6 +1782,13 @@ const chatComposer = {
                 this.body = body;
                 this.files = files;
             });
+        },
+        // Send's RCS item: this one message RCS only, or with SMS allowed (plans/Comms-Messaging2.md §1)
+        sendRcs() {
+            if (!this.rcsChoice || !this.canSend) return;
+            this.nextRcsOnly = this.rcsChoice.rcsOnly;
+            this.send();
+            this.nextRcsOnly = null;
         },
         // Send later (Comms-Messaging phase 15): the room asks when and schedules it; the composer is cleared once it is
         sendLater() {
@@ -2065,11 +2105,12 @@ const roomTemplate = `
                         <q-tooltip>{{bridgeTooltip}}</q-tooltip></q-chip>
                     <q-chip v-if="timerSeconds" dense square clickable icon="sym_o_timer" class="m-tonal q-ml-xs m-chat-timer" :aria-label="t('Disappearing messages')" @click="openTimer">{{timerShort}}
                         <q-tooltip>{{t('Disappearing messages')}}: {{timerLabel}}</q-tooltip></q-chip>
-                    <q-chip v-if="room.notConnected" dense square icon="sym_o_link_off" class="m-tonal text-warning q-ml-xs m-chat-not-connected">{{t('Not connected')}}
+                    <q-chip v-if="room.notConnected && !simLine" dense square icon="sym_o_link_off" class="m-tonal text-warning q-ml-xs m-chat-not-connected">{{t('Not connected')}}
                         <q-tooltip>{{t('Messages stay here and go out once it is back')}}</q-tooltip></q-chip>
                 </div>
                 <div class="text-caption m-muted ellipsis">
                     <template v-if="isDirect && room.otherUserId"><span class="m-status-dot q-mr-xs" style="width:8px;height:8px" :class="'m-presence-' + (presenceOf(room.otherUserId) || 'offline')"></span>{{presenceText(room.otherUserId)}}</template>
+                    <span v-else-if="simLine" class="text-warning m-chat-sim-line" :data-signed-out="simLine.signedOut ? 'yes' : 'no'"><q-icon name="sym_o_phonelink_off" size="14px" class="q-mr-xs"></q-icon>{{simLine.full}}</span>
                     <template v-else-if="room.record"><a v-if="room.record.url" href="#" class="text-primary" @click.prevent="go(room.record.url)">{{recordLabel}}</a><span v-else>{{recordLabel}}</span><span v-if="room.topic && room.topic !== recordLabel"> · {{room.topic}}</span></template>
                     <template v-else>{{room.topic || roomKindText}}</template>
                 </div>
@@ -2143,6 +2184,10 @@ const roomTemplate = `
                     <q-item v-if="isMember" clickable v-close-popup class="m-chat-timer-item" @click="openTimer">
                         <q-item-section avatar><q-icon name="sym_o_timer"></q-icon></q-item-section><q-item-section>{{t('Disappearing messages')}}</q-item-section>
                         <q-item-section side class="text-caption">{{timerLabel}}</q-item-section></q-item>
+                    <!-- RCS only (plans/Comms-Messaging2.md §1): a room with an RCS bridge -->
+                    <q-item v-if="isMember && rcsBridged" clickable v-close-popup class="m-chat-rcs-only-item" @click="openRcsOnly">
+                        <q-item-section avatar><q-icon name="sym_o_verified"></q-icon></q-item-section><q-item-section>{{t('RCS only')}}</q-item-section>
+                        <q-item-section side class="text-caption">{{rcsOnlyLabel}}</q-item-section></q-item>
                     <q-item v-if="inviteOffered" clickable v-close-popup class="m-chat-invites-item" @click="openInvites">
                         <q-item-section avatar><q-icon name="sym_o_qr_code_2"></q-icon></q-item-section><q-item-section>{{t('Invite links')}}</q-item-section></q-item>
                     <q-item v-if="canModerate && joinUi.count > 0" clickable v-close-popup @click="joinUi.requests = true">
@@ -2300,7 +2345,7 @@ const roomTemplate = `
                     <div v-if="textCostLine && access.canPost" class="text-caption m-muted q-px-xs m-chat-text-cost"><q-icon name="sym_o_sms" size="14px" class="q-mr-xs"></q-icon>{{textCostLine}}</div>
                     <q-banner v-if="offline && access.canPost" dense rounded class="text-caption m-tonal q-mb-xs m-chat-offline"><template v-slot:avatar><q-icon name="sym_o_cloud_off" color="warning"></q-icon></template>
                         {{t('You are offline. Messages wait here and go when you are back; files wait for the connection.')}}</q-banner>
-                    <!-- the app's mesh radio as the path (plans/Chat-Mesh.md §4.7): its limit, or that this room is not carried -->
+                    <!-- the app's mesh radio as the path (plans/archive/Chat-Mesh.md §4.7): its limit, or that this room is not carried -->
                     <div v-if="meshPath && access.canPost" class="text-caption q-px-xs m-muted m-chat-mesh-limit" :data-mesh="meshPath.state">
                         <q-icon name="sym_o_cell_tower" size="14px" class="q-mr-xs"></q-icon>{{meshPath.text}}</div>
                     <q-banner v-if="access.isArchived" dense rounded class="text-caption m-muted"><template v-slot:avatar><q-icon name="sym_o_archive"></q-icon></template>
@@ -2603,6 +2648,9 @@ const roomTemplate = `
         <div class="row items-center no-wrap q-mt-sm m-chat-settings-timer"><q-icon name="sym_o_timer" size="18px" class="q-mr-sm m-muted"></q-icon>
             <span class="col">{{t('Disappearing messages')}}: {{timerLabel}}</span>
             <q-btn flat dense no-caps color="primary" :label="t('Change')" @click="openTimer"></q-btn></div>
+        <div v-if="rcsBridged" class="row items-center no-wrap q-mt-xs m-chat-settings-rcs-only"><q-icon name="sym_o_verified" size="18px" class="q-mr-sm m-muted"></q-icon>
+            <span class="col">{{t('RCS only')}}: {{rcsOnlyLabel}}</span>
+            <q-btn flat dense no-caps color="primary" :label="t('Change')" @click="openRcsOnly"></q-btn></div>
         <template v-if="isOwner">
             <m-drop-down v-model="settings.visibility" :name="'settingsVisibility' + uid" :options="visibilityOptions" :label="t('Who may join')" class="q-mt-xs"></m-drop-down>
         </template>
@@ -2687,6 +2735,19 @@ const roomTemplate = `
             <div v-if="!sealed && !timerBlocked" class="text-caption m-muted q-mt-xs">{{t('This room is not end-to-end encrypted: until a message goes, the server can read it, and a backup made meanwhile keeps it until the backup is removed.')}}</div>
             <div class="row q-gutter-sm q-mt-md">
                 <q-btn unelevated no-caps color="primary" :label="t('Save')" :loading="timerBox.busy" :disable="!canSetTimer" @click="saveTimer"></q-btn>
+                <q-btn flat no-caps :label="t('Cancel')" v-close-popup></q-btn>
+            </div>
+        </div>
+    </m-dialog>
+
+    <!-- RCS only (plans/Comms-Messaging2.md §1): whether a phone without RCS gets the room's messages as SMS -->
+    <m-dialog v-model="rcsBox.open" :title="t('RCS only')" width="420">
+        <div class="m-chat-rcs-only-dialog">
+            <q-option-group v-model="rcsBox.value" :options="rcsOnlyOptions" type="radio" dense :disable="!canSetRcsOnly" class="m-chat-rcs-only-options"></q-option-group>
+            <div class="text-caption m-muted q-mt-sm">{{t('RCS only: a phone without RCS gets nothing, and the message shows it was not delivered. A message sent with its own choice, from the Send menu, keeps it.')}}</div>
+            <div v-if="!canSetRcsOnly" class="text-caption m-muted q-mt-xs">{{t('A moderator or owner changes it.')}}</div>
+            <div class="row q-gutter-sm q-mt-md">
+                <q-btn unelevated no-caps color="primary" :label="t('Save')" :loading="rcsBox.busy" :disable="!canSetRcsOnly" @click="saveRcsOnly"></q-btn>
                 <q-btn flat no-caps :label="t('Cancel')" v-close-popup></q-btn>
             </div>
         </div>
@@ -3012,7 +3073,7 @@ const chatRoom = {
             copyWantedSeq: null, screenHeld: null,
             searchPane: { text: '', results: [], loading: false, searched: false }, addPeople: { userIds: [], busy: false },
             settings: { open: false, roomName: '', topic: '', visibility: '', busy: false },
-            timerBox: { open: false, value: 0, busy: false }, onceView: { open: false, url: null, kind: null, item: null, until: 0, secured: null },
+            timerBox: { open: false, value: 0, busy: false }, rcsBox: { open: false, value: '', busy: false }, onceView: { open: false, url: null, kind: null, item: null, until: 0, secured: null },
             bridgeForm: { open: false, chatRoomBridgeId: null, chatBridgeId: null, externalRoomId: '', externalRoomName: '', externalRoomUrl: '', directionEnumId: 'CrbBoth',
                 mesh: false, filterEnumId: 'CrfAll', digestMinutes: 0, priorityEnumId: 'CrpRest', busy: false },
             markingImage:false, markupBusy:false, bridgeChoices: [], viewer: { open: false, list: [], index: 0 },
@@ -3071,6 +3132,16 @@ const chatRoom = {
             if (this.room.bridged || this.room.roomTypeEnumId === 'CrtExternal') return 'bridged';
             return this.room.roomTypeEnumId === 'CrtRecord' ? 'recordRoom' : null;
         },
+        // an RCS bridge sends the room's messages (plans/Comms-Messaging2.md §1): RCS only is the room's setting, or a message's
+        rcsBridged() { return this.roomBridges.some((bridge) => bridge.network === 'rcs' && bridge.directionEnumId !== 'CrbIn'); },
+        rcsOnlyValue() { const only = this.room && this.room.rcsOnly; return only === true ? 'Y' : only === false ? 'N' : ''; },
+        rcsOnlyOptions() {
+            return [{ value: '', label: t('As the RCS bridge is set') }, { value: 'Y', label: t('RCS only: never as SMS') },
+                { value: 'N', label: t('RCS, else SMS or MMS') }];
+        },
+        rcsOnlyLabel() { return { Y: t('On'), N: t('Off: SMS when needed') }[this.rcsOnlyValue] || t('As the bridge is set'); },
+        // a number's room is its users' one conversation: any of them; another room's moderators and owners
+        canSetRcsOnly() { return this.isMember && !(this.room && this.room.archivedDate) && (this.canModerate || (this.room && this.room.roomTypeEnumId === 'CrtExternal')); },
         canSetTimer() { return this.isMember && !(this.room && this.room.archivedDate) && !this.timerBlocked && (this.isDirect || this.canModerate); },
         timerOptions() { return moqui.chat.expiry.options(t); },
         timerBridgedText() { return fill(t('This room is bridged to {networks}: a message that went there cannot be deleted there, so it has no timer.'), { networks: this.bridgeNames || t('another network') }); },
@@ -3147,6 +3218,8 @@ const chatRoom = {
         // the room's E2EE label (Comms-Messaging §6.2): its state, icon, banner and composer hint, from the room, its bridges
         // and, in an encrypted room, its devices' trust
         label() { return moqui.chat.e2eeLabel(this.room, this.trust); },
+        // a synced SIM room's phone waiting or signed out, with when it was last seen (plans/Comms-Messaging2.md §2), or null
+        simLine() { return this.room && moqui.chat.sim ? moqui.chat.sim.line(this.room.bridges) : null; },
         // a person's text or bridge room when they are a user of this server: the Moqui chat way offered above the composer
         nudge() {
             this.nudgeTick;
@@ -3240,7 +3313,7 @@ const chatRoom = {
         cryptoElsewhere() { return this.sealed && !!(moqui.crypto && moqui.crypto.elsewhere && moqui.crypto.elsewhere()); },
         // this page's crypto device is open: an encrypted room's trust can be asked of it
         cryptoReady() { return !!(moqui.crypto && moqui.crypto.state && moqui.crypto.state.status === 'ready'); },
-        // what came by the app's mesh radio for this room (plans/Chat-Mesh.md §4.7), until the sync brings its events
+        // what came by the app's mesh radio for this room (plans/archive/Chat-Mesh.md §4.7), until the sync brings its events
         meshMain() { void (moqui.chat && moqui.chat.state.meshIn); return moqui.chat && moqui.chat.meshIn ? moqui.chat.meshIn(this.roomId) : []; },
         // The mesh as the path while the app is offline with its radio linked: the limit of a message's text here, or that
         // the room is not carried (end-to-end encrypted); null when the mesh is not the path.
@@ -3339,6 +3412,9 @@ const chatRoom = {
             this.loadEncryptDefault();
             this.loadPerson();
         },
+        // an encrypted room shows another person's request to verify (its dialog below): told to the page, so the Chat app's
+        // and the shell's own dialog leave it to the room (moqui.chat.showsVerify)
+        sealed: { immediate: true, handler(on) { if (moqui.chat && moqui.chat.showsVerify) moqui.chat.showsVerify('room:' + this.$.uid, !!on); } },
         // a verification with someone of this room done: their check, and the room's
         verifications(list) {
             if (!this.sealed) return;
@@ -3582,7 +3658,7 @@ const chatRoom = {
             else moqui.notifyMessages([{ type: 'warning', message: (err && (err.errors || err.message)) || t('This message could not be encrypted') }]);
         },
         undecryptableText(item) { return moqui.chat.undecryptableText(item.withheld, item.senderName, this.setupNeeded); },
-        // a mesh channel (get#RoomBridges meshChannel, plans/Chat-Mesh.md CM16) is read by whoever has its secret
+        // a mesh channel (get#RoomBridges meshChannel, plans/archive/Chat-Mesh.md CM16) is read by whoever has its secret
         bridgeEncryptionText(encryption, meshChannel) {
             if (meshChannel === 'public') return t("Shared with everyone on the mesh: the public channel's secret is known to all");
             if (meshChannel === 'hashtag') return t("Shared with everyone who has the channel's secret: a hashtag channel's secret is its name");
@@ -3619,7 +3695,8 @@ const chatRoom = {
         nameOf(userId, fallback) {
             if (!userId) return fallback || t('Someone');
             if (this.names[userId]) return this.names[userId];
-            const person = this.members.find((item) => item.userId === userId);
+            // a text member or another outside actor: by its actor id (a membership line's chatActorId)
+            const person = this.members.find((item) => item.userId === userId || (item.chatActorId && item.chatActorId === userId));
             return (person && person.name) || fallback || userId;
         },
         mergeNames(map) { if (map) Object.keys(map).forEach((id) => { if (map[id]) this.names[id] = map[id]; }); },
@@ -4107,6 +4184,8 @@ const chatRoom = {
             const params = { body: message.body || '', replyToEventSeq: replyTo ? replyTo.eventSeq : '', threadRootEventSeq: threadRoot || '',
                 chatAttachmentIds: (message.attachmentIds || []).join(',') };
             if (message.viewOnce) params.viewOnce = 'true';
+            // its own way on the room's RCS bridge (plans/Comms-Messaging2.md §1)
+            if (message.rcsOnly === true || message.rcsOnly === false) params.rcsOnly = String(message.rcsOnly);
             if (!threadRoot) {
                 if (!message.replyTo) this.replyTo = null;
                 if (!this.hasMoreAfter) this.$nextTick(() => this.scrollToBottom());
@@ -4185,18 +4264,31 @@ const chatRoom = {
                 this.$nextTick(() => this.scrollToBottom());
             }
         },
+        // A message that waits and did not go after tries (or a while): never a silent "Waiting to send". It shows why
+        // and offers Retry and Delete; the outbox keeps trying on its own too. One the mesh radio took (sent, acked, to a
+        // peer) is not stuck: it is filed when the server is reached. The room's tick shows the 20 s rule unprompted.
+        pendingStuck(item) {
+            if (!item || (item.status !== 'waiting' && item.status !== 'held')) return false;
+            const mesh = item.mesh && item.mesh.state;
+            if (mesh === 'sent' || mesh === 'acked' || mesh === 'peer') return false;
+            const created = Number(item.createdDate || 0);
+            return Number(item.attempts || 0) >= 2 || (created > 0 && this.tick - created > 20000);
+        },
         pendingText(item) {
             if (item.status === 'sending') return t('Sending…');
-            // gone by the app's mesh radio (plans/Chat-Mesh.md §4.7): it is sent again, and taken once, when the server is reached
+            // gone by the app's mesh radio (plans/archive/Chat-Mesh.md §4.7): it is sent again, and taken once, when the server is reached
             const mesh = item.mesh && item.mesh.state;
             if (mesh === 'sent' || mesh === 'acked') return t('Sent by mesh');
             if (mesh === 'peer') return fill(t('Sent by mesh to {name}, not filed yet'), { name: item.mesh.peerName || t('the other person') });
             if (mesh === 'refused') return t('Not taken by mesh: waits for the connection');
+            if (item.status === 'waiting' && this.pendingStuck(item) && !this.offline) {
+                return (item.error ? t('Not sent yet:') + ' ' + item.error : t('Not sent yet')) + ' · ' + t('trying again');
+            }
             if (item.status === 'failed') return item.expired ? t('Not sent: its files are no longer kept') : (item.error ? t('Not sent:') + ' ' + item.error : t('Not sent'));
             if (item.status === 'held') return t('Waiting: sign in again to send it');
             return this.offline ? t('Waiting for the connection') : t('Waiting to send');
         },
-        // A message filed after it went radio to radio (content.mesh, plans/Chat-Mesh.md §4.7): its sender's own, with the
+        // A message filed after it went radio to radio (content.mesh, plans/archive/Chat-Mesh.md §4.7): its sender's own, with the
         // time the sender's radio stamped; or another member's report of it (reportedFrom), posted as the one who reports
         // it, which its sender has not confirmed (the server cannot tell it from a forgery)
         meshMark(mesh, event) {
@@ -4252,6 +4344,16 @@ const chatRoom = {
         leftText(item) { return fill(t('Disappears in {time}'), { time: moqui.chat.expiry.left(item.expireDate, moqui.chat.expiry.now(), t) }); },
         openTimer() {
             this.timerBox = { open: true, value: this.timerSeconds, busy: false };
+        },
+        openRcsOnly() { this.rcsBox = { open: true, value: this.rcsOnlyValue, busy: false }; },
+        saveRcsOnly() {
+            this.rcsBox.busy = true;
+            this.post('setRoomRcsOnly', { chatRoomId: this.roomId, rcsOnly: this.rcsBox.value || '' }).then((json) => {
+                this.rcsBox.busy = false;
+                if (json.errors) { moqui.notifyMessages([{ type: 'warning', message: json.errors }]); return; }
+                if (this.room) this.room.rcsOnly = json.rcsOnly === 'Y' ? true : json.rcsOnly === 'N' ? false : null;
+                this.rcsBox.open = false;
+            }, () => { this.rcsBox.busy = false; });
         },
         saveTimer() {
             this.timerBox.busy = true;
@@ -4606,9 +4708,15 @@ const chatRoom = {
         deliveryText(item) {
             const delivery = item.event.delivery;
             if (!delivery) return '';
+            // a SIM room's text waits for the phone, which sends it (plans/Comms-Messaging2.md §2)
+            const phone = delivery.state !== 'accepted' && moqui.chat.sim ? (delivery.destinations || []).filter((destination) => destination.state === delivery.state)
+                .map((destination) => moqui.chat.sim.deliveryText(destination, !!(this.simLine && this.simLine.signedOut))).find((text) => text) : null;
+            if (phone) return phone;
             if (delivery.state === 'failed') {
                 const failed = delivery.destinations.find((destination) => destination.state === 'failed') || {};
-                return fill(t('Not delivered to {names}'), { names: this.deliveryNames(item, 'failed') }) + (failed.error ? ': ' + failed.error : '');
+                // an RCS only message that did not reach the phone says why, also to a reader who does not see the error
+                const why = failed.error || (failed.reasonCode === 'rcsOnlyFailed' ? t('RCS did not reach the phone, and the message was RCS only, so it did not go as SMS') : '');
+                return fill(t('Not delivered to {names}'), { names: this.deliveryNames(item, 'failed') }) + (why ? ': ' + why : '');
             }
             if (delivery.state === 'uncertain') return fill(t('May not have reached {names}'), { names: this.deliveryNames(item, 'uncertain') });
             if (delivery.state === 'pending') return fill(t('Sending to {names}'), { names: this.deliveryNames(item, 'pending') });
@@ -5982,17 +6090,195 @@ const chatRoom = {
         window.removeEventListener('resize', this.onViewport);
         this.unwatchScroller();
         if (this.opened && moqui.chat) moqui.chat.closeRoom(this.roomId);
+        if (moqui.chat && moqui.chat.showsVerify) moqui.chat.showsVerify('room:' + this.$.uid, false);
         this.typingStop();
     },
     updated() { this.watchScroller(); },
     template: roomTemplate
 };
 
+// ---- a SIM thread on the phone (plans/Comms-Messaging2.md §2): the room sim:<threadId> with the sync off, its messages read
+// from the phone's own store through the app (moqui.chat.sim over moquiDesktop.sim: thread, send, read, remove) and never
+// sent to the server; a compose's new thread (sim:new) is made by its first send. Text only from here (pictures that came show; the phone's own texting app sends them); a group names each sender
+// from the phone's contacts. Read when opened, when the phone says its texts changed and when the page is back in front. ----
+const simThreadTemplate = `
+<div class="column no-wrap m-chat-phone m-chat-sim-thread" style="height:100%;min-height:0" :data-sim-thread="roomId">
+    <div class="row items-center no-wrap q-px-sm q-py-xs" style="min-height:52px">
+        <q-btn v-if="canGoBack" flat round dense icon="sym_o_arrow_back" :aria-label="t('Back to chats')" class="q-mr-xs m-chat-back" @click="$emit('back')"><q-tooltip>{{t('Back to chats')}}</q-tooltip></q-btn>
+        <q-avatar size="34px" rounded class="m-tonal text-primary" icon="sym_o_sim_card"></q-avatar>
+        <div class="col q-ml-sm" style="min-width:0">
+            <div class="row items-center no-wrap">
+                <span class="text-subtitle1 text-weight-medium ellipsis" :title="title">{{title}}</span>
+                <q-icon name="sym_o_lock_open" size="16px" class="q-ml-xs m-muted m-chat-not-e2ee" :data-e2ee="label.state" :aria-label="label.text"><q-tooltip>{{label.text}}</q-tooltip></q-icon>
+            </div>
+            <div class="text-caption m-muted ellipsis">{{t('Texts on this phone')}}</div>
+        </div>
+        <q-btn v-if="room && !room.simNew" flat round dense icon="sym_o_more_vert" :aria-label="t('Conversation menu')">
+            <q-menu anchor="bottom right" self="top right"><q-list dense style="min-width:200px">
+                <q-item clickable v-close-popup class="m-chat-sim-delete" @click="remove"><q-item-section avatar><q-icon name="sym_o_delete" color="negative"></q-icon></q-item-section>
+                    <q-item-section>{{t('Delete the conversation')}}</q-item-section></q-item>
+            </q-list></q-menu>
+        </q-btn>
+    </div>
+    <q-separator></q-separator>
+    <div v-if="room" class="row no-wrap items-center q-px-sm q-py-xs text-caption m-tonal m-chat-e2ee-banner" :data-e2ee="label.state">
+        <q-icon :name="label.icon" size="16px" class="m-muted"></q-icon>
+        <span class="col q-ml-xs m-chat-e2ee-banner-text">{{label.banner}}</span>
+    </div>
+    <div ref="scroller" class="col scroll q-py-sm" style="min-height:0">
+        <div v-if="!ready || (loading && !messages.length)" class="row justify-center q-pa-md"><q-spinner size="24px" color="grey-6"></q-spinner></div>
+        <div v-else-if="!room || unavailable" class="column items-center q-pa-lg text-center m-muted m-chat-sim-gone">
+            <q-icon name="sym_o_sim_card" size="40px"></q-icon>
+            <div class="text-caption q-mt-sm">{{t('This conversation is not on this phone')}}</div>
+        </div>
+        <template v-else>
+            <div v-if="more" class="row justify-center q-pb-sm"><q-btn flat dense no-caps color="primary" :label="t('Older messages')" :loading="loading" @click="loadOlder"></q-btn></div>
+            <div v-if="!messages.length" class="text-caption m-muted text-center q-pa-md">{{t('No messages yet')}}</div>
+            <template v-for="(message, index) in messages" :key="message.id">
+                <div v-if="dayOf(index)" class="row items-center no-wrap q-my-sm m-chat-day"><span class="text-caption m-muted">{{dayOf(index)}}</span></div>
+                <div class="row no-wrap q-pl-xs q-pr-sm q-mt-sm m-chat-msg m-chat-bubble m-chat-in-direct m-chat-sim-message" :class="message.outgoing ? 'm-chat-mine' : ''"
+                        :data-status="message.status" role="article">
+                    <div style="width:40px;min-width:40px" class="q-pr-sm m-chat-avatar"></div>
+                    <div class="col m-chat-body" style="min-width:0">
+                        <div v-if="!message.outgoing && group && message.sender" class="text-weight-medium m-chat-sim-sender" style="font-size:12px">{{senderName(message)}}</div>
+                        <template v-for="(file, at) in message.files" :key="at">
+                            <img v-if="file.dataUrl" :src="file.dataUrl" :alt="file.name || t('Picture')" style="max-width:100%;border-radius:8px;display:block" class="q-mb-xs">
+                            <div v-else class="text-caption"><q-icon name="sym_o_attachment" size="14px" class="q-mr-xs"></q-icon>{{file.name || (isPicture(file) ? t('Picture') : t('File'))}}</div>
+                        </template>
+                        <div v-if="message.text" class="text-body2" style="white-space:pre-wrap;overflow-wrap:anywhere">{{message.text}}</div>
+                        <span class="m-chat-stamp">{{timeText(message.date)}}<template v-if="statusText(message)"> · <span :class="message.status === 'failed' ? 'text-negative' : ''">{{statusText(message)}}</span></template></span>
+                    </div>
+                </div>
+            </template>
+        </template>
+    </div>
+    <div v-if="room && !unavailable" class="row items-end no-wrap q-pa-sm q-gutter-x-sm m-chat-sim-composer">
+        <div class="col"><m-text-area v-model="text" name="simText" autogrow rows="1" :label="noReply ? t('This sender takes no replies') : label.hint" :disable="noReply"
+                @keydown.enter.exact.prevent="send" @focus="toBottom"></m-text-area></div>
+        <q-btn unelevated round color="primary" icon="sym_o_send" class="m-chat-sim-send" :aria-label="t('Send')" :loading="sending" :disable="noReply || !String(text || '').trim()" @click="send"></q-btn>
+    </div>
+</div>`;
+
+const chatSimThread = {
+    name: 'ChatSimThread',
+    props: { roomId: String, room: Object, ready: Boolean, canGoBack: Boolean, draft: String },
+    emits: ['back', 'changed', 'read', 'deleted', 'created'],
+    data() { return { messages: [], more: false, loading: false, unavailable: false, text: this.draft || '', sending: false }; },
+    computed: {
+        threadId() { return moqui.chat.sim.isRoomId(this.roomId) ? String(this.roomId).slice(moqui.chat.sim.PREFIX.length) : ''; },
+        title() { return this.room ? this.room.displayName || this.room.roomName || '' : t('Texts on this phone'); },
+        label() { return moqui.chat.e2eeLabel(this.room || { simThreadId: this.threadId }); },
+        group() { return !!this.room && (this.room.simNumbers || []).length > 1; },
+        // a sender named by text (x:amazon) takes no reply; a short code (x:72345) does, as the sim adapter's textable
+        noReply() { return !!this.room && String(this.room.simKey || '').indexOf('x:') === 0 && !/^x:[0-9]+$/.test(String(this.room.simKey)); }
+    },
+    watch: {
+        // the thread shows once the phone's threads are read (a link opened first)
+        ready(on) { if (on && !this.messages.length) this.load(); },
+        room(value, old) { if (value && !old && !this.messages.length) this.load(); }
+    },
+    methods: {
+        t,
+        timeText,
+        statusText(message) { return moqui.chat.sim.statusText(message); },
+        isPicture(file) { return /^image\//i.test(file.contentType || ''); },
+        // the day above a message that starts one
+        dayOf(index) {
+            const message = this.messages[index];
+            const before = this.messages[index - 1];
+            if (!message || !message.date) return '';
+            return !before || dayLabel(before.date) !== dayLabel(message.date) ? dayLabel(message.date) : '';
+        },
+        // a group member by the phone's contacts, else the number
+        senderName(message) { const key = String(message.sender || '').replace(/^x:/, ''); return (moqui.chat.phoneNames || {})[key] || key; },
+        toBottom() { this.$nextTick(() => { const el = this.$refs.scroller; if (el) el.scrollTop = el.scrollHeight; }); },
+        // the newest page; the thread then read on the phone
+        load() {
+            // a new thread (a compose's) has none until its first send
+            if (this.room && this.room.simNew) { this.loading = false; return Promise.resolve(); }
+            if (!this.ready || !this.room || !this.threadId) return Promise.resolve();
+            this.loading = true;
+            return moqui.chat.sim.messages(this.threadId, null).then((page) => {
+                this.loading = false;
+                this.unavailable = !!page.unavailable;
+                // a text being sent stays until the phone lists it
+                const sending = this.messages.filter((one) => one.status === 'sending' && one.id.indexOf('local:') === 0);
+                this.messages = page.messages.concat(sending);
+                this.more = page.more;
+                this.toBottom();
+                if (!page.unavailable && this.room.unreadCount) {
+                    moqui.chat.sim.read(this.threadId).then(() => { this.$emit('read', this.roomId); this.$emit('changed'); });
+                } else if (!page.unavailable) this.$emit('read', this.roomId);
+            });
+        },
+        loadOlder() {
+            if (this.loading || !this.messages.length) return;
+            const el = this.$refs.scroller;
+            const height = el ? el.scrollHeight : 0;
+            this.loading = true;
+            moqui.chat.sim.messages(this.threadId, this.messages[0].date).then((page) => {
+                this.loading = false;
+                const known = new Set(this.messages.map((one) => one.id));
+                this.messages = page.messages.filter((one) => !known.has(one.id)).concat(this.messages);
+                this.more = page.more;
+                this.$nextTick(() => { if (el) el.scrollTop = el.scrollHeight - height; });
+            });
+        },
+        send() {
+            const body = String(this.text || '').trim();
+            if (!body || this.sending || this.noReply || !this.room) return;
+            this.sending = true;
+            const local = { id: 'local:' + Date.now(), date: Date.now(), text: body, outgoing: true, status: 'sending', sender: null, files: [] };
+            this.messages.push(local);
+            this.text = '';
+            this.toBottom();
+            moqui.chat.sim.send(this.room, body).then((out) => {
+                this.sending = false;
+                if (!out.sent) {
+                    local.status = 'failed';
+                    if (out.reasonCode !== 'unavailable') this.text = this.text || body;
+                    return;
+                }
+                local.status = 'sent';
+                if (this.room.simNew) { this.$emit('created', out); return; }
+                this.$emit('changed');
+                setTimeout(() => this.load(), 1500);
+            });
+        },
+        // the whole conversation, from the phone's store, once confirmed
+        remove() {
+            this.$q.dialog({ title: t('Delete the conversation'), message: t('Its texts are deleted from this phone. This cannot be undone.'), cancel: true,
+                ok: { label: t('Delete'), color: 'negative', unelevated: true } }).onOk(() => {
+                moqui.chat.sim.remove(this.threadId).then((done) => {
+                    if (!done) { moqui.notifyMessages([{ type: 'warning', message: t('The conversation was not deleted') }]); return; }
+                    this.$emit('deleted', this.roomId);
+                    this.$emit('changed');
+                });
+            });
+        }
+    },
+    mounted() {
+        this.load();
+        this.offChanged = moqui.chat.on('simChanged', () => { clearTimeout(this.reloadTimer); this.reloadTimer = setTimeout(() => this.load(), 300); });
+        this.onVisible = () => { if (document.visibilityState === 'visible') this.load(); };
+        document.addEventListener('visibilitychange', this.onVisible);
+    },
+    beforeUnmount() {
+        if (this.offChanged) this.offChanged();
+        clearTimeout(this.reloadTimer);
+        document.removeEventListener('visibilitychange', this.onVisible);
+    },
+    template: simThreadTemplate
+};
+
 module.exports = {
     name: 'Chat',
-    components: { 'chat-room': chatRoom },
+    components: { 'chat-room': chatRoom, 'chat-sim-thread': chatSimThread },
     data() {
         return {
+            // the phone's SIM threads, read once the rooms are (simLoaded), merged into rooms as sim:<threadId> rows; a compose
+            // from the phone (simTo, simText): a new thread to its numbers (sim:new) and the text it starts with
+            simLoaded: false, simNew: null, simDraft: null,
             loaded: false, height: 600, me: {}, prefs: {}, rooms: [], spamRooms: [], filteredCount: 0, filter: 'all', search: '', drafts: {}, roomId: null, seq: null, thread: null,
             newDirect: { open: false, userIds: [], busy: false, name: '', fromNumber: '', numbers: [] }, newRoom: { open: false, type: 'private', name: '', topic: '', userIds: [], busy: false },
             browse: { open: false, search: '', list: [], loading: false, listed: [] },
@@ -6005,11 +6291,21 @@ module.exports = {
             firstMessage: null,
             // my other devices' requests to verify with this one (a new device being set up, §6.5), dismissed here, and those
             // devices by deviceId (their names and when they were added)
-            dismissedOwn: {}, ownDevices: {}
+            dismissedOwn: {}, ownDevices: {},
+            // another person's requests to verify shown here (otherRequests): dismissed, seen open, and ended ones that stay
+            // a moment with their end shown
+            dismissedOther: {}, seenOther: {}, lingerOther: {}
         };
     },
     computed: {
         params() { return this.$root.currentParameters || {}; },
+        // the room open is a SIM thread on the phone
+        simOpen() { return !!(moqui.chat && moqui.chat.sim && moqui.chat.sim.isRoomId(this.roomId)); },
+        // the SIM thread open: its row, or the new thread of a compose
+        simRoom() {
+            if (this.roomId === 'sim:new') return this.simNew;
+            return this.rooms.find((room) => room.chatRoomId === this.roomId) || null;
+        },
         // the single-room mode (single=true in the URL, for example a client's start-path): one room full screen, with no
         // rail and no app chrome (the body's m-chat-single class hides the page's header, drawer and footer); the room is
         // chatRoomId, else the first of the user's rooms
@@ -6027,6 +6323,17 @@ module.exports = {
             const me = this.me && this.me.userId;
             const list = (moqui.crypto && moqui.crypto.state && moqui.crypto.state.verifications) || [];
             return me ? list.filter((flow) => !flow.weStarted && flow.otherUserId === me && !flow.cancelled && !this.dismissedOwn[flow.flowId]) : [];
+        },
+        // another person asks to verify with this device (plans/Comms-Messaging2.md §1): shown here whatever room is open,
+        // unless an encrypted room shows it in its own dialog (moqui.chat.verifyShownBy)
+        otherFlows() {
+            const me = this.me && this.me.userId;
+            const list = (moqui.crypto && moqui.crypto.state && moqui.crypto.state.verifications) || [];
+            return me ? list.filter((flow) => !flow.weStarted && flow.otherUserId && flow.otherUserId !== me && !this.dismissedOther[flow.flowId]) : [];
+        },
+        otherRequests() {
+            if (!moqui.chat || (moqui.chat.verifyShownBy && moqui.chat.verifyShownBy('room:'))) return [];
+            return this.otherFlows.filter((flow) => (!flow.done && !flow.cancelled) || this.lingerOther[flow.flowId]);
         },
         // below 1024 px the rail and the room are one pane (style-guide §3.8)
         stacked() { return this.$q.screen.lt.md; },
@@ -6120,6 +6427,18 @@ module.exports = {
     // it follows its parameters (the watch below), so the shell keeps it mounted when only they change
     mqFollowsParameters: true,
     watch: {
+        // another person's request that ended (accepted and verified, or cancelled) after it was open stays a moment
+        otherFlows(list) {
+            const seen = Object.assign({}, this.seenOther);
+            (list || []).forEach((flow) => {
+                if (!flow.done && !flow.cancelled) { seen[flow.flowId] = true; return; }
+                if (seen[flow.flowId] && !this.lingerOther[flow.flowId]) {
+                    this.lingerOther = Object.assign({}, this.lingerOther, { [flow.flowId]: true });
+                    setTimeout(() => { this.dismissedOther = Object.assign({}, this.dismissedOther, { [flow.flowId]: true }); }, 2500);
+                }
+            });
+            this.seenOther = seen;
+        },
         // a request from another of my devices: its name and when it was added, read once (moqui.crypto.setupStatus)
         ownRequests(list) {
             if (!(list || []).some((flow) => flow.otherDeviceId && !this.ownDevices[flow.otherDeviceId]) || !moqui.crypto || !moqui.crypto.setupStatus) return;
@@ -6354,10 +6673,47 @@ module.exports = {
             if (!p.dm) this.pendingDirect = null;
             if (p.dm) { this.openDirectLink(String(p.dm).split(','), p.dmName ? String(p.dmName) : ''); return; }
             if (p.recordEntity && p.recordId) { this.openRecordRoom(p.recordEntity, p.recordId); return; }
+            if (p.simTo) { this.openSimCompose(String(p.simTo).split(','), p.simText ? String(p.simText) : ''); return; }
             this.roomId = p.chatRoomId || null;
             this.seq = p.eventSeq ? Number(p.eventSeq) : null;
             this.thread = p.thread ? Number(p.thread) : null;
             if (this.single && !this.roomId) this.openFirstRoom();
+        },
+        // A compose from the phone (Android's sms: links and Share, Chat?simTo=<numbers>&simText=<text>, moqui-mobile sim.rs):
+        // the SIM thread of those numbers with the text in its composer, a synced room's with it as the room's draft, else a
+        // new thread that its first send makes on the phone; in place of the link in the history
+        openSimCompose(numbers, text) {
+            const list = numbers.map((number) => String(number).trim()).filter((number) => number).slice(0, 20);
+            if (!list.length || !moqui.chat || !moqui.chat.sim) { this.replaceRoom(null); return; }
+            (this.roomsReady || Promise.resolve()).then(() => this.simReady || Promise.resolve()).then(() => {
+                if (String(this.params.simTo || '') !== numbers.join(',')) return;
+                const found = moqui.chat.sim.roomFor(this.rooms, list);
+                if (found && !found.simThreadId) {
+                    // a synced room: the text as its draft, never sent by itself
+                    if (text) {
+                        const key = draftPrefix() + found.chatRoomId;
+                        const escape = (line) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                        storage.set(key, moqui.chat.joinDrafts(storage.get(key), '<p>' + text.split(/\r?\n/).map(escape).join('<br>') + '</p>'));
+                        this.readDrafts();
+                    }
+                    this.replaceRoom(found.chatRoomId);
+                    return;
+                }
+                const id = found ? found.chatRoomId : 'sim:new';
+                if (!found) this.simNew = moqui.chat.sim.newRoom(list);
+                this.simDraft = text ? { roomId: id, text } : null;
+                this.replaceRoom(id);
+            });
+        },
+        // a new SIM thread's first text went: its thread, once the phone lists it, in place of the new one
+        onSimCreated(out) {
+            const numbers = this.simNew ? this.simNew.simNumbers : [];
+            this.loadSimRooms().then(() => {
+                const made = (out && out.threadId && this.rooms.find((room) => room.simThreadId === out.threadId)) || moqui.chat.sim.roomFor(this.rooms, numbers);
+                if (this.roomId !== 'sim:new') return;
+                this.simNew = null;
+                if (made) this.replaceRoom(made.chatRoomId); else this.closeRoom();
+            });
         },
         // the single-room mode with no chatRoomId: the first room of the user's (their order: pinned, then the latest)
         openFirstRoom() {
@@ -6396,7 +6752,8 @@ module.exports = {
                 this.prefs = json.prefs || {};
                 // the whole app's screen security, as the account has it now (phase 21)
                 if (moqui.chat && moqui.chat.screen) moqui.chat.screen.applyApp(this.prefs.screenSecurity || 'off');
-                this.rooms = json.roomList || [];
+                // the phone's SIM threads stay until they are read again (loadSimRooms, below)
+                this.rooms = (json.roomList || []).concat(this.rooms.filter((room) => room.simThreadId));
                 this.filteredCount = Number(json.filteredCount || 0);
                 if (this.filter === 'spam') this.loadSpam();
                 // a phone room's numbers by their names: the phone's contacts, the apps' call-context (plans/archive/Comms-Messaging.md §9)
@@ -6409,6 +6766,8 @@ module.exports = {
                 });
                 if (!this.loaded) this.readFolded();
                 this.loaded = true;
+                // the phone's SIM threads among them (on the phone APK only)
+                this.loadSimRooms();
                 // the people's mail lines: one request for the page, shared with the panel (moqui.chat.mailLines)
                 if (this.rooms.some((room) => room.roomTypeEnumId === 'CrtDirect' || room.roomTypeEnumId === 'CrtExternal' || room.bridged)) this.loadMail();
             }, () => { this.loaded = true; });
@@ -6451,6 +6810,23 @@ module.exports = {
             }, () => { pending.busy = false; });
         },
         scheduleRooms() { clearTimeout(this.roomsTimer); this.roomsTimer = setTimeout(() => this.loadRooms(), 400); },
+        // The phone's SIM threads (moqui.chat.sim, plans/Comms-Messaging2.md §2): with the phone APK as the default texting
+        // app, its threads are rows among the rooms, by their last message, but for those a synced room already shows; none
+        // on the desktop, the web or a build without SIM texts. Read with the rooms, when the phone says its texts changed
+        // (simChanged) and when the page comes back to the front.
+        loadSimRooms() {
+            if (!moqui.chat || !moqui.chat.sim || !moqui.chat.sim.host()) { this.simLoaded = true; return Promise.resolve(); }
+            const seq = this.simSeq = (this.simSeq || 0) + 1;
+            return this.simReady = moqui.chat.sim.loadRooms(this.rooms.filter((room) => !room.simThreadId), this.me.userId).then((list) => {
+                if (seq !== this.simSeq) return;
+                const server = this.rooms.filter((room) => !room.simThreadId);
+                list.forEach((room) => { if (room.chatRoomId !== this.roomId) moqui.chat.state.unread[room.chatRoomId] = { unread: room.unreadCount || 0, mentions: 0 }; });
+                this.rooms = server.concat(list);
+                this.sortRooms();
+                if (list.length && moqui.chat.nameRooms) moqui.chat.nameRooms(this.rooms);
+                this.simLoaded = true;
+            }, () => { this.simLoaded = true; });
+        },
         // the rooms in Spam & blocked (find#Rooms filter spam), named as the rail's are
         loadSpam() {
             return this.get('rooms', { filter: 'spam' }).then((json) => {
@@ -6474,18 +6850,21 @@ module.exports = {
             if (!room) { this.scheduleRooms(); return; }
             const me = this.me.userId;
             room.lastEventSeq = Math.max(Number(room.lastEventSeq || 0), Number(event.eventSeq));
-            if (event.type === 'message' && event.threadRootEventSeq == null) {
+            // a bridge's old message (backfill, a SIM import) is not the last when the room has a newer one, and dates the room
+            // only up to itself, as the server does (append#Event)
+            const older = event.backfill && room.lastMessage && Number(room.lastMessage.sentDate || 0) > Number(event.sentDate || 0);
+            if (event.type === 'message' && event.threadRootEventSeq == null && !older) {
                 const text = String(event.bodyText || '').replace(/\s+/g, ' ').trim();
                 room.lastMessage = { eventSeq: event.eventSeq, senderUserId: event.senderUserId, senderName: event.senderName, sentDate: event.sentDate,
                     snippet: event.encrypted ? null : (text.length > 140 ? text.slice(0, 139) + '…' : text) || (event.attachments || []).map((file) => '📎 ' + file.fileName).join(', '),
                     redacted: false, encrypted: !!event.encrypted };
-                room.lastEventDate = event.sentDate;
+                room.lastEventDate = event.backfill ? Math.max(Number(room.lastEventDate || 0), Number(event.sentDate || 0)) : event.sentDate;
             } else if (event.type === 'edit' && room.lastMessage && Number(event.editsEventSeq) === Number(room.lastMessage.eventSeq)) {
                 room.lastMessage.snippet = String(event.bodyText || '').replace(/\s+/g, ' ').trim();
             } else if (event.type === 'redaction' && room.lastMessage && Number(event.relatesToEventSeq) === Number(room.lastMessage.eventSeq)) {
                 this.scheduleRooms();
             }
-            if (event.type === 'message' && event.senderUserId !== me && room.chatRoomId !== this.roomId) {
+            if (event.type === 'message' && !event.backfill && event.senderUserId !== me && room.chatRoomId !== this.roomId) {
                 const mentioned = (event.mentions || []).includes(me);
                 const wants = mentioned || ((room.notificationLevelEnumId || 'CnlAll') === 'CnlAll' && !room.isMuted);
                 if (wants && this.prefs.sounds !== false && !(moqui.chat && moqui.chat.quiet())) chime();
@@ -6584,6 +6963,22 @@ module.exports = {
             }, () => null);
         },
         dismissOwn(flow) { this.dismissedOwn = Object.assign({}, this.dismissedOwn, { [flow.flowId]: true }); },
+        // another person's request closed: an open one is cancelled (they see it end), as an encrypted room's dialog does
+        dismissOther() {
+            const dismissed = Object.assign({}, this.dismissedOther);
+            this.otherRequests.forEach((flow) => {
+                dismissed[flow.flowId] = true;
+                if (!flow.done && !flow.cancelled && moqui.crypto) moqui.crypto.verification(flow.flowId, 'cancel').catch(() => null);
+            });
+            this.dismissedOther = dismissed;
+        },
+        // who asks: the name of my direct chat with them, else someone I have no direct chat with
+        otherWho(flow) {
+            const me = this.me && this.me.userId;
+            const room = this.rooms.find((one) => one.roomTypeEnumId === 'CrtDirect' && one.otherUserId === flow.otherUserId
+                && Array.from(one.otherUserIdList || [one.otherUserId]).filter((id) => id && id !== me).length === 1);
+            return room && room.displayName ? room.displayName : t('someone you have no direct chat with');
+        },
         // whom an own request is from: the device's name and when it was added, not its id
         ownWho(flow) {
             const device = this.ownDevices[flow.otherDeviceId];
@@ -6686,7 +7081,14 @@ module.exports = {
             this.unsubscribe.push(moqui.chat.on('read', (payload) => this.onReadSignal(payload)));
             // a room's last message disappeared (phase 16): the list reads its rooms again
             this.unsubscribe.push(moqui.chat.on('expired', (payload) => { if (payload && this.rooms.some((room) => room.chatRoomId === payload.chatRoomId)) this.scheduleRooms(); }));
+            // the phone's SIM texts changed: its threads read again
+            this.unsubscribe.push(moqui.chat.on('simChanged', () => { clearTimeout(this.simTimer); this.simTimer = setTimeout(() => this.loadSimRooms(), 300); }));
         }
+        // back to the front: the phone's SIM threads read again (a text may have come while away)
+        this.onSimVisible = () => { if (document.visibilityState === 'visible' && this.simLoaded) this.loadSimRooms(); };
+        document.addEventListener('visibilitychange', this.onSimVisible);
+        // this app shows another person's requests to verify (otherRequests): the shell's own dialog leaves them to it
+        if (moqui.chat && moqui.chat.showsVerify) moqui.chat.showsVerify('chat:' + this.$.uid, true);
         this.registerKeys();
         this.roomsReady = this.loadRooms();
         this.roomsReady.then(() => this.$nextTick(() => this.measure()));
@@ -6703,13 +7105,16 @@ module.exports = {
     },
     beforeUnmount() {
         this.setSingleChrome(false);
+        if (moqui.chat && moqui.chat.showsVerify) moqui.chat.showsVerify('chat:' + this.$.uid, false);
         window.removeEventListener('resize', this.onResize);
         window.removeEventListener('boss-chat-draft', this.onDraft);
         (this.unsubscribe || []).forEach((off) => off());
         if (this.unregisterKeys) this.unregisterKeys();
         clearTimeout(this.roomsTimer);
         clearTimeout(this.feedTimer);
+        clearTimeout(this.simTimer);
         clearInterval(this.heldTimer);
+        document.removeEventListener('visibilitychange', this.onSimVisible);
     }
 };
 </script>

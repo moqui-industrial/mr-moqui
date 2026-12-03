@@ -17,7 +17,8 @@ along with this software (see the LICENSE.md file). If not, see
     rooms the user makes or joins start with (CHAT_NOTIFY_DEFAULT, which the framework's ChatServices read: all, mentions or
     nothing; Apply to my rooms sets it on every room but the direct ones), whether a mention's notification shows the message
     (CHAT_NOTIFY_PREVIEW), sounds, whether Enter sends, read receipts (CHAT_READ_RECEIPTS: off, the framework neither pushes
-    nor shows the user's read marker), typing, and the link previews of the user's messages (CHAT_LINK_PREVIEWS: off, the
+    nor shows the user's read marker) and those to people texting through business RCS (CHAT_RCS_READ_RECEIPTS, off by
+    default: ChatBridgeServices.send#BridgeRead), typing, and the link previews of the user's messages (CHAT_LINK_PREVIEWS: off, the
     framework fetches none); when the user shows as away
     (CHAT_AUTO_AWAY_MINUTES, which the framework's presence reads); the do not disturb hours (apply#DndHours puts an online user
     on do not disturb in them) and the people whose calls still ring then (CHAT_DND_ALLOWED, store#DndAllowed, read by the
@@ -26,7 +27,10 @@ along with this software (see the LICENSE.md file). If not, see
     status dialog offer (Use sets one now). The Chat screens read these when they open. GroupMe: the user's own GroupMe
     account as a bridge (org.moqui.chat.GroupMeServices get#MyGroupMe, connect#MyGroupMe, disconnect#MyGroupMe;
     docs/interfaces/GroupMe.md): its status, the token (write-only) and Disconnect, unless the property
-    chat@groupme-self-service is false. JMP, when the user has a number routed to them (org.moqui.chat.JmpServices
+    chat@groupme-self-service is false. iMessage: the user's own Mac's iMessage through BlueBubbles Server as a bridge
+    (org.moqui.chat.IMessageServices get#MyIMessage, connect#MyIMessage, disconnect#MyIMessage; docs/interfaces/iMessage.md):
+    its status, the Mac's health, the address and password (write-only) and Disconnect, when the build has the adapter and
+    chat@imessage-self-service is not false, or the user has a bridge. JMP, when the user has a number routed to them (org.moqui.chat.JmpServices
     get#MyJmp, connect#MyJmp, disconnect#MyJmp; docs/interfaces/SMS.md#jmp): each number, whether its texts come through
     JMP, the address to give JMP, Connect and Disconnect, unless chat@jmp-self-service is false, and Account (JmpCommands:
     JMP's account commands, J7); and "My JID is on another server" (connect#MyJmpElsewhere, plans/JMP-Chat2.md JC1): the
@@ -37,7 +41,7 @@ along with this software (see the LICENSE.md file). If not, see
     them what goes to the radio: everything, mentions, tagged messages or a digest only, and how often a digest comes
     (org.moqui.chat.ChatBridgeServices store#RoomBridgePolicy on the follow's own mapping; CM4); for a holder of
     MESH_ADMIN, admin commands from each radio (org.moqui.chat.MeshAdminServices get#MyMeshAdmin, enable#AddressAdmin
-    with a strong sign-in in the last hour, disable#AddressAdmin, lock#AllAddresses; plans/Chat-Mesh.md §4.6): Turn on (a
+    with a strong sign-in in the last hour, disable#AddressAdmin, lock#AllAddresses; plans/archive/Chat-Mesh.md §4.6): Turn on (a
     dialog with the radio's key, what it opens and an end date), Turn off, Lock all, and the trusted mark when an
     administrator set one. -->
 <screen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-xml-screen.xsd"
@@ -46,7 +50,7 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- screen security and one-time codes (plans/archive/Comms-Messaging.md §18.3 phase 21) -->
     <transition-include name="savePrivacy" location="component://basic-comms/template/ChatPrivacyTransitions.xml"/>
     <transition name="savePreferences">
-        <service-call name="org.moqui.comms.ChatScreenServices.store#ChatPrefs" in-map="{enterSends:enterSends, sounds:sounds, readReceipts:readReceipts, typing:typing,
+        <service-call name="org.moqui.comms.ChatScreenServices.store#ChatPrefs" in-map="{enterSends:enterSends, sounds:sounds, readReceipts:readReceipts, rcsReadReceipts:rcsReadReceipts, typing:typing,
                 linkPreviews:linkPreviews, notifyPreview:notifyPreview, notifyDefault:(notifyDefault ?? ''), autoAwayMinutes:autoAwayMinutes,
                 xmppRemote:xmppRemote, saveFlags:true}"/>
         <actions><if condition="!ec.message.hasError()"><message type="success">Chat preferences saved</message></if></actions>
@@ -108,6 +112,18 @@ along with this software (see the LICENSE.md file). If not, see
         <default-response url="."/>
         <error-response url="."/>
     </transition>
+    <transition name="connectIMessage">
+        <service-call name="org.moqui.chat.IMessageServices.connect#MyIMessage" in-map="{serverUrl:serverUrl, password:password}"/>
+        <actions><if condition="!ec.message.hasError()"><message type="success">iMessage is connecting: your chats appear in Chat as they sync</message></if></actions>
+        <default-response url="."/>
+        <error-response url="."/>
+    </transition>
+    <transition name="disconnectIMessage">
+        <service-call name="org.moqui.chat.IMessageServices.disconnect#MyIMessage"/>
+        <actions><if condition="!ec.message.hasError()"><message type="success">iMessage disconnected: its rooms keep their history</message></if></actions>
+        <default-response url="."/>
+        <error-response url="."/>
+    </transition>
     <transition name="connectJmp">
         <service-call name="org.moqui.chat.JmpServices.connect#MyJmp" in-map="{phoneNumber:phoneNumber}" out-map="jmpOut"/>
         <actions><if condition="!ec.message.hasError()"><script><![CDATA[
@@ -152,14 +168,14 @@ along with this software (see the LICENSE.md file). If not, see
         <error-response url="."/>
     </transition>
     <!-- whether the people of the user's direct rooms may write to a radio radio to radio when the server cannot be
-        reached (plans/Chat-Mesh.md §4.7, CM9; off by default): the client config gives them its key -->
+        reached (plans/archive/Chat-Mesh.md §4.7, CM9; off by default): the client config gives them its key -->
     <transition name="storeMeshPeer">
         <service-call name="org.moqui.chat.MeshServices.store#AddressPeer" in-map="{chatAddressId:chatAddressId, allowPeer:(allowPeer == 'true')}"/>
         <actions><if condition="!ec.message.hasError()"><message type="success">Saved: who may write to this radio radio to radio</message></if></actions>
         <default-response url="."/>
         <error-response url="."/>
     </transition>
-    <!-- admin over the mesh (plans/Chat-Mesh.md §4.6, org.moqui.chat.MeshAdminServices): set only here, over IP -->
+    <!-- admin over the mesh (plans/archive/Chat-Mesh.md §4.6, org.moqui.chat.MeshAdminServices): set only here, over IP -->
     <transition name="enableMeshAdmin">
         <service-call name="org.moqui.chat.MeshAdminServices.enable#AddressAdmin" in-map="{chatAddressId:chatAddressId, thruDate:thruDate}"/>
         <actions><if condition="!ec.message.hasError()"><message type="success">Admin commands are on for this radio</message></if></actions>
@@ -211,6 +227,7 @@ along with this software (see the LICENSE.md file). If not, see
         <service-call name="org.moqui.comms.ChatScreenServices.get#ChatPrefs" out-map="prefsOut"/>
         <service-call name="org.moqui.chat.ChatBlockServices.find#BlockedUsers" out-map="blockedOut"/>
         <service-call name="org.moqui.chat.GroupMeServices.get#MyGroupMe" out-map="groupMe"/>
+        <service-call name="org.moqui.chat.IMessageServices.get#MyIMessage" out-map="iMessage"/>
         <service-call name="org.moqui.chat.MeshServices.get#MyMesh" out-map="mesh"/>
         <service-call name="org.moqui.chat.MeshAdminServices.get#MyMeshAdmin" out-map="meshAdmin"/>
         <service-call name="org.moqui.chat.JmpServices.get#MyJmp" out-map="jmp"/>
@@ -220,6 +237,7 @@ along with this software (see the LICENSE.md file). If not, see
             const prefs = prefsOut.prefs
             const yn = (flag) => (flag ? 'Y' : 'N')
             chatPrefs = {notifyDefault: prefs.notifyDefault || '', notifyPreview: yn(prefs.notifyPreview), sounds: yn(prefs.sounds), enterSends: yn(prefs.enterSends), readReceipts: yn(prefs.readReceipts),
+                rcsReadReceipts: yn(prefs.rcsReadReceipts),
                 typing: yn(prefs.typing), linkPreviews: yn(prefs.linkPreviews), autoAwayMinutes: String(prefs.autoAwayMinutes),
                 xmppRemote: prefs.xmppRemote || 'contacts'}
             dndPrefs = {dndFrom: prefs.dndFrom || '', dndTo: prefs.dndTo || ''}
@@ -247,6 +265,19 @@ along with this software (see the LICENSE.md file). If not, see
             groupMeError = groupMe.hasBridge ? (groupMe.errorText || '') : ''
             groupMeForm = {accessToken: ''}
             groupMeButton = groupMe.hasBridge ? L('Connect again') : L('Connect')
+            // iMessage: the user's own bridge's status and the Mac's health, never its password (docs/interfaces/iMessage.md)
+            showIMessage = !!((iMessage.available && iMessage.enabled) || iMessage.hasBridge)
+            iMessageConnect = !!(iMessage.available && iMessage.enabled)
+            iMessageConnected = !!(iMessage.hasBridge && iMessage.statusId !== 'CbsDisabled')
+            iMessageText = !iMessage.available && iMessage.hasBridge ? L('This server\'s build has no iMessage adapter: the bridge is kept and does not sync.')
+                : !iMessage.hasBridge ? L('Not connected. Enter your Mac\'s BlueBubbles Server address and password to bring your iMessage chats here.')
+                : iMessage.statusId === 'CbsDisabled' ? L('Disconnected. Your iMessage rooms keep their history and no longer sync.')
+                : iMessage.connected ? iMessage.statusText
+                : L('Not connected yet.')
+            iMessageError = iMessage.hasBridge ? (iMessage.errorText || '') : ''
+            iMessageHealth = iMessage.healthText || ''
+            iMessageForm = {serverUrl: iMessage.serverUrl || '', password: ''}
+            iMessageButton = iMessage.hasBridge ? L('Connect again') : L('Connect')
             // JMP: the numbers routed to the user, and which text through JMP (docs/interfaces/SMS.md#jmp)
             jmpNumberList = Array.from(jmp.numberList || []).filter((row) => row.jmp || (jmp.enabled && row.available)).map((row) => Object.assign({}, row,
                 {stateText: !row.jmp ? L('Not connected') : row.elsewhere ? (row.statusId === 'CbsConnected' ? L('Signed in') : row.lastErrorText || L('Signing in'))
@@ -292,7 +323,7 @@ along with this software (see the LICENSE.md file). If not, see
             meshPolicyList = meshFollowList.filter((row) => Number(row.tagNum) !== 0 && row.chatRoomBridgeId)
                 .map((row) => ({chatRoomBridgeId: row.chatRoomBridgeId, roomText: row.tagText + ' ' + row.roomText,
                     filterEnumId: row.filterEnumId || 'CrfAll', digestMinutes: String(row.digestMinutes || 0)}))
-            // admin over the mesh (plans/Chat-Mesh.md §4.6): a holder of MESH_ADMIN turns it on for a radio here, over IP
+            // admin over the mesh (plans/archive/Chat-Mesh.md §4.6): a holder of MESH_ADMIN turns it on for a radio here, over IP
             showMeshAdmin = !!(meshAdmin.mayAdmin && Array.from(meshAdmin.addressList || []).length)
             meshAdminLevelText = meshAdmin.level === 'admin' ? ''
                 : L('This server does not take admin commands over the mesh now (chat/mesh@admin-commands is not admin): what you turn on here waits for it.')
@@ -325,6 +356,7 @@ along with this software (see the LICENSE.md file). If not, see
                         <field name="enterSends"><default-field title="Enter key">
                             <radio><option key="Y" text="Enter sends, Shift+Enter is a new line"/><option key="N" text="Enter is a new line, Ctrl+Enter sends"/></radio></default-field></field>
                         <field name="readReceipts"><default-field title="Read receipts"><check><option key="Y" text="Show who has read a message, and let others see what I have read"/></check></default-field></field>
+                        <field name="rcsReadReceipts"><default-field title="Read receipts to RCS"><check><option key="Y" text="Let people who text a business RCS number see that I have read their message, where the provider allows it"/></check></default-field></field>
                         <field name="typing"><default-field title="Typing"><check><option key="Y" text="Show when others are typing, and tell them when I am"/></check></default-field></field>
                         <field name="linkPreviews"><default-field title="Link previews"><check><option key="Y" text="Show a preview of the links I send: the page's title and summary, no pictures"/></check></default-field></field>
                         <field name="autoAwayMinutes"><default-field title="Show me as away after">
@@ -372,6 +404,31 @@ along with this software (see the LICENSE.md file). If not, see
                                     confirmation="Disconnect GroupMe? Its rooms keep their history and stop syncing, and the token is forgotten."/>
                         </widgets></section>
                         <label type="p" text="Get your token at dev.groupme.com: sign in, then Access Token. GroupMe has no end-to-end encryption, and this server reads the messages it passes on."
+                                style="text-caption m-muted q-mb-none q-mt-sm"/>
+                    </box-body></container-box>
+                </widgets></section>
+                <section name="IMessageSection" condition="showIMessage"><widgets>
+                    <container-box><box-header title="iMessage"/><box-body>
+                        <label type="p" text="${iMessageText}" style="text-body2"/>
+                        <section name="IMessageHealth" condition="iMessageHealth"><widgets>
+                            <label type="p" text="${iMessageHealth}" style="text-caption"/>
+                        </widgets></section>
+                        <section name="IMessageError" condition="iMessageError"><widgets>
+                            <label type="p" text="${iMessageError}" style="text-caption m-muted"/>
+                        </widgets></section>
+                        <section name="IMessageConnect" condition="iMessageConnect"><widgets>
+                            <form-single name="IMessageServer" transition="connectIMessage" map="iMessageForm">
+                                <field name="serverUrl"><default-field title="Server address" tooltip="BlueBubbles Server's https address, as it shows it"><text-line size="40" maxlength="255"/></default-field></field>
+                                <field name="password"><default-field title="Password" tooltip="Empty keeps the password kept"><password size="24" maxlength="200"/></default-field></field>
+                                <field name="submitButton"><default-field title="${iMessageButton}"><submit/></default-field></field>
+                                <field-layout><field-row><field-ref name="serverUrl"/><field-ref name="password"/><field-ref name="submitButton"/></field-row></field-layout>
+                            </form-single>
+                        </widgets></section>
+                        <section name="IMessageDisconnect" condition="iMessageConnected"><widgets>
+                            <link url="disconnectIMessage" link-type="hidden-form-link" text="Disconnect" icon="sym_o_link_off"
+                                    confirmation="Disconnect iMessage? Its rooms keep their history and stop syncing, and the password is forgotten."/>
+                        </widgets></section>
+                        <label type="p" text="Needs a Mac that stays on and signed in to your Apple ID, running BlueBubbles Server 1.9.10 or later at an https address this server reaches. The Mac and this server read every message. Apple may block an Apple ID that sends unusually many."
                                 style="text-caption m-muted q-mb-none q-mt-sm"/>
                     </box-body></container-box>
                 </widgets></section>

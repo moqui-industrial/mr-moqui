@@ -22,8 +22,9 @@ default = ["maximal", "devtools"]
 lite = ["axum", "embedded-postgres", "pdf", "smtp", "tui", "llm", "code", "test-client", "telemetry", "web-push", "backup-s3", "grpc", "vault", "manage", "sqlite", "lan"]
 # Enterprise package (`./moq build --enterprise`): everything, with the databases external.
 enterprise = ["axum", "postgres", "mysql", "pdf", "mail", "git", "image", "xlsx", "ssh", "sso", "print", "inbound-smtp", "tui", "llm", "code", "test-client", "telemetry", "grpc", "web-push", "backup-s3", "rtc", "sip", "channels", "xmpp", "edge", "vault", "instances", "manage", "overture", "sqlite", "lan", "presenter", "workbench-driver"]
-# Maximal package (`./moq build`, the default, and the debug build), with devtools: everything, Postgres embedded.
-maximal = ["enterprise", "embedded-postgres"]
+# Maximal package (`./moq build`, the default, and the debug build), with devtools: everything, Postgres embedded, and
+# the iMessage adapter (imessage).
+maximal = ["enterprise", "embedded-postgres", "imessage"]
 
 # How much of the runtime is built into the binary (crates/moqui-embedded, `./moq build --embed <level>`): with
 # neither, the framework level (framework, tools, a webroot stub and the confs); embed-production adds the whole webroot
@@ -97,7 +98,7 @@ code = ["dep:moqui-code"]
 # on /notws (src/notws/rtc.rs). The media socket starts only when media-server@enabled is true. In Maximal, Enterprise
 # and Debug; not Lite. tungstenite is the voice agent's bridge to its speech worker (src/rtc/agent.rs).
 rtc = ["axum", "dep:moqui-rtc", "dep:turn-client-proto", "dep:if-addrs", "dep:tungstenite"]
-# The Assist presenter (plans/Assist-Presenter.md): `moqui browser-worker` (src/browser_worker/), which runs a
+# The Assist presenter (plans/archive/Assist-Presenter.md): `moqui browser-worker` (src/browser_worker/), which runs a
 # Chromium per presenter session behind its own filtering proxy, and the node's side (src/presenter/): the workers it
 # dials, the sessions, the browser tool's provider. In Maximal and Enterprise; not Lite.
 presenter = ["rtc", "llm", "pdf", "dep:url"]
@@ -110,9 +111,14 @@ speech-local = []
 sip = ["rtc", "dep:moqui-sip", "dep:str0m", "dep:moqui-xmpp"]
 # Business messaging channels (crates/moqui-channels, plans/archive/Comms-Framework.md §4.3, docs/interfaces/SMS.md): the SMS chat
 # bridge adapters, one for each provider (Telnyx's is sms), GroupMe, and mesh radios (moqui-channels' mesh feature,
-# plans/Chat-Mesh.md §4.3). The /channels/ routes (src/channels.rs) are in every build with axum and answer only when
-# channels@webhooks-enabled is true; without this feature no adapter answers them. In Maximal and Enterprise; not Lite.
+# plans/archive/Chat-Mesh.md §4.3). The /channels/ routes (src/channels.rs) are in every build with axum and answer only
+# when channels@webhooks-enabled is true; without this feature no adapter answers them. In Maximal and Enterprise; not
+# Lite.
 channels = ["dep:moqui-channels", "moqui-channels/mesh", "moqui-channels/jmp-client"]
+# The iMessage adapter (moqui-channels' imessage feature, src/bluebubbles; plans/Comms-Messaging2.md §5,
+# docs/interfaces/iMessage.md): BlueBubbles Server on the user's Mac. In Maximal only (not Enterprise or Lite) until it
+# is checked with a Mac.
+imessage = ["channels", "moqui-channels/imessage"]
 # XMPP for local users (crates/moqui-xmpp, plans/archive/Comms-Framework.md §4.3 C3a, docs/interfaces/XMPP.md): the listeners
 # (src/xmpp/), /xmpp-websocket and /xmpp-upload/ on the HTTP listener. It starts only when xmpp-server@enabled is true, for
 # xmpp-server@domain. Federation (C3b, plans/archive/JMP-Chat.md §4.2) with xmpp-server@s2s-enabled: hickory for remote servers' SRV
@@ -134,8 +140,8 @@ grpc = [
     "hyper/client",
     "hyper-util/service",
 ]
-# The LAN path (plans/Chat-Mesh.md §4.8, src/lan/): the link key's certificate for the apps' ALPN moqui-lan/1 on the
-# HTTPS listener, the pin and local addresses of /qapps/clientConfig, and the `_moqui._tcp` DNS-SD responder
+# The LAN path (plans/archive/Chat-Mesh.md §4.8, src/lan/): the link key's certificate for the apps' ALPN moqui-lan/1 on
+# the HTTPS listener, the pin and local addresses of /qapps/clientConfig, and the `_moqui._tcp` DNS-SD responder
 # (client-lan@discovery, dev by default). In Lite, Maximal and Enterprise.
 lan = ["axum", "dep:if-addrs", "dep:mdns-sd"]
 # The edge link (plans/archive/Edge-Node.md §5.1, src/edge_link/): the local node's dialer when edge/node@url is set, and on an

@@ -407,7 +407,8 @@ files the library's `parts.json` lists for the part) are in `libs.txt`; a golden
   OS or a notification (`mailto:`, `tel:`, `sip:`, a chat or ring notification) is kept by the host until the shell takes it, across a sign-in or a load (`client/windows.rs` `open_page`).
 - **The palette:** the header's Search and Mod+K (Ctrl+K, ⌘K on a Mac) open the web's palette (`m-shell-palette`,
   [Qvt-Client](Qvt-Client.md#the-shell-in-the-client)) over the server's `shellSearch`, with the apps' screens and actions
-  (which open in app windows) and no Recent or Saved finds. The comms app is the current one here, so its Chat rooms come
+  (which open in app windows), and Recent and Saved finds: the server's screens opened in app windows, newest first (at
+  most 25, kept per account), titled and with their saved finds from their menu data (`/qapps/menuData`). The comms app is the current one here, so its Chat rooms come
   first with no `#` (Comms-Messaging §3): two letters and Enter open a room, and a person with no direct chat gets a
   message, the chat made when it is sent. Ctrl+Enter opens the row in an app window (the root's `openNewTab`); offline,
   the palette says once that searching needs the server and still finds screens and actions.
@@ -508,9 +509,9 @@ gave no location and the share goes stale.
 
 ## Reaching the server on the LAN
 
-The commonest outage is the provider down with the local network up (plans/Chat-Mesh.md §4.8). The app then reaches
-its server on a local address, with everything working as online; the browser and the PWA have no part, as a page
-cannot pin a key.
+The commonest outage is the provider down with the local network up (plans/archive/Chat-Mesh.md §4.8). The app then
+reaches its server on a local address, with everything working as online; the browser and the PWA have no part, as a
+page cannot pin a key.
 
 - **What the account learns.** The client config (`/qapps/clientConfig`, `server.features.lan`, given only to a
   request signed in by a device key) gives the pin of the key the server presents on a local address (SHA-256 of the
@@ -544,17 +545,21 @@ cannot pin a key.
   responder, which is off by default in production ([Run-Deploy](../Run-Deploy.md#settings-and-the-environment)).
 - **Shown.** An answer over the LAN carries `X-Moqui-Path: lan` from the host; `moqui.connection.lan` follows it, and
   the shell shows "On the local network" beside where it shows offline.
+- **Entered by the user.** The account menu's Local network addresses (`moquiDesktop.lan`, the command `client_lan`)
+  shows the addresses entered for the current account, one a line (`host:port` or `host`), beside those its server
+  announced and those that answered before, and warns that none is used until the account has a pin. Saving them keeps
+  them in `accounts.json` and ends the wait after a scan that found nothing, so the next request tries them. They are
+  for a routed network that DNS-SD does not cross: another building, a site link, a community network.
 - **Told by the mesh** (CM15). An account whose radio is linked is sent the server's local addresses over the mesh
   when they change (`Here: <host:port>, ...`, [Chat-Mesh](../interfaces/Chat-Mesh.md#an-apps-radio)); the app keeps
   them as the announced addresses of the accounts of that server with a pin (`Routes::heard_by_mesh`), and the next
   request scans them at once, without the 15 seconds' wait. The pin is checked on use as always.
-- **Not covered.** Sign-in, the key's renewal and the vault's server calls go over the configured address only; there
-  is no screen yet for the entered addresses.
+- **Not covered.** Sign-in, the key's renewal and the vault's server calls go over the configured address only.
 
 ## The mesh radio
 
 An account may have a mesh radio of its own, a path to its server when neither the internet nor the local network
-reaches it (plans/Chat-Mesh.md §4.7, CM9; the server's side is
+reaches it (plans/archive/Chat-Mesh.md §4.7, CM9; the server's side is
 [Chat-Mesh, An app's radio](../interfaces/Chat-Mesh.md#an-apps-radio)). The code is `moqui_client::mesh` (feature `mesh`
 of moqui-client, in the desktop's default build; without it `mesh_off.rs` answers that there is no radio) and the
 shell's account menu, Mesh radio.

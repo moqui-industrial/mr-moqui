@@ -4,8 +4,14 @@
 // touch, PhoneReactions; the details tabs and a voice note at both widths, ChatDetails; the palette, Activity, Threads, the
 // groups and the mail line, ChatDesktop; offline: server: false). ChatPalette is the palette's walk on the web. CallDirect
 // is the direct path (peer to peer); CallNetwork, the calls on shaped networks, runs only under sudo
-// scripts/call-network.sh and skips here, saying why.
+// scripts/call-network.sh and skips here, saying why. Chat's walks on the web with the users and number of
+// test/acceptance/ChatWalkFixtures: Send later and Remind me (ChatSendLater), the invite links and the join page
+// (ChatInvites), Add by phone number and a new chat with a number (ChatPhoneNumbers), and Spam & blocked (ChatSpam).
+// Mesh's settings and admin screens (MeshWalk) on the radio, address and follow of test/acceptance/MeshWalkFixtures.
+// The Assist presenter in a call (PresenterFlow) on the presenter profile of test/acceptance/PresenterWalkFixtures: the
+// server turns the presenter on, with a browser worker of its own as a child.
 suite(["CallFlow", "CallGuestFlow", "MeetingBoards", "ChatLabels", "EncryptedCallFlow", "EncryptedChatFlow", "PhoneChat", "PhoneReactions", "ChatDetails", "ChatDesktop",
-    "ChatPalette", "CallDirect", "CallNetwork"], {
-    server: { components: ["basic-comms"], specs: ["CallClientFixtures", "CryptoClientFixtures"] },
+    "ChatPalette", "ChatSendLater", "ChatInvites", "ChatPhoneNumbers", "ChatSpam", "PresenterFlow", "MeshWalk", "CallDirect", "CallNetwork"], {
+    server: { components: ["basic-comms"], specs: ["CallClientFixtures", "CryptoClientFixtures", "ChatWalkFixtures", "PresenterWalkFixtures", "MeshWalkFixtures"],
+        properties: { moqui_conf__calls__presenter__enabled: "true" } },
 })

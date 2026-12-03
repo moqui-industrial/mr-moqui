@@ -288,19 +288,21 @@ pub static CATALOG: &[Unit] = &[
         "transaction-facade",
         Class::Restart("the transaction managers are set up at boot"),
     ),
-    single("resource-facade", Class::Live).children(&[
-        keyed(
-            "resource-reference",
-            &["scheme"],
-            Class::Restart("resource providers are installed at boot"),
-        ),
-        keyed("template-renderer", &["extension"], DERIVED),
-        keyed("script-runner", &["extension"], Class::Live),
-        // a drive's share link limits (FileServices download#PublicShare, upload#PublicShare; SEC-BOS-83)
-        single("drive-share", Class::Live),
-        // each user's rich-text image limits (ResourceServices upload#RichTextImage; SEC-CLI-92)
-        single("rich-text-images", Class::Live),
-    ]),
+    single("resource-facade", Class::Live)
+        .attrs(&[("script-recheck", Class::Restart("read once"))])
+        .children(&[
+            keyed(
+                "resource-reference",
+                &["scheme"],
+                Class::Restart("resource providers are installed at boot"),
+            ),
+            keyed("template-renderer", &["extension"], DERIVED),
+            keyed("script-runner", &["extension"], Class::Live),
+            // a drive's share link limits (FileServices download#PublicShare, upload#PublicShare; SEC-BOS-83)
+            single("drive-share", Class::Live),
+            // each user's rich-text image limits (ResourceServices upload#RichTextImage; SEC-CLI-92)
+            single("rich-text-images", Class::Live),
+        ]),
     single("screen-facade", SCREENS).children(&[
         keyed("screen-text-output", &["type"], SCREENS),
         keyed("screen-output", &["type"], SCREENS),
@@ -425,8 +427,8 @@ pub static CATALOG: &[Unit] = &[
     single("client-sync", Class::Live),
     // the hosts the server's pages may reach through a client app, read at each client config
     single("client-pages", Class::Live),
-    // the apps' LAN path (plans/Chat-Mesh.md §4.8): its switch and DNS-SD's are read when the HTTPS listener starts;
-    // the addresses announced at each client config
+    // the apps' LAN path (plans/archive/Chat-Mesh.md §4.8): its switch and DNS-SD's are read when the HTTPS listener
+    // starts; the addresses announced at each client config
     single(
         "client-lan",
         Class::Restart("the LAN certificate and the DNS-SD responder start with the HTTPS listener"),
@@ -479,7 +481,7 @@ pub static CATALOG: &[Unit] = &[
         single("captions", Class::Live),
         // the agent bridge of voice agents in calls (docs/interfaces/Call-Agent.md)
         single("agent", Class::Live).secrets(&[("token", Secret::Kept)]),
-        // the Assist presenter's browser workers (plans/Assist-Presenter.md §2.2)
+        // the Assist presenter's browser workers (plans/archive/Assist-Presenter.md §2.2)
         single("presenter", Class::Live).secrets(&[("token", Secret::Kept)]),
     ]),
     single("voicemail", Class::Live),
@@ -646,7 +648,8 @@ pub static CATALOG: &[Unit] = &[
     single(
         "logging",
         Class::Restart("the log writer starts at boot; Monitor › Settings changes its levels for a while"),
-    ),
+    )
+    .attrs(&[("request-log", Class::Restart("read once"))]),
     single("report", Class::Live),
     // CalcGrid: slow-ms is read at each evaluation (plans/archive/IronCalc-DB2.md CG1.4)
     single("calc", Class::Live),

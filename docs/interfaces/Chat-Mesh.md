@@ -2,8 +2,8 @@
 
 A mesh radio attached to the server carries chat where there is no other network, or none worth using: rooms mapped
 to the mesh's channels, and people's own radios, which post as them and get the rooms they follow. It is a chat bridge
-like the others ([Chat-Bridges](Chat-Bridges.md)); the plan is [Chat-Mesh](../../plans/Chat-Mesh.md) (§4.2, §4.3, CM3;
-§4.4, CM4; §4.11, §4.12, CM8; §4.7, CM9).
+like the others ([Chat-Bridges](Chat-Bridges.md)); the plan is [Chat-Mesh](../../plans/archive/Chat-Mesh.md) (§4.2,
+§4.3, CM3; §4.4, CM4; §4.11, §4.12, CM8; §4.7, CM9).
 The first network is MeshCore; a radio running Meshtastic is the second, through a helper process the operator
 installs ([below](#a-radio-running-meshtastic), §4.9, CM11b). **Not yet checked with a radio**: it is built against
 MeshCore's companion protocol and a fake radio (moqui-mesh's `fake`), and against the helper protocol and a fake
@@ -322,7 +322,9 @@ otherwise means a new address to all of them.
   connecting again each time, and while connected it warns `RADIO_UNSTABLE` once
   that is five minutes old. A warning while it connects, with a low battery, a full queue, a delivery waiting an hour, or its airtime
   short; ready as soon as it is back ([Monitoring](../tools/Monitoring.md#what-is-recorded), with the gauges: a
-  series for each radio a node holds, by its `meshRadioId`, CM16).
+  series for each radio a node holds, by its `meshRadioId`, CM16). The gauges count the radios it heard in the last
+  hour (`moqui.mesh.radio.heard`, by its own clock, from all its contacts as read every 10 minutes); which radios, and
+  when each was last heard, are the heard list above, as a series for each heard radio would have no bound.
 - **The room says so.** A room's bridges show a mesh radio that is down as waiting ("Its radio is not answering:
   messages wait for it", `get#RoomBridges` `radioWaiting`), and how old the room's newest message from the mesh is
   (`newestInboundDate`).
@@ -433,13 +435,16 @@ licenses, see GitHub for details. No warranty is provided - use at your own risk
 
 - **Through a helper.** Meshtastic's client API is GPL-3.0 protobufs, so mr-moqui links none of it: a radio running
   Meshtastic is driven by `mr-gpl-helper meshtastic`, a separate program under the GPL-3.0
-  (github.com/moqui/mr-gpl-helper) that the operator installs (`cargo install --git
-  https://github.com/moqui/mr-gpl-helper`; it is not bundled, as `signal-cli` is not). mr-moqui starts it as a process,
+  (github.com/moqui/mr-gpl-helper). `./moq build` builds it beside `moqui`
+  ([Build-Test](../Build-Test.md#the-gpl-helper)); a server from a package or an archive, which never carries it, gets it
+  from the operator (`cargo install --git https://github.com/moqui/mr-gpl-helper`, or the binary copied beside
+  `moqui`), as `signal-cli` is not bundled either. mr-moqui starts it as a process,
   with the radio's link on its command line (`--serial <path>`, a path that reads as an option refused, or `--tcp
   <address:port>`, port 4403 when the row has
   none; the TCP host resolved and checked local as a MeshCore radio's is at each start, and the helper given the
   address checked), and speaks the helper protocol to it ([Mesh-Helper](Mesh-Helper.md)). The program is
-  `chat/mesh@helper-command` (`mr-gpl-helper` on the `PATH` by default, or its path: a program alone, no arguments;
+  `chat/mesh@helper-command`: by default `mr-gpl-helper` beside the server's own executable, else on the `PATH`; any
+  other value is used as it is, a name on the `PATH` or a path (a program alone, no arguments;
   [Run-Deploy](../Run-Deploy.md#settings-and-the-environment)). It gets the server's `PATH`, `HOME`, `LANG`, `LC_*` and
   `RUST_LOG` only, none of the rest of its environment.
 - **A radio is a bridge** of type `CbtMeshtastic` (adapter `meshtastic`; "Meshtastic" names only what the radio runs,

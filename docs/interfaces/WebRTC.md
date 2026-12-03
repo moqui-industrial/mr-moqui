@@ -105,8 +105,11 @@ items 4's picture-in-picture, 5 and the native call screen, are later). The user
   side's connection is untouched: it gets the new leg's tracks before the old ones go. A move that never connects is
   left (`leave#Call` with its `callLegId`), and the call goes on with the first leg. One move at a time: a new
   `move#Call` closes a move that has not connected (`CerCanceled`). A direct call ends when its person has no leg in it
-  that connected or a socket holds: a move that never bound keeps nothing going. A call on the direct path first moves to the media server (the new leg binds there),
-  so there the other side has the short gap of that move.
+  that connected or a socket holds: a move that never bound keeps nothing going. A call on the direct path stays on it
+  (`directPath` allows a person two pages while one moves from the other, and no more): the new page binds direct and
+  says `hello` to the other side's page, which makes a second connection to it while its first, to the old leg, goes
+  on; the new leg's `connected` peer frame is its media event, the old leg closes, and the first connection goes. When
+  the two do not connect (8 s, a failure), the call goes to the media server as any direct call does.
 - **Call waiting.** A call that rings while the page is in one offers Hold and answer, End and answer, Decline and
   Decline with a message. Hold (`hold#OwnLeg`, the push `held`) puts the page's own leg on hold; only once the server
   has it on hold does the page send a `mute` frame and stop its media (a refused hold keeps the call, says so, and
@@ -537,11 +540,11 @@ between the edge node and a local media node is later work.
 - `./moq test-client basic-comms --serve`: a call in two Chromium pages with fake media (`CallFlow`), and a guest by
   link let in from the lobby (`CallGuestFlow`). It needs `rtc` in the binary.
 - `./moq test framework --spec Calls`: the direct path's rule (a call of two, refused for Always relay and once a third
-  person is rung) and the minute a leg is kept. `cargo test -p moqui-host --lib rtc::tests`: what a `peer` frame carries
+  person is rung, kept through a move, refused for a person's second page that is no move) and the minute a leg is kept. `cargo test -p moqui-host --lib rtc::tests`: what a `peer` frame carries
   to the other page. `./moq accept basic-comms --spec CallDirect` (acceptance): a one-to-one call peer to peer in two
-  pages, moved to the media server when a third person is rung; one page's move taking the other along and a page that
+  pages, moved to the media server when a third person is rung; Move to this device staying peer to peer; one page's move taking the other along and a page that
   joins again after it going to the media server; an encrypted call SFrame-decrypted on the direct path and again after
-  its move; and on the media server from the start with Always relay. About 16 seconds.
+  its move; and on the media server from the start with Always relay. About 19 seconds.
 
 ### The network tests
 
@@ -598,15 +601,19 @@ which ends only the share. See [Mobile-Client, Sharing the screen](../ui/Mobile-
 
 **Present this screen** lets signed-in participants follow the presenter's application screens. Each follower loads the screen with their own account. If the account cannot read a record, the call shows an access message without its parameters. **Stop following** lets the viewer browse independently. **Follow again** opens the current presentation. A guest can watch only when the presenter shares this tab through the browser picker. Phone legs receive no screen-navigation messages.
 
-**The Assist presenter** ([Assist-Presenter](../../plans/Assist-Presenter.md)) is a stage of kind `browser`: its presenter
+**The Assist presenter** ([Assist-Presenter](../../plans/archive/Assist-Presenter.md)) is a stage of kind `browser`: its presenter
 is a `CltBrowser` leg of the presenter profile's chat user, which a server browser's call tab
 (`/qapps/BasicComms/Calls/PresenterCall` with `callSessionId`, `callLegId` and `presenterSessionId`) binds with no
 camera or microphone (`call.join` with `publishOnly`), capturing the content tab with `getDisplayMedia` and no picker
-and publishing it as the leg's `screen` (and `screenAudio` when a host turned tab audio on). Every page shows a `browser`
-stage as a screen share (the share's view, pan, zoom, fullscreen and ink), with a banner from the presenter's notice,
-`{rtc: "presenter", presenterSessionId, state, agentName, account, externalWeb, guestsView, size, pauseReason, directors,
-queue, acts}`, which every leg gets; the leg is not a tile. The call tab keeps its capture off the stage (a host's Stop
-presentation pauses the agent, and the stage comes back to it). While the content tab is on an internal screen, the call
-tab sends `rtc: "follow"` `navigate` frames with its path; a member page offers it as **Open in my view**, opening that
-screen in its own shell under the member's account, and never follows it. A guest's page gets the video only when the
-host let guests watch, and says so otherwise.
+and publishing it as the leg's `screen` (tab audio stays off: its toggle is after the first release). Every page shows a
+`browser` stage as a screen share (the share's view, pan, zoom, fullscreen and ink), with a banner from the presenter's
+notice, `{rtc: "presenter", presenterSessionId, state, agentName, account, externalWeb, guestsView, agentMayResize,
+capRaised, size, pauseReason, directors, rev, stageFree}`, which every leg gets, guests included, so it holds no request,
+act or page: the panel of the hosts and the directors fetches those (`presenterPanel`, `get#PresenterPanel`) at each
+notice. The leg is not a tile. The call tab keeps its capture off the stage (a host's Stop presentation pauses the agent,
+and Present again brings the stage back to it); when another presenter's stage ends, `stageFree` tells the hosts they may
+take it back; when the call tab's socket comes back, its leg takes its stage again once bound. While the content tab is
+on an internal screen, the call tab sends `rtc: "follow"` `navigate` frames with its path; a member page offers it as
+**Open in my view**, opening that screen in its own shell under the member's account, and never follows it. A guest's
+page gets the video only when the host let guests watch, and says so otherwise: the media node offers a guest the track
+and sends it no media, so a host turning guests on needs no new negotiation.

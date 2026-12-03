@@ -68,6 +68,41 @@ the module is missing, the vault screens answer that it is not built and the `Va
 so. The desktop and mobile shells will carry their own copy (plans/archive/Vault-Instances.md §3.6); a shell build that
 bundles it runs the script first.
 
+### The GPL helper
+
+A radio running Meshtastic is driven by `mr-gpl-helper` ([Mesh-Helper](interfaces/Mesh-Helper.md)), GPL-3.0, from
+its own repository, [moqui/mr-gpl-helper](https://github.com/moqui/mr-gpl-helper). The server starts it as a process
+of its own and nothing of it is linked into moqui. Its clone lives at `helpers/mr-gpl-helper`, which mr-moqui's git
+ignores; `./moq git-pull` and `./moq git-status` include it, so it stays in lockstep as the component repositories do.
+
+`./moq build` of a package with the mesh (Maximal, Debug and Enterprise; not Lite) builds it too:
+
+- It clones the helper over https when the clone is not there, with no credentials prompt. In a git worktree whose
+  main checkout has the clone, it clones that one's `master` instead, points the new clone's origin at GitHub and
+  fetches from there.
+- It builds the helper with cargo in the helper's own directory and target directory, `target/gpl-helper`: dev for
+  Debug, release for the others. Cargo looks for config files upward from there, so the helper's build also reads
+  mr-moqui's `.cargo/config.toml` (its profiles and `[env]`). Cargo runs the build scripts of the clone and its
+  dependencies, as for any crate: the clone is moqui's own repository.
+- The build patches the helper's `moqui-mesh` git dependency to this checkout's `crates/moqui-mesh`, so both sides
+  speak the protocol of the same tree. For that reason it builds without `--locked`. The patch rewrites the helper's
+  tracked `Cargo.lock`, and a trap puts the file back when cargo ends, fails or is interrupted. A lock that has
+  changes of its own is never put back: the build warns and leaves it as cargo wrote it.
+- It links the binary beside moqui, as `target/<package>/mr-gpl-helper`. The server looks there first
+  ([Chat-Mesh](interfaces/Chat-Mesh.md#a-radio-running-meshtastic)).
+
+Only `./moq build` builds the helper. `./moq run`, `test` and the other tasks that build moqui first leave it as it
+is. A helper built for another protocol version is refused by the server's version check ("the helper speaks another
+protocol version"); `./moq build` brings it up to date.
+
+When the helper cannot be cloned or built, the build warns, naming it, and goes on; an interrupted one (Ctrl-C)
+stops the build. An offline build does not clone it.
+`--no-gpl-helper` (or `MOQ_GPL_HELPER=0`) skips it entirely and touches no GPL code. `--gpl-helper` (or
+`MOQ_GPL_HELPER=1`) builds it for any package, and then a failure stops the build. Nothing GPL is packaged: `./moq
+archive`, `podman/build.sh` (which builds with `--no-gpl-helper`) and the desktop app take moqui alone, and
+`crates/moqui-embedded/archive-excludes.txt` keeps out a copy put in the runtime. A server installed from a package
+gets the helper separately ([Run-Deploy, Optional services](Run-Deploy.md#optional-services)).
+
 ### Browser libraries of a component
 
 The JS tasks build every component that has a `build/js-build.json`; the webroot's is the framework's own, built
@@ -266,13 +301,14 @@ build, with no features of its own.
 | `speech-local` | host | Local speech to text for call captions (Whisper on candle, [WebRTC](interfaces/WebRTC.md#captions)): not built yet, so off in every package; with or without it `moqui_conf__calls__captions__provider=local` answers "not built in". Captions go through the `llm` feature's `transcribe` model meanwhile | | | |
 | `sip` | host (`moqui-sip`; includes `rtc`) | Phone calls over SIP trunks: the SIP engine on rsipstack, its trunk registration and the RTP of phone legs, joined to the call media ([SIP](interfaces/SIP.md)); it starts only when `sip-server@enabled` is true, and the voice services run in every build (without it `get#VoiceCapabilities` says not supported). In Debug too | | yes | yes |
 | `channels` | host (`moqui-channels`) | Business messaging channels: the `sms` chat bridge adapter, SMS and MMS on the Telnyx Messaging API v2 ([SMS](interfaces/SMS.md)). The `/channels/` webhook and media routes are in every build with `axum` and answer only when `channels@webhooks-enabled` is true; without this feature no adapter answers them and an SMS bridge stays not connected. | | yes | yes |
+| `imessage` | host (`moqui-channels`; includes `channels`) | The iMessage adapter, `bluebubbles`: BlueBubbles Server on the user's Mac ([iMessage](interfaces/iMessage.md)). Maximal only until it is checked with a Mac; without it an iMessage bridge is kept and does not sync, and Settings › Chat offers no iMessage | | | yes |
 | `xmpp` | host (`moqui-xmpp`; includes `axum`) | XMPP for local users: client streams with STARTTLS, direct TLS and WebSocket, SASL2 with SCRAM-SHA-256-PLUS and FAST, rooms as MUC, history, PEP and uploads over Moqui chat ([XMPP](interfaces/XMPP.md)); it starts only when `xmpp-server@enabled` is true, for `xmpp-server@domain`. In Debug too | | yes | yes |
 | `grpc` | host (includes `telemetry`, `axum`) | gRPC on tonic: the cluster's protocol on the cluster port (`cluster-member@protocol`, [Cluster](../plans/archive/Cluster.md)); the host's gRPC listener: the OTLP/gRPC receiver, opened only when `<telemetry><receiver grpc-enabled="true">` is set, and with `edge` the direct PASS authority ([Edge-Node](../plans/archive/Edge-Node.md) §5.5) | yes | yes | yes |
 | `edge` | host (includes `grpc`) | The edge link ([Edge-Node](../plans/archive/Edge-Node.md)): a local node's dialer when `edge/node@url` is set, and on an edge node (`moqui_conf__instance__node_role=front_edge`) the link's hand-off on the HTTPS listener, web access, delegated calls, the queue and replication; the PASS authority over gRPC (direct when `moqui_conf__pass_authority__grpc_enabled=true`, and on the link) and scripts' `ec.service.passAuthority` | | yes | yes |
 | `vault` | host (`moqui-vault-server`) | Vaults ([Vault-Instances](../plans/archive/Vault-Instances.md) §3): personal and operational vaults, leases, machine access and recovery. The vault crypto (`moqui-vault`) is in every build, for `moqui vault` and `moqui operator` | yes | yes | yes |
 | `instances` | host (`moqui-instance`; includes `vault`) | Managed instances ([Vault-Instances](../plans/archive/Vault-Instances.md) §4): instance kinds, provisioning on Docker and Podman hosts, deploys, rotation and transit by the manager | | yes | yes |
 | `manage` | host (includes `grpc`, `moqui-vault`) | The manager link ([Vault-Instances](../plans/archive/Vault-Instances.md) §4.4): a managed instance dials its manager on ALPN `moqui-manage/1`; with `instances`, the manager's end on the HTTPS listener | yes | yes | yes |
-| `lan` | host (`mdns-sd`, `if-addrs`; includes `axum`) | The apps' LAN path ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan), plans/Chat-Mesh.md §4.8): the link key's certificate for ALPN `moqui-lan/1` on the HTTPS listener, the pin and local addresses of `/qapps/clientConfig`, and the `_moqui._tcp` DNS-SD responder (`client-lan@discovery`, `dev` by default) | yes | yes | yes |
+| `lan` | host (`mdns-sd`, `if-addrs`; includes `axum`) | The apps' LAN path ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan), plans/archive/Chat-Mesh.md §4.8): the link key's certificate for ALPN `moqui-lan/1` on the HTTPS listener, the pin and local addresses of `/qapps/clientConfig`, and the `_moqui._tcp` DNS-SD responder (`client-lan@discovery`, `dev` by default) | yes | yes | yes |
 | `devtools` | host, moqui-devkit (`watch`) | What only development needs ([Dev-AIDE](tools/Dev-AIDE.md#loading-and-access)): the framework's file watcher that reloads changed artifacts on a dev instance, and in the binary crates the components/dev crates of `runtime/components/dev`; in Maximal (the default) and Debug | | | yes |
 | `smtp` | host (`moqui-mail`) | Outbound mail: `send#EmailMessage`, `send#EmailTemplate`, password reset and notification mail | yes | yes | yes |
 | `imap` | host (`moqui-mail`) | Inbound mail: `poll#EmailServer`, the mail client's sync, IDLE, rules and import (includes `smtp`) | | yes | yes |
@@ -618,6 +654,7 @@ sdkmanager 'platform-tools' 'emulator' 'platforms;android-37.0' 'build-tools;36.
 ./moq android emulator                       # create (once) and start the moqui-36 AVD, on KVM; adb emu kill
 ./moq android dev                            # build, install and run on it, or on a phone over adb
 ./moq android build --target x86_64 --apk    # debug APK; --release for a release one; aarch64 for phones
+./moq android build --phone                  # the phone APK (SIM texts, default phone app): org.moqui.phone
 scripts/check-android.sh                     # clippy for both Android targets: moqui-client, moqui-client-tauri, the app
 scripts/android-smoke.sh                     # when asked, not in test-all: ready line, frame check, relaunch
 scripts/android-maps-offline.sh              # acceptance MapsOfflinePackage, when asked: offline map packages
@@ -631,7 +668,7 @@ adb reverse tcp:8080 tcp:8080                # app server URL: http://localhost:
 
 `./moq android` (but `init`) first stages the client's shell into `target/mobile-shell`, the same step and layout as
 the desktop bundle's (`stage_client_shell`), which the app embeds as its Tauri assets. The app's host logic is tested on
-the desktop: `./moq test-clients mobile` (a placeholder page stands in for an unstaged shell), and the Tauri glue it
+the desktop: `./moq test-clients mobile` (a placeholder page stands in for an unstaged shell), which also runs the phone APK's tests (`--workspace --features moqui-mobile/phone`, the plugin crates too), and the Tauri glue it
 shares with the desktop app with `./moq test-clients tauri`. How the
 app works on Android is [Mobile-Client](ui/Mobile-Client.md).
 
@@ -650,7 +687,7 @@ emulator's serial, so a phone connected too is no trouble.
 
 #### Release builds and Google Play
 
-`./moq android build --release` makes an AAB and APKs for each target (`--target aarch64` for phones, `--apk` or
+A release makes both APKs: `build --release`, then `build --release --phone` (a direct download, not for Google Play; `google-services.json` needs a client for `org.moqui.phone`). `./moq android build --release` makes an AAB and APKs for each target (`--target aarch64` for phones, `--apk` or
 `--aab` for one), minified by R8 (`gen/android/app/proguard-rules.pro` and wry's rules keep what Rust calls through
 JNI). The version name is the crate's version (`crates/moqui-mobile/Cargo.toml`, passed as the Tauri config's
 `version`) and the version code major·1000000 + minor·1000 + patch, so each release raises the crate's version. As

@@ -278,7 +278,10 @@ message in the room. Moqui sends no reply to a keyword: Telnyx's
 messaging profile answers STOP and HELP itself (its opt-out management), and blocks a send to a number that sent STOP
 (its error 40300, kept as `optedOut`; the pair's `SmsOptOut` is then marked too, so the next text is refused before the
 provider). A provider that tells of an opt-out or opt-in itself (an event, not a text) is kept the same way, once per
-event (`note#SmsOptSignal`). The opt-out also gates the system's texts.
+event (`note#SmsOptSignal`). The opt-out also gates the system's texts. On a number of an RCS bridge a keyword holds
+for every number of the bridge (the person writes to one agent for all of them): a STOP to one stops them all, a START
+starts them all again, and a send is refused while any of the bridge's numbers has the person's STOP
+([RCS](RCS.md#how-it-works)).
 
 ## Blocked numbers and spam
 
@@ -347,6 +350,13 @@ counts for its number's day of promotional texts instead (`smsMaxPromotionalPerN
 error with its `reasonCode`. Marketing's texts (Mantle) go through it with `isPromotional`, sent as the system from the
 sending profile's number, and Mantle answers the `sms-consent` hook from its consent records, registered in its
 `MoquiConf.xml` so the system's sends are asked too.
+
+A text of the system may be a rich message (`rich`: words with buttons, or a card, as `ChatRichServices.send#Rich` takes
+it; [RCS, Rich messages](RCS.md#rich-messages)). It is checked first by `normalize#Rich` as an app's (its own postbacks
+and Twilio template) with no files, so no picture and no carousel, and a bad one is refused (`badRich`, `badSuggestion`,
+`badImage`, `tooLong`) before anything is counted. `send#BridgeDirect` checks it again: business RCS sends the cards,
+and every other bridge its text form, in place of `message`. `rcsOnly` (true or false) is the text's own way on an RCS
+bridge, over the bridge's `smsFallback`.
 
 ## Capabilities
 
