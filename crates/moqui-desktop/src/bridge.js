@@ -155,6 +155,17 @@
         },
         // my own presence: online, away, dnd or offline
         setPresence: (status) => invoke("set_presence", { status: String(status || "") }),
+        // the call this page is in, for the app's call controls (src/tools/call.rs, WebrootCall.js hostCallState and
+        // hostStatus): joined (with its name), voice or video, held, left; and its microphone and who speaks
+        callState: (callSessionId, state, name) => invoke("call_state", { callSessionId: String(callSessionId || ""),
+            state: String(state || ""), name: name ? String(name) : null }),
+        callStatus: (callSessionId, status) => {
+            const given = status || {};
+            const since = Number(given.since);
+            return invoke("call_status", { callSessionId: String(callSessionId || ""), status: { muted: given.muted === true,
+                pushToTalk: given.pushToTalk === true, talking: given.talking === true, speaker: text(given.speaker),
+                since: isFinite(since) && since > 0 ? since : null } });
+        },
         openExternal: (url) => invoke("open_external", { url: String(url || "") }),
         // whether the user sees this window: focused and shown, as the host tells it (bridge.rs tell_focus) and, before
         // it has, as the page finds it; a call rings with a native notification when not (WebrootCall.js)
@@ -273,30 +284,13 @@
     });
     // The vault module the app runs natively for the window's account (moqui_client_tauri::vault, plans/archive/Vault-Instances.md
     // V5): VaultClient.js calls it in place of its wasm worker, with the same ops; memory is device memory (state,
-    // remember, restore, forget). The keys stay in the app.
-    // the page's user activation (a click), read with the getter and navigator taken before any page script ran, so a
-    // script cannot fake it: remembering or opening the key from device memory needs one (moqui_client_tauri::vault)
-    const userGesture = ((nav) => {
-        let getter = null;
-        try {
-            const described = Object.getOwnPropertyDescriptor(Navigator.prototype, "userActivation");
-            getter = described && described.get;
-        } catch (err) {
-            getter = null;
-        }
-        return () => {
-            try {
-                const activation = getter && getter.call(nav);
-                return !!(activation && activation.isActive);
-            } catch (err) {
-                return false;
-            }
-        };
-    })(navigator);
+    // remember, restore, forget). The keys stay in the app. A page's script can call the app's IPC itself with any
+    // argument, so the page sends nothing that stands for the person's consent: remember and restore go on only once the
+    // person confirms in the app's own dialog (client/vault_confirm.rs)
     const vault = Object.freeze({
         call: (op, args) => ask("vault_call", { op: String(op || ""), args: args || {} }),
-        memory: (action, minutes) => ask("vault_memory", { action: String(action || ""), minutes: minutes == null ? null : Math.max(0, Math.floor(Number(minutes)) || 0),
-            gesture: userGesture() })
+        memory: (action, minutes) => ask("vault_memory", { action: String(action || ""),
+            minutes: minutes == null ? null : Math.max(0, Math.floor(Number(minutes)) || 0) })
     });
     if (appWindow) {
         // the scopes the host gave this window to clear, once (its later pages carry the same list)

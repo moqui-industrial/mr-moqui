@@ -508,9 +508,13 @@ process.
   server sends (§3.12's limit), so the module decides what it trusts by itself, as in the browser.
 - **Only a vault screen calls it.** Every screen of every app shares the app origin, so the app lets a page call the
   vault only while its window's top-level document was loaded at a vault screen (a path under `/qapps/` or `/apps/`
-  naming `Vault`, `Vaults`, `VaultKey`, `VaultContacts` or `RecoveryKeys`) and it has loaded no other screen or frame
-  since (WebrootVue's screen loads and frames are seen by the scheme), and its current URL is still a vault screen.
-  Leaving, or loading anything else into the page, locks its session; each new document starts a fresh one. The app's
+  naming `Vault`, `Vaults`, `VaultKey`, `VaultContacts` or `RecoveryKeys`, a component file by its name without
+  `.qvt`, `.qvue` or `.qjs`) and it has loaded no other app screen or frame since (WebrootVue's screen loads and frames
+  are seen by the scheme), and its current URL is still a vault screen. The page's own loads are not others: the
+  screens above its document on its path (the app's root first, as WebrootVue loads them) and the header's components,
+  which are no app's screens (`/ssstatic/lib/`).
+  Leaving, or loading anything else into the page, locks its session; each new document starts a fresh one. A vault
+  page the app refuses for that (back by the app's menu) loads itself anew (`VaultClient.js`), at most once in ten seconds. The app's
   scripts run in the main frame only, and since a same-origin frame could reach its parent's adapter, any frame that
   is not a vault screen ends the page's right too. A script injected into the vault screen itself is still §3.12's
   limit.
@@ -523,7 +527,13 @@ process.
   session bus (GNOME, KDE); on Windows `WTS_SESSION_LOCK` and `PBT_APMSUSPEND` to a hidden window of the app's. Where a
   bus cannot be reached the app logs it and the idle time still locks. On macOS, Linux and Android also when the
   client's clocks show a sleep; on the phone when the app leaves the screen (the phone locked or another app in
-  front).
+  front). A page hears of a lock the app made on its own (any of these but its own Lock: the idle time, the
+  device's lock or sleep, the app leaving the screen, sign-out, another account, a memory that ended, or the page left
+  the vault screens) at its next call that needs a key: the app adds "(the vault was locked by the app)" to the
+  module's refusal (`moqui_client::vault` `LOCKED_BY_APP`, until the page locks or opens its personal key again; a
+  window that closed, and an account signed out, keep no such mark), and the vault screens then forget what they show
+  (and offer Open from this device where the device remembers the key). A refusal for a vault key the page never
+  opened says nothing of the kind.
 - **Rollback memory** (decision (d) of §9). The app keeps, per account and vault, the highest key version and revision
   it accepted with the hash of that member list (`vault/<account>.seen.json` in the client's directory, owner-only),
   and hands it to `chain_verify`, `vault_key_open`, `key_version_next`, `vault_rotate`, `recovery_open_vault` and
@@ -535,15 +545,35 @@ process.
   an older copy but does not refuse it.
 - **Device memory** (§3.5). With the personal key open, the user may have the app remember it for a time
   (`remember(minutes)`, at most 24 hours and at most `vault@device-memory-max-hours`, 8 by default; 0 offers none). It
-  needs a click in the vault (the page's user activation, read with the getter the bridge took before any page script
-  ran). The private halves are wrapped (`personal::wrap_with_device_key`; the memory's id, user and end time in the
+  goes on only once the person confirms in the app's own native dialog ("Remember your vault key on this computer?",
+  naming the time and the account from the app's own record, `"john.doe" on moqui.example`: the server's username
+  quoted, cut at 40 characters and shown in visible characters only (format characters and blank letters as `?`),
+  and the host of the address the person entered always in full (`vault::account_text`);
+  `ShellHost::confirm_vault_memory`: `rfd` on the desktop, an `AlertDialog` guarded against touches through another
+  app's window on Android, `VaultConfirm.kt`), whose words are the app's, never the page's: a server page's script can
+  call the app's IPC itself with any argument, so nothing the page sends counts as consent. One such dialog shows at a
+  time; no answer in a minute is a no (a desktop dialog left open then does nothing when answered, and no other is shown
+  until the person closes it, so no stack of identical dialogs builds up: meanwhile the page is told to answer or
+  close that dialog, which is not a decline); a memory whose time ends while the dialog
+  is open is forgotten, not opened; after the person
+  declines, the app asks nothing more about the account's device memory for 30 seconds, by the monotonic clock, from
+  any page (`DECLINE_PAUSE`), so a page cannot put it up again and again. A call with nothing to ask about (no key
+  store, no key open, nothing kept) asks nothing, and a page that left the vault screens while it showed gets nothing.
+  A restore asks under the account's memory lock once it has read the memory kept (`Vaults::restore_at`'s `confirm`),
+  so a memory another page's remember records while the restore waits is never opened unasked; while it asks, the
+  account's sign-out waits for the answer (a minute at most), and the vault's sweep passes over that account's memory
+  and still locks idle sessions. On Linux the dialog is
+  zenity's; without zenity the answer is Cancel and device memory is refused. The private halves are wrapped
+  (`personal::wrap_with_device_key`; the memory's id, user and end time in the
   associated data) into `vault/<account>.memory.json`, under a key made by HKDF of two halves
   (`personal::device_wrap_key`): the device's, kept in its key store, and the server record's 32-byte secret
   (`memorySecret`, an encrypted field), which `check#VaultDeviceMemory` hands only to a device's key and only while the
   record is live. The device's key store is the desktop's OS key store (Keychain, Credential Manager, Secret Service),
   opened by the computer's sign-in, or on Android a Keystore key the user authorizes at each use with a strong
-  biometric or the lock screen (BiometricPrompt with the cipher), only while the phone is unlocked, and which a new
-  biometric enrolled invalidates (Android 11 and later, with a secure lock screen). Where the keys are in a plain file
+  biometric or the lock screen (BiometricPrompt with the cipher), only while the phone is unlocked (Android 11 and
+  later, with a secure lock screen). A fingerprint enrolled later opens it too: Android invalidates on enrollment only a
+  key bound to biometrics alone, and this one takes the lock screen as well, so whoever can enroll a finger can open it
+  with the PIN anyway; removing the lock screen invalidates it. Where the keys are in a plain file
   (a desktop with no key store, a development run), no device memory is offered. The user's Vault key settings list
   the devices that remember the key (`list#VaultDeviceMemories`) and can take one off (`forget#VaultDeviceMemory`).
 - **When it ends.** At its time (the memory, its key and the sessions opened from it go), on the page's Lock with
@@ -552,13 +582,26 @@ process.
   this is cryptographic, not only the app's rule: a revoked device opens nothing even when the app was not running at
   the revocation. While a session opened from memory is open the app asks the server every five minutes and locks it
   when the record has ended. A server that cannot be reached gives no secret: the memory is kept and not opened. A
-  restore needs a click too; on the desktop it opens with no further prompt (macOS LocalAuthentication and Windows Hello
-  would need bindings the app does not carry), so it relies on that click, the vault-screen rule and the OS key store's
-  own access control. There is no iOS app yet; the passkey slot (WebAuthn PRF) waits for passkeys, as another kind of
+  restore needs the person's Open in the app's dialog too; on the phone the Keystore then asks for the lock screen or a
+  biometric, and on the desktop it opens with no further prompt (macOS LocalAuthentication and Windows Hello would need
+  bindings the app does not carry), so it relies on that dialog, the vault-screen rule and the OS key store's own
+  access control. There is no iOS app yet; the passkey slot (WebAuthn PRF) waits for passkeys, as another kind of
   memory key store (`MemoryKeys`).
 
 The desktop app's node modes (the node in this process or as a sidecar) serve the vault screens from the app's own
 bundled runtime, so their pages use the browser module from the app's own files.
+
+### The app's own tools
+
+The desktop app's quick viewer ([Autofill-Tools](../../plans/Autofill-Tools.md#35-the-hosts-vault-session) §3.5,
+§3.7) uses a session no page can reach, the host's (`moqui_client::vault::host`, the page label `host`): it locks with
+the others (idle time, the OS's lock and sleep, sign-out, revocation, another account) and keeps the same rollback
+memory, and device memory opens it after the same dialog. It reads the item ciphertexts itself with the account's
+device key, keeps each item's summary (never a masked field or a seed) while it is open, and opens one item's field
+for a copy or a reveal. In the node modes the app signs in to its own node once for a device key of its own, which
+the vault's rules treat as any device's: the personal key is sent to it only when that sign-in was strong (a second
+factor, SSO). The matching of items to sites is `moqui_vault::fill` (§3.4): the registrable domain by default, by the
+Public Suffix List, or the host, the origin, a prefix, or never, per URI.
 
 ## Tests and vectors
 
@@ -579,7 +622,8 @@ crosses to a second worker only through a member list checked there; and that in
 The apps' vault: `cargo test -p moqui-client vault` (device memory ends at its time and when the device is revoked,
 needs a key store and an open key, waits for the device's lock; rollback memory is the app's, not the page's; idle
 locking), `cargo test -p moqui-vault-server device_memory` (the server's record), `./moq test-clients tauri` (the
-server's module refused in the app), `./moq test-clients desktop` and `./moq test-clients mobile` (the phone's
+server's module refused in the app; device memory only with the person's answer in the app's dialog),
+`./moq test-clients desktop` and `./moq test-clients mobile` (the phone's
 Keystore key of the device's lock, with a stand-in for the Keystore). The hand checks on installed apps are in
 [Mobile-Desktop-Exit-Checks](../../plans/Mobile-Desktop-Exit-Checks.md#v5-the-vault-in-the-apps).
 

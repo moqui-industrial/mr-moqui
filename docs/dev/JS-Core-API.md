@@ -842,7 +842,7 @@ These serve the Tools screens and generic services.
 | `getDatasourceGroupNames()` | The entity group names |
 | `clearEntityDefinitionFromCache(entityName)` | The definitions built from rows (data views) are read again on their next use |
 | `createAllAutoReverseManyRelationships()` | Nothing: the reverse relationships load with the definitions |
-| `checkTables(entityNames, groups)` | Checks, and creates or extends, the tables of the entities (of the groups, when given): `{ddl, errors, failed: [{entityName, error}]}` |
+| `checkTables(entityNames, groups)` | Checks, and creates or extends, the tables of the entities (of the groups, when given): `{ddl, errors, failed: [{entityName, error}]}`. It runs DDL, so it runs only where `runSqlStatement` does, with `DATABASE_ADMIN` for the permission |
 | `getEecaRuleCount()`, `eecaRulesByEntityName.get(entityName)` | How many entity ECA rules there are; the rules of an entity |
 | `getQueryStatsList(orderByField, entityFilter, sqlFilter)` | The statement statistics of this server, when `entity-facade@query-stats` is on |
 | `clearQueryStats()` | Clears them |
@@ -940,7 +940,8 @@ A future:
 |---|---|
 | `parameters(map)`, `parameter(name, value)` | Parameters over the job's own |
 | `localOnly(flag)` | Accepted; a job runs on this server |
-| `run()` | Starts the job; its job run id. A job that cannot start is an error message and null |
+| `withLock(flag)` | The run takes the job's lock (`ServiceJobRunLock`) as a scheduled run does, so neither the schedule nor another locked run starts the job beside it. It is refused while another run holds the lock. Without it a run outside the schedule takes no lock |
+| `run()` | Starts the job; its job run id. A job that cannot start, a locked run whose lock is held too, is an error message and null |
 
 ### RestClient
 

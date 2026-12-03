@@ -10666,6 +10666,18 @@
             closeTray() { this.trayOpen = false; this.saveTray(); },
             // key null: the one tray button of a phone header, which closes the tray, or opens it on its last tab (else the first)
             // A floated tab's button shows, raises or hides its window; with every tab floated the tray has nothing to open.
+            onBrowse(event) {
+                const detail = (event && event.detail) || {};
+                if (detail.column) {
+                    const tab = this.trayTabs.some((t) => t.key === detail.tab) ? detail.tab
+                        : this.trayDockedTabs.some((t) => t.key === this.trayTab) ? this.trayTab : (this.trayDockedTabs[0] || {}).key;
+                    if (!this.trayOpen) this.browseOpenedTray = true;
+                    if (tab) this.openTray(tab);
+                } else if (this.browseOpenedTray) {
+                    this.browseOpenedTray = false;
+                    this.closeTray();
+                }
+            },
             toggleTray(key) {
                 if (key === null || key === undefined) {
                     const docked = this.trayDockedTabs;
@@ -11305,6 +11317,8 @@
             if (config.notificationEndpoint && config.userId) {
                 const wsScheme = root.location.protocol === "https:" ? "wss://" : "ws://";
                 this.notificationClient = new moqui.NotificationClient(wsScheme + this.appHost + this.appRootPath + config.notificationEndpoint);
+                // a request to verify this browser's device reaches it before Chat opens its store (WebrootCrypto.js)
+                if (moqui.crypto && moqui.crypto.listenForWakes) moqui.crypto.listenForWakes();
             }
             // the session token is shared between the tabs and windows of the site
             if (root.BroadcastChannel) {
@@ -11359,6 +11373,10 @@
             this.loadShellData();
             this.shellKeysOff = keymap.registerScope("global", this.shellKeyBindings());
             root.document.addEventListener("keydown", this.onShellKeydown);
+            // the desktop app's side panel (plans/Autofill-Tools.md §3.3): beside a web tab this page is a column, where
+            // the tray opens (on a count's tab when one was picked, else its last); the whole window again, a tray it
+            // opened closes
+            root.addEventListener("moqui-browse", this.onBrowse);
             this.shellPollTimer = setInterval(() => this.pollShellCounts(), 5 * 60 * 1000);
             // the PWA's service worker and Web Push (js/WebrootPush.js); notification permission is asked only from the
             // account menu's toggle, a user's click. Not in an app around the page (window.moquiDesktop): it shows the
@@ -11381,6 +11399,7 @@
             if (this.shellKeysOff) this.shellKeysOff();
             (this.providerKeysOff || []).forEach((off) => off());
             root.document.removeEventListener("keydown", this.onShellKeydown);
+            root.removeEventListener("moqui-browse", this.onBrowse);
             clearInterval(this.shellPollTimer);
             clearTimeout(this.indicatorTimer);
             clearTimeout(this.indicatorDebounce);

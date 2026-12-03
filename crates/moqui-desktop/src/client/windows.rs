@@ -41,7 +41,7 @@ use super::{Client, APP_ORIGIN, SHELL_ORIGIN};
 
 /// The shell's commands, as `allow-<command>` (build.rs), the sockets, the node page bridge's, the offline map
 /// packages' (plans/archive/Maps-Offline.md §2.4), and the notification plugin's check its `window.Notification` makes.
-const SHELL_PERMISSIONS: [&str; 49] = [
+const SHELL_PERMISSIONS: [&str; 51] = [
     "allow-client-state",
     "allow-client-sign-in",
     "allow-client-send-code",
@@ -83,6 +83,8 @@ const SHELL_PERMISSIONS: [&str; 49] = [
     "allow-push-test",
     "allow-set-counts",
     "allow-set-presence",
+    "allow-call-state",
+    "allow-call-status",
     "allow-open-external",
     "allow-packages-list",
     "allow-packages-download",
@@ -122,19 +124,25 @@ const APP_PERMISSIONS: [&str; 23] = [
     "notification:allow-is-permission-granted",
 ];
 
-/// The capabilities of the two origins, each on its own windows. Tauri counts a page of the app's own schemes as local,
-/// so a capability names the windows: the main window shows only the shell, and an app window only the server's pages
-/// (each window's navigation stays on its origin, `goes`).
-pub(crate) fn add_capabilities(app: &AppHandle) {
+/// The capabilities of the two origins, each on its own windows' webviews. Tauri counts a page of the app's own schemes
+/// as local, so a capability names the webviews: the main window's shows only the shell, and an app window's only the
+/// server's pages (each window's navigation stays on its origin, `goes`). A webview label and not a window label,
+/// since Tauri grants a command when either matches and a window may hold a child webview, a web tab
+/// (plans/Autofill-Tools.md §3.2 rule 2).
+pub(crate) fn capabilities() -> [(&'static str, CapabilityBuilder); 2] {
     let shell = SHELL_PERMISSIONS.iter().fold(
-        CapabilityBuilder::new("client-shell").local(true).window("main"),
+        CapabilityBuilder::new("client-shell").local(true).webview("main"),
         |capability, permission| capability.permission(*permission),
     );
     let pages = APP_PERMISSIONS.iter().fold(
-        CapabilityBuilder::new("client-app").local(true).window("remote-*"),
+        CapabilityBuilder::new("client-app").local(true).webview("remote-*"),
         |capability, permission| capability.permission(*permission),
     );
-    for (name, capability) in [("shell", shell), ("app windows", pages)] {
+    [("shell", shell), ("app windows", pages)]
+}
+
+pub(crate) fn add_capabilities(app: &AppHandle) {
+    for (name, capability) in capabilities() {
         if let Err(err) = app.add_capability(capability) {
             tracing::error!("The client's {name} have no commands: {err}");
         }
@@ -186,6 +194,14 @@ impl ShellHost for DesktopShell {
     /// commands to the main window only, and the nonce holds if another document is ever shown there (SEC-CLI-07).
     fn is_shell_page(&self, webview: &Webview, nonce: Option<&str>) -> bool {
         webview.label() == super::SHELL_WINDOW && self.load.is_shell(webview.url().ok().as_ref(), nonce)
+    }
+
+    fn confirm_vault_memory(
+        &self,
+        ask: moqui_client_tauri::vault::MemoryAsk,
+        account: &str,
+    ) -> moqui_client_tauri::vault::MemoryAnswer {
+        super::vault_confirm::confirm(&self.app, ask, account)
     }
 }
 
@@ -247,7 +263,7 @@ fn goes(url: &Url, origin: &str) -> Goes {
 }
 
 /// Whether a window on `origin` may go to `url`; the server's page from the shell opens in an app window, and the web
-/// in the system browser.
+/// in a web tab of the main window or the system browser (`browser::open_link`).
 fn stays_on(url: &Url, origin: &str) -> bool {
     match goes(url, origin) {
         Goes::Here => true,
@@ -258,7 +274,10 @@ fn stays_on(url: &Url, origin: &str) -> bool {
             false
         }
         Goes::Outside => {
-            crate::open_externally(url);
+            match APP.get() {
+                Some(app) => crate::browser::open_link(app, url),
+                None => crate::open_externally(url),
+            }
             false
         }
         Goes::Nowhere => false,
@@ -634,9 +653,9 @@ pub(crate) fn closed(app: &AppHandle, label: &str) {
     };
     client.core.sockets().close_for(label);
     moqui_lib::sync::lock(&client.windows).retain(|(window, _)| window != label);
-    client.core.vault().lock_label(label);
-    if let Some(state) = app.try_state::<moqui_client_tauri::ClientState>() {
-        moqui_lib::sync::lock(&state.vault_pages).remove(label);
+    match app.try_state::<moqui_client_tauri::ClientState>() {
+        Some(state) => moqui_client_tauri::vault::page_closed(&state, label),
+        None => client.core.vault().page_closed(label),
     }
 }
 

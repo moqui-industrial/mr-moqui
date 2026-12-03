@@ -33,6 +33,7 @@
 //! - [`windows`]: the shell and the app windows, and what the shell's commands do with them (`windows::DesktopShell`).
 //! - [`keystore`]: the OS key store, else a file only the user can read.
 //! - [`conf`]: the client's settings (`<client-conf>`), read from the runtime's conf.
+//! - [`vault_confirm`]: the app's own dialog before the vault's device memory keeps or opens the key.
 //!
 //! The shell's origin may call the shell commands, the sockets, the outbox and the drafts; an app window's origin only
 //! the sockets, the outbox and the drafts of its own account, which reach nothing its requests do not already reach
@@ -42,8 +43,9 @@
 mod conf;
 pub(crate) mod keystore;
 mod scheme;
-mod screen_lock;
+pub(crate) mod screen_lock;
 pub(crate) mod sockets;
+pub(crate) mod vault_confirm;
 pub(crate) mod windows;
 
 use std::path::{Path, PathBuf};
@@ -275,7 +277,7 @@ pub(crate) fn comms_root(app: &AppHandle) -> Option<String> {
 /// A name for this computer in the user's device list and of the shell's chat crypto device, which other users who
 /// share a room or a call are told: by its OS, not its host name, which often carries the owner's name or an asset tag
 /// (plans/archive/Security-Review.md SEC-CLI-106). The user renames either afterwards.
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     named_device(std::env::consts::OS)
 }
 

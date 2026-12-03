@@ -133,6 +133,20 @@ pub trait ShellHost: Send + Sync {
         false
     }
 
+    /// Ask the person, in the app's own native dialog, whether the vault's device memory may do `ask`: keep the open key
+    /// on this device for a time, or open it from there (plans/archive/Vault-Instances.md V5). Its words are the app's
+    /// own, never the page's, and it is the control: a server page's script can call `vault_memory` itself, so nothing
+    /// the page sends counts as the person's consent. Waits for the answer, on a thread that may block (never the main
+    /// thread), and at most about a minute, no answer being a no: a restore asks while it holds the account's memory
+    /// lock, which the account's sign-out waits for. `account`: the account it is for, as the dialog names it
+    /// ([`vault::account_text`], from the app's own record; empty when the app has none). The answer: yes, no, or busy
+    /// when an earlier dialog is still open and nothing was shown; a host that cannot ask answers no, and device memory
+    /// is refused there.
+    fn confirm_vault_memory(&self, ask: vault::MemoryAsk, account: &str) -> vault::MemoryAnswer {
+        let _ = (ask, account);
+        vault::MemoryAnswer::No
+    }
+
     /// An account signed in (a new key) and is the current one: the mobile app registers its push token with it.
     fn account_signed_in(&self, account: &str) {
         let _ = account;
@@ -230,9 +244,13 @@ pub struct ClientState {
     /// The token of the shell's last load by the host with a query ([`Self::load_shell`]), which the shell's
     /// `client_state` answers once: the shell takes its query (signIn, failed, server) only from such a load.
     pub load_token: Mutex<Option<String>>,
-    /// Which pages (by webview label) may call the vault: those whose top-level document is a vault screen's and that
-    /// loaded no other screen or frame since ([`vault::note_request`]).
-    pub vault_pages: Mutex<HashMap<String, bool>>,
+    /// Which pages (by webview label) may call the vault, each with its top-level document's path: those whose document
+    /// is a vault screen's and that loaded no other screen or frame since but that document's own ([`vault::note_request`]);
+    /// `None` for a page that may not.
+    pub vault_pages: Mutex<HashMap<String, Option<String>>>,
+    /// The app's dialog of the vault's device memory ([`ShellHost::confirm_vault_memory`]): one at a time, and none
+    /// for a while after the person declines.
+    pub vault_asking: Arc<vault::MemoryAsking>,
 }
 
 impl ClientState {
@@ -254,6 +272,7 @@ impl ClientState {
             open_pending: Mutex::new(None),
             load_token: Mutex::new(None),
             vault_pages: Mutex::new(HashMap::new()),
+            vault_asking: Arc::new(vault::MemoryAsking::default()),
         }
     }
 
