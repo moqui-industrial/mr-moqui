@@ -321,6 +321,86 @@ impl Poster for ProxyPoster<'_> {
     }
 }
 
+/// The autofill service's call `op` (plans/archive/Autofill-Tools.md §3.12) on the client of `dir`: `matches`, `values`,
+/// `unlock`, `others` or `addApp`, with the request's JSON and an item; answers JSON, `{"error"}` when refused.
+pub(crate) fn autofill(dir: &Path, op: &str, request: &str, vault_id: &str, item_id: &str) -> String {
+    let core = match core_in(dir) {
+        Ok(core) => core,
+        Err(err) => return serde_json::json!({ "error": err }).to_string(),
+    };
+    // the device memory keys and the vault's sweep (the idle lock, the lock after a sleep, a memory's end and its
+    // check), as the app's start sets them: a process the OS started for the autofill (no app screen since) had
+    // neither, and the unlock said device memory did not open the vault
+    crate::keystore::set_vault_memory_keys(&core, dir);
+    moqui_client::vault::start(&core);
+    // a process the OS froze (the phone locked and unlocked meanwhile, the CPU kept awake by another app) answers from
+    // no session it held before
+    core.vault().lock_if_sweep_late();
+    let parsed = serde_json::from_str::<serde_json::Value>(request)
+        .ok()
+        .and_then(|json| crate::autofill::Request::of(&json));
+    let answer = match (op, parsed) {
+        ("unlock", _) => Ok(crate::autofill::unlock(&core)),
+        ("others", _) => Ok(crate::autofill::others(&core, request)),
+        ("matches", Some(request)) => Ok(crate::autofill::matches(&core, &request)),
+        ("values", Some(request)) => crate::autofill::values(&core, &request, vault_id, item_id),
+        ("addApp", Some(request)) => crate::autofill::add_app(&core, &request, vault_id, item_id),
+        (_, None) => Err("not an autofill request".to_string()),
+        (other, _) => Err(format!("no autofill call {other}")),
+    };
+    match answer {
+        Ok(json) => json.to_string(),
+        Err(err) => serde_json::json!({ "error": err }).to_string(),
+    }
+}
+
+/// The Credential Manager provider's call `op` (src/passkey.rs) on the client of `dir`, with the request's JSON and an
+/// item; `allowlist` (the privileged browsers Android's `getOrigin` takes) needs no client. Answers JSON, `{"error",
+/// "domError"}` when refused.
+pub(crate) fn passkey(dir: &Path, op: &str, request: &str, vault_id: &str, item_id: &str) -> String {
+    if op == "allowlist" {
+        return crate::passkey::allowlist();
+    }
+    match core_in(dir) {
+        Ok(core) => {
+            // the device memory keys and the vault's sweep, as for the autofill: a process the OS started for the
+            // provider alone had neither, and its Unlock closed with the vault still locked
+            crate::keystore::set_vault_memory_keys(&core, dir);
+            moqui_client::vault::start(&core);
+            // as for the autofill: a frozen process answers from no session it held before
+            core.vault().lock_if_sweep_late();
+            crate::passkey::call(&core, op, request, vault_id, item_id).to_string()
+        }
+        Err(err) => serde_json::json!({ "error": err, "domError": crate::passkey::NOT_ALLOWED }).to_string(),
+    }
+}
+
+/// A sign-in the OS asked to save, saved on the person's pick (src/autofill.rs `save`) on the client of `dir`: the
+/// request's JSON, the vault and the item to update (none for a new one), and the [`crate::autofill::Save`] the
+/// password came in apart from the rest; answers `{"saved": true}` or `{"error"}`.
+pub(crate) fn autofill_save(
+    dir: &Path,
+    request: &str,
+    vault_id: &str,
+    item_id: &str,
+    save: Result<crate::autofill::Save, String>,
+) -> String {
+    let answer = (|| -> Result<serde_json::Value, String> {
+        let save = save?;
+        let core = core_in(dir)?;
+        core.vault().lock_if_sweep_late();
+        let request = serde_json::from_str::<serde_json::Value>(request)
+            .ok()
+            .and_then(|json| crate::autofill::Request::of(&json))
+            .ok_or("not an autofill request")?;
+        crate::autofill::save(&core, &request, vault_id, item_id, &save)
+    })();
+    match answer {
+        Ok(_) => serde_json::json!({ "saved": true }).to_string(),
+        Err(err) => serde_json::json!({ "error": err }).to_string(),
+    }
+}
+
 /// Decline the ringing call `id` on the server of `account`, the ring's, with no WebView: what happened, for the log.
 pub(crate) fn decline_call(dir: &Path, id: &str, account: &str) -> String {
     let Some(id) = calls::call_id(id) else {
@@ -368,15 +448,22 @@ fn with_push_keys(core: &Client, record: &mut PushRecord, again: Option<&str>) -
     changed
 }
 
-/// Change the push record under the lock, keeping it when `change` says it changed.
+/// Change the push record under the lock, keeping it when `change` says it changed. A registration it let go (a
+/// UnifiedPush endpoint gone, an account signed out, the token forgotten) is told to the phone APK's SIM texts after.
 fn change_record(dir: &Path, change: impl FnOnce(&mut PushRecord) -> bool) {
-    let _one = moqui_lib::sync::lock(&PUSH);
-    let mut record = PushRecord::load(dir);
-    if change(&mut record) {
+    let (before, after) = {
+        let _one = moqui_lib::sync::lock(&PUSH);
+        let mut record = PushRecord::load(dir);
+        let before = record.clone();
+        if !change(&mut record) {
+            return;
+        }
         if let Err(err) = record.save(dir) {
             log::error!("Push: the push record was not kept: {err}");
         }
-    }
+        (before, record)
+    };
+    tell_registration_changes(&before, &after);
 }
 
 /// A token from Firebase: kept, and registered with each account signed in.
@@ -472,9 +559,12 @@ pub(crate) fn register_push(core: &Client, dir: &Path, again: Option<&str>) -> b
     if !network_ready() {
         return false;
     }
-    let (before, accounts) = {
+    // the record as this round found it: an account registered or let go by the round (a registration forgotten and
+    // made again counts as neither) is told to the phone APK's SIM texts once, at its end
+    let (loaded, before, accounts) = {
         let _one = moqui_lib::sync::lock(&PUSH);
-        let mut record = PushRecord::load(dir);
+        let loaded = PushRecord::load(dir);
+        let mut record = loaded.clone();
         let mut changed = again.is_some_and(|id| record.forget(id));
         changed |= with_push_keys(core, &mut record, again);
         if changed {
@@ -482,23 +572,57 @@ pub(crate) fn register_push(core: &Client, dir: &Path, again: Option<&str>) -> b
                 log::error!("Push: the push record was not kept: {err}");
             }
         }
-        (record, asked(core))
+        (loaded, record, asked(core))
     };
     if !before.pending(&accounts) {
+        tell_registration_changes(&loaded, &before);
         return true;
     }
     let mut done = before.clone();
     if !done.register(&accounts, &ProxyPoster(core)) {
+        tell_registration_changes(&loaded, &before);
         return false;
     }
-    let _one = moqui_lib::sync::lock(&PUSH);
-    let mut record = PushRecord::load(dir);
-    if record.merge(&before, &done) {
-        if let Err(err) = record.save(dir) {
-            log::error!("Push: the registrations were not kept: {err}");
+    let record = {
+        let _one = moqui_lib::sync::lock(&PUSH);
+        let mut record = PushRecord::load(dir);
+        if record.merge(&before, &done) {
+            if let Err(err) = record.save(dir) {
+                log::error!("Push: the registrations were not kept: {err}");
+            }
         }
-    }
+        record
+    };
+    tell_registration_changes(&loaded, &record);
     !record.pending(&accounts)
+}
+
+/// The accounts registered or let go between `before` and `after` ([`registration_changes`]) told to the phone APK's
+/// SIM texts, which check in again with the one their texts sync to (its `pushService`). Called with no lock held.
+fn tell_registration_changes(before: &PushRecord, after: &PushRecord) {
+    let changed = registration_changes(before, after);
+    if !changed.is_empty() {
+        crate::sim::push_changed(&changed);
+    }
+}
+
+/// The accounts whose registration `after` has and `before` had not, or the other way.
+pub(crate) fn registration_changes(before: &PushRecord, after: &PushRecord) -> Vec<String> {
+    let mut changed: Vec<String> = after
+        .registered
+        .keys()
+        .filter(|account| !before.registered.contains_key(*account))
+        .chain(
+            before
+                .registered
+                .keys()
+                .filter(|account| !after.registered.contains_key(*account)),
+        )
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
 }
 
 /// [`register_push`], and when an account is still not registered, the native code's retry worker scheduled
@@ -547,7 +671,10 @@ pub(crate) fn open_push(dir: &Path, push_id: &str, kind: &str, enc: &str) -> Opt
         })
         .collect();
     match open_with(&keyed, enc) {
-        Some((account, opened)) => Some(opened_for(opened, &account, kind, push_id).to_string()),
+        Some((account, opened)) => {
+            crate::push::route_sim_clear(&account, &opened);
+            Some(opened_for(opened, &account, kind, push_id).to_string())
+        }
         None => {
             log::warn!("Push: a push of {push_id} opened with no account's keys here; dropped");
             None
@@ -587,7 +714,12 @@ pub(crate) fn open_for(dir: &Path, account: &str, body: &[u8]) -> Option<Vec<u8>
     }
     let keys = crate::push::kept_keys(core.keys(), account)?;
     match keys.open(body) {
-        Ok(plain) => Some(plain),
+        Ok(plain) => {
+            if let Ok(opened) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                crate::push::route_sim_clear(account, &opened);
+            }
+            Some(plain)
+        }
         Err(err) => {
             log::warn!("Push: a UnifiedPush message for {account} did not open: {err}");
             None
@@ -1214,6 +1346,115 @@ mod entries {
             let done = super::decline_call(&dir, &id, &account);
             log::info!("Calls: the ring of {id}: {done}");
             env.new_string(done)
+        })
+        .resolve::<LogErrorAndDefault>()
+    }
+
+    /// `Native.shared(text, subject, files)`: what another app shared to this one (src/share.rs), a text and the files
+    /// MainActivity copied to the cache, as JSON `[{path, name, contentType, size}]`.
+    #[no_mangle]
+    pub extern "system" fn Java_org_moqui_mobile_Native_shared<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        text: JString<'caller>,
+        subject: JString<'caller>,
+        files: JString<'caller>,
+    ) {
+        env.with_env(|env| -> Result<(), jni::errors::Error> {
+            // the activity passes "" for no subject and "[]" for no file
+            let files = crate::share::files_of(&files.try_to_string(env)?);
+            crate::share::received(&text.try_to_string(env)?, &subject.try_to_string(env)?, files);
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
+    }
+
+    /// `Native.autofill(dataDir, op, request, vaultId, itemId)`: the autofill service's call (src/autofill.rs), JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_org_moqui_mobile_Native_autofill<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        data_dir: JString<'caller>,
+        op: JString<'caller>,
+        request: JString<'caller>,
+        vault_id: JString<'caller>,
+        item_id: JString<'caller>,
+    ) -> JString<'caller> {
+        env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let dir = client_dir(&data_dir.try_to_string(env)?);
+            let answer = super::autofill(
+                &dir,
+                &op.try_to_string(env)?,
+                &request.try_to_string(env)?,
+                &vault_id.try_to_string(env)?,
+                &item_id.try_to_string(env)?,
+            );
+            env.new_string(answer)
+        })
+        .resolve::<LogErrorAndDefault>()
+    }
+
+    /// `Native.passkey(dataDir, op, request, vaultId, itemId)`: the Credential Manager provider's call
+    /// (src/passkey.rs), JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_org_moqui_mobile_Native_passkey<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        data_dir: JString<'caller>,
+        op: JString<'caller>,
+        request: JString<'caller>,
+        vault_id: JString<'caller>,
+        item_id: JString<'caller>,
+    ) -> JString<'caller> {
+        env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let dir = client_dir(&data_dir.try_to_string(env)?);
+            let answer = super::passkey(
+                &dir,
+                &op.try_to_string(env)?,
+                &request.try_to_string(env)?,
+                &vault_id.try_to_string(env)?,
+                &item_id.try_to_string(env)?,
+            );
+            env.new_string(answer)
+        })
+        .resolve::<LogErrorAndDefault>()
+    }
+
+    /// `Native.autofillSave(dataDir, request, vaultId, itemId, name, username, password)`: a sign-in the OS asked to
+    /// save (src/autofill.rs `save`), its password apart from the JSON as UTF-8 bytes, read into a string cleared when
+    /// the call is done (the Kotlin clears its array).
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_org_moqui_mobile_Native_autofillSave<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        data_dir: JString<'caller>,
+        request: JString<'caller>,
+        vault_id: JString<'caller>,
+        item_id: JString<'caller>,
+        name: JString<'caller>,
+        username: JString<'caller>,
+        password: JByteArray<'caller>,
+    ) -> JString<'caller> {
+        env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let dir = client_dir(&data_dir.try_to_string(env)?);
+            let save = crate::autofill::Save::password_of(env.convert_byte_array(&password)?)
+                .ok_or_else(|| "The password did not read whole: submit the form again".to_string())
+                .and_then(|password| {
+                    crate::autofill::Save::of(
+                        &name.try_to_string(env).unwrap_or_default(),
+                        &username.try_to_string(env).unwrap_or_default(),
+                        password,
+                    )
+                });
+            let answer = super::autofill_save(
+                &dir,
+                &request.try_to_string(env)?,
+                &vault_id.try_to_string(env)?,
+                &item_id.try_to_string(env)?,
+                save,
+            );
+            env.new_string(answer)
         })
         .resolve::<LogErrorAndDefault>()
     }

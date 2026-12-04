@@ -137,6 +137,47 @@ impl Webview {
   pub fn browser(&self) -> cef::Browser {
     self.browser.clone()
   }
+
+  /// MR Moqui patch: find `text` in the page (forward or back; `next` goes on to the next match of the same text),
+  /// its results to the webview's `WebContentHooks::find_result`. An empty text stops the find.
+  pub fn find(&self, text: &str, forward: bool, next: bool) {
+    let Some(host) = self.browser.host() else {
+      return;
+    };
+    if text.is_empty() {
+      host.stop_finding(1);
+    } else {
+      host.find(Some(&cef::CefString::from(text)), i32::from(forward), 0, i32::from(next));
+    }
+  }
+
+  /// MR Moqui patch: the find ended, its selection cleared.
+  pub fn stop_finding(&self) {
+    if let Some(host) = self.browser.host() {
+      host.stop_finding(1);
+    }
+  }
+
+  /// MR Moqui patch: the stored content settings of these permission kinds for `origin` set back to the default
+  /// (ask), in the webview's request context: a grant meant once, or an answer the user forgot
+  /// (`crate::content_settings_of`). On the browser process's UI thread, which `with_webview` runs on.
+  pub fn reset_permissions(&self, origin: &str, kinds: &[tauri_runtime::webview::PermissionKind]) {
+    if origin.is_empty() {
+      return;
+    }
+    let Some(context) = self.browser.host().and_then(|host| host.request_context()) else {
+      return;
+    };
+    let origin = cef::CefString::from(origin);
+    for kind in kinds {
+      for setting in crate::content_settings_of(*kind) {
+        context.set_content_setting(Some(&origin), None, setting, cef::ContentSettingValues::DEFAULT);
+      }
+      for setting in crate::website_settings_of(*kind) {
+        context.set_website_setting(Some(&origin), Some(&origin), setting, None);
+      }
+    }
+  }
 }
 
 pub fn webview_version() -> tauri_runtime::Result<String> {
@@ -520,6 +561,16 @@ pub(crate) struct AppWebview {
   pub(crate) bounds_rate: Option<BoundsRate>,
   pub(crate) offscreen: Option<crate::OffscreenView>,
   pub(crate) page_fullscreen: PageFullscreen,
+  /// MR Moqui patch: the physical bounds last asked for, which the X11 window's own may be a
+  /// pixel short of (`platform::linux::scale::chromium_window_length`).
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  pub(crate) requested_bounds: std::cell::Cell<Option<(i32, i32, i32, i32)>>,
 }
 
 /// Whether the page shows an element through the HTML Fullscreen API, as CEF reports it to
@@ -641,7 +692,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       .offscreen
       .as_ref()
       .map(|_| {
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let bounds = pending
           .webview_attributes
           .bounds
@@ -661,7 +712,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       });
     let parent = appwindow.cef_host_handle();
     let parent_size = appwindow.safe_surface_size();
-    let scale = appwindow.window.scale_factor();
+    let scale = appwindow.scale_factor();
     let app_wide_theme = *context.app_wide_theme.lock().unwrap();
     let theme = appwindow.resolved_theme(app_wide_theme);
     let Some(child) = Self::build_browser_child(
@@ -818,6 +869,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         label: pending.label.clone(),
         web_content,
         request_filter: pending.runtime_specific_attributes.request_filter.clone(),
+        web_hooks: pending.runtime_specific_attributes.web_hooks.clone(),
         initial_url: Some(pending.url.as_str().to_string()),
         devtools_enabled,
         zoom_hotkeys_enabled,
@@ -997,6 +1049,14 @@ impl<T: UserEvent> WinitCefApp<T> {
             bounds_rate,
             offscreen,
             page_fullscreen: Default::default(),
+            #[cfg(any(
+              target_os = "linux",
+              target_os = "dragonfly",
+              target_os = "freebsd",
+              target_os = "netbsd",
+              target_os = "openbsd"
+            ))]
+            requested_bounds: Default::default(),
           })
           .expect("failed to send initialized CEF browser");
       }
@@ -1091,13 +1151,13 @@ impl<T: UserEvent> WinitCefApp<T> {
     match message {
       WebviewMessage::SetBounds(bounds) => {
         let parent_size = appwindow.safe_surface_size();
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let child = &mut appwindow.children[child_index];
         child.set_bounds(parent_size, scale, bounds);
       }
       WebviewMessage::SetSize(size) => {
         let parent_size = appwindow.safe_surface_size();
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let child = &mut appwindow.children[child_index];
         let bounds = child.bounds().unwrap_or_default();
         let new_bounds = Rect {
@@ -1108,7 +1168,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       }
       WebviewMessage::SetPosition(position) => {
         let parent_size = appwindow.safe_surface_size();
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let child = &mut appwindow.children[child_index];
         let bounds = child.bounds().unwrap_or_default();
         let new_bounds = Rect {
@@ -1118,7 +1178,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         child.set_bounds(parent_size, scale, new_bounds);
       }
       WebviewMessage::Position(tx) => {
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let child = &mut appwindow.children[child_index];
         let bounds = child.bounds().ok_or(Error::FailedToSendMessage);
         let position = bounds.map(|b| b.position);
@@ -1126,7 +1186,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         let _ = tx.send(position);
       }
       WebviewMessage::Size(tx) => {
-        let scale = appwindow.window.scale_factor();
+        let scale = appwindow.scale_factor();
         let child = &mut appwindow.children[child_index];
         let bounds = child.bounds().ok_or(Error::FailedToSendMessage);
         let size = bounds.map(|b| b.size.to_physical::<u32>(scale));
@@ -1135,7 +1195,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       WebviewMessage::SetAutoResize(auto_resize) => {
         if auto_resize {
           let parent_size = appwindow.safe_surface_size();
-          let scale = appwindow.window.scale_factor();
+          let scale = appwindow.scale_factor();
           let child = &mut appwindow.children[child_index];
           let bounds = child.bounds();
           child.bounds_rate = compute_child_bounds_rate(bounds.as_ref(), true, parent_size, scale);
@@ -1200,7 +1260,7 @@ impl<T: UserEvent> WinitCefApp<T> {
           size: parent_size.into(),
         });
         child.reparent(target_appwindow);
-        child.set_bounds(parent_size, target_appwindow.window.scale_factor(), bounds);
+        child.set_bounds(parent_size, target_appwindow.scale_factor(), bounds);
         // Re-parenting does not preserve z-order: a view docked back into a
         // window that already owns a full-window main webview must be put back
         // on top, or it lands behind it and renders nothing.
@@ -1558,6 +1618,9 @@ pub struct CefWebviewAttributes {
   pub web_content: bool,
   /// MR Moqui patch: every request of the webview's frames goes past this first ([`WebRequestFilter`]).
   pub request_filter: Option<Arc<WebRequestFilter>>,
+  /// MR Moqui patch: the application's hooks of a web content browser ([`crate::WebContentHooks`]): keys before the
+  /// page, find results, permission requests with their origin, HTTP authentication.
+  pub web_hooks: Option<Arc<crate::WebContentHooks>>,
 }
 
 impl std::fmt::Debug for CefWebviewAttributes {
@@ -1578,6 +1641,7 @@ impl std::fmt::Debug for CefWebviewAttributes {
       )
       .field("web_content", &self.web_content)
       .field("request_filter", &self.request_filter.is_some())
+      .field("web_hooks", &self.web_hooks)
       .finish()
   }
 }
@@ -2099,7 +2163,7 @@ pub(crate) fn layout_app_window(appwindow: &AppWindow) {
   let parent_size = appwindow.safe_surface_size();
   let win_w = parent_size.width as f32;
   let win_h = parent_size.height as f32;
-  let scale = appwindow.window.scale_factor();
+  let scale = appwindow.scale_factor();
   for child in &appwindow.children {
     let Some(rate) = child.bounds_rate else {
       continue;

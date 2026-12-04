@@ -861,8 +861,12 @@ interface MoquiMessageFacade {
     isFault(error: unknown): boolean;
     /** The class of a caught error, or with none the class deciding the errors now held (null with none). */
     errorClass(error?: unknown): MoquiErrorClass | null;
-    /** The marks for a thrown error of the class, or of the errors now held: {moquiRefusal} for any refusal, {} a fault. */
-    errorMark(errorClass?: MoquiErrorClass | null): { moquiRefusal?: true };
+    /** The marks for a thrown error of the class, or of the errors now held: {moquiRefusal} for any refusal, with
+     * moquiErrorKind for a sign-in or an authorization refusal; {} a fault. */
+    errorMark(errorClass?: MoquiErrorClass | null): {
+        moquiRefusal?: true;
+        moquiErrorKind?: "AuthenticationRequired" | "Unauthorized";
+    };
     /** The status a web answer with the errors now held gets: 500, 401, 403 or 400; 200 with none. */
     errorStatus(): number;
     getErrorsString(): string;
@@ -1486,6 +1490,14 @@ interface MoquiServerEc {
     readonly entity: MoquiEntityFacade;
     readonly service: {
         readonly ssoAvailable: boolean;
+        /** A PASS frontend's client of its authority over the host's gRPC: `grpc://host:port`, `grpcs://host:port` or `edge:`. Throws in a build without gRPC. */
+        passAuthority(endpoint: string): {
+            call(call: MoquiMap): MoquiMap;
+            upload(call: MoquiMap, file: unknown): MoquiMap;
+            download(call: MoquiMap): MoquiMap;
+            /** Whether the endpoint is `edge:` and an active pairing's setup names the site. */
+            names(siteId: string): boolean;
+        };
         /** Expanded declarations, including auto-parameters; does not execute the service. */
         getServiceDefinition(name: string): (MoquiMap & {
             /** The full name, `verb#noun` with its package path. */

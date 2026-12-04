@@ -850,8 +850,11 @@ test("a phone room is named by its numbers' names, the phone's contacts first; t
     const host = window.moquiDesktop;
     const request = moqui.request;
     const asked = [];
+    const photosAsked = [];
     window.moquiDesktop = {
         contactNames: (numbers) => { asked.push(["phone", numbers]); return Promise.resolve({ "+15552224000": "Ann Phone" }); },
+        // a room of one number gets its contact's photo, only as data (plans/archive/Comms-Messaging2.md §4)
+        contactPhotos: (numbers) => { photosAsked.push(numbers); return Promise.resolve({ "+15552224000": "data:image/jpeg;base64,AAAA", "+15552225000": "https://example.com/x.jpg" }); },
         contactsSearch: (term) => Promise.resolve(term === "ann" ? [{ name: "Ann Phone", number: "+15552224000" }, { name: "No number" }] : [])
     };
     moqui.request = (url, opts) => {
@@ -861,6 +864,7 @@ test("a phone room is named by its numbers' names, the phone's contacts first; t
     try {
         chat.phoneNames = {};
         chat.contactNamesOf = {};
+        chat.contactPhotosOf = {};
         chat.serverNamesOf = {};
         const rooms = [
             { chatRoomId: "P1", roomTypeEnumId: "CrtExternal", roomName: "+15552224000", displayName: "+15552224000" },
@@ -873,6 +877,9 @@ test("a phone room is named by its numbers' names, the phone's contacts first; t
         assert.equal(rooms[1].displayName, "Ann Phone, Bo Server, +15552226000", "a group text; a number no one knows stays");
         assert.equal(rooms[2].displayName, "Bob", "not a phone room");
         assert.equal(rooms[3].displayName, "Team on Slack", "a bridged room named otherwise");
+        assert.deepEqual(photosAsked, [["+15552224000"]], "the photos of the rooms of one number");
+        assert.equal(rooms[0].phonePhoto, "data:image/jpeg;base64,AAAA");
+        assert.equal(rooms[1].phonePhoto, undefined, "a group text has none");
         assert.deepEqual(asked[0], ["phone", ["+15552224000", "+15552225000", "+15552226000"]]);
         assert.deepEqual(asked[1].slice(2), ["+15552224000,+15552225000,+15552226000"],
             "the server is asked for every number, so it cannot tell which the phone's contacts have");
@@ -893,6 +900,7 @@ test("a phone room is named by its numbers' names, the phone's contacts first; t
         moqui.request = request;
         chat.phoneNames = {};
         chat.contactNamesOf = {};
+        chat.contactPhotosOf = {};
         chat.serverNamesOf = {};
         chat.namedRooms = [];
     }
@@ -1211,7 +1219,7 @@ test("an RCS room's label (§16.5): in transit only from the brand's verified ag
     const refused = chat.messageInfoLines(chat.messageInfo({ eventSeq: 5, sentDate: 1000, senderUserId: "ann", delivery: { state: "accepted", destinations: [
         { networkName: "RCS", state: "accepted", receipt: "delivered", path: "rcs", adapterName: "rcs-twilio", note: "richRefused" }] } }, [], { me: "ann" }), String);
     assert.deepEqual(refused.filter((line) => line.key === "deliveryNote").map((line) => line.text), ["The provider refused the card; its text went instead."]);
-    // an RCS only message (plans/Comms-Messaging2.md §1) says so, and its failure says why to a reader who sees no error
+    // an RCS only message (plans/archive/Comms-Messaging2.md §1) says so, and its failure says why to a reader who sees no error
     const only = chat.messageInfoLines(chat.messageInfo({ eventSeq: 6, sentDate: 1000, senderUserId: "ann", delivery: { state: "failed", destinations: [
         { networkName: "RCS", state: "failed", reasonCode: "rcsOnlyFailed", path: "rcs", adapterName: "rcs-sinch", note: "rcsOnly" }] } }, [], { me: "ann" }), String);
     assert.deepEqual(only.filter((line) => line.key === "deliveryNote").map((line) => line.label), ["RCS only"]);
@@ -2135,7 +2143,7 @@ test("the whole app's screen security applies at once both ways, as this account
     }
 });
 
-test("the phone's SIM texts (plans/Comms-Messaging2.md §2): their label and network, a synced room's waiting line and texts, and the threads listed only from a phone that has them, but for those a synced room shows", async () => {
+test("the phone's SIM texts (plans/archive/Comms-Messaging2.md §2): their label and network, a synced room's waiting line and texts, and the threads listed only from a phone that has them, but for those a synced room shows", async () => {
     const sim = chat.sim;
     // the label: SMS and MMS through the carrier, never end to end; a thread on the phone stays there
     const synced = chat.e2eeLabel({ roomTypeEnumId: "CrtExternal", bridges: [{ network: "sim", networkName: "SIM texts", encryption: "NoneByNetwork", outbound: true }] });
@@ -2158,6 +2166,12 @@ test("the phone's SIM texts (plans/Comms-Messaging2.md §2): their label and net
     const out = sim.line([{ network: "sim", connected: false, statusId: "CbsNotConnected", phone: { lastSeenDate: null, signedOut: true } }]);
     assert.equal(out.full, "Your phone is signed out of this account");
     assert.equal(sim.line([{ network: "sim", connected: false, statusId: "CbsDisabled" }]), null, "a sync turned off waits for nothing");
+    // a phone with no push service checks every 15 minutes: said while connected, and after the wait
+    const unpushed = sim.line([{ network: "sim", connected: true, statusId: "CbsConnected", phone: { lastSeenDate: seen, pushService: false } }]);
+    assert.deepEqual([unpushed.full, unpushed.waiting], ["Your phone checks every 15 minutes", false]);
+    const slow = sim.line([{ network: "sim", connected: false, statusId: "CbsNotConnected", phone: { lastSeenDate: null, signedOut: false, pushService: false } }]);
+    assert.deepEqual([slow.full, slow.waiting], ["Waiting for your phone · Your phone checks every 15 minutes", true]);
+    assert.equal(waiting.waiting, true);
     // its texts: waiting, signed out, not sent in time, not sent; another network's say nothing here
     const to = (fields) => Object.assign({ adapterName: "sim", networkName: "SIM texts" }, fields);
     assert.equal(sim.deliveryText(to({ state: "pending" }), false), "Waiting for your phone");
@@ -2207,6 +2221,34 @@ test("the phone's SIM texts (plans/Comms-Messaging2.md §2): their label and net
         assert.deepEqual(await sim.send(rows[0], "  On my way "), { sent: true, id: "s:99:5000", threadId: null });
         assert.deepEqual(asked.find((call) => call[0] === "send")[1], { threadId: "11", numbers: ["+15553331001"], text: "On my way", subId: 1 });
         assert.deepEqual(await sim.send(rows[0], " "), { reasonCode: "empty" });
+        // pictures kept in the app's store go with it, as an MMS, on the SIM the composer picked
+        const files = [{ file: "f-1", name: "dog.jpg", contentType: "image/jpeg" }];
+        assert.deepEqual(await sim.send(rows[0], "", { files, subId: 2 }), { sent: true, id: "s:99:5000", threadId: null });
+        assert.deepEqual(asked.filter((call) => call[0] === "send")[1][1], { threadId: "11", numbers: ["+15553331001"], text: "", subId: 2, files });
+        // a picture shared into a compose: its preview from the app, a thumbnail only as data
+        window.moquiDesktop.sim.thread = (args) => Promise.resolve(args.shared ? { shared: [
+            { id: "0123456789abcdef0123456789abcdef", name: "cat.jpg", contentType: "image/jpeg", thumb: "data:image/jpeg;base64,AAAA" },
+            { id: "fedcba9876543210fedcba9876543210", name: "a.mp4", contentType: "video/mp4", thumb: "https://example.com/x.jpg" }] } : {});
+        assert.deepEqual((await sim.sharedPreviews(["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "../x"])).map((one) => [one.name, one.thumb]),
+            [["cat.jpg", "data:image/jpeg;base64,AAAA"], ["a.mp4", null]]);
+        assert.deepEqual(await sim.sharedPreviews(["../x"]), []);
+        // a blocked number's thread: a row of Spam & blocked, not the rail
+        const split = sim.splitRooms(sim.threadRooms([{ threadId: "15", key: "+15553331005", numbers: ["+15553331005"], date: 500, blocked: true }].concat(threads), [], "ann"));
+        assert.deepEqual(split.spamRooms.map((room) => [room.chatRoomId, room.filtered]), [["sim:15", "blocked"]]);
+        assert.ok(!split.rooms.some((room) => room.chatRoomId === "sim:15") && split.rooms.length === 4);
+        // a person's card on the phone: their thread from this phone's SIM, or a new one; none with a synced SIM room
+        const person = { ways: [{ kind: "room", network: "sms", chatRoomId: "S2", number: "+15553331001" }] };
+        const ways = chat.waysOf(person, "S2", null);
+        const simWay = ways.find((way) => way.kind === "sim");
+        assert.deepEqual([simWay.network, simWay.number, simWay.simThreadId, simWay.usable], ["sim", "+15553331001", "11", true]);
+        assert.ok(simWay.detail.includes("Text from this phone's SIM"));
+        assert.deepEqual(await chat.openWay(simWay, () => Promise.reject(new Error("no post"))), { simTo: "+15553331001", encrypted: false });
+        assert.equal(chat.waysOf({ ways: [{ kind: "text", network: "sms", number: "+15553331009" }] }, null, null).find((way) => way.kind === "sim").simThreadId, null);
+        assert.ok(!chat.waysOf({ ways: person.ways.concat([{ kind: "room", network: "sim", chatRoomId: "S1", number: "+15553331001" }]) }, null, null).some((way) => way.kind === "sim"));
+        // a message names its SIM; a picture message not fetched says so
+        assert.equal(sim.message({ id: "m:3", subId: 2, status: "downloadFailed" }).subId, 2);
+        assert.equal(sim.statusText({ status: "downloadFailed" }), "Did not download");
+        assert.equal(sim.statusText({ status: "notDownloaded" }), "Not downloaded");
         // a message: a picture only as data, never an address
         const message = sim.message({ id: 5, date: 10, text: "Look", outgoing: false, files: [{ contentType: "image/jpeg", dataUrl: "data:image/jpeg;base64,AAAA" },
             { contentType: "image/png", dataUrl: "https://example.com/x.png" }] });
@@ -2235,5 +2277,48 @@ test("the phone's SIM texts (plans/Comms-Messaging2.md §2): their label and net
         assert.deepEqual(call, [{ state: "active" }]);
     } finally {
         window.moquiDesktop = host;
+        sim.shownThreads = null;
     }
+    // off the phone (no threads shown): a person's card has no SIM way
+    assert.ok(!chat.waysOf({ ways: [{ kind: "text", network: "sms", number: "+15553331009" }] }, null, null).some((way) => way.kind === "sim"));
+});
+
+test("a voice note's WebM gets its duration in the Segment Info, added or written over, its sizes made larger", () => {
+    const header = [0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01];
+    const info = (extra) => {
+        // TimecodeScale 1 ms, MuxingApp "Ch", and what the test adds
+        const data = [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40, 0x4d, 0x80, 0x82, 0x43, 0x68].concat(extra || []);
+        return [0x15, 0x49, 0xa9, 0x66, 0x80 | data.length].concat(data);
+    };
+    const cluster = [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0x81, 0x00];
+    const unknownSegment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    const durationOf = (bytes, at) => new DataView(bytes.buffer, bytes.byteOffset + at, 8).getFloat64(0);
+
+    // MediaRecorder's: a Segment of unknown size, an Info with no Duration
+    const recorded = new Uint8Array(header.concat(unknownSegment, info(), cluster));
+    const fixed = chat.webmWithDuration(recorded, 2500);
+    assert.equal(fixed.length, recorded.length + 11);
+    const infoAt = header.length + unknownSegment.length;
+    assert.equal(fixed[infoAt + 4], 0x80 | (12 + 11), "the Info's size has the Duration");
+    const durationAt = infoAt + 5 + 12;
+    assert.deepEqual(Array.from(fixed.subarray(durationAt, durationAt + 3)), [0x44, 0x89, 0x88]);
+    assert.equal(durationOf(fixed, durationAt + 3), 2500);
+    assert.deepEqual(Array.from(fixed.subarray(durationAt + 11)), cluster, "the clusters as they were");
+
+    // a Segment of known size grows with it
+    const knownData = info().concat([0xec, 0x81, 0x00]);
+    const known = new Uint8Array(header.concat([0x18, 0x53, 0x80, 0x67, 0x40, knownData.length], knownData));
+    const grown = chat.webmWithDuration(known, 1000);
+    assert.equal(grown[header.length + 5], knownData.length + 11);
+    assert.equal(durationOf(grown, header.length + 6 + 5 + 12 + 3), 1000);
+
+    // a Duration already there is written over in place
+    const had = new Uint8Array(header.concat(unknownSegment, info([0x44, 0x89, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]), cluster));
+    const over = chat.webmWithDuration(had, 750);
+    assert.equal(over.length, had.length);
+    assert.equal(durationOf(over, infoAt + 5 + 12 + 3), 750);
+
+    // not a WebM: as it was
+    const ogg = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 2]);
+    assert.equal(chat.webmWithDuration(ogg, 1000), ogg);
 });

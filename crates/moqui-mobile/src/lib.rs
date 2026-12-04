@@ -32,13 +32,16 @@
 //! - [`dial`]: the phone's dialer and Contacts calling a number through the app's calling account, which the app's
 //!   Dialer places (plans/archive/Comms-Messaging.md §9.1).
 //! - [`contacts`]: the server's contact books synced into the phone's contacts by an Android sync adapter, its network
-//!   part in `moqui_client::carddav` (plans/Comms-Messaging2.md §4).
+//!   part in `moqui_client::carddav` (plans/archive/Comms-Messaging2.md §4).
 //! - [`sim`] and [`screening`]: the phone APK's plugins (features `sim-sms` and `sim-dialer`, `phone` both;
-//!   plans/Comms-Messaging2.md §2, §3), the host they ask of the app, the shell's `sim_*` commands' work, their pushes
+//!   plans/archive/Comms-Messaging2.md §2, §3), the host they ask of the app, the shell's `sim_*` commands' work, their pushes
 //!   and the `/sim` link; and the phone's copy of the Blocked list they screen by.
+//! - [`autofill`] and [`passkey`]: the vault's sign-ins and passkeys to other apps and browsers, by Android's autofill
+//!   service and, from Android 14, its Credential Manager (plans/archive/Autofill-Tools.md §3.12, §3.13).
 
 #[cfg(target_os = "android")]
 mod android;
+mod autofill;
 mod calls;
 mod commands;
 mod contacts;
@@ -50,11 +53,13 @@ mod links;
 mod location;
 mod media;
 mod native;
+mod passkey;
 mod push;
 mod radio;
 mod scheme;
 mod screen;
 mod screening;
+mod share;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod signin;
 mod sim;
@@ -187,8 +192,10 @@ pub fn run() {
             commands::web_request,
             commands::media_session,
             commands::fullscreen_orientation,
+            commands::call_status,
             commands::opened_links,
             commands::site_sign_in,
+            commands::share_send,
             commands::sim_state,
             commands::sim_role_request,
             commands::sim_sync_set,
@@ -480,7 +487,7 @@ fn opened_dial(app: &AppHandle, number: String) {
 /// A compose from the SIM texts' plugin taken before the app's host was made, opened once it is.
 static EARLY_SIM: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
-/// A compose the SIM texts' plugin handed over (plans/Comms-Messaging2.md §2, `SimComposeActivity`): the current
+/// A compose the SIM texts' plugin handed over (plans/archive/Comms-Messaging2.md §2, `SimComposeActivity`): the current
 /// account's Chat with its numbers and text, off the main thread, or kept until the host is made.
 fn opened_sim(app: &AppHandle, compose: serde_json::Value) {
     match app.try_state::<Arc<MobileHost>>() {

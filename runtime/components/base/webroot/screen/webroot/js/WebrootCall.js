@@ -291,7 +291,10 @@
             if (view.callSessionId === state.current) call.stageFrame(view);
             // W8: an encrypted call's roster, for its keys
             if (moqui.callKeys && moqui.callKeys.state.active && moqui.callKeys.state.callSessionId === view.callSessionId) moqui.callKeys.onView(view);
-            const ringingForMe = view.status !== "ended" && view.myLegStatus === "offered";
+            // a ring whose time ran out rings no more, though the call goes on for the others (the server ends the offer later)
+            const ringEnd = Number(view.ringExpireDate) || 0;
+            const ringingForMe = view.status !== "ended" && view.myLegStatus === "offered" && (!ringEnd || ringEnd > Date.now());
+            call.ringEndTimer(view.callSessionId, ringingForMe ? ringEnd : 0);
             const at = state.ringing.indexOf(view.callSessionId);
             if (ringingForMe && at < 0) state.ringing.push(view.callSessionId);
             // V5: who a phone caller is, once a call, when it rings for me or I am in it
@@ -301,6 +304,18 @@
             // the direct path: the other page answered (say hello), or the call is no longer one of two (to the media server)
             if (state.current === view.callSessionId) call.directViewChanged(view);
             call.heldView(view);
+        },
+        // the timer that looks at a ringing call again once its ring expires (remember drops it then); none for a ring
+        // that ended or has no expiry
+        ringEndTimer(callSessionId, ringEnd) {
+            const timers = call.ringTimers || (call.ringTimers = {});
+            if (timers[callSessionId]) { clearTimeout(timers[callSessionId]); delete timers[callSessionId]; }
+            if (!ringEnd) return;
+            timers[callSessionId] = setTimeout(() => {
+                delete timers[callSessionId];
+                const view = state.calls[callSessionId];
+                if (view) call.remember(view);
+            }, Math.max(0, ringEnd - Date.now()) + 50);
         },
         // Call waiting across a reload or a socket that came back: the server keeps a held leg (hold#OwnLeg) with no
         // socket, and marks it held in the call's view; a page with no call on hold takes it as its own (Resume), and a
@@ -2255,7 +2270,7 @@
             call.sendMute();
         },
         // The microphone's tracks on or off: off while muted, and with push-to-talk off but while the talk key or
-        // button is held (plans/Autofill-Tools.md §3.9). A press sends no mute frame: the others see the microphone on
+        // button is held (plans/archive/Autofill-Tools.md §3.9). A press sends no mute frame: the others see the microphone on
         // and hear silence between, as an encrypted call's off track sends.
         applyMic() {
             const stream = state.localStream;
@@ -2931,7 +2946,7 @@
         legAnswered(view, legId) {
             return ((view && view.participants) || []).flatMap((p) => p.legs || []).some((l) => l.callLegId === legId && l.status === "answered");
         },
-        // The other person moves the call to another device of theirs on the direct path (move#Call; plans/Comms-Messaging2.md
+        // The other person moves the call to another device of theirs on the direct path (move#Call; plans/archive/Comms-Messaging2.md
         // §1): this page makes a second connection, to the new leg, while the first goes on (directOld), so neither side
         // hears a gap. The new leg's media connected, the server closes the old leg (finishMove) and the first connection
         // goes (directViewChanged). When the two do not connect (DIRECT_WAIT_MS, a failure), the call goes to the media
@@ -3079,7 +3094,7 @@
         root.addEventListener("keyup", (event) => call.talkKey(event), true);
         root.addEventListener("blur", () => call.talkUp());
         // the call's side panel is chosen when it opens (wide()); a window made narrow under it (the desktop app's side
-        // column beside a web tab, plans/Autofill-Tools.md §3.3) closes the panel, and the call goes on in its
+        // column beside a web tab, plans/archive/Autofill-Tools.md §3.3) closes the panel, and the call goes on in its
         // floating window
         root.addEventListener("resize", () => call.narrowed());
     }

@@ -26,7 +26,7 @@
 //!   the server's sign-in factor and the module's `item_otp` share it.
 //! - [`managed`] (§4.4, §4.5) is a managed instance's sealed start: transit by its manager, its unsealed proof, and
 //!   its recovery shares to holders (feature `json`).
-//! - [`fill`] is the rules of which items may be filled where (plans/Autofill-Tools.md §3.4), with the Public Suffix
+//! - [`fill`] is the rules of which items may be filled where (plans/archive/Autofill-Tools.md §3.4), with the Public Suffix
 //!   List (feature `fill`, the apps').
 //! - [`vectors`] writes the known-answer vectors of `testdata/vectors.json`, natively and in the wasm module.
 //! - [`ops`] is the module's JSON calls (feature `json`, which `wasm` takes): the browser module, the `moqui vault`
@@ -54,6 +54,8 @@ pub mod names;
 #[cfg(any(test, feature = "json"))]
 pub mod ops;
 pub mod otp;
+#[cfg(any(test, feature = "json", feature = "test-vectors"))]
+pub mod passkey;
 pub mod personal;
 pub mod recovery;
 pub mod rng;

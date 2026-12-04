@@ -21,7 +21,7 @@
 //!
 //! The call path's call into the native code: the page's call state to `CallManager` ([`page_call_state`]); the
 //! phone's contacts (`PhoneBook`, [`contacts_search`], [`contact_names`], [`contact_photos`]), the contacts sync's
-//! permissions and Android account (`ContactsSync`, [`contacts_sync_ask`] and the rest, plans/Comms-Messaging2.md §4)
+//! permissions and Android account (`ContactsSync`, [`contacts_sync_ask`] and the rest, plans/archive/Comms-Messaging2.md §4)
 //! and the calling account of the phone's dialer (`DialAccount`, [`dial_account`]). The mesh radio's device I/O (`MeshRadio`, [`mesh_open`] and the rest,
 //! plans/archive/Chat-Mesh.md §4.7, CM10; `src/radio.rs`), and multicast held open for the LAN path's DNS-SD browse
 //! (`LanMulticast`, [`lan_multicast_hold`], §4.8).
@@ -181,6 +181,23 @@ pub(crate) fn page_call_state(id: &str, state: &str, name: &str) -> Result<(), S
             jni_str!("pageCallState"),
             jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
             &[JValue::Object(&id), JValue::Object(&state), JValue::Object(&name)],
+        )?;
+        Ok(())
+    })
+}
+
+/// The call's notification shows `notice` (`mute`, `unmute` or `none`) for its microphone (`CallManager.pageCallMute`,
+/// AT7).
+pub(crate) fn page_call_mute(id: &str, notice: &str) -> Result<(), String> {
+    with_context(|env, app| {
+        let class = app_class(env, app, jni_str!("org.moqui.mobile.CallManager"))?;
+        let id = env.new_string(id)?;
+        let notice = env.new_string(notice)?;
+        env.call_static_method(
+            &class,
+            jni_str!("pageCallMute"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&id), JValue::Object(&notice)],
         )?;
         Ok(())
     })
@@ -369,7 +386,7 @@ pub(crate) fn contact_photos(numbers: &[String]) -> Result<String, String> {
 }
 
 /// The contacts permissions for the contacts sync, asked after the app's dialog that says why when they are not given
-/// (`ContactsSync.ask`, plans/Comms-Messaging2.md §4): whether both are given. Waits for the answer, so never on the main
+/// (`ContactsSync.ask`, plans/archive/Comms-Messaging2.md §4): whether both are given. Waits for the answer, so never on the main
 /// thread.
 pub(crate) fn contacts_sync_ask() -> Result<bool, String> {
     with_context(|env, app| {

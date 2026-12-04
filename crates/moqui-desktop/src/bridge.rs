@@ -92,6 +92,8 @@ pub(crate) fn setup(builder: tauri::Builder) -> tauri::Builder {
         .manage(crate::browser::Browser::default())
         .manage(crate::browser::chrome::Counts::default())
         .manage(crate::browser::fill::Fills::default())
+        .manage(crate::browser::site::SiteState::default())
+        .manage(crate::browser::passkey::Passkeys::default())
         .plugin(tauri_plugin_notification::init())
         // the quick viewer's copies, taken off the clipboard after a while (src/tools/viewer.rs)
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -182,6 +184,20 @@ pub(crate) fn setup(builder: tauri::Builder) -> tauri::Builder {
             crate::browser::chrome::browser_fill_scan,
             crate::browser::chrome::browser_fill,
             crate::browser::chrome::browser_fill_code,
+            crate::browser::chrome::browser_fill_text_code,
+            crate::browser::chrome::browser_find,
+            crate::browser::chrome::browser_find_stop,
+            crate::browser::chrome::browser_permission,
+            crate::browser::chrome::browser_permissions,
+            crate::browser::chrome::browser_permission_forget,
+            crate::browser::chrome::browser_auth_matches,
+            crate::browser::chrome::browser_auth_fill,
+            crate::browser::chrome::browser_auth_answer,
+            crate::browser::chrome::browser_keep_places,
+            crate::browser::chrome::browser_keep_file,
+            crate::browser::chrome::browser_share,
+            crate::browser::chrome::browser_assist,
+            crate::browser::chrome::browser_passkey,
             crate::browser::chrome::browser_fill_add_site,
             crate::browser::chrome::browser_fill_unlock,
             crate::browser::chrome::browser_fill_profile,
@@ -241,7 +257,7 @@ fn on_notification_click(app: &AppHandle) {
 /// navigation stays on the node's origin and the app's own pages, and has the sockets too, which the host holds.
 ///
 /// It names the webview, not the window: Tauri grants a command when either label matches, so a capability on the
-/// window would cover any child webview put in it, a web tab included (plans/Autofill-Tools.md §3.2 rule 2).
+/// window would cover any child webview put in it, a web tab included (plans/archive/Autofill-Tools.md §3.2 rule 2).
 fn capability(origin: &str) -> CapabilityBuilder {
     if origin == crate::node::scheme::NODE_ORIGIN {
         let capability = CapabilityBuilder::new("node-bridge").local(true).webview("main");
@@ -387,7 +403,7 @@ pub(crate) fn push_test(app: AppHandle, title: String, body: Option<String>) -> 
 /// The shell's counts (`shellCounts`, each a number): their total on the tray and the dock or launcher badge.
 #[tauri::command]
 pub(crate) fn set_counts(app: AppHandle, counts: HashMap<String, f64>) {
-    // the web tabs' chrome shows them as badges (plans/Autofill-Tools.md §3.3)
+    // the web tabs' chrome shows them as badges (plans/archive/Autofill-Tools.md §3.3)
     crate::browser::chrome::counts(&app, &counts);
     let total = count_total(&counts);
     let state = {

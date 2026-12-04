@@ -46,7 +46,9 @@ fn a_plugin_posts_only_to_the_sims_own_transitions() {
 fn the_page_is_told_a_plugins_word_by_its_name_only() {
     assert_eq!(
         tell_script("simCall", &json!({ "state": "active" })).unwrap(),
-        "window.moqui && moqui.sim && typeof moqui.sim.told === \"function\" && moqui.sim.told(\"simCall\", {\"state\":\"active\"})"
+        "window.moquiSimReady && window.moqui && moqui.sim && typeof moqui.sim.told === \"function\" \
+         ? moqui.sim.told(\"simCall\", {\"state\":\"active\"}) \
+         : (window.moquiSimTold = window.moquiSimTold || []).push([\"simCall\", {\"state\":\"active\"}])"
     );
     for what in [
         "",
@@ -79,9 +81,20 @@ fn a_compose_handed_over_is_taken_once_within_its_time() {
         json!({ "numbers": ["+15551234567"], "text": 5 }),
         json!({ "numbers": (0..21).map(|at| format!("+1555000{at:04}")).collect::<Vec<_>>() }),
         json!({ "numbers": ["+15551234567"], "text": "x".repeat(4001) }),
+        json!({ "numbers": ["+15551234567"], "files": ["../../etc/passwd"] }),
+        json!({ "files": [] }),
+        json!({ "numbers": [], "files": vec!["0123456789abcdef0123456789abcdef"; 11] }),
+        json!({ "numbers": ["+15551234567"], "files": "0123456789abcdef0123456789abcdef" }),
     ] {
         assert!(links.make(&bad, NOW).is_err(), "{bad}");
     }
+    // a picture shared with no number: the files alone, for the thread the user picks
+    let shared = json!({ "numbers": [], "files": ["0123456789ABCDEF0123456789abcdef"] });
+    let nonce = links.make(&shared, NOW).unwrap();
+    assert_eq!(
+        links.take(&nonce, NOW),
+        Some(json!({ "numbers": [], "text": "", "files": ["0123456789abcdef0123456789abcdef"] }))
+    );
 }
 
 #[test]
@@ -102,6 +115,14 @@ fn a_sim_link_names_only_its_nonce_and_opens_the_accounts_chat() {
         Some("/qapps/BasicComms/Chat?simTo=%2B15551234567")
     );
     assert_eq!(compose_path("/qapps/BasicComms", &json!({})), None);
+    assert_eq!(
+        compose_path(
+            "/qapps/BasicComms",
+            &json!({ "numbers": [], "files": ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"] })
+        )
+        .as_deref(),
+        Some("/qapps/BasicComms/Chat?simFiles=0123456789abcdef0123456789abcdef%2Cfedcba9876543210fedcba9876543210")
+    );
 }
 
 #[test]
@@ -127,6 +148,7 @@ fn each_command_answers_by_what_the_build_has() {
         lines(None, &args),
         role_request(None, &json!({ "role": "sms" })),
         role_request(None, &json!({ "role": "dialer" })),
+        role_request(None, &json!({ "role": "dialer", "settings": true })),
     ] {
         let answer = answer.unwrap();
         assert!(answer.is_object(), "{answer}");
@@ -138,6 +160,9 @@ fn each_command_answers_by_what_the_build_has() {
         assert_eq!(dial(None, &args).unwrap(), unavailable());
     }
     assert!(role_request(None, &json!({ "role": "carrier" })).is_err());
+    assert!(role_request(None, &json!({ "role": "carrier", "settings": true })).is_err());
+    // the Blocked list's copy asked for again answers the state as it is (no host here: nothing fetched)
+    assert_eq!(state_with(Some("a"), &json!({ "refreshScreening": true })), state);
     // a push of another kind is dropped, never handed on
     plugin_push("a", "chat", "{}");
     plugin_push("a", "simSend", "not json");

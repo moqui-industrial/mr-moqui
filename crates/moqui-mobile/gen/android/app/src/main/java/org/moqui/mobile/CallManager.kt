@@ -169,7 +169,7 @@ object CallManager {
         }
         if (opened != null) {
             // a phone leg's caller (`callerNumber`, only in the sealed part): their name and photo from the phone's
-            // contacts, the synced ones too (plans/Comms-Messaging2.md §4), read off the main thread
+            // contacts, the synced ones too (plans/archive/Comms-Messaging2.md §4), read off the main thread
             val number = data["callerNumber"]?.takeIf { it.isNotBlank() }
             if (number == null) {
                 onMain { rang(context, data, id, opened, received, null) }
@@ -424,6 +424,25 @@ object CallManager {
      */
     @JvmStatic
     fun pageCallState(id: String, state: String) = pageCallState(id, state, "")
+
+    /** What the call's notification offers for its microphone, as the page last said (`mute`, `unmute`, `none`). */
+    private val muteNotices = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun muteNotice(id: String): String = muteNotices[id] ?: "none"
+
+    /**
+     * The page's microphone of call `id` changed (src/commands.rs call_status, AT7): its notification shows Mute or
+     * Unmute by it, made again when it changed.
+     */
+    @JvmStatic
+    fun pageCallMute(id: String, notice: String) {
+        if (notice !in listOf("mute", "unmute", "none")) return
+        if (muteNotices.put(id, notice) == notice) return
+        onMain {
+            val context = appContext ?: return@onMain
+            if (calls[id] != null) CallService.refresh(context)
+        }
+    }
 
     /**
      * [pageCallState] with the call's name (with `joined`: the room or the other people, which a car or a watch shows).

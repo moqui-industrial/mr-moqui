@@ -149,12 +149,28 @@ class MainActivity : TauriActivity() {
     if (data.scheme == "org.moqui.mobile" && data.path == "/dial") DialAccount.handedOver(this)
   }
 
-  /** Text shared to the app (a build with link hosts, README "Links to the app"): its first link to one of the hosts
-   *  goes on as the link opened (VIEW), before tao reads the intent; other text is not taken. */
+  /** What another app shared to this one: in a build with link hosts (README "Links to the app") a text's first link
+   *  to one of the hosts goes on as the link opened (VIEW), before tao reads the intent; any other text, and the files
+   *  and images (copied to the cache on a thread of their own, [SharedFiles]), go to the shell's Share to
+   *  (plans/archive/Autofill-Tools.md §3.12, src/share.rs). */
   private fun shared(intent: Intent?) {
-    if (intent?.action != Intent.ACTION_SEND || BuildConfig.LINK_HOSTS.isEmpty()) return
+    if (intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_SEND_MULTIPLE) return
     val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: ""
-    val link = SharedLinks.first(text, BuildConfig.LINK_HOSTS)
+    val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString() ?: ""
+    val streams = SharedFiles.streams(intent)
+    val link = if (BuildConfig.LINK_HOSTS.isEmpty() || streams.isNotEmpty()) null else SharedLinks.first(text, BuildConfig.LINK_HOSTS)
+    if (link == null && (text.isNotBlank() || streams.isNotEmpty()) && Native.ensure(this)) {
+      val app = applicationContext
+      kotlin.concurrent.thread(name = "moqui-share") {
+        val files = try {
+          SharedFiles.copy(app, streams)
+        } catch (err: Exception) {
+          Log.w("moqui-mobile", "Share: the shared files were not read", err)
+          org.json.JSONArray()
+        }
+        Native.work { Native.shared(text.take(20_000), subject.take(300), files.toString()) }
+      }
+    }
     intent.action = if (link != null) Intent.ACTION_VIEW else Intent.ACTION_MAIN
     intent.data = link?.let { Uri.parse(it) }
     intent.removeExtra(Intent.EXTRA_TEXT)
@@ -174,7 +190,7 @@ class MainActivity : TauriActivity() {
     CallAudio.changed(null)
     // the contacts allowed in Android's settings while the app was away: the page names its phone rooms again
     PhoneBook.check(this)
-    // the synced contacts: an account whose last sync is over 15 minutes old syncs now (plans/Comms-Messaging2.md §4)
+    // the synced contacts: an account whose last sync is over 15 minutes old syncs now (plans/archive/Comms-Messaging2.md §4)
     ContactsSync.onFront(this)
     askForCallsOnce()
     tellForceStopOnce()

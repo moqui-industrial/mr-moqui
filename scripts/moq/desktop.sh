@@ -155,12 +155,64 @@ task_desktop() {
         check_cef_archives "$app/Cargo.lock"
         return
     fi
+    if [ "$command" = dev ] && [ "$(uname -s)" = Linux ]; then
+        desktop_dev_sandbox "$app" "$release" ${cargo_args[@]+"${cargo_args[@]}"}
+    fi
     (cd "$app" && tauri_cli "$command" ${tauri_args[@]+"${tauri_args[@]}"} -- ${cargo_args[@]+"${cargo_args[@]}"}) \
         || die "cargo tauri $command failed"
     if [ "$command" = build ] && [ "$(uname -s)" = Darwin ]; then
         check_desktop_cef_helpers "$(desktop_bundle_dir ${cargo_args[@]+"${cargo_args[@]}"})/macos"
     fi
     check_cef_archives "$app/Cargo.lock"
+}
+
+# Chromium's sandbox for a Linux dev run. Where AppArmor restricts unprivileged user namespaces (Ubuntu 23.10 and
+# later) or there are none, Chromium needs a root-owned setuid chrome-sandbox. A dev build places none beside the
+# binary (crates/moqui-desktop/build.rs, SANDBOX_HELPER), so Chromium takes CHROME_DEVEL_SANDBOX: a usable one given, or
+# an installed browser's helper. An earlier build's copy, which Chromium would take first and refuse, is removed. With
+# no helper the run stops and says how to make one. $1 is the app's crate, $2 whether the run is --release, the rest
+# the cargo arguments (for a --target).
+desktop_dev_sandbox() {
+    local app=$1 release=$2 dir restrict max helper= candidate triple=
+    shift 2
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --target) triple=${2:-} && shift ;;
+            --target=*) triple=${1#--target=} ;;
+        esac
+        shift
+    done
+    dir=$ROOT/target${triple:+/$triple}/$([ -n "$release" ] && echo release || echo debug)
+    restrict=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)
+    max=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 1)
+    [ "$restrict" = 1 ] || [ "$max" = 0 ] || return 0
+    # a helper the developer made setuid root beside the binary is Chromium's first choice, and a good one
+    ! setuid_root_helper "$dir/chrome-sandbox" || return 0
+    [ ! -e "$dir/chrome-sandbox" ] || run_cmd rm -f "$dir/chrome-sandbox" || die "could not remove $(rel "$dir")/chrome-sandbox"
+    if [ -n "${CHROME_DEVEL_SANDBOX:-}" ]; then
+        if setuid_root_helper "$CHROME_DEVEL_SANDBOX"; then
+            helper=$CHROME_DEVEL_SANDBOX
+        else
+            warn "CHROME_DEVEL_SANDBOX=$CHROME_DEVEL_SANDBOX is not a root-owned setuid helper: looking for an installed one"
+        fi
+    fi
+    if [ -z "$helper" ]; then
+        for candidate in /opt/google/chrome/chrome-sandbox /usr/lib/chromium/chrome-sandbox \
+            /usr/lib/chromium-browser/chrome-sandbox /opt/microsoft/msedge/msedge-sandbox; do
+            if setuid_root_helper "$candidate"; then helper=$candidate && break; fi
+        done
+    fi
+    [ -n "$helper" ] || die "unprivileged user namespaces are restricted, and there is no setuid chrome-sandbox for" \
+        "Chromium's sandbox, so it would not start. Install Chrome or Chromium (the dev run takes its helper), or make" \
+        "one: sudo install -o root -g root -m 4755 $(cef_distribution_dir)/<version>/cef_linux_<arch>/chrome-sandbox" \
+        "/usr/local/lib/moqui-chrome-sandbox, then CHROME_DEVEL_SANDBOX=/usr/local/lib/moqui-chrome-sandbox"
+    export_var CHROME_DEVEL_SANDBOX "$helper"
+    info "Chromium's sandbox: unprivileged user namespaces are restricted, so the dev run uses the setuid helper $helper"
+}
+
+# Whether $1 is a chrome-sandbox Chromium takes: owned by root, setuid, executable.
+setuid_root_helper() {
+    [ -f "$1" ] && [ -u "$1" ] && [ "$(stat -c %u "$1")" = 0 ] && [ -x "$1" ]
 }
 
 # The bundle directory of a release build with the cargo arguments given: target/release/bundle, or
@@ -321,7 +373,7 @@ task_android() {
         info "The app's version: $version"
     fi
     if [ -n "$phone" ] && [ "$command" != init ]; then
-        # The phone APK (plans/Comms-Messaging2.md §2): the SIM texts and the default phone app (crates/tauri-plugin-sim-*),
+        # The phone APK (plans/archive/Comms-Messaging2.md §2): the SIM texts and the default phone app (crates/tauri-plugin-sim-*),
         # whose Android libraries only this build merges, under its own id and name through the "Another app" variables
         # (unless they are set), so it installs beside a Play copy of the default APK; the default APK's id goes to the
         # sim-sms library's <queries>, so the phone APK sees one installed beside it.
@@ -333,6 +385,7 @@ task_android() {
         # cargo tauri android dev starts the Tauri identifier's package (org.moqui.mobile), not this one
         [ "$command" != dev ] || warn "dev starts org.moqui.mobile: for the phone APK use build, then adb install"
     fi
+    [ -n "$phone" ] || [ "$command" = init ] || android_without_phone "$app"
     if [ "$command" = build ] && [ -n "$release" ]; then
         android_signing_info || exit 1
         # no Gradle daemon left running with the signing passwords in its environment
@@ -340,6 +393,22 @@ task_android() {
     fi
     (cd "$app" && run_cmd cargo tauri android "$command" ${args[@]+"${args[@]}"} \
         ${tauri_args[@]+"${tauri_args[@]}"}) || die "cargo tauri android $command failed"
+}
+
+# A build without --phone ($1 the app's crate directory) after a --phone one or scripts/check-android.sh: gen/android's
+# Gradle settings (written by tauri-build in the cargo run before Gradle) may still name the phone APK's plugins, and
+# tauri-build writes them again only when its build script runs, which cargo may not ask for: the APK would then merge
+# the SIM libraries and their permissions. So the two files go, and the app's build script is marked changed (its
+# build.rs touched: cargo clean -p refuses a target/ that has no CACHEDIR.TAG, as this one), so it runs and writes them
+# for this build; a Gradle run without them fails, never merging the plugins.
+android_without_phone() {
+    local android=$1/gen/android
+    grep -qs "':tauri-plugin-sim-" "$android/tauri.settings.gradle" || return 0
+    warn "gen/android's Gradle settings name the phone APK's plugins (a --phone build or scripts/check-android.sh):" \
+        "written again for this build"
+    run_cmd rm -f "$android/tauri.settings.gradle" "$android/app/tauri.build.gradle.kts" \
+        || die "could not remove gen/android's Gradle settings"
+    run_cmd touch "$1/build.rs" || die "could not mark the app's build script changed"
 }
 
 # Dies unless every wry in the mobile app's dependency tree ($1, its crate directory) is its patched copy

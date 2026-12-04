@@ -486,6 +486,14 @@
         callState: (callSessionId, state, name) => shellAsk("call_state", { callSessionId: String(callSessionId || ""), state: String(state || ""),
             name: name ? String(name) : null })
             .catch((err) => console.info("The call state was not told to the app", err)),
+        // the call's microphone (WebrootCall.js hostStatus, plans/archive/Autofill-Tools.md §3.9): muted, push-to-talk, talking;
+        // the call's notification shows Mute or Unmute by it
+        callStatus: (callSessionId, status) => {
+            const given = status || {};
+            return shellAsk("call_status", { callSessionId: String(callSessionId || ""), muted: given.muted === true,
+                pushToTalk: given.pushToTalk === true, talking: given.talking === true })
+                .catch(() => null);
+        },
         // whether the call screen answers this call by itself: once, for the call the user answered on the phone
         takeAnswer: (callSessionId) => shellAsk("call_take_answer", { callSessionId: String(callSessionId || "") })
             .then((taken) => taken === true, () => false),
@@ -497,6 +505,9 @@
         // phase 16): whether it is on now
         // the phone's calendar app on a new event (plans/archive/Comms-Messaging.md §18.3 phase 19): whether one opened
         calendarInsert: (entry) => shellAsk("calendar_insert", { entry: entry || {} }).then((opened) => opened === true, () => false),
+        // a shared file's pick in Share to (plans/archive/Autofill-Tools.md §3.12, src/share.rs): to "files", "note" or "drop";
+        // the host sends the files, never the page: {kept, failed} for files, {wikiPageId, imagesKept} for a note
+        shareSend: (id, to) => shellAsk("share_send", { id: Number(id), to: String(to || "") }),
         // the native screen share (plans/archive/MM-Spike.md): the system's consent and the capture (start), the screen leg's
         // offer, the media server's answer and later offers relayed by the page on its own socket, its state, and its end
         screenStart: () => shellAsk("screen_start"),
@@ -525,21 +536,24 @@
         // ... and their thumbnails as data URLs (never asks), for the avatars of phone rooms
         contactPhotos: (numbers) => shellAsk("contact_photos", { numbers: (Array.isArray(numbers) ? numbers : []).map(String) })
             .then((photos) => (photos && typeof photos === "object" && !Array.isArray(photos) ? photos : {}), () => ({})),
-        // the server's contact books synced into the phone's contacts (plans/Comms-Messaging2.md §4): the current account's
+        // the server's contact books synced into the phone's contacts (plans/archive/Comms-Messaging2.md §4): the current account's
         // state ({available, on, lastSync, error, message}; with offer, offer true once after a sign-in), on (after
         // moqui.reauth.ensure(); {state}: on, unavailable, permissionDenied, reauthRequired, refused) and off
         contactsSyncState: (offer) => shellAsk("contacts_sync_state", { offer: offer === true }),
         contactsSyncOn: () => shellAsk("contacts_sync_enable"),
         contactsSyncOff: () => shellAsk("contacts_sync_disable"),
-        // the phone APK's SIM texts and default phone app (plans/Comms-Messaging2.md §2, §3; the sim-sms and sim-dialer
+        // the phone APK's SIM texts and default phone app (plans/archive/Comms-Messaging2.md §2, §3; the sim-sms and sim-dialer
         // builds): each takes a plain object of arguments and answers {unavailable: true} in a build without its part.
-        // state: {sms: {built, held, syncAccount, lost}, dialer: {built, held}}; roleRequest("sms" | "dialer"): after
-        // the app's own dialog, Android's; the threads of the SIM, a page of one, a send, a read and a delete; dial: the
+        // state: {sms: {built, held, syncAccount, lost, otherAppInstalled, mmsMobileData}, dialer: {built, held}}, with
+        // {refreshScreening: true} the Blocked list's copy fetched again first (after a block or unblock on the phone);
+        // roleRequest("sms" | "dialer"): after the app's own dialog, Android's, or with {settings: true} Android's
+        // default apps settings; the threads of the SIM, a page of one, a send (with files the page kept by
+        // drafts.saveFile), a read (also an MMS fetched by hand, and the MMS on mobile data setting) and a delete; dial: the
         // Dialer's Call to the host first ({state: placed | goOn}); callLog: the server's page of calls merged with the
         // phone's. The page hears the host's words as moqui.sim.told(what, json).
         sim: Object.freeze({
-            state: () => shellAsk("sim_state"),
-            roleRequest: (role) => shellAsk("sim_role_request", { args: { role: String(role || "") } }),
+            state: (args) => shellAsk("sim_state", { args: simArgs(args) }),
+            roleRequest: (role, args) => shellAsk("sim_role_request", { args: Object.assign({}, simArgs(args), { role: String(role || "") }) }),
             syncSet: (args) => shellAsk("sim_sync_set", { args: simArgs(args) }),
             importAgain: (args) => shellAsk("sim_import", { args: simArgs(args) }),
             lines: (args) => shellAsk("sim_lines", { args: simArgs(args) }),

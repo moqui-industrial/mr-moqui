@@ -58,17 +58,17 @@ pub const CALC_UPDATE: &str = "calc-update";
 /// "area", "left"}`), for the viewers of the document on the others.
 pub const CALC_PRESENCE: &str = "calc-presence";
 
-/// A local node's replication notes for the member of its cluster that sends replication (plans/Edge-Node2.md §4.4,
+/// A local node's replication notes for the member of its cluster that sends replication (plans/archive/Edge-Node2.md §4.4,
 /// "Work from the pool to the edge node"), `{"from", "notes": [[entity, key], ..], "whole": [entity, ..]}`: that member
 /// takes them, the others drop them (`crate::edge::replica::sender`).
 pub const EDGE_REPLICA_NOTE: &str = "edge-replica-note";
 
-/// A web protection ban made or lifted on one server (plans/Edge-Node2.md §4.3), `{"kind": "ban"|"lift", "address",
+/// A web protection ban made or lifted on one server (plans/archive/Edge-Node2.md §4.3), `{"kind": "ban"|"lift", "address",
 /// "seconds", "ban", "from"}`, so the other members of its cluster, and the edge node it is paired with,
 /// refuse or serve that client too (the host's `guard_share`).
 pub const WEB_BAN: &str = "web-ban";
 
-/// An edge node's host table or replicated copies changed on one member of an edge cluster (plans/Edge-Node2.md
+/// An edge node's host table or replicated copies changed on one member of an edge cluster (plans/archive/Edge-Node2.md
 /// §4.6), `{"from", "hosts": bool, "sets": [..]}`, so the other members load their host table again and build again
 /// what they keep from those sets (`crate::edge::cluster_state`).
 pub const EDGE_STATE: &str = "edge-state";
@@ -95,6 +95,12 @@ pub const LISTENER_CHANGE: &str = "listener-change";
 /// ([`crate::seal::keyring::reload_notice`], called from [`crate::cluster::apply_remote`]), so a version refused in an
 /// emergency stops verifying at once there.
 pub const KEYRING_RELOAD: &str = "keyring-reload";
+/// What a git repository's refs reach for its readers changed on one member (a merge request hidden or shown, commits
+/// released by a collection, the repository deleted; moqui-git `reach`), `{"repositoryId"}`: each other member drops its
+/// set of the commits they reach and builds it again at its next read by id, so none answers from a set it kept for up
+/// to two seconds (plans/Dogfood.md DG13). The rows that change are `cache="never"`, so no entity invalidation tells
+/// the peers.
+pub const GIT_REACH: &str = "git-reach";
 /// Every topic of the bus, which are also the topics the cluster carries: the transports' receivers take only these.
 pub const TOPICS: &[&str] = &[
     ENTITY_CACHE_INVALIDATE,
@@ -114,6 +120,7 @@ pub const TOPICS: &[&str] = &[
     LISTENER_CHANGE,
     KEYRING_RELOAD,
     PRESENTER,
+    GIT_REACH,
 ];
 
 const RECENT_IDS: usize = 1024;

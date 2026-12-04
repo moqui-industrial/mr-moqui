@@ -205,7 +205,7 @@ transaction ([Services](../logic/Services.md)). The lists are arrays, empty when
 | `hasError()` | Whether there is an error |
 | `hasFault()` | Whether an error now held is a fault (`addFault`, a service body that threw), so a web answer with it is a 500 |
 | `errorClass(error)` | The class of a caught error: `refusal`, `fault`, `authenticationRequired` or `unauthorized`, by its `moquiErrorKind` (a fault kind winning over the refusal mark), else `refusal` for `moquiRefusal: true`, else `fault`. With no argument, the class that decides the errors now held (a fault, then a sign-in, then an authorization refusal, then a refusal), null with none |
-| `errorMark(errorClass)` | The marks for an error a script throws of that class, or of the errors now held: `{moquiRefusal: true}` for a refusal of any class, a sign-in or an authorization refusal too (thrown with its own kind it would be taken for the framework's authorization failure, rolling back the caller's transaction and passing a caller's `ignore-error`), `{}` for a fault. A helper that clears the errors before it throws keeps them a refusal with `throw Object.assign(new Error(errors), ec.message.errorMark())`, taken before the clear |
+| `errorMark(errorClass)` | The marks for an error a script throws of that class, or of the errors now held: `{moquiRefusal: true}` for a refusal of any class, with `moquiErrorKind` too for a sign-in or an authorization refusal (`AuthenticationRequired`, `Unauthorized`), so it is still a 401 or a 403 (only the framework's own authorization failure, marked `moquiDenied`, rolls back the caller's transaction and passes a caller's `ignore-error`), `{}` for a fault. A helper that clears the errors before it throws keeps them a refusal with `throw Object.assign(new Error(errors), ec.message.errorMark())`, taken before the clear |
 | `errorStatus()` | The status a web answer with the errors now held gets: 500 with a fault, else 401, 403, then 400; 200 with none |
 | `isFault(error)` | Whether a caught error is a fault: true unless it carries a refusal's kind (`moquiErrorKind` of `NotFound`, `Conflict`, `Unprocessable`, `Validation`, `BadRequest`, `MethodNotAllowed`, or a sign-in or authorization refusal) or the refusal mark `moquiRefusal: true`. For `catch (err) { ec.message.isFault(err) ? ec.message.addFault(...) : ec.message.addError(...) }` |
 | `errors` | The error texts, a validation error's message among them |
@@ -1035,7 +1035,7 @@ const page = ec.service.rest().uri().protocol("https").host("example.com").port(
 | `getJobRunner()` | The scheduled job runner's counts: `getLastExecuteTime()`, `getExecuteCount()`, `getTotalJobsRun()`, `getLastJobsActive()`, `getLastJobsPaused()` |
 | `jobWorkerPool` | The service worker pool: `getActiveCount()`, `getPoolSize()`, `getMaximumPoolSize()`, `getCorePoolSize()`, `queue.size()`, `queue.remainingCapacity()` |
 | `ssoAvailable` | Whether this build has single sign-on |
-| `passAuthority(endpoint)` | A PASS frontend's client of its authority over gRPC: `call(call)`, `upload(call, file)`, `download(call)`. Throws in a build without gRPC |
+| `passAuthority(endpoint)` | A PASS frontend's client of its authority over gRPC: `call(call)`, `upload(call, file)`, `download(call)`, and `names(siteId)`, whether the endpoint is `edge:` and an active pairing's setup names the site (mr-pass on an all-in-one node runs a site no pairing names in its local mode). Throws in a build without gRPC |
 | `callXml(...)` | A generated `<service-call>` in one call; generated code only |
 
 ## `ec.screen`

@@ -527,13 +527,24 @@ process.
   session bus (GNOME, KDE); on Windows `WTS_SESSION_LOCK` and `PBT_APMSUSPEND` to a hidden window of the app's. Where a
   bus cannot be reached the app logs it and the idle time still locks. On macOS, Linux and Android also when the
   client's clocks show a sleep; on the phone when the app leaves the screen (the phone locked or another app in
-  front). A page hears of a lock the app made on its own (any of these but its own Lock: the idle time, the
-  device's lock or sleep, the app leaving the screen, sign-out, another account, a memory that ended, or the page left
-  the vault screens) at its next call that needs a key: the app adds "(the vault was locked by the app)" to the
-  module's refusal (`moqui_client::vault` `LOCKED_BY_APP`, until the page locks or opens its personal key again; a
-  window that closed, and an account signed out, keep no such mark), and the vault screens then forget what they show
-  (and offer Open from this device where the device remembers the key). A refusal for a vault key the page never
-  opened says nothing of the kind.
+  front), and in any of the app's processes when the screen goes off, including one the OS started for the autofill
+  or the Credential Manager provider alone. On every platform that runs the sweep (the desktop's and the phone's) the
+  vault also locks when the sweep's wait has run more than 75 seconds on the monotonic clock (twice its 30-second
+  period and a margin). That clock stands still while the device sleeps, so a wake is not taken for this. It catches
+  a paused process: a cached Android process the OS froze while the phone was locked and unlocked with the CPU kept
+  awake, a suspended virtual machine, a debugger's stop, heavy swapping, a Windows sleep (whose monotonic clock runs
+  on), and possibly App Nap on macOS. It locks once for a pause, and costs one unlock (a biometric or the lock screen)
+  after it. A sleep found by the sweep (its clocks, or a late wait) locks every session, as the OS's notice does. Where
+  that notice is missing (Linux without logind's, or Windows, where the late wait finds the sleep), the sweep finds the
+  sleep up to 30 seconds after the wake. A key opened in those first seconds is then locked once more, and asks
+  again. On the phone, a fill's or the provider's request also locks first when the screen is off, the device is locked,
+  or the device slept since the screen last came on. A page hears of a lock the app made on its own (any of these but
+  its own Lock: the idle time, the device's lock or sleep, the app leaving the screen, sign-out, another account, a
+  memory that ended, or the page left the vault screens) at its next call that needs a key: the app adds "(the vault
+  was locked by the app)" to the module's refusal (`moqui_client::vault` `LOCKED_BY_APP`, until the page locks or
+  opens its personal key again; a window that closed, and an account signed out, keep no such mark), and the vault
+  screens then forget what they show (and offer Open from this device where the device remembers the key). A refusal
+  for a vault key the page never opened says nothing of the kind.
 - **Rollback memory** (decision (d) of §9). The app keeps, per account and vault, the highest key version and revision
   it accepted with the hash of that member list (`vault/<account>.seen.json` in the client's directory, owner-only),
   and hands it to `chain_verify`, `vault_key_open`, `key_version_next`, `vault_rotate`, `recovery_open_vault` and
@@ -593,7 +604,7 @@ bundled runtime, so their pages use the browser module from the app's own files.
 
 ### The app's own tools
 
-The desktop app's quick viewer ([Autofill-Tools](../../plans/Autofill-Tools.md#35-the-hosts-vault-session) §3.5,
+The desktop app's quick viewer ([Autofill-Tools](../../plans/archive/Autofill-Tools.md#35-the-hosts-vault-session) §3.5,
 §3.7) uses a session no page can reach, the host's (`moqui_client::vault::host`, the page label `host`): it locks with
 the others (idle time, the OS's lock and sleep, sign-out, revocation, another account) and keeps the same rollback
 memory, and device memory opens it after the same dialog. It reads the item ciphertexts itself with the account's
@@ -615,6 +626,54 @@ and year, D10), a card only into an https frame of an https page. A form's sign-
 (`host_new_login`, sealed at the vault's key version) or as a matching item's new password (`host_set_password`), and a
 generated password (`generate_password`: 20 characters of the OS's random source, every class) goes only into the
 form's new-password fields.
+
+An operational vault's items are listed to a member with its reveal role by their clear columns alone (name, type,
+binding); a pick of one is `reveal#VaultItem` (a `VeReveal`), and its body is held for two minutes for the fill and
+its code, then dropped (`host_reveal`). An item is never changed from here.
+
+On Android (§3.12) the autofill service asks the same session through `src/autofill.rs`: an app matches an item only
+by a URI `androidapp://<package>#sha256=<signing certificate>`, and a site only when a known browser, by its release
+signature, names it (`moqui_vault::fill::app`). A sign-in the OS asks to save is saved only on the person's pick
+after the unlock, as a new item for that site or app or as a matching item's new password; its password stays in the
+app's process (never in an intent) and is cleared once saved.
+
+### Passkeys
+
+A `passkey` item (§3.13) is a WebAuthn credential the vault makes when a site asks the desktop app's web tab for one:
+the site (`rpId`), the user, the credential id and the user handle in its fields, and its ES256 private key (P-256)
+made in the module and kept in the body wrapped under the item key with its own purpose (`passkey-key`). The vault
+screens and `item_open` see only the wrap; `passkey_create` makes the key and answers what the site gets (the `none`
+attestation, the authenticator data with the flags of a present, verified user of a synced vault and a zero counter),
+and `passkey_assert` signs an assertion for the item's own relying party alone. When an item key is made again (its
+first write after a key-version change) `item_seal` rewraps the key from the old item key, and refuses a passkey body
+it cannot rewrap, so no key the module did not make is planted. A passkey copied to another vault does not open there.
+The host checks the relying party against the origin Chromium reports (`fill::rp_id_valid`) and makes the client data
+itself. The known-answer vectors have one (`passkey`), which the browser module answers too.
+
+On Android 14 and later the phone app is a Credential Manager provider (`MoquiCredentialProviderService`,
+`crates/moqui-mobile/src/passkey.rs`), so a passkey made in a desktop tab signs in on the phone, in a browser or an
+app, and the vault's passwords are offered in the OS's sign-in sheet too. The OS names the calling app (its package
+and signing certificates). A browser's origin is taken only from a browser on `fill::app`'s known list by a release
+signature: the list is the allowlist given to Android's `getOrigin`, and Rust checks the caller against it again; an
+app that set an origin and is not on it is refused, never taken as an app. The relying party is checked against a
+browser's origin (`fill::rp_id_valid`, so a site's Related Origin Requests are refused), and the browser's own
+clientDataHash is signed. An app's origin is `android:apk-key-hash:` and the SHA-256 of its current signer, and its
+client data is always made in the app (an app's own clientDataHash is ignored, since it could hash any origin).
+Whether an app speaks for a relying party is the site's Digital Asset Links file, which needs a fetch from the site;
+the provider makes none, so it refuses an app's passkey request unless an item of the passkey's own vault (the vault
+it is in, or is made in; the passkey item itself counts) names both the app (`androidapp://`, as the autofill's "Add
+this app" writes it) and a website the relying party id covers. One vault's item never lets an app use another
+vault's passkeys. A passkey made for an app keeps the app's `androidapp://` URI among its own websites
+(`passkey_create`'s `app_uri`), so it stays the app's if the sign-in that named the app goes. Passwords follow the autofill's rules. A use of a shared vault's item is recorded; a personal
+vault's is not.
+
+The module sets the authenticator data's user-verified flag (UV) only when its caller says it verified the person at
+this use (`user_verified` of `passkey_create` and `passkey_assert`); user presence (UP) is always set, as the module
+is called only on the person's pick. The desktop's tabs pass it as verified: the click in the chrome is the presence
+and the vault unlocked in the app the verification (§3.13). The phone passes it only when the vault opened from
+device memory in that activity (its biometric or lock-screen prompt), or after a biometric or lock-screen prompt
+asked before the use when the vault was already open. A site whose `userVerification` is `discouraged` gets no
+prompt and a passkey without UV.
 
 ## Tests and vectors
 

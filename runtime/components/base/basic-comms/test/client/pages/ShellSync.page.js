@@ -124,7 +124,7 @@ const listeners = [];
 const host = { kinds: { clientApi: 3, kinds: MD4_KINDS, internalSend: false }, added: [], retried: [], discarded: [], pendingOpen: null };
 // the SIM texts' stand-in (window.moquiDesktop.sim below): one thread, shown once a test holds the role
 const simSent = Date.now() - 60000;
-const simHost = { held: false,
+const simHost = { held: false, dialer: false, dialed: [],
     threads: [{ threadId: 1, key: "+16505551212", numbers: ["+16505551212"], snippet: "Hello from the network", date: simSent, unreadCount: 0, subId: 1, outgoing: false }],
     messages: { 1: [{ id: "s:1", date: simSent, text: "Hello from the network", outgoing: false, status: "received", sender: "+16505551212", files: [] }] } };
 const tell = (event) => listeners.slice().forEach((fn) => fn(event || { kind: "changed" }));
@@ -190,14 +190,19 @@ window.moquiDesktop = {
     setCounts() {}, setPresence() {}, storageScope: "a1",
     // the phone APK's SIM texts: not the texting app (no threads listed) until a test makes it so (simHost.held)
     sim: Object.freeze({
-        state: () => Promise.resolve({ sms: { built: true, held: simHost.held, lost: false, syncAccount: null }, dialer: { built: false } }),
+        state: () => Promise.resolve({ sms: { built: true, held: simHost.held, lost: false, syncAccount: null }, dialer: { built: simHost.dialer } }),
         threads: () => Promise.resolve({ threads: simHost.held ? simHost.threads : [] }),
         thread: (args) => Promise.resolve({ messages: simHost.messages[String(args.threadId)] || [], more: false }),
         read: () => Promise.resolve({ read: true }),
         send: () => Promise.resolve({ reasonCode: "standIn" }),
         remove: () => Promise.resolve({ deleted: true }),
         lines: () => Promise.resolve({ lines: [] }),
-        callLog: () => Promise.resolve({ calls: [] })
+        callLog: () => Promise.resolve({ calls: [] }),
+        // the SIM's voicemail placed; a number left to the page (no SIM line: goOn)
+        dial: (args) => {
+            simHost.dialed.push(args);
+            return Promise.resolve(args.voicemail && !args.number ? { state: "placed", emergency: false, reason: null } : { state: "goOn", emergency: false, reason: null });
+        }
     })
 };
 
@@ -760,7 +765,7 @@ test("the Inbox: a thread change that conflicted says it changed on the server a
     assert.equal(kept.get("ironstone.compose.email.E123"), edited, "the offline edits kept as they were");
 });
 
-test("Compose: offline, an internal message waits in the outbox where the server takes its send once, and a server draft's send carries its stamp", async () => {
+test("Compose: offline, an internal message waits in the outbox where the server takes its send once; a server draft's saves and send carry its stamp, and a file dropped while it sends is refused", async () => {
     const readyCompose = async (matches, description) => {
         const current = await until(() => {
             const candidate = root.$refs.view;
@@ -807,9 +812,29 @@ test("Compose: offline, an internal message waits in the outbox where the server
     compose = await open("/qapps/BasicComms/Inbox/Compose?emailMessageId=E5", "compose");
     compose = await readyCompose(current => current.query.emailMessageId === 'E5' && current.draft.emailMessageId === 'E5' &&
         current.draftStamp === 1234, 'the server draft');
+    // online, its saves carry the stamp it last had: the one it opened with, then the one its save answered
+    server.online = true;
+    const saves = () => asked("/apps/BasicComms/Inbox/Compose/saveDraft", "POST").filter((request) => request.params.emailMessageId === "E5");
+    compose.draft.subject = "Plan again";
+    assert.equal(await compose.save(true), true, "saved");
+    assert.equal(saves().slice(-1)[0].params.baseStamp, "1234", "the stamp it opened with");
+    compose.draft.subject = "Plan once more";
+    assert.equal(await compose.save(true), true, "saved again");
+    assert.equal(saves().slice(-1)[0].params.baseStamp, "77", "the stamp the last save answered");
+    // a send under way: a file dropped or picked has no draft to go to, so it is refused and nothing goes up
+    const uploads = asked("/apps/BasicComms/Inbox/Compose/upload", "POST").length;
+    compose.sending = true;
+    await Vue.nextTick();
+    const attach = document.querySelector(".m-compose [aria-label='Attach files']");
+    assert.ok(attach && (attach.disabled || attach.classList.contains("disabled")), "Attach is off while it sends");
+    compose.onDrop({ dataTransfer: { files: [new File(["x"], "late.txt", { type: "text/plain" })] } });
+    compose.onPicked([new File(["y"], "picked.txt", { type: "text/plain" })]);
+    assert.equal(asked("/apps/BasicComms/Inbox/Compose/upload", "POST").length, uploads, "nothing uploaded while it sends");
+    compose.sending = false;
+    server.online = false;
     compose.send();
     const mail = await until(() => host.added.find((op) => op.kind === "mail-send" && op.payload.fields.emailMessageId === "E5"), "the send queued");
-    assert.equal(mail.payload.fields.baseStamp, "1234");
+    assert.equal(mail.payload.fields.baseStamp, "77");
     assert.equal(mail.id, "mE5", "by the draft's clientRef");
     server.online = true;
     server.compose = null;
@@ -883,6 +908,61 @@ test("Compose: an email draft saved online is read once as it is left, by Close 
     } finally {
         server.draftId = null;
         server.saveDelay = 0;
+    }
+});
+
+// COM-04, December 4 review: a rich draft left by Back kept its subject, but the reopened editor did not show its body
+test("Compose: a rich body typed in the editor and left by Back before its timed save is saved, and shown again when the draft is reopened", async () => {
+    server.online = true;
+    server.compose = null;
+    const saves = (subject) => asked("/apps/BasicComms/Inbox/Compose/saveDraft", "POST").filter((request) => request.params.subject === subject);
+    const composeAnswer = answers["/apps/BasicComms/Inbox/Compose/composeData"];
+    const ready = (check) => until(() => { const current = root.$refs.view; return root.view === "compose" && current && current.state === "ready" && check(current) && current; },
+        "Compose ready");
+    const editorOf = (compose) => until(() => compose.$refs.editor && compose.$refs.editor.state === "ready" && compose.$refs.editor.editor, "the rich editor");
+    let dockKey = null;
+    try {
+        server.draftId = "E46";
+        await open("/qapps/BasicComms/Inbox/Mail", "mail");
+        await open("/qapps/BasicComms/Inbox/Compose?subject=Rich", "compose");
+        const compose = await ready((current) => current.query.subject === "Rich");
+        compose.draft.to.push({ value: "cy@example.com", label: "Cy", kind: "email", locked: false });
+        compose.draft.subject = "Rich back";
+        // typed: the text a keystroke becomes in ProseMirror (a transaction inserting it at the selection), with a bold word
+        const editor = await editorOf(compose);
+        const view = editor.view;
+        view.dispatch(view.state.tr.insertText("Typed rich "));
+        editor.commands.toggleBold();
+        view.dispatch(view.state.tr.insertText("body"));
+        await Vue.nextTick();
+        assert.ok(editor.getHTML().includes("<strong>body</strong>"), "typed in the editor: " + editor.getHTML());
+        assert.ok(String(compose.draft.body).includes("Typed rich "), "the editor's text is the draft's body: " + compose.draft.body);
+        // left by the shell's Back (the header's, Android's) within the timed save's wait
+        root.goBack();
+        await until(() => root.view === "mail", "Back to the Inbox");
+        const saved = await until(() => saves("Rich back")[0], "the draft saved as Compose is left");
+        assert.ok(String(saved.params.body).includes("Typed rich <strong>body</strong>"), "the save on Back carries the typed body: " + saved.params.body);
+        // reopened from Drafts: the server answers with the body it was given
+        answers["/apps/BasicComms/Inbox/Compose/composeData"] = (params) => (params.emailMessageId !== "E46" ? composeAnswer(params) : { compose: {
+            identityList: [{ value: "acct1", label: "ann@example.com" }], fromValue: "acct1", to: [{ value: "cy@example.com", label: "Cy", kind: "email" }],
+            subject: saves("Rich back").slice(-1)[0].params.subject, body: saves("Rich back").slice(-1)[0].params.body, emailMessageId: "E46", kind: "draft", draftStamp: 77 } });
+        // as a Drafts row opens it: in a composer dock of the Inbox
+        const mail = root.$refs.view;
+        mail.compose({ emailMessageId: "E46" });
+        const dock = mail.docks.find((item) => item.query.emailMessageId === "E46");
+        const reopened = await until(() => { const container = root.activeContainers["inbox-dock-" + dock.key]; const screen = container && container.$refs.screen;
+            return screen && screen.state === "ready" && screen.draft && screen.draft.emailMessageId === "E46" && screen; }, "the draft in its dock");
+        dockKey = dock.key;
+        assert.equal(reopened.layout, "dock");
+        assert.equal(reopened.draft.subject, "Rich back");
+        assert.ok(String(reopened.draft.body).includes("Typed rich "), "the reopened draft's body: " + reopened.draft.body);
+        const shown = await editorOf(reopened);
+        await until(() => shown.getHTML().includes("Typed rich <strong>body</strong>"), "the typed body in the reopened editor", 1000)
+            .catch((err) => { throw new Error(err.message + ": " + shown.getHTML()); });
+    } finally {
+        if (dockKey && root.view === "mail") root.$refs.view.closeDock(dockKey);
+        answers["/apps/BasicComms/Inbox/Compose/composeData"] = composeAnswer;
+        server.draftId = null;
     }
 });
 
@@ -2041,7 +2121,7 @@ test("the notification check shows the device's state, a fix for each item that 
     }
 });
 
-// plans/Comms-Messaging2.md §3: the phone APK's carrier call bar counts from the call's start as soon as it is told (a desktop
+// plans/archive/Comms-Messaging2.md §3: the phone APK's carrier call bar counts from the call's start as soon as it is told (a desktop
 // run found it at 0:00 until the clock's first tick, the clock left at the shell's start)
 test("the call bar shows a call's time from its start at once, and goes at its end", () => {
     const shell = moqui.bundledComponent("Shell/Root");
@@ -2057,7 +2137,7 @@ test("the call bar shows a call's time from its start at once, and goes at its e
     }
 });
 
-// plans/Comms-Messaging2.md §1: the palette's Recent and Saved finds in the shell are the server's screens it opened in app
+// plans/archive/Comms-Messaging2.md §1: the palette's Recent and Saved finds in the shell are the server's screens it opened in app
 // windows, titled and with their saved finds from their menu data (as the web's), kept in the account's storage
 test("the palette's Recent and Saved finds: the screens opened in app windows, from their menu data, kept for the account", async () => {
     await open("/qapps/BasicComms/Chat?chatRoomId=R1", "chat");
@@ -2080,7 +2160,7 @@ test("the palette's Recent and Saved finds: the screens opened in app windows, f
     }
 });
 
-// plans/Comms-Messaging2.md §1: another person's request to verify while no encrypted room shows it: the shell asks in its own
+// plans/archive/Comms-Messaging2.md §1: another person's request to verify while no encrypted room shows it: the shell asks in its own
 // dialog where no screen shows it (Accept takes it and opens My devices; Not now cancels it), and leaves it to Chat, which
 // shows it outside an encrypted room too; never in two dialogs
 test("another person's request to verify: the shell's dialog where nothing shows it, Chat's outside an encrypted room, never both", async () => {
@@ -2125,8 +2205,10 @@ test("another person's request to verify: the shell's dialog where nothing shows
 
 // plans/archive/Comms-Messaging.md §9.1: the phone's dialer and Contacts call through the mobile app; its Dialer fills the number
 // in and the user presses Call (nothing a link brings is called by itself); when several accounts can call and the
-// current one cannot, the user picks which; a leading *67 is Hide my number
-test("a number the phone's dialer handed the app is filled in, never placed by itself; the user picks the account; *67 hides the number", async () => {
+// current one cannot, the user picks which; a leading *67 is Hide my number. In the phone APK (plans/archive/Comms-Messaging2.md
+// §3, the host's sim_dial there) a long 1 with nothing typed calls the SIM's voicemail through the host; after digits it
+// is a press of 1 (9, 1, then 1 held is 911, never voicemail); a tap types 1; without the phone app the 1 has no voicemail
+test("a number the phone's dialer handed the app is filled in, never placed by itself; the user picks the account; *67 hides the number; the phone APK's long 1", async () => {
     answers["/apps/BasicComms/Calls/Dialer/dialerData"] = () => ({ phoneActive: true, callerIdList: [{ phoneNumber: "+15550100", description: "Desk" }],
         recentList: [], hideCallerId: false });
     answers["/apps/BasicComms/Calls/Dialer/dialSearch"] = () => ({ resultList: [], number: null });
@@ -2140,10 +2222,19 @@ test("a number the phone's dialer handed the app is filled in, never placed by i
     const placed = () => asked("/apps/BasicComms/Calls/Dialer/dialNumber", "POST");
     const field = () => document.querySelector(".m-shell-view .m-dialer input");
     const callButton = () => Array.from(document.querySelectorAll(".m-shell-view .m-dialer button")).find((el) => /Call$/.test(el.textContent.trim()));
+    const one = () => document.querySelector(".m-shell-view .m-dialer-key[aria-label='1, hold for voicemail']");
+    const hold = (key) => key.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    // let go, and the click a touch may bring (detail 1)
+    const release = (key) => {
+        key.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+        key.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+    };
+    const voicemails = () => simHost.dialed.filter((args) => args.voicemail);
     try {
         await open("/qapps/BasicComms/Calls/Dialer?number=%2B15557777", "dialer");
         await until(() => field() && field().value === "+15557777", "the handed number filled in");
         await until(() => root.$refs.view.loaded, "the Dialer's data");
+        assert.ok(!document.querySelector(".m-shell-view .m-dialer-voicemail"), "no voicemail without the phone app");
         assert.equal(placed().length, 0, "not placed by itself");
         callButton().click();
         await until(() => placed().length === 1, "placed on the user's Call");
@@ -2166,7 +2257,38 @@ test("a number the phone's dialer handed the app is filled in, never placed by i
         await answerDialog("Continue");
         assert.deepEqual(picked, ["a3"]);
         assert.equal(placed().length, 2, "a pick places nothing");
+        // the same Dialer as the phone APK's (the host's dialer built, asked again): the long 1 with digits typed is a
+        // press of 1, never voicemail
+        simHost.dialer = true;
+        root.$refs.view.detectPhone();
+        const key = await until(() => one(), "the 1 with voicemail");
+        assert.ok(key.querySelector(".m-dialer-voicemail"), "its voicemail mark");
+        hold(key);
+        await until(() => field().value === "+155599991", "a long 1 after digits types the 1");
+        release(key);
+        assert.equal(field().value, "+155599991", "typed once");
+        assert.equal(voicemails().length, 0, "no voicemail after digits");
+        // with nothing typed: the SIM's voicemail through the host, nothing typed; then a tap types 1
+        root.$refs.view.text = "";
+        await until(() => field().value === "", "the field emptied");
+        hold(key);
+        await until(() => voicemails().length === 1, "voicemail asked of the host");
+        assert.deepEqual(voicemails()[0], { voicemail: true, line: null });
+        // the finger slid off: nothing typed; a keyboard's click after it (no pointer, detail 0) types a 1
+        key.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true }));
+        assert.equal(field().value, "", "the long 1 types nothing");
+        key.click();
+        await until(() => field().value === "1", "a keyboard's click types 1");
+        // a touch let go before the hold (WebView gives no click past its own long press): the 1 typed on pointerup,
+        // the click that may follow swallowed
+        hold(key);
+        release(key);
+        await until(() => field().value === "11", "a tap types 1");
+        assert.equal(field().value, "11", "typed once");
+        assert.equal(voicemails().length, 1, "a tap calls nothing");
     } finally {
+        simHost.dialer = false;
+        simHost.dialed.length = 0;
         delete desktop.dialChoice;
         delete desktop.dialFrom;
         root.goHome();

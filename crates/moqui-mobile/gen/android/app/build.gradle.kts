@@ -35,16 +35,17 @@ fun buildEnv(name: String) = System.getenv(name)?.takeIf { it.isNotBlank() }
 val appId = buildEnv("MOQUI_ANDROID_APP_ID") ?: "org.moqui.mobile"
 val appLabel = buildEnv("MOQUI_ANDROID_APP_LABEL")
 val appRes = buildEnv("MOQUI_ANDROID_RES")
-// The phone APK (`./moq android build --phone`, plans/Comms-Messaging2.md §2): the default APK's id, which the sim-sms
+// The phone APK (`./moq android build --phone`, plans/archive/Comms-Messaging2.md §2): the default APK's id, which the sim-sms
 // library's manifest names in its <queries> (defaultAppId), so the phone APK sees a default APK installed beside it and
 // says to remove it (notifications would come twice). Unused by a build without the library.
 val defaultAppId = buildEnv("MOQUI_ANDROID_DEFAULT_APP_ID") ?: "org.moqui.mobile"
 
 // The web hosts whose links the app opens (crates/moqui-mobile/README.md "Links to the app"): MOQUI_ANDROID_LINK_HOSTS,
 // host names apart by commas, none by default. With some, Android offers the app for an http or https link to one of
-// them ("Open with") and as a share target for text that holds one ("Share"); the link goes to the server page
+// them ("Open with"), and a shared text that holds one goes on as that link; the link goes to the server page
 // (src/links.rs, which takes the same list at compile time). src/main's manifest names none: the build makes the
-// manifest with the filters (linksManifest) and merges it.
+// manifest with the filter (linksManifest) and merges it. The share target for text is src/main's, in every build
+// (src/share.rs).
 val hostName = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 val linkHosts = (buildEnv("MOQUI_ANDROID_LINK_HOSTS") ?: "").split(',').map { it.trim().lowercase() }
     .filter { it.isNotEmpty() }.distinct()
@@ -65,11 +66,6 @@ if (linkHosts.isNotEmpty()) {
                 <data android:scheme="https" />
                 <data android:scheme="http" />
 $hosts
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>
@@ -104,7 +100,7 @@ android {
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
         buildConfigField("boolean", "FCM", fcm.toString())
         // the contacts sync's account type (ContactsSync.kt, res/xml/authenticator.xml and syncadapter.xml;
-        // plans/Comms-Messaging2.md §4): <applicationId>.account, so a second app built from this code keeps its own
+        // plans/archive/Comms-Messaging2.md §4): <applicationId>.account, so a second app built from this code keeps its own
         resValue("string", "account_type", "$appId.account")
         // the hosts of MOQUI_ANDROID_LINK_HOSTS: a shared text's first link to one of them opens (MainActivity)
         buildConfigField("String[]", "LINK_HOSTS", linkHosts.joinToString(", ", "{", "}") { "\"$it\"" })
@@ -195,6 +191,9 @@ dependencies {
     // the account's own mesh radio over USB (MeshRadio.kt, plans/archive/Chat-Mesh.md §4.7, CM10): USB serial drivers
     // on Android's USB host API (CDC-ACM, CP210x, CH340 and others), MIT, from JitPack (below)
     implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
+    // the vault as a Credential Manager provider of passwords and passkeys, Android 14 and later
+    // (MoquiCredentialProviderService.kt, plans/archive/Autofill-Tools.md §3.12, §3.13): AndroidX, Apache-2.0, from Google's Maven
+    implementation("androidx.credentials:credentials:1.6.0")
     if (fcm) {
         implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
         implementation("com.google.firebase:firebase-messaging")

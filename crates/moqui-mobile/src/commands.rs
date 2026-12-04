@@ -300,11 +300,11 @@ pub(crate) fn push_check(
         .is_some_and(|account| crate::native::push_registered(host.client_dir(), account));
     state["registered"] = registered.into();
     state["platform"] = "android".into();
-    // the contacts sync's row (plans/Comms-Messaging2.md §4): only for an account whose server has contact books
+    // the contacts sync's row (plans/archive/Comms-Messaging2.md §4): only for an account whose server has contact books
     if let (Some(account), Ok(client)) = (account.as_deref(), moqui_client_tauri::state(&app)) {
         state["contactsSync"] = contacts_state(&client.core, account);
     }
-    // the phone APK's rows (plans/Comms-Messaging2.md §2, §3, [`sim_state`]'s): only in a build with one of its parts
+    // the phone APK's rows (plans/archive/Comms-Messaging2.md §2, §3, [`sim_state`]'s): only in a build with one of its parts
     if crate::sim::SMS_BUILT || crate::sim::DIALER_BUILT {
         state["sim"] = crate::sim::state(account.as_deref());
     }
@@ -570,6 +570,41 @@ pub(crate) fn call_state(
     Ok(())
 }
 
+/// The shell's call `callSessionId`'s microphone (plans/archive/Autofill-Tools.md §3.9, AT7): the call's notification shows
+/// Mute or Unmute by it ([`call_notice`]). The shell's only.
+#[tauri::command(async)]
+pub(crate) fn call_status(
+    app: AppHandle,
+    webview: tauri::Webview,
+    nonce: Option<String>,
+    call_session_id: String,
+    muted: bool,
+    push_to_talk: bool,
+    talking: bool,
+) -> Result<(), String> {
+    let host = host(&app)?;
+    if !moqui_client_tauri::ShellHost::is_shell_page(host.as_ref(), &webview, nonce.as_deref()) {
+        return Err("Not the shell's page".to_string());
+    }
+    let id = crate::calls::call_id(&call_session_id).ok_or("Not a call id")?;
+    let notice = call_notice(muted, push_to_talk, talking);
+    #[cfg(target_os = "android")]
+    crate::android::page_call_mute(id, notice)?;
+    #[cfg(not(target_os = "android"))]
+    log::info!("The call {id}'s notification: {notice}");
+    Ok(())
+}
+
+/// What the call's notification offers for the microphone: `unmute` while it is muted, `mute` while it is on, `none`
+/// with push-to-talk (a notification's button cannot be held; the call's screen has Hold to talk).
+pub(crate) fn call_notice(muted: bool, push_to_talk: bool, _talking: bool) -> &'static str {
+    match (push_to_talk, muted) {
+        (true, _) => "none",
+        (false, true) => "unmute",
+        (false, false) => "mute",
+    }
+}
+
 /// A call's name as a car or a watch shows it: one line, at most 80 characters, no control characters.
 pub(crate) fn call_name(name: Option<&str>) -> String {
     clip(name.unwrap_or(""), 80).trim().to_string()
@@ -719,7 +754,7 @@ pub(crate) fn contact_names(
 }
 
 /// The thumbnails the phone's contacts have for `numbers` (E.164, at most 50; others are left out): `{number: data
-/// URL}`, for the avatars of phone rooms (plans/Comms-Messaging2.md §4). Never asks for the permission; without it,
+/// URL}`, for the avatars of phone rooms (plans/archive/Comms-Messaging2.md §4). Never asks for the permission; without it,
 /// none. The shell's page only; nothing is sent.
 #[tauri::command(async)]
 pub(crate) fn contact_photos(
@@ -748,7 +783,7 @@ pub(crate) fn contact_photos(
     }
 }
 
-/// The contacts sync of the current account (plans/Comms-Messaging2.md §4), for the shell's phone check: `{available,
+/// The contacts sync of the current account (plans/archive/Comms-Messaging2.md §4), for the shell's phone check: `{available,
 /// on, lastSync, error, message}` (`crate::contacts::state_of`), and with `offer`, `offer` true once after a sign-in
 /// where the sync can be turned on and is not (the shell's one-time offer). The shell's page only.
 #[tauri::command(async)]
@@ -778,7 +813,7 @@ fn contacts_state(core: &moqui_client::app::Client, account: &str) -> serde_json
     crate::contacts::state_of(available, kept, &crate::contacts::native_state(account))
 }
 
-/// Turn the contacts sync on for the current account (plans/Comms-Messaging2.md §4), after the page ran
+/// Turn the contacts sync on for the current account (plans/archive/Comms-Messaging2.md §4), after the page ran
 /// `moqui.reauth.ensure()`: `{state}` of `crate::contacts::Enabled` (`unavailable` without the server's contact books,
 /// `permissionDenied`, `reauthRequired`, for which the page runs `moqui.reauth.confirm()` and asks once more,
 /// `refused`, `on`). The contacts permissions are asked here, after the app's dialog that says why. The shell's page
@@ -1039,6 +1074,30 @@ pub(crate) fn opened_links(webview: tauri::Webview, done: Option<Vec<String>>) -
         return Err("Not a server page".to_string());
     }
     Ok(crate::links::kept(&done.unwrap_or_default()))
+}
+
+/// The person's pick in the shell's Share to for a share's files (src/share.rs, `moquiDesktop.shareSend`): `files`
+/// (the user's Files), `note` (today's note in Knowledge, its images) or `drop` (Cancel). The files go from the host
+/// with the current account's key, never through the page. Only for the shell's page.
+#[tauri::command]
+pub(crate) async fn share_send(
+    app: AppHandle,
+    webview: tauri::Webview,
+    nonce: Option<String>,
+    id: u64,
+    to: String,
+) -> Result<serde_json::Value, String> {
+    let host = host(&app)?;
+    if !moqui_client_tauri::ShellHost::is_shell_page(host.as_ref(), &webview, nonce.as_deref()) {
+        return Err("Not the shell's page".to_string());
+    }
+    // its posts are reqwest's blocking client: on Tauri's blocking pool, never a runtime worker (there it panicked,
+    // "Cannot drop a runtime in a context where blocking is not allowed", and the shell's Sending never answered)
+    moqui_client_tauri::commands::blocking(move || {
+        let state = moqui_client_tauri::state(&app)?;
+        crate::share::send(&state.core, id, &to)
+    })
+    .await
 }
 
 /// A sign-in to a known site in the app's own screen (src/signin.rs, `moquiDesktop.siteSignIn`): the site's session
@@ -1347,7 +1406,7 @@ pub(crate) fn sim_args(args: Option<serde_json::Value>) -> Result<serde_json::Va
     Ok(args)
 }
 
-/// A `sim_*` command (plans/Comms-Messaging2.md §2, §3, the phone APK): the shell's page only, by its nonce; its work
+/// A `sim_*` command (plans/archive/Comms-Messaging2.md §2, §3, the phone APK): the shell's page only, by its nonce; its work
 /// (`crate::sim`) with the current account and the page's arguments, on Tauri's blocking pool, since a plugin may wait
 /// for the person (a role's dialog) or the phone's provider. In a build without the part, `{unavailable: true}`.
 async fn sim_command(
@@ -1366,8 +1425,9 @@ async fn sim_command(
     moqui_client_tauri::commands::blocking(move || work(account.as_deref(), &args)).await
 }
 
-/// The phone APK's parts: `{sms: {built, held, syncAccount, lost}, dialer: {built, held}}`, or `{unavailable: true}` in
-/// the default APK (the shell's phone check shows its rows only then). The shell's page only.
+/// The phone APK's parts: `{sms: {built, held, syncAccount, lost, otherAppInstalled, mmsMobileData}, dialer: {built,
+/// held}}`, or `{unavailable: true}` in the default APK (the shell's phone check shows its rows only then); with
+/// `{refreshScreening: true}`, the Blocked list's copy fetched again first. The shell's page only.
 #[tauri::command]
 pub(crate) async fn sim_state(
     app: AppHandle,
@@ -1375,7 +1435,10 @@ pub(crate) async fn sim_state(
     nonce: Option<String>,
     args: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    sim_command(app, webview, nonce, args, |account, _| Ok(crate::sim::state(account))).await
+    sim_command(app, webview, nonce, args, |account, args| {
+        Ok(crate::sim::state_with(account, args))
+    })
+    .await
 }
 
 /// Make the app the default SMS app (`{role: "sms"}`, after the RCS warning) or phone app (`{role: "dialer"}`, after

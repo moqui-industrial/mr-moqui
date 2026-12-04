@@ -84,24 +84,25 @@ a room's networks and leaves C3b and C6 to the plans above. Not built:
   administration of repeaters.
 
 **Messaging** (from [Comms-Messaging](archive/Comms-Messaging.md), archived 2026-11-29 with its phases 0 to 22 built).
-The next batch, the phases' follow-ups, the SIM texts, the default phone app, the Android contacts sync and the
-iMessage adapter, is [Comms-Messaging2](Comms-Messaging2.md); the checks on a phone and with live providers are in
-[Testing-Needed](Testing-Needed.md#comms-on-a-phone). After them:
+The second batch, the phases' follow-ups, the SIM texts, the default phone app, the Android contacts sync and the
+iMessage adapter, is built: [Comms-Messaging2](archive/Comms-Messaging2.md), archived 2026-12-04, with what it left
+below; the checks on a phone and with live providers are in [Testing-Needed](Testing-Needed.md#comms-on-a-phone).
+After them:
 - **Signal adapter** ([its §13.3](archive/Comms-Messaging.md#133-per-network)): a linked device, as Signal Desktop
   is, through `signal-cli` (GPL-3, Java) in daemon mode over JSON-RPC; an adapter `signal.rs` with a bridge type
   `CbtSignal`, each Signal chat and group a room of the bridge's owner, behind a cargo feature and marked experimental;
   a call shows "open Signal". The server decrypts and stores bridged messages, and the room says so ("Your server can
   read them"); Signal can change its protocol or unlink a device idle for a few weeks. Left out of Comms-Messaging2 on
-  2026-11-30 for those reasons. Decided for when it is built ([Comms-Messaging2 §7](Comms-Messaging2.md#7-decisions)):
+  2026-11-30 for those reasons. Decided for when it is built ([Comms-Messaging2 §7](archive/Comms-Messaging2.md#7-decisions)):
   MR Moqui does not bundle `signal-cli`, the operator installs and runs it as a service at an address the bridge names,
   and a System screen shows its health.
 - **History imports** ([its §15](archive/Comms-Messaging.md#15-moving-history-in)): GroupMe's whole history (phase 14
   catches a room up from its last message only), the old XMPP account's archive (MAM) or an export, and an export of a
   user's own history again. Each idempotent on an outside id. The SIM and iMessage backfills come with their pieces in
-  Comms-Messaging2, Signal's with its adapter.
-- **A held message sent in the background** (Comms-Messaging2 §1 row 6, moved here 2026-12-02): a message scheduled in
-  an encrypted room from the phone is sealed in the WebView's storage (`WebrootChat.js` `heldKey`, held by that device,
-  `heldByDeviceId`) and goes only when the app next opens, marked sent late (`ChatSchedule.js`, `deviceAway` after
+  Comms-Messaging2, built; Signal's with its adapter.
+- **A held message sent in the background** ([Comms-Messaging2](archive/Comms-Messaging2.md) §1 row 6, moved here
+  2026-12-02): a message scheduled in an encrypted room from the phone is sealed in the WebView's storage
+  (`WebrootChat.js` `heldKey`, held by that device, `heldByDeviceId`) and goes only when the app next opens, marked sent late (`ChatSchedule.js`, `deviceAway` after
   `chat@held-overdue-days`). To send it on time: a data-only wake push to that device at `sendDate`; the push service
   enqueues a WorkManager job that starts a hidden WebView on the account, which unseals the draft with the device's
   keys, calls `sendHeld` and closes; any failure falls back to the send at next open. Needs a server job per held
@@ -113,11 +114,15 @@ iMessage adapter, is [Comms-Messaging2](Comms-Messaging2.md); the checks on a ph
   for Web bridge, `mautrix-gmessages` behind the Matrix appservice API (C6c above) or a separate AGPL sidecar on
   `libgm`, with `gmessages.rs` behind a cargo feature, its pairing screen and health. It needs a phone that keeps the
   number on its SIM with Google Messages (§13.4 choice B or C), the ToS and AGPL risks accepted, and plaintext stored on
-  the server ([§19.4](archive/Comms-Messaging.md#194-open-rcs) Q5 to Q7). Watch items (RCS phase 4): the EU DMA Article
-  6(7) eligibility terms (draft due 2027-02-01), Android 18's Messages APIs, GrapheneOS's RCS client, providers' RBM
+  the server ([§19.4](archive/Comms-Messaging.md#194-open-rcs) Q5 to Q7). The SIM and this bridge must never serve one
+  number: its `store#Bridge` branch is to refuse a number on a `CbtSim` bridge's `lines`, and `store#SimBridge` the
+  other way ([Comms-Messaging2 §2](archive/Comms-Messaging2.md#2-the-phones-sim-texts-sim-sms)). Watch items (RCS
+  phase 4): the EU DMA Article 6(7) eligibility terms (draft due 2027-02-01), Android 18's Messages APIs, GrapheneOS's RCS client, providers' RBM
   typing events and onboarding countries.
 - **Business RCS beyond phases 10 and 13**: Telnyx RCS and its capability lookup (optional); the person's typing in;
-  carousels and provider content from the composer; calendar, location and share-location suggestions (Sinch);
+  carousels and provider content from the composer; pictures and carousels in a direct `rich` send
+  (`send#BridgeDirect`, `send#SmsMessage`, which have no picture today: the media endpoint serves only a delivery's
+  files) and links, calls and a picture in the terminal's Card or buttons form ([RCS](../docs/interfaces/RCS.md)); calendar, location and share-location suggestions (Sinch);
   linking a reply to the card it answers. Taking it live is the operator's decision on §19.4 Q1 to Q4: a brand agent's
   name rather than the user's number, the vetting and launch fees, the use case, the countries.
 - **Contacts beyond the sync** ([§14.8](archive/Comms-Messaging.md#148-android-contacts-app)): a Contacts screen in the
@@ -148,6 +153,22 @@ iMessage adapter, is [Comms-Messaging2](Comms-Messaging2.md); the checks on a ph
     GroupMe's location attachment out (phase 20); Check In is in [Maps](#maps).
   - One-time codes and photos: Copy on the desktop and the web, codes in mail, autofill, video compression, a
     remembered Original (phase 21).
+- **Left by Comms-Messaging2** ([archived 2026-12-04](archive/Comms-Messaging2.md)):
+  - A local user's photo on a chat push and a ring: the push carries `senderUserId` only, since the framework keeps no
+    user image (mr-boss does: `upload#MyPhoto`, the `userPhoto` transition). It needs a field naming the photo (or a
+    hook an app such as mr-boss answers) and a signed-in fetch on the phone, where `Avatars.download` and
+    `ChatRules.avatarUrl` take only public https links. Medium.
+  - A contact's department on the phone: Mantle has no field for it (a person's company and title are a PrtContact
+    relationship's organization and name), so a department typed on the phone is not kept ([Sync](../docs/interfaces/Sync.md)).
+  - The default phone app's self-managed calls moved to Core-Telecom's `CallsManager` (API 34 on), in place of the
+    `PhoneAccount.CAPABILITY_SELF_MANAGED` that API 37 deprecates: `CallManager`, `CallConnectionService` and the hold
+    rewritten, nothing a user sees (decided 2026-12-02 as its own phase, §3).
+  - The carrier's visual voicemail in the default phone app (left out of §3; the keypad's long 1 calls the SIM's
+    voicemail number).
+  - iMessage: BlueBubbles' socket.io API for a server the Mac cannot reach (decided not built, §5: there the catch-up
+    alone serves); the person's typing in and the Mac's own read state; a lost update (an edit, unsend or receipt) of
+    a message older than a day, which the hourly 24-hour recheck does not find ([iMessage](../docs/interfaces/iMessage.md)).
+    The adapter goes into the Enterprise build once the live check with a Mac passes (Maximal only until then).
 
 **Whiteboards and screen share** (from [Comms-Whiteboard](archive/Comms-Whiteboard.md), archived 2026-11-25; its §9):
 - **Process editing on a board** (its §7): a bound board over a structured model (a HEMP story, a BOSS flow map, a
@@ -167,12 +188,29 @@ iMessage adapter, is [Comms-Messaging2](Comms-Messaging2.md); the checks on a ph
 
 ## Edge node
 
-[Edge-Node2](Edge-Node2.md)'s phases E13 to E19 are for the first release
-([Remaining-Work](Remaining-Work.md#edge-node-and-deployment-topologies)). After it: E11, filtering in moqui (content
-and reputation scoring for mail, internal mail, public forms and outside chat, in place of the external Rspamd), and
-the plan's [Later row](Edge-Node2.md#5-phases): a PASS read cache on the edge node, monitoring over the link, sealing
-queued items, media cascading between a local node and the edge node, the voicemail fallback following rules and
-schedules, QUIC and DANE.
+From [Edge-Node2](archive/Edge-Node2.md), archived 2026-12-04 with E13 to E19 built (domains, pools, failover to a
+standby, edge clusters, the front node, ACME certificates and the example confs); its deployed checks are in
+[Testing-Needed](Testing-Needed.md#edge-node-and-deployment-topologies). After the first release:
+
+- **E11, filtering in moqui:** content and reputation scoring for mail, internal mail, public forms and outside chat,
+  in place of the external Rspamd.
+- **Certificates:** ACME's HTTP-01 challenge where port 80 is open, and DNS-01 for wildcard names (TLS-ALPN-01 is
+  built).
+- **The front:** response compression, security headers per host and a cache for static files.
+- **The edge node:** a PASS read cache, so public pages read while the local node is away (writes fail closed);
+  monitoring over the link (the edge node's OTLP export to the local node's Monitor, the alerts for a link down, an
+  old queued item and a quota nearly reached, the wizard's Monitoring area, a part per pairing), whose link-down alert
+  is what a standby's automation would watch; each queued item sealed to the local node's public key.
+- **Media:** a local media node cascading to the edge node, regional media nodes, and cascading between the members
+  of an edge cluster (until then a phone rings only for calls whose media is on its member).
+- **Comms:** the voicemail fallback following call-handling rules and schedules; Matrix federation on the edge node
+  ([Comms](#comms)).
+- **The wizard:** turning an area off undoes what an earlier Apply set; the mail-out test sends to an outside
+  address.
+- **Transports:** QUIC for the link; DANE for the MTA's outbound TLS; mutual TLS or request signing and typed
+  messages for PASS over direct gRPC.
+- **Sign-in:** the framework as the SSO provider for a server's own other hosts (PASS's Account does it for PASS
+  sites now).
 
 ## Desktop and mobile apps
 
@@ -197,6 +235,28 @@ release is in [Remaining-Work](Remaining-Work.md#desktop-and-mobile-apps), and t
 - **https App Links** for the Android app (tauri-plugin-deep-link), beside the custom-scheme intent filters.
 - **Capacitor** (MT4) is not run: MT3 found no gap that favors it ([Android track](archive/Mobile-Desktop.md#android-track-md6)).
   Reopen it only if the phone's checks find one.
+- **Left by Autofill-Tools** ([archived 2026-12-04](archive/Autofill-Tools.md), AT0 to AT8 built):
+  - The browser extension (AT9, [§3.14](archive/Autofill-Tools.md#314-the-browser-extension)): a content script and a
+    toolbar popup over native messaging to the desktop app, which keeps the vault session and the rules; without the
+    app it is a product of its own.
+  - Passkey import and export by the FIDO credential exchange format (CXF).
+  - iOS: the Credential Provider and Share extensions, after the iOS app; an in-app browser on Android
+    ([§8](archive/Autofill-Tools.md#8-later-and-not-in-scope)).
+  - HTTP authentication in web tabs and a location refusal reaching the page: built against CEF 154, which never
+    calls the runtime for the first and does not answer the second's request in flight; check again with each CEF
+    update ([§9 item 16](archive/Autofill-Tools.md#9-at0-findings)).
+  - Safe Browsing or another blocklist for web tabs, which today have none ([§7.4](archive/Autofill-Tools.md#7-open-points)).
+  - Whether an organization may ask for more use events than D8's, and a user's view of their own use on the device
+    ([§7.6](archive/Autofill-Tools.md#7-open-points)).
+  - The global keys through the desktop portal's GlobalShortcuts where XWayland does not pass keys to X11 grabs
+    (GNOME), if a person's check finds it so ([§7.5](archive/Autofill-Tools.md#7-open-points)).
+  - On Android: filling other apps' sign-ins needs to see them (`QUERY_ALL_PACKAGES` or per-app queries, a Play policy
+    decision); an `origin` item with a port never matches, since Android names a site without its port; files shared
+    to a chat or a task; Digital Asset Links for apps' passkeys
+    ([§9 items 20, 21](archive/Autofill-Tools.md#9-at0-findings)).
+  - Bookmarks, a reading list and "send this tab to my phone" in Commons, record recognition, a tab shared into a
+    call, "Save to Files" for downloads, an operational vault's lease for an admin page, capture for the installed web
+    app ([§8](archive/Autofill-Tools.md#8-later-and-not-in-scope)).
 
 ## Services and ports
 
@@ -277,9 +337,9 @@ After v0.1.0 ([§4.1](archive/Vault-Instances.md#41-the-model), [§4.6](archive/
   ([Dogfood §15](Dogfood.md#15-later), D19).
 - **Major version upgrades** of Postgres, MySQL and OpenSearch, each its kind's own procedure (a minor version is a
   container replacement, built).
-- **Autofill**: a browser extension, and system autofill in the desktop and mobile apps: planned in
-  [Autofill-Tools](Autofill-Tools.md), with web tabs in the desktop app, the Moqui tools around the page, and passkeys;
-  the checks for new releases of the app's Chromium, MR Moqui and installed components in
+- **Autofill**: built by [Autofill-Tools](archive/Autofill-Tools.md) (web tabs in the desktop app, the vault's fills,
+  the Android autofill service and Credential Manager provider, passkeys); what it left is under
+  [Desktop and mobile apps](#desktop-and-mobile-apps), and the checks for new releases of the app's Chromium in
   [Release-Checks](Release-Checks.md).
 - **Attachments in a vault**: files encrypted with their item.
 - **Dynamic credentials** made for one lease and dropped after it, as Vault's database engine makes them.
@@ -323,6 +383,16 @@ and 26 are built; guide [Dev-AIDE](../docs/tools/Dev-AIDE.md). After v0.1.0 ([§
   key (`appKey`) for a Smithy server: the user's decision, under PASS's device-key rule (mr-pass `plan/design-smithy.md`
   §5.5; question 18).
 
+## Git hosting and CI
+
+From [Dogfood](Dogfood.md), whose other later items are its [§15](Dogfood.md#15-later). After the first release:
+
+- **A small static runner for an image without `moqui`** (Dogfood DG13, moved here Dec 4, 2026): `moqui ci-run`'s work
+  (`crates/moqui-git/src/ci/runner/`, which uses no `moqui-core`) split into a crate of its own with the path and glob
+  helpers it borrows from moqui-git, built static for Linux (musl) in the `moqui-build` image by `podman/build.sh`, and
+  put in a job's container by the `docker` driver (a copy, or a read-only mount), so a job runs in any image with a
+  shell. Today a job's image needs the `moqui` binary (Pipelines, Not built).
+
 ## Agents: A2A, MCP, remote clients and the gateway
 
 From [LLM-A2A-Assist2](archive/LLM-A2A-Assist2.md#a2a-server-mcp-server-remote-clients-and-the-gateway), moved Dec 2, 2026; each
@@ -361,7 +431,7 @@ archived plan:
 - **AP5, external sites** (§2.8, §2.9, D6, D27, D28): the start's toggle (refused `notYet` today; the proxy's public
   addresses and `calls/presenter@external-allow` and `@external-block` are built), the submit cards that ask the
   requester before a request that is not a GET or a form submit leaves (`Fetch.requestPaused`, with a
-  `@confirm-seconds` setting again, 120), Safe Browsing as [Autofill-Tools](Autofill-Tools.md) §7.4 decides, a bot
+  `@confirm-seconds` setting again, 120), Safe Browsing as [Autofill-Tools](archive/Autofill-Tools.md) §7.4 decides, a bot
   check or CAPTCHA detected in the worker (today only the prompt says to stop), and a check that an untrusted page
   cannot reach the content tab's WebRTC. It waits for [Release-Checks](Release-Checks.md) RC1's watch of the server's
   Chromium and a Stable or distribution Chromium (a snapshot misses Stable's security merges).
