@@ -91,6 +91,7 @@ pub(crate) fn setup(builder: tauri::Builder) -> tauri::Builder {
         .manage(crate::tools::call::Calls::default())
         .manage(crate::browser::Browser::default())
         .manage(crate::browser::chrome::Counts::default())
+        .manage(crate::browser::fill::Fills::default())
         .plugin(tauri_plugin_notification::init())
         // the quick viewer's copies, taken off the clipboard after a while (src/tools/viewer.rs)
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -177,7 +178,19 @@ pub(crate) fn setup(builder: tauri::Builder) -> tauri::Builder {
             crate::browser::chrome::browser_history,
             crate::browser::chrome::browser_clear_history,
             crate::browser::chrome::browser_settings,
-            crate::browser::chrome::browser_call
+            crate::browser::chrome::browser_call,
+            crate::browser::chrome::browser_fill_scan,
+            crate::browser::chrome::browser_fill,
+            crate::browser::chrome::browser_fill_code,
+            crate::browser::chrome::browser_fill_add_site,
+            crate::browser::chrome::browser_fill_unlock,
+            crate::browser::chrome::browser_fill_profile,
+            crate::browser::chrome::browser_fill_save,
+            crate::browser::chrome::browser_fill_generate,
+            crate::browser::chrome::browser_fill_contacts,
+            crate::browser::chrome::browser_fill_contact,
+            crate::browser::chrome::browser_keep,
+            crate::browser::chrome::browser_quick_create
         ])
 }
 
@@ -334,9 +347,12 @@ pub(crate) fn notify(
 }
 
 /// Remove the notification of `tag` of the current account (a room read: its notification goes, §7.2 rule 3), where
-/// the platform can.
+/// the platform can. `up_to`, the message the room was read up to, is the phone's (it keeps a newer message's
+/// notification from a push); the desktop's notifications are the page's own, shown from its socket, and the page
+/// clears them as it reads (a mark unread clears nothing).
 #[tauri::command]
-pub(crate) fn notify_clear(app: AppHandle, tag: String) -> Result<(), String> {
+pub(crate) fn notify_clear(app: AppHandle, tag: String, up_to: Option<i64>) -> Result<(), String> {
+    let _ = up_to;
     match tag_id(notify_account(&app).as_deref(), Some(&tag)) {
         Some(id) => app
             .notification()

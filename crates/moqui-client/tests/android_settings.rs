@@ -1164,9 +1164,17 @@ fn a_sign_out_takes_the_accounts_chat_notifications_and_shortcuts_off_the_phone(
     let path = android().join("app/src/main/java/org/moqui/mobile/ChatNotifications.kt");
     let chats = lex(&read(&path));
     let forget = body_of(&chats, "fun forgetAccount(").expect("ChatNotifications.forgetAccount");
+    // its room and other notifications (a test, a reminder) go in signOut, with the sign-out counted in the same lock
+    let sign_out = body_of(&chats, "fun signOut(").expect("ChatNotifications.signOut");
     for wanted in [
-        "clearAll(app, plainAccount)",
-        "ChatRules.otherTag(plainAccount, \"\")",
+        "order.signedOut(prefix, account)",
+        "ChatRules.otherTag(account, \"\")",
+        "manager(context).cancel(ChatRules.summaryTag(account), SUMMARY_ID)",
+    ] {
+        assert!(sign_out.contains(wanted), "{}: signOut has no {wanted}", path.display());
+    }
+    for wanted in [
+        "signOut(app, plainAccount)",
         "ChatRules.shortcutId(plainAccount, \"\")",
         "FLAG_MATCH_DYNAMIC or ShortcutManagerCompat.FLAG_MATCH_CACHED",
         "ShortcutManagerCompat.removeLongLivedShortcuts(app, ids)",
@@ -1178,7 +1186,7 @@ fn a_sign_out_takes_the_accounts_chat_notifications_and_shortcuts_off_the_phone(
             path.display()
         );
     }
-    let room = body_of(&chats, "fun showRoom(").expect("ChatNotifications.showRoom");
+    let room = body_of(&chats, "fun postRoom(").expect("ChatNotifications.postRoom");
     assert!(
         room.contains("val shortcutId = ChatRules.shortcutId(account, room)"),
         "{}: a room's shortcut is not named by the id forgetAccount finds",
@@ -1186,7 +1194,7 @@ fn a_sign_out_takes_the_accounts_chat_notifications_and_shortcuts_off_the_phone(
     );
     let other = body_of(&chats, "fun showOther(").expect("ChatNotifications.showOther");
     assert!(
-        other.contains("ChatRules.otherTag(account, tag)"),
+        other.contains("ChatRules.otherTag(account, payload.optString(\"tag\""),
         "{}: an account's other notification is not tagged by it",
         path.display()
     );
@@ -1912,6 +1920,79 @@ fn the_sim_texts_role_components_are_declared_each_with_its_system_permission() 
     }
 }
 
+/// The carrier call screen (`SimCallActivity`) is made again only when something on it but the call's time changed:
+/// it was made anew each second (its `tick`), so TalkBack lost its place every second and uiautomator never found it
+/// idle (seen on the emulator, a ring and a call). Each second only its status line's text changes.
+#[test]
+fn the_call_screen_is_not_made_again_each_second() {
+    let dir = root().join("crates/tauri-plugin-sim-dialer/android/src/main/java/org/moqui/simdialer");
+    let activity = lex(&read(&dir.join("SimCallActivity.kt")));
+    let render = body_of(&activity, "private fun render(").expect("SimCallActivity.render");
+    let same = render.find("shape == lastShape").expect("the shape compared with the last");
+    let early = render[same..].find("return").map(|at| same + at).expect("returns when it is the same");
+    let made = render.rfind("setContentView(column)").expect("the screen made");
+    assert!(same < early && early < made, "the same shape returns before the screen is made again");
+    assert!(render[same..early].contains("shown.text = statusText"), "the time goes to the status line");
+    let shape = &render[render.find("val shape =").expect("the shape")..same];
+    for part in ["state", "controls", "keypad", "tones", "SimAudio.muted", "SimAudio.route", "name", "number", "otherShown"] {
+        assert!(shape.contains(part), "the shape has no {part}");
+    }
+}
+
+/// A compose Android hands the phone APK (`sms:`, `smsto:`, Share, a notification's tap) names its numbers as the
+/// threads' keys have them, E.164 with the SIM's country (`SimProvider.addr`): Chat finds the thread of a number by its
+/// key, so a link's `6505551212` opened an empty new thread beside the thread `+16505551212` (seen on the emulator).
+#[test]
+fn a_compose_from_android_names_its_numbers_in_e164() {
+    let java = sim_sms_main().join("java/org/moqui/simsms");
+    let activity = lex(&read(&java.join("SimComposeActivity.kt")));
+    let hand = body_of(&activity, "private fun hand(").expect("SimComposeActivity.hand");
+    let compose = hand.find("SimSmsNative.compose(").expect("the compose handed to Rust");
+    let e164 = hand.find("SimProvider.addr(").expect("each number made E.164");
+    assert!(e164 < compose, "the numbers are made E.164 before the compose is kept");
+    assert!(hand[e164..compose].contains("\"e164\""));
+}
+
+/// A SIM text's notification after its Reply (the phone APK on Android 15 and later): Android keeps a notification
+/// whose direct reply is under way (`FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY`) and drops the app's cancel, so a reply's
+/// plain cancel left the thread's notification in the shade with the reply in it (seen on the emulator, API 36). The
+/// Reply's handler takes it off by `SimNotifications.replied`: posted again without that flag, then cancelled once
+/// Android has posted it.
+#[test]
+fn a_sim_texts_notification_goes_after_its_reply_on_android_15() {
+    let java = sim_sms_main().join("java/org/moqui/simsms");
+    let receiver = lex(&read(&java.join("SimSentReceiver.kt")));
+    let at = receiver
+        .code
+        .find("SimNotifications.ACTION_REPLY ->")
+        .expect("the Reply's branch");
+    let open = at + receiver.bare[at..].find('{').expect("its block");
+    let close = closing(&receiver, open);
+    let reply = &receiver.code[open..close];
+    assert!(
+        reply.contains("SimNotifications.replied(context, threadId)"),
+        "the Reply takes the notification off by replied()"
+    );
+    assert!(
+        !reply.contains("SimNotifications.cancel("),
+        "a plain cancel after a direct reply is dropped by Android 15"
+    );
+    let notifications = lex(&read(&java.join("SimNotifications.kt")));
+    let replied = body_of(&notifications, "fun replied(").expect("SimNotifications.replied");
+    let posted = replied.find(".notify(TAG").expect("the notification posted again");
+    let cancelled = replied.rfind("cancel(context, threadId)").expect("then cancelled");
+    assert!(posted < cancelled);
+    assert!(replied.contains("LIFETIME_EXTENDED.inv()") && replied.contains("Thread.sleep(REPOST_MS)"));
+    assert!(notifications.code.contains("LIFETIME_EXTENDED = 0x10000"));
+    // posted again only from Android 15, and cancelled only while it shows the message replied to (a newer text posted
+    // in that second under the same tag and id stays): SimNotifyRulesTest checks the rules
+    assert!(replied.contains("SimNotifyRules.repostFirst(Build.VERSION.SDK_INT)"));
+    let guard = replied[posted..].find("SimNotifyRules.cancelAfterReply(").expect("the cancel's guard");
+    assert!(posted + guard < cancelled);
+    let show = body_of(&notifications, "fun show(").expect("SimNotifications.show");
+    assert!(show.contains("putString(STAMP, SimNotifyRules.stamp("), "each notification names its message");
+}
+
 /// Taking the SMS role (plans/Comms-Messaging2.md §2, *Taking the role*): Android's role dialog
 /// (`RoleManager.createRequestRoleIntent(ROLE_SMS)`, and `ACTION_CHANGE_DEFAULT` below Android 10) is asked only by
 /// `SimRoleActivity`, inside the Continue of its one dialog, which shows the warning that RCS chats on this SIM fall back
@@ -2406,16 +2487,38 @@ fn the_phone_app_places_an_emergency_number_on_the_carrier_first_and_only_simcal
     );
     assert!(checked < call.find("worker.execute").unwrap_or(usize::MAX));
 
-    // Android refusing an emergency call (no CALL_PHONE without the role): the phone's own emergency dialer, which needs
-    // no permission, opens with the number
+    // Android refusing an emergency call (no CALL_PHONE without the role): the phone's own dialer, which needs no
+    // permission, opens with the number filled in, and the person calls from there
     let calls = lex(&read(&dir.join("SimCalls.kt")));
     let place = body_of(&calls, "fun place(").unwrap();
     assert!(
         place.matches("toEmergencyDialer(").count() >= 3,
-        "each way place fails for an emergency number opens the emergency dialer"
+        "each way place fails for an emergency number opens another dialer"
     );
     let opens = body_of(&calls, "fun openEmergencyDialer(").expect("openEmergencyDialer");
-    assert!(opens.contains("createLaunchEmergencyDialerIntent(") && opens.contains("Intent.ACTION_DIAL"));
+    // ACTION_DIAL to each dialer that is not this app until one starts (SimCallRules.dialerCandidates: the system's
+    // dialer first); Telecom's createLaunchEmergencyDialerIntent is a system API, which does not compile against the
+    // public SDK (the phone APK's build broke on it); the fallback places no call itself
+    assert!(opens.contains("Intent.ACTION_DIAL") && opens.contains("SimCallRules.dialerCandidates("));
+    let tries = opens.find("for (dialer in candidates)").expect("each candidate tried");
+    assert!(opens[tries..].contains("startActivity(") && opens[tries..].contains("catch (err: Exception)"));
+    assert!(
+        !opens.contains("placeCall") && !opens.contains("ACTION_CALL"),
+        "the fallback places no call"
+    );
+    assert!(
+        opens.contains("systemDialerPackage") && opens.contains("defaultDialerPackage") && opens.contains("context.packageName"),
+        "the system's and the default dialer are asked, and this app left out"
+    );
+    assert!(
+        !calls.code.contains("createLaunchEmergencyDialerIntent"),
+        "createLaunchEmergencyDialerIntent is a system API: no app can call it"
+    );
+    let rules = lex(&read(&dir.join("SimCallRules.kt")));
+    // an expression body: its two lines (the system's dialer before the default, this app left out)
+    let at = rules.code.find("fun dialerCandidates(").expect("SimCallRules.dialerCandidates");
+    let order: String = rules.code[at..].lines().take(2).collect();
+    assert!(order.contains("listOfNotNull(system, default)") && order.contains("it != own"));
 
     // the emergency centre's callback always rings: the screening's first statement lets it through
     let screening = lex(&read(&dir.join("SimScreeningService.kt")));
@@ -2736,4 +2839,225 @@ fn an_app_that_shows_a_biometric_prompt_declares_use_biometric() {
             .any(|tag| tag.contains("\"android.permission.USE_BIOMETRIC\"")),
         "USE_BIOMETRIC is not declared"
     );
+}
+
+/// The app's own end (the activity finished: backed out, or swiped from the recent apps in front) ends the process at
+/// once (`Process.killProcess`, src/android.rs `end_process`), before Tauri's exit: an exit ran the C and C++ static
+/// destructors while the WebView's render threads still used them, and a swipe ended in a native crash (SIGABRT
+/// "pthread_mutex_lock called on a destroyed mutex" in hwuiTask, or SIGSEGV in RenderThread) three times in eight on
+/// the emulator (Mobile-Desktop-Exit-Checks MD6).
+#[test]
+fn the_apps_own_end_kills_the_process_before_any_exit() {
+    let lib = read(&root().join("crates/moqui-mobile/src/lib.rs"));
+    let ended = &lib[lib
+        .find("shut_down(app, \"the activity ended\")")
+        .expect("lib.rs has no end of the activity")..];
+    let ended = &ended[..ended
+        .find("app.exit(0)")
+        .expect("the activity's end has no fallback exit")];
+    assert!(
+        ended.contains("android::end_process()"),
+        "the activity's end exits with no end_process first: {ended}"
+    );
+    let android = read(&root().join("crates/moqui-mobile/src/android.rs"));
+    let end = &android[android.find("fn end_process(").expect("android.rs has no end_process")..];
+    assert!(
+        end[..end.find("\n}\n").unwrap()].contains("jni_str!(\"killProcess\")"),
+        "end_process does not kill the process"
+    );
+}
+
+/// A swipe from the recent apps is `REASON_USER_REQUESTED` as a force stop is, so on Android 15+ the "app was stopped"
+/// notice goes by whether this process started after a force stop (`ApplicationStartInfo.wasForceStopped`): on the
+/// emulator (API 36) a swipe alone showed it, though pushes still came (Mobile-Desktop-Exit-Checks MD6).
+#[test]
+fn a_swipe_from_the_recent_apps_is_not_told_as_a_force_stop() {
+    let source = read(&android().join("app/src/main/java/org/moqui/mobile/PushCheck.kt"));
+    let body = &source[source
+        .find("fun forceStoppedDate(")
+        .expect("PushCheck has no forceStoppedDate")..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let started = body
+        .find("wasForceStopped()")
+        .expect("forceStoppedDate does not ask whether the start followed a force stop");
+    let exited = body
+        .find("getHistoricalProcessExitReasons")
+        .expect("forceStoppedDate reads no exit reasons");
+    assert!(
+        started < exited,
+        "the start's force stop is asked after the exit reasons are taken: {body}"
+    );
+}
+
+/// What calls need (notifications, the microphone) is asked after each sign-in from Rust (`account_signed_in`,
+/// `android::ask_for_calls`, `CallManager.accountSignedIn`), not only at the activity's next resume, which a first
+/// sign-in in the app in front does not bring (Mobile-Desktop-Exit-Checks MD6 check 3).
+#[test]
+fn what_calls_need_is_asked_after_a_sign_in() {
+    let host = read(&root().join("crates/moqui-mobile/src/host.rs"));
+    let signed = &host[host
+        .find("fn account_signed_in(")
+        .expect("host.rs has no account_signed_in")..];
+    let guard = &signed[..signed
+        .find("network_ready()")
+        .expect("account_signed_in has its network guard")];
+    assert!(
+        guard.contains("android::ask_for_calls()"),
+        "the sign-in asks nothing before its network guard: {guard}"
+    );
+    let manager = read(&android().join("app/src/main/java/org/moqui/mobile/CallManager.kt"));
+    let asked = &manager[manager
+        .find("fun accountSignedIn(")
+        .expect("CallManager has no accountSignedIn")..];
+    assert!(
+        asked[..asked.find("\n    }\n").unwrap()].contains("askForCallsOnce()"),
+        "accountSignedIn asks nothing"
+    );
+}
+
+/// What calls need is asked once, also when a resume and a sign-in both ask (`askForCallsOnce`): each reads the flag
+/// before its background check and sets it in the post to the main thread, so the post reads it again there before it
+/// sets it, or two dialogs stack.
+#[test]
+fn what_calls_need_is_asked_once_when_a_resume_and_a_sign_in_both_ask() {
+    let source = read(&android().join("app/src/main/java/org/moqui/mobile/MainActivity.kt"));
+    let body = &source[source
+        .find("fun askForCallsOnce(")
+        .expect("MainActivity has no askForCallsOnce")..];
+    let post = &body[body
+        .find("main.post {")
+        .expect("askForCallsOnce posts to the main thread")..];
+    let read_at = post
+        .find("getBoolean(\"askedForCalls\"")
+        .expect("the post does not read askedForCalls again");
+    let set_at = post
+        .find("putBoolean(\"askedForCalls\", true)")
+        .expect("the post does not set askedForCalls");
+    assert!(read_at < set_at, "the post sets askedForCalls before it reads it");
+}
+
+/// A page's `navigator.vibrate` (Chat's swipe to reply, Send later's long press, the message sheet) answers true in
+/// the WebView and vibrates nothing unless the app declares `VIBRATE` (Chromium's VibrationManagerImpl checks it): seen
+/// on the emulator (Android 16, WebView 157), where only the WebView's own long-press haptic came.
+#[test]
+fn an_app_whose_pages_vibrate_declares_vibrate() {
+    let comms = root().join("runtime/components/base/basic-comms/screen/BasicComms");
+    let vibrating = files_under(&comms, &|name: &str| name.ends_with(".qvue") || name.ends_with(".js"))
+        .into_iter()
+        .filter(|path| read(path).contains("navigator.vibrate("))
+        .count();
+    assert!(
+        vibrating > 0,
+        "no Comms screen calls navigator.vibrate any more: drop this check"
+    );
+    let manifest = without_xml_comments(&read(&android().join("app/src/main/AndroidManifest.xml")));
+    assert!(
+        start_tags(&manifest, "uses-permission")
+            .iter()
+            .any(|tag| tag.contains("\"android.permission.VIBRATE\"")),
+        "VIBRATE is not declared"
+    );
+}
+
+/// The intents the app and its patched WebView client find an app for with `resolveActivity` (a page's file input with
+/// `capture`: the camera's IMAGE_CAPTURE and VIDEO_CAPTURE) are named in the manifest's `<queries>`: Android 11 and later
+/// hide the other apps from this one otherwise, so `resolveActivity` found no camera and Chat's Attach › Camera opened
+/// the photo picker (seen on the emulator, Android 16: "AppsFilter … com.android.camera2 BLOCKED").
+#[test]
+fn every_intent_the_app_resolves_is_in_the_manifests_queries() {
+    let actions = [
+        ("MediaStore.ACTION_IMAGE_CAPTURE", "android.media.action.IMAGE_CAPTURE"),
+        ("MediaStore.ACTION_VIDEO_CAPTURE", "android.media.action.VIDEO_CAPTURE"),
+    ];
+    let sources: Vec<PathBuf> = [
+        android().join("app/src/main/java/org/moqui/mobile"),
+        root().join("crates/moqui-mobile/patches/wry/src/android/kotlin"),
+    ]
+    .iter()
+    .flat_map(|dir| files_under(dir, &|name: &str| name.ends_with(".kt")))
+    .filter(|path| !path.to_string_lossy().contains("/generated/"))
+    .collect();
+    let mut resolved = Vec::new();
+    for path in &sources {
+        let text = read(path);
+        for (at, _) in text.match_indices(".resolveActivity(") {
+            let before = &text[..at];
+            let intent = before
+                .rfind("Intent(")
+                .expect("resolveActivity with no Intent before it");
+            let made = &before[intent..];
+            let (_, action) = actions
+                .iter()
+                .find(|(constant, _)| made.starts_with(&format!("Intent({constant})")))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: an intent resolved that this check does not know: {}",
+                        path.display(),
+                        &made[..made.len().min(80)]
+                    )
+                });
+            resolved.push(*action);
+        }
+    }
+    assert!(
+        !resolved.is_empty(),
+        "no Kotlin source resolves an intent any more: drop this check"
+    );
+    let manifest = without_xml_comments(&read(&android().join("app/src/main/AndroidManifest.xml")));
+    let queries = manifest
+        .find("<queries>")
+        .map(|start| {
+            &manifest[start
+                ..manifest[start..]
+                    .find("</queries>")
+                    .map_or(manifest.len(), |end| start + end)]
+        })
+        .unwrap_or("");
+    for action in resolved {
+        assert!(
+            queries.contains(&format!("android:name=\"{action}\"")),
+            "{action} is resolved but not in the manifest's <queries>"
+        );
+    }
+}
+
+/// The WebView's renderer gone (a crash, or Android ending it for memory) mid-call: unhandled, the WebView ends the
+/// app's whole process (on the emulator, Android 16: "Force finishing activity", the call's other party left hearing
+/// nothing). The patched WebView client handles it (`onRenderProcessGone` answers true) and makes the activity again.
+#[test]
+fn the_apps_webview_client_survives_its_renderer_gone() {
+    let client = read(&root().join("crates/moqui-mobile/patches/wry/src/android/kotlin/RustWebViewClient.kt"));
+    let at = client
+        .find("override fun onRenderProcessGone(")
+        .expect("the WebView client does not handle onRenderProcessGone: the renderer's end ends the app");
+    let body = &client[at..];
+    let body = &body[..body.find("\n    }\n").expect("onRenderProcessGone's end")];
+    assert!(
+        body.contains("return true"),
+        "onRenderProcessGone does not answer true: {body}"
+    );
+    assert!(
+        body.contains(".recreate()"),
+        "onRenderProcessGone does not make the activity again: {body}"
+    );
+    // the app's WebViews share one renderer: each client of its own handles the renderer's end too (the site sign-in's,
+    // the storage reset's), or one of them unhandled ends the app all the same
+    let sources: Vec<PathBuf> = files_under(&android().join("app/src/main/java/org/moqui/mobile"), &|name: &str| {
+        name.ends_with(".kt")
+    })
+    .into_iter()
+    .filter(|path| !path.to_string_lossy().contains("/generated/"))
+    .collect();
+    let mut clients = 0;
+    for path in sources {
+        let text = read(&path);
+        let made = text.matches(": WebViewClient()").count();
+        clients += made;
+        assert!(
+            text.matches("override fun onRenderProcessGone(").count() >= made,
+            "{}: a WebViewClient that does not handle onRenderProcessGone",
+            path.display()
+        );
+    }
+    assert!(clients >= 2, "the app's own WebViewClients are gone: change this check");
 }

@@ -170,14 +170,17 @@
         every browser subscribe again); the public key is derived from it and given to the browser. subject is the contact
         the push services see: a mailto: or https: URL, which a production instance should set to its operator's address.
         max-subscriptions is the most browser subscriptions one user keeps active (0: no cap); a new one past it disables
-        the longest unregistered, since each is a post to a host the browser names on every message.
+        the longest unregistered, since each is a post to a host the browser names on every message. allow-loopback true
+        lets a push go to a push service on this host itself (localhost, 127.0.0.1, [::1]; a local ntfy server for a test
+        or development run), which is refused by default with every internal address; a production instance refuses it (and
+        says so in the log).
         fcm: native push to the mobile apps (FCM's HTTP v1 API; plans/archive/Mobile-Desktop.md §5): service-account is a
         Firebase project's service account key, its JSON file's path or the JSON itself, a secret kept like the others
         (moqui_conf__push__fcm__service_account in the environment or runtime/.env; not generated). project-id is the
         Firebase project, by default the key's project_id. Unset, nothing goes to FCM and the log says so once. base-url
         replaces https://fcm.googleapis.com, for a test stand-in only. -->
     <push>
-        <web vapid-key="CHANGEME" subject="mailto:admin@localhost" max-subscriptions="10"/>
+        <web vapid-key="CHANGEME" subject="mailto:admin@localhost" max-subscriptions="10" allow-loopback="false"/>
         <fcm service-account="" project-id="" base-url=""/>
     </push>
 
@@ -415,7 +418,8 @@
 
     <!-- Backups of the embedded database (docs/Run-Deploy.md, Backups): scheduled true or false sets the nightly
         backup_EmbeddedDatabase_daily job running or paused at each boot (empty leaves it as it is); dir is where the
-        archives go (runtime/db/backup when empty); recipient, an age public key (age1..., as age-keygen prints), seals
+        archives go (runtime/db/backup when empty); recipient, an age public key (age1..., as age-keygen prints, or the
+        hybrid post-quantum age1pq1... of age-keygen -pq), seals
         each dump to it as it is written, as <name>.dump.age, which only its identity decrypts (moqui load-save with
         the identity option, or age -d), so a folder a cloud syncs holds no plain copy of the database (empty writes
         the dumps as they are; a physical backup is not sealed; SEC-CLI-114). Keep the identity apart from the
@@ -679,7 +683,7 @@
                 so a page's http:// loads of other hosts go over https there too (SEC-CLI-105). -->
         <webapp name="webroot" http-port="" http-host="" https-port="" https-host="" https-enabled="false"
                 http-listen-enabled="false" http-listen-port="8080" https-listen-enabled="true" https-listen-port="8443"
-                grpc-listen-enabled="false" grpc-listen-port="4317" grpc-listen-bind="" http-bind="" allowed-hosts="" http2="true" csp-append=""
+                grpc-listen-enabled="false" grpc-listen-port="4317" grpc-listen-bind="" http-bind="" allowed-hosts="" http2="true" tls12="true" csp-append=""
                 handle-cors="true" allow-origins="" require-session-token="true" upload-executable-allow="false"
                 websocket-timeout="600000" client-ip-header="" trusted-proxies="" status-ips="127.0.0.1"
                 dev-marker-color="#2196f3" qvt-static-only="false" transfer-workers="4"
@@ -888,7 +892,8 @@
     </artifact-execution-facade>
     <user-facade>
         <password encrypt-hash-type="SHA-256" min-length="8" min-digits="1" min-others="1"
-                  history-limit="5" change-weeks="104" email-require-change="false" email-expire-hours="48"/>
+                  history-limit="5" change-weeks="104" email-require-change="false" email-expire-hours="48"
+                  argon2-memory-kib="65536" argon2-passes="3"/>
         <login-key encrypt-hash-type="SHA-256" expire-hours="144" device-expire-hours="2160"/><!-- default expire 6 days, 144 hours; a device's key 90 days -->
         <!-- initial-admin-enabled: the Login page's Create Initial Admin Account form, and create#InitialAdminAccount,
             while no account exists but the seed ones: off unless true. Set

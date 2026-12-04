@@ -195,9 +195,15 @@ while the window is hidden.
 | `internal-send` | an internal message's send, once by its `clientRef`, where the server's `server.features.internalSendRef` says so (a `mail-send` of one becomes it); no files |
 | `map-place` | a place saved on the offline Maps screen (`{clientRef, label, longitude, latitude}`), sent to Maps' `savePlace` once by its `clientRef`, all in one order, where the server's `server.features.placeRef` says so; a refusal keeps no ref, so its retry may be saved, and a 403 with the server's reason fails rather than waiting for a sign-in (plans/archive/Maps-Offline.md §2.5) |
 
-- **WebrootChat's rules:** no answer, 408, 429 and 5xx are tried again after 2, 5, 15 and 60 seconds; 401 and 403 hold
-  until a sign-in or a renewed key, and an operation held three times in a row fails; another 4xx fails with the
-  server's message. Operations of one target go in order. A discarded or deleted operation is not sent.
+- **WebrootChat's rules:** no answer, 408, 429 and 5xx are tried again after 2, 5, 15 and 60 seconds; 401, and a 403 with
+  no reason (a proxy's refusal, not the application's), hold until a sign-in or a renewed key (a key the server no
+  longer takes, revoked or expired, is a 401), and an operation held three times
+  in a row fails; a 403 with the application's reason (no permission, which a sign-in does not change) fails as "Not
+  sent: not allowed", and another 4xx fails with the server's message. A shared device refused for now (its address,
+  its display account) is a 503 with `Retry-After`, tried again; one unknown, revoked or ended a 403 with its reason. A mail state change's threads that failed on the
+  server (`fault: true`) are sent again under a new request ref, five sends in all; then they are failed, their rows
+  put back, and any that conflict are shown. The server answers a refusal (a service's error, such as a room the user was taken out of) 400 and
+  a fault 500 ([Services](../logic/Services.md#the-status-of-an-answer-with-errors)). Operations of one target go in order. A discarded or deleted operation is not sent.
 - **Limits:** 50 waiting, 64 KB each; a chat message with files fails after 20 hours. The drafts are capped at 500 and
   16 MB of text, their files and the sends' at a quarter of `store-max-mb`. Files no operation or draft refers to are
   collected.
@@ -467,6 +473,34 @@ scripts or IPC (a patched runtime, `patches/README.md`), none of the app's addre
 node's port), and its label in no capability ([Autofill-Tools §3.2](../../plans/Autofill-Tools.md#32-isolation-of-a-web-tab),
 `src/browser/`). Where Chromium runs without its sandbox (some Linux AppImages), or the user turned them off, there are
 no tabs and links open in the system browser.
+
+### Filling a sign-in
+
+🔑 in the strip, or `Ctrl+Alt+Shift+F` (`⌘⌥⇧F`), fills a sign-in into the page: the strip opens over the window
+with the sign-ins of your vault for the page's site (the frame that holds the form, never a frame of another site),
+and one fills the username and password. An http site is marked not secure. When nothing is for the site, the list
+offers your sign-ins to add the site to: a change you see in the vault, then it fills; there is no fill for a site an
+item does not name. A locked vault opens in Quick access. After a sign-in with a code, 🔢 Code fills the one-time code.
+In a vault you share, a fill or a copy is in the vault's events; in one only you hold, it is not sent.
+
+On a form of your details or a card the same 🔑 offers your identities and private contacts, or your cards: each field
+the form names (name, email, phone, the address's parts, the card's name, number, expiry and code) takes the item's
+value, a country or month in a list chosen. A card fills only an https page. "From a contact…" fills the same form
+from your own details or a contact the server's apps let you see (in IronStone, Commons' contacts), with the vault
+locked too: the app asks the server (`/rest/s1/moqui/fill/sources`, the `fill-source` hook), lists each by its name and a
+line of its email, phone and city, and reads the one you pick again before it fills; its country goes to a `country`
+field as its code and to a `country-name` field as its name. On a form with a password, Save this
+sign-in keeps it as a new sign-in in a vault you choose, or updates the password of the sign-in that matches the site;
+on a sign-up, Generate a password types a new 20-character one into its password fields first.
+
+### Keeping a page
+
+⋯, Keep this page, keeps the selection, the page's article or its link in today's note (a page named by the date in
+your notes space) or a page you name as `SPACE/path`: as markdown the app makes from the page (`moqui_lib::html_md`, no
+HTML of the page, links absolute, the article without the site's navigation), under a heading with the page's title,
+its address and the time (`capture#WikiPage`). A page open in the editor gets it in its next save. Make from this page
+opens quick create in the app with the page: a task or event named by its title, its address and the text you selected
+in its notes. In the app's own node, the first keep asks you to sign in once in Quick access.
 
 ## Quick access
 

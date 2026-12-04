@@ -128,7 +128,7 @@ deposit key's wrapped private half).
 A lease is how the server uses operational items (§3.7):
 
 1. An operation asks for a lease of the items it needs, by binding (`AppInstance:demo:dbPassword`), with its time
-   limit: at most `vault@lease-max-hours` (4). The server makes an ephemeral X25519 key pair for it, keeps the
+   limit: at most `vault@lease-max-hours` (4). The server makes an ephemeral hybrid key pair for it, keeps the
    private half in the memory of the cluster member that runs the operation, and signs the lease with its **lease
    key**: the lease id, the vault and key version, each item's id, type, binding and name, the operation, the cluster
    member, the time limit and the lease's public key. The vault's approvers get a notification (topic
@@ -374,7 +374,7 @@ wasm module for the browser, so a vault written on a phone opens the same way in
 | Text | Base32 and hex of keys, shares and codes are encoded and decoded in constant time: arithmetic on masks, no table indexed by a secret, and a bad character refused only after the whole text |
 | Passwords | Argon2id v1.3. The floor m=64 MiB, t=3, p=1 and the ceiling m=256 MiB, t=6, p=4 are refused below and above; the target starts at the floor, and a wrap under it opens and is wrapped again at the target. The parameters and a 16-byte salt are stored with each wrap |
 | Keys from keys | HKDF-SHA256. A recovery code or a generated key is 256 random bits as Crockford base32 in groups of four, so it needs no Argon2id |
-| Public-key wraps | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, single shot, `enc ‖ ciphertext` |
+| Public-key wraps | HPKE (RFC 9180) base mode: the hybrid post-quantum KEM MLKEM768-X25519 (X-Wing, draft-ietf-hpke-pq, KEM id 0x647a), HKDF-SHA256, AES-256-GCM, single shot, `enc (1120 bytes) ‖ ciphertext`; a public key is 1216 bytes. A wrap recorded today is read later only by breaking both ML-KEM-768 and X25519. Keys and wraps of the X25519-only suite before it (to Dec 2026) are refused with an error naming them, with no migration |
 | Signatures | Ed25519, verified strictly, over a statement: `moqui-vault-signature/1`, its kind and its parts, length-prefixed. The kinds: member wrap, key version, deposit key, recovery key, recovery share, recovery session, recovery session share, delivery, lease, lease approval, key check |
 | Shares | Shamir over GF(2^8), constant time, k of n with 1 < k ≤ n ≤ 255. A share's text is `share-<index>-` and base32 of its value with a SHA-256 checksum, so a typo is caught |
 | Fingerprints | Six proquints (five-letter pronounceable words) over 96 bits of SHA-256 of both public keys of a personal key, or of the lease key |
@@ -382,7 +382,7 @@ wasm module for the browser, so a vault written on a phone opens the same way in
 
 What each wrap carries and who signs it:
 
-- **Personal key**: an X25519 key pair to receive and an Ed25519 key pair to sign. The two private halves are sealed
+- **Personal key**: a hybrid (MLKEM768-X25519) key pair to receive and an Ed25519 key pair to sign. The two private halves are sealed
   together by the key passphrase (Argon2id) and, separately, by the recovery code (HKDF), with the personal key's id
   and both public keys in the associated data; opening checks the private halves against the stored public ones.
 - **Single-secret vault**: the vault key under the password (Argon2id) or the generated key (HKDF).
@@ -408,10 +408,10 @@ What each wrap carries and who signs it:
   binding and name, seals it by HPKE to the lease and signs the approval.
 - **Machine access**: an item key under the machine key (HKDF of `entity-facade@crypt-pass` with `vault-machine` until
   Sealed-Secrets S1), with the environment, vault and item ids as associated data.
-- **Recovery key**: a key pair of the personal key's shape (X25519 and Ed25519, both by HKDF from one 32-byte seed),
+- **Recovery key**: a key pair of the personal key's shape (the hybrid key and Ed25519, both by HKDF from one 32-byte seed),
   its public halves signed by its maker; the seed split k of n, each share by HPKE to one holder and signed, and then
   dropped. A vault with recovery on lists it as a manager in its member list, and the vault key is wrapped to it as a
-  member wrap. A recovery session is signed by the recovering holder over its ephemeral X25519 key, the vault and the
+  member wrap. A recovery session is signed by the recovering holder over its ephemeral hybrid key, the vault and the
   member's new key; each other holder's share goes by HPKE to that ephemeral key, signed by the holder over the
   session; the recovering client combines them with its own and checks the result against the signed public halves.
   An entry of a member list signed by the recovery key may only give one person a new key.
@@ -602,6 +602,19 @@ for a copy or a reveal. In the node modes the app signs in to its own node once 
 the vault's rules treat as any device's: the personal key is sent to it only when that sign-in was strong (a second
 factor, SSO). The matching of items to sites is `moqui_vault::fill` (§3.4): the registrable domain by default, by the
 Public Suffix List, or the host, the origin, a prefix, or never, per URI.
+
+The web tabs fill a sign-in from the same session (§3.6, `src/browser/fill.rs`): on the user's act the host finds the
+fields in an isolated world of the frames of the page's own site, reads the top document's and the frame's origins from
+Chromium, and fills only an item one of whose URIs matches the frame; at the fill it reads the frame again and fills
+only the document it checked. A site no item names is filled only after the user adds it to the item, a new revision
+(`host_add_uri`). A fill or a copy of an item of a vault someone else holds too is an event, `record#VaultItemUse`
+(`VeItemFill`, `VeItemCopy`, the item and its own URI that matched, never the page's URL); for a vault the user holds
+alone the app sends nothing, and the service refuses it (D8). An identity, a contact or a card fills the fields a form
+names by their autocomplete tokens (§3.8; the types have the address in its parts and a card its brand and expiry month
+and year, D10), a card only into an https frame of an https page. A form's sign-in is saved as a new item
+(`host_new_login`, sealed at the vault's key version) or as a matching item's new password (`host_set_password`), and a
+generated password (`generate_password`: 20 characters of the OS's random source, every class) goes only into the
+form's new-password fields.
 
 ## Tests and vectors
 

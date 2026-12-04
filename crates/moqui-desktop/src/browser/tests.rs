@@ -305,3 +305,271 @@ fn the_tools_and_browser_commands_run_off_the_main_thread() {
         assert!(commands > 0, "{file}");
     }
 }
+
+/// §3.6: the frames come from Chromium's tree, main first; the frame filled is the focused one with fields, else the
+/// one with a password; a site added to an item is its origin; the field a script focuses is data, never code.
+#[test]
+fn the_fill_reads_the_frames_picks_one_and_names_the_site() {
+    let tree = json!({ "frameTree": {
+        "frame": { "id": "top", "loaderId": "L1", "url": "https://shop.example/login" },
+        "childFrames": [
+            { "frame": { "id": "ads", "loaderId": "L2", "url": "https://ads.example/x" } },
+            { "frame": { "id": "auth", "loaderId": "L3", "url": "https://auth.shop.example/frame" },
+              "childFrames": [ { "frame": { "id": "deep", "loaderId": "L4", "url": "about:blank" } } ] }
+        ] } });
+    let read = fill::frames(&tree);
+    let ids: Vec<&str> = read.iter().map(|frame| frame.id.as_str()).collect();
+    assert_eq!(ids, ["top", "ads", "auth", "deep"]);
+    assert_eq!(read[2].loader, "L3");
+
+    let found = |user: bool, pass: bool, focused: bool| fill::Found {
+        user,
+        pass,
+        otp: false,
+        focused,
+        tokens: Vec::new(),
+        fresh: 0,
+    };
+    assert_eq!(fill::pick(&[]), None);
+    assert_eq!(fill::pick(&[(0, found(false, false, true))]), None, "no field");
+    assert_eq!(
+        fill::pick(&[(0, found(true, false, false)), (2, found(true, true, false))]),
+        Some(2),
+        "the password's frame"
+    );
+    assert_eq!(
+        fill::pick(&[(0, found(true, true, false)), (2, found(true, false, true))]),
+        Some(2),
+        "the focused frame"
+    );
+    assert_eq!(fill::pick(&[(3, found(true, false, false))]), Some(3));
+
+    assert_eq!(
+        fill::origin_of("https://Shop.Example:443/login?x=1"),
+        Some("https://shop.example".to_string())
+    );
+    assert_eq!(
+        fill::origin_of("http://192.168.1.1:8080/"),
+        Some("http://192.168.1.1:8080".to_string())
+    );
+    assert_eq!(fill::origin_of("about:blank"), None);
+    assert_eq!(fill::origin_of("file:///x.html"), None);
+
+    assert!(fill::focus_script("pass").contains(r#"window.__moquiFill["pass"]"#));
+    assert!(fill::focus_script("x\"]); alert(1); //").contains(r#"["x\"]); alert(1); //"]"#));
+    // the find script keeps its fields in the isolated world and answers only what it found
+    assert!(fill::FIND_SCRIPT.contains("window.__moquiFill = { user, pass, otp, named, fresh }"));
+    assert!(!fill::FIND_SCRIPT.contains("value ="), "it reads no value of the page");
+}
+
+/// §3.10: a link keeps the page's title (its marks escaped) and address; a page named is `SPACE/path`, else today's
+/// note; the page handed to quick create is data in the script, never code.
+#[test]
+fn a_capture_names_its_page_and_hands_the_page_as_data() {
+    assert_eq!(
+        capture::link_markdown("A *bold* [title]", "https://example.com/a b"),
+        "[A \\*bold\\* \\[title\\]](https://example.com/a%20b)\n"
+    );
+    assert_eq!(
+        capture::link_markdown("", "https://example.com/"),
+        "[https://example.com/](https://example.com/)\n"
+    );
+    assert_eq!(
+        capture::link_markdown("<img src=x onerror=alert(1)>", "https://e.example/"),
+        "[\\<img src=x onerror=alert(1)\\>](https://e.example/)\n"
+    );
+    for (text, want) in [
+        ("", None),
+        ("  ", None),
+        ("NOTES", None),
+        ("TEAM/Reading", Some(("TEAM", "Reading"))),
+        ("/TEAM/Projects/Launch/", Some(("TEAM", "Projects/Launch"))),
+        ("TEAM/", None),
+    ] {
+        assert_eq!(
+            capture::destination(text),
+            want.map(|(space, path)| (space.to_string(), path.to_string())),
+            "{text}"
+        );
+    }
+    for (name, what) in [
+        ("selection", Some(capture::What::Selection)),
+        ("article", Some(capture::What::Article)),
+        ("link", Some(capture::What::Link)),
+        ("page", None),
+    ] {
+        assert_eq!(capture::What::parse(name), what, "{name}");
+    }
+    let script = capture::context_script("https://e.example/", "\"); alert(1); (\"", &"x".repeat(9000), "task");
+    assert!(script.contains(r#""title":"\"); alert(1); (\"""#), "{script}");
+    assert!(script.matches('x').count() <= 4000 + 10);
+    assert!(script.starts_with("window.dispatchEvent(new CustomEvent(\"moqui-page-context\""));
+}
+
+/// §3.8, D10: a form's tokens filled from an identity, a contact or a card, each only from its own type; a month with
+/// its 0, a card's expiry as MM/YY; a select's option chosen by data, never by code.
+#[test]
+fn a_form_s_tokens_take_an_item_s_fields_of_its_type() {
+    let person = |name: &str| -> Option<String> {
+        match name {
+            "fullName" => Some("Ada King Lovelace".to_string()),
+            "email" => Some("ada@example.com".to_string()),
+            "phone" => Some("+44 20 7946 0000".to_string()),
+            "organization" => Some("Analytical".to_string()),
+            "address1" => Some("12 St James's Square".to_string()),
+            "address2" => Some("Flat 2".to_string()),
+            "city" => Some("London".to_string()),
+            "region" => None,
+            "postalCode" => Some("SW1Y 4JH".to_string()),
+            "country" => Some("GB".to_string()),
+            _ => None,
+        }
+    };
+    let card = |name: &str| -> Option<String> {
+        match name {
+            "cardholder" => Some("A K LOVELACE".to_string()),
+            "brand" => Some("Visa".to_string()),
+            "number" => Some("4111 1111 1111 1111".to_string()),
+            "expMonth" => Some("3".to_string()),
+            "expYear" => Some("2031".to_string()),
+            "code" => Some("123".to_string()),
+            _ => None,
+        }
+    };
+    for (item_type, token, want) in [
+        ("identity", "name", Some("Ada King Lovelace")),
+        ("identity", "given-name", Some("Ada")),
+        ("identity", "family-name", Some("King Lovelace")),
+        ("contact", "email", Some("ada@example.com")),
+        ("contact", "tel", Some("+44 20 7946 0000")),
+        ("contact", "organization", Some("Analytical")),
+        ("identity", "street-address", Some("12 St James's Square\nFlat 2")),
+        ("identity", "address-line2", Some("Flat 2")),
+        ("identity", "address-level2", Some("London")),
+        ("identity", "address-level1", None),
+        ("identity", "postal-code", Some("SW1Y 4JH")),
+        ("identity", "country", Some("GB")),
+        // a person's item fills no card field, nor a card a person's
+        ("identity", "cc-number", None),
+        ("card", "name", None),
+        ("login", "email", None),
+    ] {
+        assert_eq!(
+            fill::token_value(item_type, token, &person).as_deref(),
+            want,
+            "{item_type} {token}"
+        );
+    }
+    for (token, want) in [
+        ("cc-name", Some("A K LOVELACE")),
+        ("cc-type", Some("Visa")),
+        ("cc-number", Some("4111111111111111")),
+        ("cc-exp-month", Some("03")),
+        ("cc-exp-year", Some("2031")),
+        ("cc-exp", Some("03/31")),
+        ("cc-csc", Some("123")),
+        ("email", None),
+    ] {
+        assert_eq!(fill::token_value("card", token, &card).as_deref(), want, "card {token}");
+    }
+    let script = fill::named_script("country", "GB\"); alert(1); (\"");
+    assert!(script.contains(r#"named["country"]"#), "{script}");
+    assert!(script.contains(r#"String("GB\"); alert(1); (\"")"#), "{script}");
+}
+
+/// A fake of the server's REST that answers one body and keeps what it was asked.
+struct FakeRest {
+    answer: serde_json::Value,
+    asked: std::sync::Mutex<Vec<(String, String, Option<serde_json::Value>)>>,
+}
+
+impl moqui_client::vault::host::VaultRest for FakeRest {
+    fn send(
+        &self,
+        _method: &str,
+        path: &str,
+        _body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, moqui_client::vault::server::ServerError> {
+        Err(moqui_client::vault::server::ServerError::Refused(format!(
+            "no vault request {path} here"
+        )))
+    }
+
+    fn send_rest(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, moqui_client::vault::server::ServerError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((method.to_string(), path.to_string(), body.cloned()));
+        Ok(self.answer.clone())
+    }
+}
+
+/// §3.8, "Fill from a contact": the apps' records are asked of the server's fill sources by a POST (the search's words
+/// out of the request line); a record fills by the vault's token table, its country by its code for `country` and by
+/// its name for `country-name`, and no card field; the picker sees a label and a line of each, never its address.
+#[test]
+fn a_contact_of_the_apps_fills_by_the_same_tokens() {
+    let mary = json!({ "partyId": "PC_MARY", "label": "Mary Doe · Elm Co", "fullName": "Mary Ann Doe", "organization": "Elm Co",
+        "email": "mary@example.com", "phone": "+1 555 010-0161", "address1": "12 Elm Street", "address2": "#4",
+        "city": "Springfield", "region": "IL", "postalCode": "62701", "country": "United States", "countryCode": "US",
+        "sourceId": "commons.contacts", "isSelf": false });
+    for (token, want) in [
+        ("name", Some("Mary Ann Doe")),
+        ("given-name", Some("Mary")),
+        ("family-name", Some("Ann Doe")),
+        ("organization", Some("Elm Co")),
+        ("email", Some("mary@example.com")),
+        ("tel", Some("+1 555 010-0161")),
+        ("street-address", Some("12 Elm Street\n#4")),
+        ("address-level2", Some("Springfield")),
+        ("address-level1", Some("IL")),
+        ("postal-code", Some("62701")),
+        ("country", Some("US")),
+        ("country-name", Some("United States")),
+        ("cc-number", None),
+        ("cc-name", None),
+    ] {
+        assert_eq!(fill::record_token_value(&mary, token).as_deref(), want, "{token}");
+    }
+    // a record with a country's name alone gives it to both
+    let named = json!({ "partyId": "P", "country": "Canada", "fullName": "  " });
+    assert_eq!(fill::record_token_value(&named, "country").as_deref(), Some("Canada"));
+    assert_eq!(fill::record_token_value(&named, "name"), None);
+
+    let rest = FakeRest {
+        answer: json!({ "recordList": [
+            { "partyId": null, "isSelf": true, "label": "Ada Self", "fullName": "Ada Self", "email": "ada@example.com" },
+            mary,
+            { "label": "no id, not the user's own" },
+            "not a record"
+        ] }),
+        asked: std::sync::Mutex::new(Vec::new()),
+    };
+    let records = fill::fill_sources(&rest, &json!({ "text": "mary", "limit": 10 })).unwrap();
+    assert_eq!(records.len(), 2);
+    let asked = rest.asked.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        vec![(
+            "POST".to_string(),
+            "moqui/fill/sources".to_string(),
+            Some(json!({ "text": "mary", "limit": 10 }))
+        )]
+    );
+    let rows: Vec<serde_json::Value> = records.iter().map(fill::contact_row).collect();
+    assert_eq!(
+        rows[0],
+        json!({ "partyId": null, "self": true, "label": "Ada Self", "detail": "ada@example.com" })
+    );
+    assert_eq!(
+        rows[1],
+        json!({ "partyId": "PC_MARY", "self": false, "label": "Mary Doe · Elm Co",
+                "detail": "mary@example.com · +1 555 010-0161 · Springfield" })
+    );
+    assert!(!rows[1].to_string().contains("Elm Street"));
+}

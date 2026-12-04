@@ -825,6 +825,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="allowed-hosts" type="xs:string"><xs:annotation><xs:documentation>The Host names (with the port, as the header gives it: 127.0.0.1:8080) a request straight to a listener must name, comma separated, or it is answered 421; empty takes any.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="csp-append" type="xs:string" default=""><xs:annotation><xs:documentation>Directives added to every screen response's Content-Security-Policy, or the whole policy where none is set; empty adds none (the Desktop app's sidecar: upgrade-insecure-requests).</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="http2" type="boolean" default="true"><xs:annotation><xs:documentation>HTTP/2 on the HTTPS listener, chosen by ALPN beside HTTP/1.1: true, or false for HTTP/1.1 only.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="tls12" type="boolean" default="true"><xs:annotation><xs:documentation>TLS 1.2 beside TLS 1.3 on the HTTPS listener (and on TURN's and XMPP's TLS): true, or false for TLS 1.3 only, where every handshake can take the hybrid post-quantum key exchange (X25519MLKEM768), which TLS 1.2 does not have.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="dev-marker-color" type="xs:string"><xs:annotation><xs:documentation>The color of the dev/test instance marker of the Quasar shell, a CSS color; empty turns it off.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="qvt-static-only" type="boolean" default="false"><xs:annotation><xs:documentation>true sends the qvt pages with the Vue build that has no template compiler, for a deployment whose pages are all server-static and whose CSP has no unsafe-eval.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="status-ips" type="xs:string"><xs:annotation><xs:documentation>
@@ -1128,6 +1129,12 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="email-expire-hours" type="xs:nonNegativeInteger" default="48">
                 <!-- TODO use in impl -->
                 <xs:annotation><xs:documentation>How long will the new password be valid from the password reset email?</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="argon2-memory-kib" type="xs:positiveInteger" default="65536">
+                <xs:annotation><xs:documentation>The memory, in KiB, a new argon2id password hash is made with: 64 MiB with
+                    argon2-passes 3 is RFC 9106's second recommended cost. Never under 19456 (the code raises a lower
+                    value). A stored hash under the cost is made again at the account's next sign-in.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="argon2-passes" type="xs:positiveInteger" default="3">
+                <xs:annotation><xs:documentation>The passes of a new argon2id password hash. Never under 2.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
     <xs:element name="login-key">
@@ -2571,6 +2578,8 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="subject" type="xs:string" default="mailto:admin@localhost"/>
                     <xs:attribute name="max-subscriptions" type="xs:integer" default="10"><xs:annotation><xs:documentation>
                         The most browser subscriptions one user keeps active (0: no cap); past it the longest unregistered is disabled.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="allow-loopback" type="boolean" default="false"><xs:annotation><xs:documentation>
+                        A push to a push service on this host itself (localhost, 127.0.0.1, [::1]): for a test or development run with a local ntfy server only; refused by default, as every internal address is, and always on a production instance.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
                 <xs:element minOccurs="0" name="fcm"><xs:complexType>
                     <xs:attribute name="service-account" type="xs:string"><xs:annotation><xs:documentation>A secret: the service account key's JSON file path, or the JSON.</xs:documentation></xs:annotation></xs:attribute>
@@ -2885,8 +2894,9 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:complexType>
             <xs:attribute name="scheduled" type="xs:string"/>
             <xs:attribute name="dir" type="xs:string"/>
-            <xs:attribute name="recipient" type="xs:string"><xs:annotation><xs:documentation>An age X25519 recipient
-                (age1...) each dump of backup#EmbeddedDatabase is sealed to as it is written, as name.dump.age; empty
+            <xs:attribute name="recipient" type="xs:string"><xs:annotation><xs:documentation>An age recipient (age1...,
+                X25519, or age1pq1..., the hybrid post-quantum MLKEM768-X25519 that age-keygen -pq makes, which a dump
+                kept for years needs to stay sealed) each dump of backup#EmbeddedDatabase is sealed to as it is written, as name.dump.age; empty
                 writes them as they are. A recipient that does not parse fails the backup. No Java
                 counterpart.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>

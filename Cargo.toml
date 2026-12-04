@@ -257,8 +257,9 @@ mail-auth = { version = "0.16", default-features = false, features = ["aws-lc-rs
 # The DNS resolver mail-auth queries through, configured here (moqui-mail `dns`: MX, TXT, A and AAAA, for the MTA and
 # E10's DNS checks), and moqui-sip's SRV lookups of trunk hosts. Its defaults are system-config and the Tokio runtime.
 hickory-resolver = "0.26"
-# Direct so IMAP and POP3 can build a ClientConfig on aws-lc. ring stays off.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+# Direct so IMAP and POP3 can build a ClientConfig on aws-lc. ring stays off. prefer-post-quantum puts the hybrid
+# X25519MLKEM768 key exchange first for every TLS 1.3 listener and client; without it the group is offered last.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 webpki-roots = "1"
 # The OS trust store for the desktop client's sockets (crates/moqui-client), as reqwest's rustls verifies its requests with.
 # Already in the graph under reqwest. On Android it needs its JVM init (rustls_platform_verifier::android).
@@ -429,9 +430,11 @@ huskarl = { git = "https://github.com/huskarl-rs/huskarl", rev = "35639c1537e230
 # p256 above, HKDF-SHA-256 and AES-128-GCM. The same RustCrypto generation as p256 0.14; web-push-native was set aside
 # as it links a second p256 (0.13), aes-gcm 0.10 and jwt-simple.
 hkdf = "0.13"
-# HPKE (RFC 9180) base mode, DHKEM(X25519), HKDF-SHA256, AES-256-GCM: the vault's public-key wraps
-# (plans/archive/Vault-Instances.md §3.2). On the same RustCrypto releases as aes-gcm, hkdf and sha2 here.
-hpke = { version = "0.15", default-features = false, features = ["x25519", "aes", "alloc"] }
+# HPKE (RFC 9180) base mode with the hybrid post-quantum KEM MLKEM768-X25519 (X-Wing, draft-ietf-hpke-pq), HKDF-SHA256
+# and AES-256-GCM: the vault's public-key wraps (plans/archive/Vault-Instances.md §3.2), and with ChaCha20-Poly1305
+# (moqui-lib's `age` feature) an age file's mlkem768x25519 recipient. On the same RustCrypto releases as aes-gcm, hkdf
+# and sha2 here; `mlkem` brings ml-kem, x-wing, sha3 and shake.
+hpke = { version = "0.15", default-features = false, features = ["mlkem", "x25519", "aes", "alloc"] }
 # Ed25519 signatures on vault wraps, key versions and leases (plans/archive/Vault-Instances.md §3.2).
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 # Key material cleared on drop, and comparisons in constant time (plans/archive/Sealed-Secrets.md §3.5, §3.6).

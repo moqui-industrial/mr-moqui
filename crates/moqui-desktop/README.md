@@ -184,13 +184,31 @@ pages in child webviews `web-<n>` of the main window, under the chrome (`browser
 `browser_*` commands its webview's alone). A tab is built `web_content` (the patched runtime: no initialization script,
 IPC, app scheme or drag-drop bridge; certificate errors cancel) with a request filter (`browser/guard.rs`: no
 `*.localhost` name, not the node's loopback port), its own profile (`web-<profile>`, a direct child of the cache folder,
-or incognito for a private tab), its permissions refused and its new windows tabs. The layout (`browser::layout`)
+or incognito for a private tab), its permissions refused and its new windows tabs. On macOS the render processes are the
+helper apps, whose executable is `cef-helper/`, the bundler's helper with the patch's renderer half (no `window.ipc` in
+a tab), which the bundle step builds in place of the bundler's (`scripts/cef-helper-cargo.sh`, SEC-CLI-132). The layout (`browser::layout`)
 covers the app's webview under the tab in front, never hides it, or shows it as a 400 px column (the shell hears
 `moqui-browse` and opens its tray). Links of the app's pages to the web (`lib.rs stays_in_app`, `client/windows.rs
 stays_on`) open in a tab unless the setting says the system browser. History, bookmarks and the settings are JSON
 under `browser/` in the config folder (`browser/store.rs`). No tabs where Chromium's sandbox is off
 (`os::sandbox::web_tabs_allowed`). A webview is made and a window asked off the main thread: every command of the
 tools and the browser is async, as a getter called from an IPC command on the main thread waits on itself.
+
+The fill (`browser/fill.rs`, §3.6) is the host's, over the tab's DevTools: the frame tree and origins from
+`Page.getFrameTree`, the fields found and focused in an isolated world (`FIND_SCRIPT`) of each frame of the page's site,
+the values typed by `Input.insertText` after the frame and its document are read again; the picker is the chrome's,
+the matches the host session's (`host_matches`), a site added by `host_add_uri`, a shared vault's use recorded by
+`host_record_use`. A details or card form's fields are found by their autocomplete tokens and filled from an identity,
+a contact or a card (`token_value`, a `<select>` by its option); a form's sign-in is saved (`save_sign_in`) and a new
+password generated (`generate`). Keeping a page (`browser/capture.rs`, §3.10): the selection's or the page's HTML read in an isolated world of the top
+document, made markdown in the host (`moqui_lib::html_md`, the article picked), sent with the account's key to
+`/rest/s1/moqui/wiki/capture` (`capture#WikiPage`, the host transport's `send_rest`); the page as quick create's context
+by `moqui-page-context` to the app's page.
+
+The acceptance walk `acceptance/tools-walk.mjs` drives a running `./moq desktop dev` (node in process,
+`MOQUI_DESKTOP_DEVTOOLS_PORT=9333`) against its own site (`acceptance/site/`, two origins); run it alone.
+`.taurignore` keeps `acceptance/` out of the dev watch, so a walk's edit does not restart the app under it, and
+`cef-helper/`, which the bundle step of each launch builds.
 
 ## OS integration
 
