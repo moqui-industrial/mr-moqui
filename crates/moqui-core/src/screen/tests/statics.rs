@@ -607,6 +607,28 @@ fn the_qvt_fixture_screens_become_templates_that_compile() {
             );
             assert!(html.contains(r#"class="q-my-sm big-row""#), "{html}");
             assert!(html.contains(r#"class="big-row-item""#), "{html}");
+            // a dynamic-options transition declared method="get" is asked with GET
+            assert_eq!(html.matches(r#"options-method="get""#).count(), 1, "{html}");
+        }
+        if name == "lists" {
+            // Find Options with a find field and no header-field submit gets a Find submit of its own (Dialog, DefaultSubmit);
+            // one that declares a header-field submit keeps its own alone (FindSubmit)
+            assert_eq!(html.matches(r#"class="m-find-submit""#).count(), 2, "{html}");
+            // the spreadsheet export is an Office Open XML file, named so (PUR-UI-005)
+            assert!(html.contains("XLSX"), "{html}");
+            assert!(!html.contains("XLS'") && !html.contains("XLS&#39;"), "{html}");
+            // an unpaginated list whose only tool is an export has its Export menu in its nav slot (COM-UI-006)
+            let list = &html[html
+                .find(r#"<m-static-form-list name="ExportOnly""#)
+                .expect("ExportOnly")..];
+            let nav = &list[..list.find(r#"<template v-slot:header"#).expect("its header slot")];
+            assert!(nav.contains("nv.exportUrl('csv')"), "{nav}");
+            // a row's default-field submit is no header-field submit: the Find submit is written (DefaultSubmit)
+            let row_submit = &html[html
+                .find(r#"<m-static-form-list name="DefaultSubmit""#)
+                .expect("DefaultSubmit")..];
+            let row_submit = &row_submit[..row_submit.find("</m-form-link>").unwrap()];
+            assert!(row_submit.contains(r#"class="m-find-submit""#), "{row_submit}");
         }
         if name == "cells" {
             assert!(
@@ -1744,6 +1766,17 @@ fn include_screen_and_section_include_are_written_inline_with_their_actions_in_t
         "{}/src/screen/testdata/Static/Static/Part.xml",
         env!("CARGO_MANIFEST_DIR")
     );
+    let form_part = dir.join("FormPart.xml");
+    std::fs::write(
+        &form_part,
+        r#"<screen><widgets><section name="QuickCreate"><widgets>
+            <form-single name="IncludedEdit" transition="apply">
+                <field name="save"><default-field><submit text="Save"/></default-field></field>
+            </form-single>
+        </widgets></section></widgets></screen>"#,
+    )
+    .unwrap();
+    let form_part = form_part.display();
     std::fs::write(
         dir.join("Root.xml"),
         "<screen require-authentication=\"false\"><widgets><subscreens-active/></widgets><subscreens default-item=\"Includer\"/></screen>",
@@ -1752,8 +1785,10 @@ fn include_screen_and_section_include_are_written_inline_with_their_actions_in_t
     std::fs::write(
         dir.join("Root/Includer.xml"),
         format!(
-            "<screen require-authentication=\"false\" server-static=\"qvt\"><widgets><label text=\"before\"/>\
-             <include-screen location=\"{part}\"/><section-include name=\"Shared\" location=\"{part}\"/></widgets></screen>"
+            "<screen require-authentication=\"false\" server-static=\"qvt\"><transition name=\"apply\"><default-response url=\".\"/></transition>\
+             <widgets><label text=\"before\"/>\
+             <include-screen location=\"{part}\"/><section-include name=\"Shared\" location=\"{part}\"/>\
+             <section-include name=\"QuickCreate\" location=\"{form_part}\"/></widgets></screen>"
         ),
     )
     .unwrap();
@@ -1789,6 +1824,17 @@ fn include_screen_and_section_include_are_written_inline_with_their_actions_in_t
     let json = json_of(&package);
     assert_eq!(json["partValue"], "PART-ZEBRA-VALUE", "{json}");
     assert_eq!(json["sectionValue"], "SECTION-ZEBRA", "{json}");
+    let included_form_keys: Vec<_> = json
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.starts_with("mqDisable_"))
+        .collect();
+    assert!(!included_form_keys.is_empty(), "{json}");
+    for (key, disabled) in included_form_keys {
+        assert_eq!(disabled, false, "{key} in {json}");
+        assert!(script.contains(key), "{key} missing from {script}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
