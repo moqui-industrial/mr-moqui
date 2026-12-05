@@ -1417,10 +1417,10 @@
     // Gives its slot a scope over the map of a form-single or an entry: names are looked up in extra, then value, then the scope around it.
     component("m-scope", {
         name: "mScope",
-        props: { value: null, extra: null },
+        props: { value: null, extra: null, parentScope: null },
         inject: { mqScope: { default: null } },
         provide() {
-            const scope = qvt.makeScope(() => this.value, this.mqScope, () => this.extra);
+            const scope = qvt.makeScope(() => this.value, this.parentScope || this.mqScope, () => this.extra);
             this.scopeObj = scope;
             return { mqScope: scope };
         },
@@ -8272,7 +8272,14 @@
             renderKey() { this.render(); },
             diagramTheme() { this.zoom.open = false; this.drawDiagrams(this.text); }
         },
-        mounted() { this.render(); },
+        // the page's #hash names a heading: scrolled to after the first render at an address and on each hash change
+        mounted() {
+            this.scrolledFor = null;
+            this.onHashChange = () => this.scrollToHash();
+            root.addEventListener("hashchange", this.onHashChange);
+            this.render();
+        },
+        beforeUnmount() { root.removeEventListener("hashchange", this.onHashChange); },
         methods: {
             render() {
                 const text = this.text;
@@ -8283,7 +8290,13 @@
                     this.failed = false;
                     this.html = md.sanitize(root.DOMPurify, out.html);
                     this.$emit("outline", out.outline);
-                    this.$nextTick(() => { this.drawDiagrams(text); this.$emit("rendered", this.$el); });
+                    this.$nextTick(() => {
+                        this.drawDiagrams(text);
+                        this.$emit("rendered", this.$el);
+                        // the first render at this address (a new text at a new address too: a link to another page's heading)
+                        const here = root.location ? root.location.href : "";
+                        if (here !== this.scrolledFor) { this.scrolledFor = here; this.scrollToHash(); }
+                    });
                 }, (err) => { console.warn("m-markdown: Marked or DOMPurify did not load", err); this.failed = true; });
             },
             // each mermaid fence drawn on its own, so one that does not parse stays as its text (with a warning) and the rest are drawn
@@ -8312,6 +8325,16 @@
             scrollTo(id) {
                 const el = this.$el && this.$el.querySelector ? this.$el.querySelector('[id="' + String(id).replace(/["\\]/g, "") + '"]') : null;
                 if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
+                return !!el;
+            },
+            // the heading the page's #hash names, by its id as rendered or by its words (#business-case, from a link on another
+            // page, is md-business-case); nothing when no heading of this text has it
+            scrollToHash() {
+                const hash = root.location && root.location.hash ? root.location.hash.slice(1) : "";
+                if (!hash) return false;
+                let words = hash;
+                try { words = decodeURIComponent(hash); } catch (e) { /* the hash as it is */ }
+                return this.scrollTo(words) || this.scrollTo(this.headingPrefix + moqui.markdown.slug(words));
             },
             // a drawn diagram opens in m-diagram-zoom: its corner button fit, a click on it at 100% where clicked; the
             // title is the heading above it
@@ -10218,8 +10241,8 @@
         "        <q-btn v-if=\"documentMenuList.length\" flat round dense icon=\"help_outline\" :aria-label=\"labels.documentation\">\n" +
         "            <q-tooltip>{{labels.documentation}}</q-tooltip>\n" +
         "            <q-menu><q-list dense style=\"min-width:200px;\">\n" +
-        "                <q-item v-for=\"screenDoc in documentMenuList\" :key=\"screenDoc.index\"><q-item-section>\n" +
-        "                    <m-dynamic-dialog :url=\"currentPath + '/screenDoc?docIndex=' + screenDoc.index\" :button-text=\"screenDoc.title\" :title=\"screenDoc.title\"></m-dynamic-dialog>\n" +
+        "                <q-item v-for=\"screenDoc in documentMenuList\" :key=\"screenDoc.path + '#' + screenDoc.index\"><q-item-section>\n" +
+        "                    <m-dynamic-dialog :url=\"screenDoc.path + '/screenDoc?docIndex=' + screenDoc.index\" :button-text=\"screenDoc.title\" :title=\"screenDoc.title\"></m-dynamic-dialog>\n" +
         "                </q-item-section></q-item>\n" +
         "            </q-list></q-menu>\n" +
         "        </q-btn>\n" +
@@ -11382,9 +11405,15 @@
             paletteRecent() {
                 return this.navHistoryList.slice(1).map((item) => ({ title: item.title, url: item.pathWithParams, image: item.image, imageType: item.imageType }));
             },
+            // the help: the documents of each level of the path, as a screen's show on its subscreens (a detail screen's on
+            // each tab), each sent by its own screen's screenDoc; a title once, where a screen and its tab name one document
             documentMenuList() {
                 const docList = [];
-                this.navMenuList.forEach((item) => { if (item.screenDocList && item.screenDocList.length) item.screenDocList.forEach((doc) => docList.push(doc)); });
+                this.navMenuList.forEach((item) => {
+                    (item.screenDocList || []).forEach((doc) => {
+                        if (!docList.some((seen) => seen.title === doc.title)) docList.push({ ...doc, path: doc.path || item.path || this.currentPath });
+                    });
+                });
                 return docList;
             }
         },

@@ -286,6 +286,10 @@ pub struct FileReport {
     /// `client-context` names that the actions element they are on never sets or mentions ([`scan_client_context`]):
     /// a typo, or a name that is set elsewhere and sent anyway if the context has it. A warning.
     pub client_context_gaps: Vec<(u32, String)>,
+    /// `plain-screen-link`: a `link` or `image` with `url-type="plain"` whose `url` is a screen path, a literal
+    /// `//Name...` or an expression reading `sharedLinks`, `appLinks` or `linkBase` ([`scan_plain_screen_links`]). A
+    /// plain url is written as it is, so the browser reads `//People/...` as a host. A warning.
+    pub plain_screen_links: Vec<(u32, String)>,
     /// Lines of comments that hold `--` (a nested `<!--` among them), which this reader takes and other XML parsers
     /// refuse the whole file for ([`moqui_lib::node::malformed_comments`]).
     pub malformed_comments: Vec<u32>,
@@ -562,6 +566,17 @@ impl ScreenLintReport {
                     let _ = writeln!(out, "  {}:{line} {detail}", file.path.display());
                 }
             }
+            let plain: usize = self.files.iter().map(|file| file.plain_screen_links.len()).sum();
+            let _ = writeln!(
+                out,
+                "\nplain-screen-link: {plain} plain url(s) that are screen paths, which the browser reads as a host \
+                 (warning)"
+            );
+            for file in &self.files {
+                for (line, detail) in &file.plain_screen_links {
+                    let _ = writeln!(out, "  {}:{line} {detail}", file.path.display());
+                }
+            }
         }
         let _ = writeln!(out, "\nKnown exclusions (not scanned)");
         for (path, reason) in &self.excluded {
@@ -699,6 +714,7 @@ fn scan_screen_text(
     }
     crate::lint_hazards::refine(&root, &mut file);
     scan_client_context(&root, &mut file);
+    scan_plain_screen_links(&root, &mut file);
     // a template's sections are included into screens: its own anchors and terminal parts are its includers'
     if root.has_name("screen") && !is_template(&file.path) {
         scan_tui(&root, &mut file);
@@ -741,6 +757,56 @@ fn scan_client_context(node: &MNode, file: &mut FileReport) {
             }
         }
         scan_client_context(&child, file);
+    }
+}
+
+/// The maps of screen paths the apps build their links from: a value is a path such as `//People/Person`, which only a
+/// `screen` (or the default `transition`) url resolves.
+const SCREEN_LINK_MAPS: &[&str] = &["sharedLinks", "appLinks", "linkBase"];
+
+/// The elements whose `url` takes a `url-type`: the widgets and a transition's responses.
+const URL_TYPED: &[&str] = &[
+    "link",
+    "image",
+    "default-response",
+    "conditional-response",
+    "error-response",
+];
+
+/// `plain-screen-link` (BOSS PPL-UI-001): each `link`, `image` and transition response with `url-type="plain"` whose
+/// `url` is decidably a screen path: a literal `//Name` (the first name holds no `.` or `:` and is not `localhost`, so not
+/// a protocol-relative host), or a `${}` expression that reads one of [`SCREEN_LINK_MAPS`]. A plain url is written as it
+/// is, and the browser takes `//People/Person` for the host `People` (a response redirects there).
+fn scan_plain_screen_links(node: &MNode, file: &mut FileReport) {
+    for child in node.child_iter() {
+        let name = child.name();
+        if URL_TYPED.contains(&name.as_str()) && child.attribute("url-type").as_deref() == Some("plain") {
+            let url = child.attribute("url").unwrap_or_default();
+            let literal = url.strip_prefix("//").and_then(|rest| {
+                let first = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let screen = !first.is_empty()
+                    && !first.contains(['.', ':', '$'])
+                    && !first.eq_ignore_ascii_case("localhost")
+                    && first.starts_with(|ch: char| ch.is_ascii_alphabetic());
+                screen.then(|| format!("<{name}> url {url} is a screen path"))
+            });
+            let mapped = || {
+                url.contains("${")
+                    .then(|| SCREEN_LINK_MAPS.iter().find(|map| has_word(&url, map)))
+                    .flatten()
+                    .map(|map| format!("<{name}> url {url} reads {map}, whose values are screen paths"))
+            };
+            if let Some(detail) = literal.or_else(mapped) {
+                file.plain_screen_links.push((
+                    child.line(),
+                    format!(
+                        "{detail}: with url-type=\"plain\" the browser reads //Name as a host; use url-type=\"screen\" \
+                         (or none)"
+                    ),
+                ));
+            }
+        }
+        scan_plain_screen_links(&child, file);
     }
 }
 
@@ -1465,29 +1531,90 @@ pub(crate) fn mask_strings(text: &str) -> String {
     out
 }
 
+/// Words after which a `/` starts a regular expression, as an operand comes next (`return /x/.test(a)`).
+const OPERAND_KEYWORDS: [&str; 13] = [
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+    "yield",
+];
+
+/// Whether the script has a double-quoted string with a `${` or a `$name` in it (a Groovy GString). `//` and `/* */`
+/// comments and regular expression literals are skipped, so an apostrophe in a comment or a quote in a pattern opens no
+/// string. A `/` starts a regular expression where an operand may come (at the start, after an operator, an opening
+/// bracket or a keyword such as `return`) and divides after a name, a number, a string or a closing bracket.
 fn has_gstring(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut index = 0;
-    while index < bytes.len() {
-        let quote = bytes[index];
-        if quote == b'"' || quote == b'\'' || quote == b'`' {
+    let mut operand_next = true;
+    while index < len {
+        let byte = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        if byte == b'/' && next == Some(b'/') {
+            while index < len && bytes[index] != b'\n' {
+                index += 1;
+            }
+        } else if byte == b'/' && next == Some(b'*') {
+            index = text[index + 2..].find("*/").map_or(len, |at| index + 2 + at + 2);
+        } else if byte == b'/' && operand_next {
+            // a regular expression literal: to its closing `/` outside a character class, then its flags
+            index += 1;
+            let mut class = false;
+            while index < len && bytes[index] != b'\n' {
+                match bytes[index] {
+                    b'\\' => index += 1,
+                    b'[' => class = true,
+                    b']' => class = false,
+                    b'/' if !class => break,
+                    _ => {}
+                }
+                index += 1;
+            }
+            index += 1;
+            while index < len && is_ident(bytes[index]) {
+                index += 1;
+            }
+            operand_next = false;
+        } else if byte == b'"' || byte == b'\'' || byte == b'`' {
             let mut end = index + 1;
-            while end < bytes.len() && bytes[end] != quote {
+            while end < len && bytes[end] != byte {
                 if bytes[end] == b'\\' {
                     end += 1;
                 }
                 end += 1;
             }
-            let end = end.min(bytes.len());
-            if quote == b'"' {
+            let end = end.min(len);
+            if byte == b'"' {
                 let inner = &text[index + 1..end];
                 if inner.contains("${") || dollar_name(inner).is_some() {
                     return true;
                 }
             }
-            index = end;
+            index = end + 1;
+            operand_next = false;
+        } else if is_ident(byte) {
+            let start = index;
+            while index < len && is_ident(bytes[index]) {
+                index += 1;
+            }
+            let property = text[..start].trim_end().ends_with('.');
+            operand_next = !property && OPERAND_KEYWORDS.contains(&&text[start..index]);
+        } else if byte.is_ascii_whitespace() {
+            index += 1;
+        } else {
+            operand_next = !matches!(byte, b')' | b']' | b'}');
+            index += 1;
         }
-        index += 1;
     }
     false
 }
