@@ -100,7 +100,9 @@ Every result has `resultType` and `_meta["io.modelcontextprotocol/serverInfo"]`.
   for the `mcp` surface, whose one capability is `approval.link` (no `screen.follow`, no `write_ui`, no `ask`);
 - on a dev instance with the dev-aide loaded, for a caller with a Dev AIDE permission (`DEV_AIDE_VIEW`,
   `DEV_AIDE_EXTEND` or `DEV_AIDE`), the dev tools a component registers for MCP (`ToolSpec.mcp`, the `dev.aide`
-  capability): `artifact` (find, describe, refs and at over the artifact index), `source` (a file's lines or an
+  capability): `artifact` (find, describe, refs of one reference type or prefix with `refType`, at, and `trace`: the
+  HEMP trace from an exact id, HEMP reference or file toward requirements or implementation, as `moqui refs --hemp`
+  prints it, each file by its location), `source` (a file's lines or an
   artifact's element, its outline and git status) and `check` (the checks of a file or of proposed text, each problem
   with its rule and skill section; [Dev-AIDE](../tools/Dev-AIDE.md#the-command-line));
 - each exposed service the MCP agent's policy and role group and the caller's own permissions let run, by its tool name
@@ -180,6 +182,12 @@ stopped fails as `mcp_interrupted`), so an approved write the client never retri
 authenticated request counts against the AT_LLM tarpit before anything is built (`mcp:tools/list`, and
 `mcp:tools/call` for every call whatever tool it names; 120 a minute by default); a caller over it gets 429 with
 `Retry-After` and `-31429`. A retry's wait counts with the user's A2A waits and streams (16 at once).
+
+An exposure's `mcpApprovalModeEnumId` (`AgentApprovalMode`) sets how its MCP writes are approved. Empty or `AgamAsk`
+is the flow above. With `AgamPolicy` a write runs at once as the caller: no link, and the client needs no URL
+elicitation. It is still a run of the `mcp` surface, and its approval is recorded as approved by the policy
+`AgentToolExposure <toolName>`. With `AgamNever` the tool is not offered over MCP. The other checks stay: `exposeMcp`,
+the caller's permissions, the MCP role group, the agent's classification ceiling and `allowDestructive`.
 
 ## The documents
 

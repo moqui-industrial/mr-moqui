@@ -326,7 +326,7 @@ includes only the entities and fields relevant to this example.
 
 **In Dev AIDE.** The data model is not a HEMP file: it is the entities themselves, here those of Mantle
 (`mantle.party.Party`, `mantle.work.effort.WorkEffort` and the others above) and the framework's
-`moqui.security.UserAccount`, shown on [Entities](/qapps/dev/Entities), which will be Technical Design › Data Model.
+`moqui.security.UserAccount`, shown on Technical Design › [Data Model](/qapps/dev/TechnicalDesign/DataModel).
 
 ## Screen outline
 
@@ -416,7 +416,11 @@ and each field of an element holds its line of the screen data mapping below. Th
 
 Once a screen is made from the outline, the outline names it, first as its prototype (the functional wireframe) and
 then as the screen it became, and the screen carries a tag naming the outline
-(`<!-- hemp: example:outline/GroupTasksByMilestone -->`).
+(`<!-- hemp: example:outline/GroupTasksByMilestone -->`). The example component has the prototype,
+`screen/Gallery/GroupTasksByMilestone.xml`: the outline names it with
+`<link type="prototype" artifact="screen:component://example/screen/Gallery/GroupTasksByMilestone.xml"/>`, its
+task list is named by the element of each task's fields (an optional `implements` link) with a tag of its own, and
+`moqui refs component://example/screen/Gallery/GroupTasksByMilestone.xml --hemp` traces it to its activity.
 
 ## Wireframe
 
@@ -425,7 +429,9 @@ then as the screen it became, and the screen carries a tag naming the outline
 ![Group Tasks by Milestone Screen](figures/GroupMilestoneWireframe1.svg)
 
 **In Dev AIDE.** A wireframe drawn with another tool is kept as an image beside its outline, named for it:
-`hemp/outline/GroupTasksByMilestone.svg` is this one.
+`hemp/outline/GroupTasksByMilestone.svg` is this one. The same drawing is also a board, the outline's layout sketch
+`hemp/outline/GroupTasksByMilestone.excalidraw`, each shape linked to the element of the outline it shows, which opens
+in [Boards](/qapps/dev/Boards/List) to be worked on.
 
 ## Screen data mapping
 

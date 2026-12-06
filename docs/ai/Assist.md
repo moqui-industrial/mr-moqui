@@ -478,8 +478,11 @@ Suggested prompts for the page: `path` (the page path), `entityName`, `recordId`
 drawer's header shows on every app page for an agent the user has (the dev-aide's "Customize this screen" opens Dev
 Assist on the page). The prompts are the admin's `AgentSuggestedPrompt` rows
 for the agent or any agent whose `screenPathPattern` (a regular expression over the whole `/apps/…` path) and
-`entityName` fit, then the registered providers' (`source` is the provider's name). With `send` the chip sends at once,
-else it fills the composer. Components register a provider in Rust:
+`entityName` fit, then the apps' `assist-prompt` shell providers for the page, then the registered providers' (`source`
+is the provider's name), then the procedure skills whose `screens` hold the page (`source` `skill`, the text `@name `),
+the most specific first: by the longest of its screens that holds the page, then by name, so a skill of the page's own
+screens comes before a recipe of every app page (`/apps`) at the cut. With `send` the chip sends at once, else it fills
+the composer. Components register a provider in Rust:
 
 ```rust
 #[derive(Default)]
@@ -595,7 +598,8 @@ the caller's own rows only; anything of another user's is 404.
   `nosniff`).
 - **`POST transcribe`**: a multipart form with `audio` (an `audio/*` type, at most `limits.maxAudioBytes`) and
   `language` (optional, `en`). The model bound to the `transcribe` feature on an OpenAI-compatible endpoint answers
-  (`<endpoint url>/v1/audio/transcriptions`, the model's name, `response_format=json`): `{"text"}`, which the drawer
+  (`<endpoint url>/v1/audio/transcriptions`, the model's name, `response_format=json`), or one on the built-in engine's
+  `local` endpoint (WAV or Ogg Opus audio): `{"text"}`, which the drawer
   puts in the composer to edit and never sends by itself. It is a model call as any other: the user's `api` quota is
   checked first (429 `quota`), it counts one hit of the AT_LLM tarpit (`assist:transcribe`, the seed's
   `AssistModelCalls` group: 60 a minute; 429 `tarpit`), the endpoint's address passes the private-network check, and
@@ -1343,7 +1347,9 @@ On a dev instance with the dev-aide component loaded ([Dev-AIDE](../tools/Dev-AI
 AIDE permission (`DEV_AIDE_VIEW`, `DEV_AIDE_EXTEND`, `DEV_AIDE`) gets the `dev.aide` capability in a run of an agent
 whose tool policy pins a dev tool (the seeded `dev` agent, Dev Assist), and the drawer the `screen-xml` dialect
 (`ui.write:screen-xml`, `Dialect::dev_only`). The dev tools are the dev-aide crate's: `artifact`, `source` and `check`
-(READ, also listed over MCP), `propose_edit` (WRITE), `try_service` (the sim; a real run is an approval), `vcs` (lazy)
+(READ, also listed over MCP; `artifact`'s `refs` takes a `refType`, one reference type or a prefix such as `hemp-`,
+and its `trace` action follows an artifact's HEMP links to the designs and activities it was built for or to the code
+built for a design, from an exact id only), `propose_edit` (WRITE), `try_service` (the sim; a real run is an approval), `vcs` (lazy)
 and `hosting` (lazy; a connected group server's merge requests, threads, checks, job logs and issues, the server's text
 as untrusted data; a merge request, comment or reply is an EXTERNAL approval; never an approve, merge, re-run, resolve
 or signature; [Dev-AIDE](../tools/Dev-AIDE.md#group-servers)) and `terminal` (lazy, also over MCP; the user's command lines and

@@ -33,6 +33,12 @@ Contents: [scope](#1-purpose-scope-and-sources) · [method](#2-review-method-and
 [verification](#5-existing-checks-and-future-verification) · [record](#6-coverage-findings-and-running-record) ·
 [decisions](#7-decisions).
 
+## December 6 companion check · HEMP delivery
+
+At `ac88b896c`, the HEMP reviewer created a disposable site from Repositories, checked Settings, opened its story and generated acceptance spec in Workspace, sampled the Tasks filters and switched to a worktree. Workspace Publish pushed to a local remote. Its one selected activity and DLV-17 task trailer matched the commit and the story history. HEMP-B04 records identities, commit IDs and screenshots. HEMP-B05 records the Git Pull notification and its Show action. Hosted merge requests, pipelines and the rest of the Workspace regression matrix were outside this light sample. [HEMP workflow review](ui-review-dev-aide-hemp.md#hemp-b04--review-delivery-and-site-setup)
+
+**DEVW-UI-005 · P2 · Repository ownership label.** As the extender, Repositories displayed `trace-bootstrap (site)` on the upstream root with no tracking branch, and displayed `review-hub` on the configured site tracking `origin/master`. Opening that second root in Workspace correctly displayed `review-hub (site)`. The repository row uses `upstream` for both the ownership flag and the Git tracking branch. Keep the values separate and use the ownership flag for the site label. Evidence is in `mr-moqui-info/ui-review/2026-12-06-dev-aide-hemp-workflows/overview/root-labels.txt`.
+
 ## 1. Purpose, scope and sources
 
 Review the developer's workspace loop: select the right root/task, edit and recover safely, inspect changes, commit
@@ -118,8 +124,8 @@ activities. Dialogs, templates and non-XML surfaces follow the route tables.
 
 | Route / surface | XML source | Default / variants / boundary | Activities |
 | --- | --- | --- | --- |
-| `/qapps/dev/Home` | [Home.xml](../runtime/components/dev/dev-aide/screen/DevAide/Home.xml) | Inspect the route and its visible controls through the activity. | DEVW-01, DEVW-07 |
-| `/qapps/dev/Repositories` | [Repositories.xml](../runtime/components/dev/dev-aide/screen/DevAide/Repositories.xml) | Context: `loadName`. | DEVW-01, DEVW-07 |
+| `/qapps/dev/Overview` | [Overview.xml](../runtime/components/dev/dev-aide/screen/DevAide/Overview.xml) | The HEMP artifacts by group; Publish of each root's site changes, the restart banner with Rebuild and Restart (once Home's). | DEVW-01, DEVW-07 |
+| `/qapps/dev/Repositories` | [Repositories.xml](../runtime/components/dev/dev-aide/screen/DevAide/Repositories.xml) | Context: `loadName`, `addHosted`. Create site component and Create component (once Home's). | DEVW-01, DEVW-07 |
 | `/qapps/dev/Settings` | [Settings.xml](../runtime/components/dev/dev-aide/screen/DevAide/Settings.xml) | Context: `serverId`. | DEVW-01, DEVW-09, DEVW-13 |
 | `/qapps/dev/Tasks` | [Tasks.xml](../runtime/components/dev/dev-aide/screen/DevAide/Tasks.xml) | Inspect the route and its visible controls through the activity. | DEVW-08 |
 | `/qapps/dev/Workspace` | [Workspace.xml](../runtime/components/dev/dev-aide/screen/DevAide/Workspace.xml) | Companions: [Workspace.qvue](../runtime/components/dev/dev-aide/screen/DevAide/Workspace.qvue). Authored text: `qvue`, `tui`. Endpoint host also serves guided authoring: DEVA-04–13. Tabs/dialogs are inventoried separately. Context: `rootId`, `path`, `line`, `view`, `tab`, `query`, `regex`, `changePath`, `staged`, `commitId`, `commitPath`, `pageIndex`, `diff`. Declared modes: `qvue,tui`. | DEVW-02, DEVW-03, DEVW-04, DEVW-05, DEVW-06, DEVW-07, DEVW-10, DEVW-11, DEVW-12, DEVW-13 |
@@ -129,7 +135,7 @@ activities. Dialogs, templates and non-XML surfaces follow the route tables.
 
 | Route / surface | XML source | Default / variants / boundary | Activities |
 | --- | --- | --- | --- |
-| `/qapps/dev` | [DevAide.xml](../runtime/components/dev/dev-aide/screen/DevAide.xml) | Default: `Home`. | DEVW-01, DEVW-13 |
+| `/qapps/dev` | [DevAide.xml](../runtime/components/dev/dev-aide/screen/DevAide.xml) | Default: `Overview`. | DEVW-01, DEVW-13 |
 | `/devstatic (supporting assets)` | [devstatic.xml](../runtime/components/dev/dev-aide/screen/devstatic.xml) | Static support route; no independent user workflow. Editors consume its modules. | DEVW-13 |
 
 ### Embedded surfaces, dialogs, outputs and reconciliation
@@ -150,9 +156,9 @@ activities. Dialogs, templates and non-XML surfaces follow the route tables.
 | Workspace guided endpoints and `devstatic` authoring modules | Owned source here; interactions inventoried in [authoring](ui-review-dev-aide-authoring.md), not duplicated |
 | Browser tab/local-draft persistence and `.qvue` Design entry | DEVW-02/03 own tab recovery and disk conflicts; DEVA-12 owns QVue element editing/preview; DEVA-13 owns multi-file guided save and terminal buffer expiry |
 
-Home's restart/new component and Repositories' get/clone/load controls are part of the review. Older statements that
-group-server support is merely proposed do not override current Settings/Workspace controls. The archive's eight
-scratch-repository journeys are historical coverage only.
+The Overview's restart and Publish, and Repositories' create, get, clone and load controls, are part of the review.
+Older statements that group-server support is merely proposed do not override current Settings/Workspace controls. The
+archive's eight scratch-repository journeys are historical coverage only.
 
 ## 4. End-to-end activities
 

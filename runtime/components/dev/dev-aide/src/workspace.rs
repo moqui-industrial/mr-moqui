@@ -41,6 +41,7 @@ use crate::tier::{self, Tier};
 pub(crate) fn register(registry: &mut NativeRegistry) -> Result<(), Error> {
     registry.service_function(moqui_core::service_location!(get_roots), get_roots)?;
     registry.service_function(moqui_core::service_location!(get_overview), get_overview)?;
+    registry.service_function(moqui_core::service_location!(get_reloads), get_reloads)?;
     registry.service_function(moqui_core::service_location!(list_directory), list_directory)?;
     registry.service_function(moqui_core::service_location!(get_file), get_file)?;
     registry.service_function(moqui_core::service_location!(save_file), save_file)?;
@@ -193,10 +194,10 @@ impl Context {
         let what = root
             .component_of(&real)
             .map_or_else(|| root.label.clone(), |component| component.name.clone());
-        let site = self
-            .settings
-            .default_site()
-            .map_or_else(|| "a site component (Home: Create one)".to_string(), str::to_string);
+        let site = self.settings.default_site().map_or_else(
+            || "a site component (Repositories: Create site component)".to_string(),
+            str::to_string,
+        );
         Err(LibError::new(format!("{what} is upstream: extend it in {site}")))
     }
 }
@@ -333,7 +334,53 @@ fn get_roots(
     Ok(out)
 }
 
-/// `get#Overview`: what Home shows: each root with its branch and changes (the site components' apart), the reload log
+/// `get#Reloads`: the reload log alone, for the Workspace's Reloads (plans/Dev-HEMP.md H16): the last reports, newest
+/// first, a row per file with its root and its path in that root (the absolute path only for a file in no root), what
+/// was reloaded, and its problems. No git command runs.
+fn get_reloads(
+    ec: &ExecutionContext,
+    _service: &ServiceInfo<'_>,
+    _parameters: &Parameters,
+) -> Result<Parameters, LibError> {
+    let context = Context::of(ec, Tier::View)?;
+    let reports = moqui_devkit::recent_reports(&context.factory);
+    let reloads: Vec<serde_json::Value> = reports
+        .iter()
+        .take(20)
+        .flat_map(|report| report.files.iter().map(move |file| (report, file)))
+        .map(|(report, file)| {
+            let (root, path) = reload_place(&context.roots, &file.path);
+            serde_json::json!({
+                "at": report.at, "rootId": root.map(|root| root.id.as_str()), "rootLabel": root.map(|root| root.label.as_str()),
+                "path": path, "component": file.component, "summary": file.summary,
+                "problems": file.problems.len(),
+                "problem": file.problems.first().map(|problem| problem.message.clone()),
+            })
+        })
+        .collect();
+    let mut out = Parameters::new();
+    out.insert("reloads".into(), json_value(&reloads));
+    Ok(out)
+}
+
+/// The root a reloaded file is in and its path there, the deepest root first; none and the path as given otherwise.
+fn reload_place<'a>(roots: &'a [Root], path: &str) -> (Option<&'a Root>, String) {
+    roots
+        .iter()
+        .filter_map(|root| {
+            Path::new(path)
+                .strip_prefix(&root.path)
+                .ok()
+                .map(|relative| (root, relative))
+        })
+        .max_by_key(|(root, _)| root.path.components().count())
+        .map_or_else(
+            || (None, path.to_string()),
+            |(root, relative)| (Some(root), relative.to_string_lossy().replace('\\', "/")),
+        )
+}
+
+/// `get#Overview`: what the Overview shows: each root with its branch and changes (the site components' apart), the reload log
 /// (the last reports, newest first, a row per file), whether a reload since the boot asked for a restart, and the site
 /// components.
 fn get_overview(
@@ -593,6 +640,71 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LibError> {
     })
 }
 
+/// The HEMP checks of a saved file under a component's `hemp/` (plans/Dev-HEMP.md §8): its text's, and with `reloaded`
+/// (the save reloaded it, so the index's rows hold it) its links over the rows. A built-for link's target needs its tag
+/// in a site component, or in any while the upstream lock is off (D17).
+fn hemp_problems(
+    context: &Context,
+    root: &Root,
+    resolved: &confine::Resolved,
+    text: &str,
+    reloaded: bool,
+) -> Vec<moqui_devkit::Problem> {
+    let Some((component, location)) = hemp_place(root, resolved) else {
+        return Vec::new();
+    };
+    let upstream_edits = context.upstream_edits();
+    let writable = |name: &str| {
+        upstream_edits
+            || context
+                .roots
+                .iter()
+                .flat_map(|root| root.components.iter())
+                .any(|component| component.name == name && component.site)
+    };
+    let scope = moqui_devkit::hemp::check::Scope { writable: &writable };
+    moqui_devkit::hemp::check::save_problems(
+        &context.factory,
+        &resolved.path,
+        &location,
+        &component,
+        text,
+        reloaded,
+        &scope,
+    )
+}
+
+/// The component and location (`component://<component>/hemp/...`) of a file of a component's HEMP set, or `None` for
+/// any other file.
+fn hemp_place(root: &Root, resolved: &confine::Resolved) -> Option<(String, String)> {
+    let component = root.component_of(&resolved.relative)?;
+    let inner = if component.path.is_empty() {
+        resolved.relative.as_str()
+    } else {
+        resolved.relative.strip_prefix(&format!("{}/", component.path))?
+    };
+    inner
+        .strip_prefix(moqui_devkit::hemp::HEMP_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(moqui_devkit::hemp::registry::file_of_path)?;
+    Some((
+        component.name.clone(),
+        format!("component://{}/{inner}", component.name),
+    ))
+}
+
+/// Why a save of `content` is refused before it is written: a story whose detail links would make a loop of detailed
+/// stories (plans/Dev-HEMP.md §3.5, §8: the save that would make one is refused), named, over the index's rows. A
+/// worktree's files are not in the rows, so a worktree's save is checked after it is written instead.
+fn refused_save(context: &Context, root: &Root, resolved: &confine::Resolved, content: &str) -> Option<String> {
+    if root.worktree_of.is_some() {
+        return None;
+    }
+    let (component, location) = hemp_place(root, resolved)?;
+    moqui_devkit::hemp::check::save_loop(&context.factory, &resolved.path, &location, &component, content)
+        .map(|why| format!("{} is not saved: {why}", resolved.relative))
+}
+
 /// The reload and check of a written file, and its git status, into `out`.
 fn after_write(context: &Context, root: &Root, resolved: &confine::Resolved, text: Option<&str>, out: &mut Parameters) {
     // a worktree is not loaded (21.8, question 19): its files are checked, never reloaded into the server
@@ -607,7 +719,14 @@ fn after_write(context: &Context, root: &Root, resolved: &confine::Resolved, tex
         if resolved.relative.ends_with(".xml") {
             problems.extend(moqui_devkit::check::check_text(&context.factory, &resolved.path, text));
         }
+        problems.extend(hemp_problems(context, root, resolved, text, !paths.is_empty()));
     }
+    // the HEMP links elsewhere whose target this save removed or renamed (plans/Dev-HEMP.md §3.5, H32)
+    problems.extend(
+        moqui_devkit::index::take_broken_links(&context.factory, paths)
+            .iter()
+            .map(moqui_devkit::hemp::check::broken_link_problem),
+    );
     if !root.is_site_path(&resolved.relative) {
         // an edit of an upstream file while the lock is off is a fork; the check says so (D17)
         problems.push(moqui_devkit::Problem {
@@ -730,6 +849,9 @@ pub(crate) fn save_text_with(
         }
         None => (false, false),
     };
+    if let Some(why) = refused_save(context, root, resolved, content) {
+        return Err(LibError::new(why));
+    }
     let body = match endings {
         Endings::AsGiven => content.to_string(),
         Endings::File => {
@@ -1726,6 +1848,40 @@ mod tests {
         assert_eq!(mixed.len(), 2);
         assert!(mixed.contains("a.txt") && mixed.contains("deep"));
         assert!(first_segments("", "mixed").is_empty());
+    }
+
+    /// The reload log's place of a file: the deepest root it is in and its path there; a file in no root keeps its path.
+    #[test]
+    fn a_reloaded_file_is_placed_in_its_deepest_root() {
+        let root = |id: &str, path: &str| Root {
+            id: id.into(),
+            label: id.into(),
+            path: PathBuf::from(path),
+            kind: RootKind::Plain,
+            components: Vec::new(),
+            upstream: true,
+            read_only: false,
+            publish_branch: None,
+            publish_branch_required: false,
+            hosted: None,
+            worktree_of: None,
+            conversation_id: None,
+            worktree_user_id: None,
+            hosted_branch: None,
+        };
+        let roots = vec![
+            root("repo", "/w/repo"),
+            root("site", "/w/repo/runtime/components/addon/site"),
+        ];
+        let (found, path) = reload_place(&roots, "/w/repo/runtime/components/addon/site/screen/Site.xml");
+        assert_eq!(found.map(|root| root.id.as_str()), Some("site"));
+        assert_eq!(path, "screen/Site.xml");
+        let (found, path) = reload_place(&roots, "/w/repo/runtime/conf/x.xml");
+        assert_eq!(found.map(|root| root.id.as_str()), Some("repo"));
+        assert_eq!(path, "runtime/conf/x.xml");
+        let (found, path) = reload_place(&roots, "/elsewhere/a.xml");
+        assert!(found.is_none());
+        assert_eq!(path, "/elsewhere/a.xml");
     }
 
     /// A scratch git repository: a folder with a tracked file and an ignored one (as runtime/ with its tracked conf and

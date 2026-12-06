@@ -2,7 +2,7 @@
 // or a figure of the book; every Dev AIDE screen the book links to exists (one not built yet is named without a link);
 // each XML block of the appendix is a part of the example component's hemp/ files; the figures transition sends a
 // figure and refuses anything else; and the Book screen shows a chapter with the contents and finds a search's lines, in
-// one render.
+// one render; and the menu's phase pages link chapters of the book and screens that exist.
 // Run: ./moq test dev-aide --spec Book
 const BOOK_JS = "component://dev-aide/service/org/moqui/devaide/Book.js"
 const DEV_AIDE = "component://dev-aide/screen/DevAide.xml"
@@ -92,6 +92,31 @@ feature("every relative link of the book opens a chapter, a heading of one or a 
     }
 })
 
+// The dev agent's skills (skill/, plans/Dev-HEMP.md §10) name the book's sections they work from as
+// `book/<chapter>#<heading>`, which the agent reads with its source tool
+feature("every section of the book a skill of the dev agent names is there", {
+    when() {
+        problems = []
+        named = 0
+        const walk = location =>
+            (ec.resource.getLocationReference(location).getDirectoryEntries() || []).forEach(entry => {
+                const at = location + "/" + entry.getFileName()
+                if (entry.isDirectory()) return walk(at)
+                if (!at.endsWith(".md")) return
+                for (const match of (ec.resource.getLocationText(at) || "").matchAll(/`book\/([^`\s]+)`/g)) {
+                    named++
+                    const problem = relativeProblem("README.md", match[1])
+                    if (problem) problems.push(at + ": " + problem)
+                }
+            })
+        walk("component://dev-aide/skill")
+    },
+    then() {
+        problems.join("; ") == ""
+        named > 10
+    }
+})
+
 feature("every Dev AIDE screen the book links to exists", {
     when() {
         const lib = book()
@@ -113,6 +138,37 @@ feature("every Dev AIDE screen the book links to exists", {
         checked > 10
         bookScreen == "component://dev-aide/screen/DevAide/Book.xml"
         noScreen == null
+    }
+})
+
+// The menu's phase pages and the Overview (service/org/moqui/devaide/Hemp.js): each About, a phase's or an artifact's, opens
+// a chapter or a heading of one, each artifact's link is a Dev AIDE screen, and one with no screen says so
+feature("each About opens the book, each artifact linked is a screen, and one with none says so", {
+    when() {
+        const hemp = ec.resource.script("component://dev-aide/service/org/moqui/devaide/Hemp.js")
+        const groups = hemp.groups()
+        const phases = hemp.PHASES.map(phase => hemp.phase(phase.key))
+        // each group's and each artifact's About, the phases' artifacts included (the Overview leaves some off)
+        const abouts = groups.concat(phases).flatMap(group => [group.bookUrl].concat(group.artifacts.map(row => row.bookUrl)))
+        bookProblems = abouts
+            .map(url => relativeProblem("Hemp.js", url.slice("/qapps/dev/Book/".length)))
+            .filter(problem => problem)
+        noScreenNotes = phases
+            .concat(groups)
+            .flatMap(group => group.artifacts)
+            .filter(row => !row.url != !!row.screenNote)
+            .map(row => row.name)
+        const urls = phases.concat(groups).flatMap(group => [group.url].concat(group.artifacts.map(row => row.url)))
+        missingScreens = urls.filter(url => url && !screenOf(url.slice("/qapps/dev".length).split(/[?#]/)[0]))
+        linked = urls.filter(url => url).length
+        unknown = hemp.phase("NoSuchPhase")
+    },
+    then() {
+        bookProblems.join("; ") == ""
+        noScreenNotes.join(", ") == ""
+        missingScreens.join("; ") == ""
+        linked > 10
+        unknown == null
     }
 })
 

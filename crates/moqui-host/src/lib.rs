@@ -74,6 +74,8 @@ pub use moqui_drivers as db;
 #[cfg(feature = "git")]
 mod ci_run;
 mod conf_cmd;
+// `moqui models`: the built-in engine's catalog, store and hardware report (plans/Machine-Learning.md §2.3)
+mod models_cmd;
 mod detach;
 mod devtools_cmd;
 #[cfg(feature = "tui")]
@@ -237,8 +239,6 @@ mod sip;
 mod sip;
 #[cfg(feature = "axum")]
 mod source_body;
-#[cfg(feature = "rtc")]
-mod speech_local;
 #[cfg(any(feature = "axum", all(feature = "git", feature = "ssh")))]
 mod stall;
 // the one block a server logs when it is ready
@@ -1102,6 +1102,10 @@ where
         }
         [command, rest @ ..] if command == "conf" => {
             conf_cmd::dispatch(rest)?;
+            Ok(None)
+        }
+        [command, rest @ ..] if command == "models" => {
+            models_cmd::dispatch(rest)?;
             Ok(None)
         }
         [command, rest @ ..] if command == "operator" => {
@@ -2604,7 +2608,7 @@ pub fn build_features() -> Vec<&'static str> {
         ("test-client", cfg!(feature = "test-client")),
         ("devtools", cfg!(feature = "devtools")),
         ("rtc", cfg!(feature = "rtc")),
-        ("speech-local", cfg!(feature = "speech-local")),
+        ("ml", cfg!(feature = "ml")),
         ("presenter", cfg!(feature = "presenter")),
         ("sip", cfg!(feature = "sip")),
         ("xmpp", cfg!(feature = "xmpp")),
