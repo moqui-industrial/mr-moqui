@@ -26,7 +26,7 @@
 //! - What candle lacks is native, in [`crate::ops`] (rule 2); nothing loops over elements in the script.
 //!
 //! The modules: `tensor` (the Tensor class and its methods), `create` (making tensors), `functional` (`ec.ml.F`), `nn`
-//! (`ec.ml.nn`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `audio`,
+//! (`ec.ml.nn`), `decoder` (`nn.DecoderLayer`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `audio`,
 //! `tokens` (`tokenizer`), `files` (`read_text`, `read_json`), `memory` (`scope`, `dispose`, `memory`), `library`
 //! (`require`), `convert` (arguments and typed arrays).
 //! docs/dev/JS-ML.md is the reference.
@@ -42,6 +42,7 @@ macro_rules! op_err {
 mod audio;
 mod convert;
 mod create;
+mod decoder;
 mod files;
 mod functional;
 mod generate;
@@ -53,11 +54,13 @@ mod tensor;
 mod tokens;
 mod weights;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Instant;
 
 use candle_core::Device;
 use quickjs_oxide::engine::api::core::{
@@ -183,6 +186,41 @@ pub(crate) struct Ml {
     pub rng: RefCell<Sampler>,
     /// `require`'s libraries by resolved path: their values, or `None` while one is loading (a cycle).
     pub libraries: RefCell<Vec<(PathBuf, Option<Value>)>>,
+    /// Every load `ec.ml.load` gave this runtime, held until the runtime is dropped: a script keeps the modules and
+    /// tensors it made from a state dict and drops the state dict, and the weight cache shares a load only while a
+    /// holder has it (weights.rs, [`Ml::hold`]).
+    pub loads: RefCell<Vec<crate::weights::StateDict>>,
+    /// With [`count_calls`] on: the bindings this runtime called, and the nanoseconds spent in them (`memory()`'s
+    /// `calls` and `native_ms`).
+    pub calls: Cell<u64>,
+    pub native_ns: Cell<u64>,
+}
+
+impl Ml {
+    /// Holds `sd`'s load for the runtime's life, so every tensor and module made from it, whatever the script keeps,
+    /// is the weight cache's shared copy for as long as the session lives, and the next session's load of the same
+    /// files finds it. A load of the same files read again (they changed under `verify`) takes the old one's place in
+    /// the hold; the old copy then lives on in the modules and tensors made from it until the session ends, and
+    /// admission does not count it.
+    pub fn hold(&self, sd: &crate::weights::StateDict) {
+        let mut loads = self.loads.borrow_mut();
+        if loads.iter().any(|held| held.same_load(sd)) {
+            return;
+        }
+        loads.retain(|held| !held.same_files(sd));
+        loads.push(sd.clone());
+    }
+}
+
+/// Whether bindings are counted and timed: off but for measurements (plans/Machine-Learning.md §2.1.1, script
+/// overhead).
+static COUNT_CALLS: AtomicBool = AtomicBool::new(false);
+
+/// Turns the count of binding calls on or off for every runtime in the process: `ec.ml.memory()` then gives `calls`,
+/// the bindings called, and `native_ms`, the time spent in them (`scope` and `require`, which run script code, are
+/// counted but not timed). For measuring a script's overhead; off, a binding call pays one relaxed load.
+pub fn count_calls(on: bool) {
+    COUNT_CALLS.store(on, Ordering::Relaxed);
 }
 
 /// Why a binding failed, turned into a JavaScript exception at the boundary.
@@ -253,7 +291,17 @@ fn run(
     name: &str,
     body: &dyn Fn(&mut Scope<'_>, &Ml) -> Res<Value>,
 ) -> JsResult<Value> {
+    let started = if COUNT_CALLS.load(Ordering::Relaxed) {
+        ml.calls.set(ml.calls.get() + 1);
+        (name != "scope" && name != "require").then(Instant::now)
+    } else {
+        None
+    };
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(scope, ml)));
+    if let Some(started) = started {
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        ml.native_ns.set(ml.native_ns.get().saturating_add(took));
+    }
     match outcome {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(fail)) => Err(throw(scope, ml, fail)),
@@ -384,6 +432,9 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
         scopes: RefCell::new(Vec::new()),
         rng: RefCell::new(Sampler::new(0)),
         libraries: RefCell::new(Vec::new()),
+        loads: RefCell::new(Vec::new()),
+        calls: Cell::new(0),
+        native_ns: Cell::new(0),
     });
 
     let ml_obj = context.new_object()?;
@@ -446,6 +497,9 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
 #[cfg(test)]
 #[path = "api_tests.rs"]
 mod api_tests;
+#[cfg(test)]
+#[path = "decoder_tests.rs"]
+mod decoder_tests;
 #[cfg(test)]
 #[path = "memory_tests.rs"]
 mod memory_tests;

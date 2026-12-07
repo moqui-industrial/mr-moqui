@@ -7,10 +7,11 @@ settings. The design is [plans/Machine-Learning.md](../../plans/Machine-Learning
 
 The code: `crates/moqui-ml/src/catalog` (the catalog), `src/store` (the store, a model added by hand, the memory
 estimate), `src/session` (sessions, the engine, the compute pool) and `src/hardware` (detection); the facade's side is
-`crates/moqui-llm/src/local` (`engine.rs`, `models.rs`, `readiness.rs`) and `moqui models` is
+`crates/moqui-llm/src/local` (`engine.rs`, `models.rs`, `readiness.rs`, and the Built-in page's `admin.rs`,
+`admin_engine.rs` and `rows.rs`) and `moqui models` is
 `crates/moqui-host/src/models_cmd.rs`. Tests: `cargo test -p moqui-ml`; `cargo test -p moqui-llm --features ml --lib
 local::` (the engine through the facade's contract on tiny scripts); the host's `ml_engine` test (a booted server with
-a binding to a catalog model); the opt-in `cargo test -p moqui-ml -- --ignored the_hf_layout` verifies a model
+a binding to a catalog model); `./moq test tools --spec LlmBuiltInModels` (the Built-in page); the opt-in `cargo test -p moqui-ml -- --ignored the_hf_layout` verifies a model
 downloaded with `hf` against a catalog entry.
 
 ## The catalog
@@ -70,17 +71,22 @@ is logged and skipped, and the others are kept. A file that is not JSON, or has 
 
 ## The framework's models
 
-`runtime/components/base/framework/ml/catalog.json` lists the Qwen3 text defaults (plans §2.3, D30, D31), each at its
+`runtime/components/base/framework/ml/catalog.json` lists the Qwen3 defaults (plans §2.3, D30 to D32), each at its
 pinned revision with only the files its script reads:
 
 | Id | Mode | Script | Settings |
 | --- | --- | --- | --- |
 | `qwen3-embedding-0.6b` | `embed` | `qwen3_embed.js` | `task`, `max_tokens` (8192), `batch_tokens` (4096), `dims` |
 | `qwen3-reranker-0.6b` | `classify` | `qwen3_rerank.js` | `task`, `scores_mode`, `max_tokens` (8192), `batch_tokens` (4096) |
+| `qwen3-asr-0.6b` | `stt` | `qwen3_asr.js` | `max_new_tokens` (512), `max_chunk_seconds` (30), `context`, `partial_ms` (1000), `stream_max_seconds` (15) |
+| `qwen3-tts-0.6b-customvoice` | `tts` | `qwen3_tts.js` | `voice` (ryan), `language` (auto), `first_push_frames` (1), `push_frames` (4), `max_frames` (2400), `max_text_tokens` (512), the sampling settings, `codec_dtype` (float32) |
 
 - Both text scripts are written on `ml/lib/transformer.js` and read the checkpoint's `config.json` with
   `ec.ml.read_json`. Every script also takes `dtype` (what `ec.ml.load` loads the weights at: absent is f32 on a CPU
-  and the checkpoint's bf16 on Metal) and `transformer` (overrides of `config.json`).
+  and the checkpoint's bf16 on Metal) and `transformer` (overrides of `config.json`; with them `fused`, true by
+  default: each decoder layer is one `ec.ml.nn.DecoderLayer` call, and `{"transformer": {"fused": false}}` runs it as
+  separate calls, for comparison). The speech model's two decoders differ in size, so its script takes only `fused`
+  and `attention_chunk` from `transformer`.
 - **The embedder** gives what sentence-transformers gives for the model: a query is written
   `Instruct: {task}\nQuery:{text}`, a document as it is (a caller that adds its own prefixes, as Semantic Find does,
   sends documents); every text ends with the tokenizer's `<|endoftext|>`, whose final hidden state is the vector, L2
@@ -95,16 +101,89 @@ pinned revision with only the files its script reads:
   in absolute terms (about 0.1 for the best label on that trial), since each is the probability that the text answers
   its own question with yes; `scores_mode` `softmax` gives a softmax over the labels' log-odds instead, which ranks
   the same and sums to 1.
-- Qwen3-ASR and Qwen3-TTS join the catalog with their scripts in the speech phase (M5b); until then their entries are
-  kept, unloaded, in `crates/moqui-ml/testdata/qwen3_audio/catalog_entries.json`.
+- **Speech to text** (`transcribe` and `transcribe-live`, D32) follows the reference's `qwen_asr`: the chat template's
+  prompt with one `<|audio_pad|>` per audio token (13 a second) replaced by `lib/audio_encoder.js`'s rows, greedy
+  decoding to `<|im_end|>`, and its output `language English<asr_text>...` parsed into a language (an ISO code) and
+  the text. A language the caller gives (`en`, or a name) is forced as the reference forces it; `context` (the system
+  turn) is a setting only. Audio past `max_chunk_seconds` is cut at its quietest 100 ms within 5 s either side of each
+  cut (the reference's cut), so a piece can reach `max_chunk_seconds` + 5 s, which is what the memory must allow; the
+  reference's 1200 s limit is lowered to 30 s to bound it. Each piece is a segment with its times, and the texts are
+  joined with a space except between Chinese or Japanese (the reference joins with nothing). No word timings: those
+  need Qwen's forced aligner, not ported.
+- **A stream** gathers its audio and transcribes all of it again after each `partial_ms` of new audio, or after as
+  much audio as the last partial took to compute, whichever is longer, so pushes never back up. From the third partial
+  on, the previous output less its last 5 tokens is fed back as the start of the answer (the reference's streaming), so
+  the decode only continues it. Past `stream_max_seconds` it commits the audio before a quiet point as a segment of its
+  own (whose text may differ from what the partials showed) and drops it; `finish` gives the whole transcript.
+- **Text to speech** (D32: the nine preset speakers, no cloning) is the reference's `generate_custom_voice`, ported in
+  the script's header: the talker (a Qwen3 decoder on `ml/lib/transformer.js`, fed embeddings: the prompt's text
+  through its text projection over codec tags, the speaker's embedding and the language's tag) samples codebook 0 of
+  each 80 ms frame; the code predictor (a 5-layer Qwen3 decoder) samples codebooks 1 to 15; the first `first_push_frames`
+  frames, then every `push_frames`, go through the 12 Hz codec's stream (`ml/lib/codec/qwen3_tts_tokenizer.js`), and each frame's 1920 samples
+  at 24 kHz go to `onFrame` with `{frame, start, end}` (no word timings: the model has none). Sampling is
+  generation_config.json's (temperature 0.9, top-k 50, repetition penalty 1.05), each overridable by a setting or a
+  call option of the reference's name (`do_sample: false` is greedy, `subtalker_*` for the predictor), and `seed` makes
+  a call reproducible. It stops at the end-of-speech code, at `max_frames` (2400 frames, 192 s, and at most 60 + 8 per
+  text token), or at once when `onFrame` answers false; a blank text speaks no frames, and a text over
+  `max_text_tokens` (512) is refused, for the caller to speak in parts. `voice` and `language` (an ISO code or the model's name; `auto` by default) may
+  be call options too. `rate` is not supported (the model has no speed control, and resampling would change the
+  pitch): a rate other than 1 is logged and ignored. `voices` lists the config's speakers with the model card's name,
+  native language and gender. A push costs the codec a fixed part, so 4 frames a push is cheaper than 2; one frame first
+  gives the first audio sooner (on an M1 Pro's CPU about 0.45 s, against 1.2 s with 4 first). The code predictor's 15
+  steps a frame are about two thirds of the time on a CPU.
+- **Its memory** beyond the weights is mostly the talker's key/value cache: 224 KiB a position in f32 (28 layers, 8
+  key/value heads of 128), 112 KiB in bf16, for the prompt (the text's tokens and about 11 more) and every frame. At
+  the defaults' worst case, 512 text tokens and 2400 frames, that is about 2,920 positions, 640 MiB in f32 (320 MiB in
+  bf16), and up to half again for a moment while a buffer doubles; the catalog's `working_memory_mb` (1536) covers it
+  with the prefill's attention (chunks of 512 queries) and the codec's stream. A larger `max_frames` or
+  `max_text_tokens` needs a larger `working_memory_mb`.
 
-Tests: `cargo test -p moqui-ml --test qwen3_text` runs both text scripts on a tiny Qwen3 with the checkpoints' tensor
+Tests: `cargo test -p moqui-ml --test qwen3_asr` runs the speech script on a tiny Qwen3-ASR (the checkpoint's names)
+whose text model follows a fixed chain of tokens, for the prompt's layout, the decode's end, the parse, long audio and a
+stream's partials; `-- --ignored --nocapture` runs the real model against `qwen_asr`'s tokens and text
+(`testdata/gen/qwen3_asr.py`), on WAV, 24 kHz and Ogg Opus input (`testdata/fox16k.opus`), and prints the real-time
+factor and a stream's partial latency.
+`cargo test -p moqui-ml --test qwen3_tts` runs the text to speech script on a tiny model with the
+checkpoint's names (voices, frames and their timings, a seed's reproducibility, a stop within one push, the end of
+speech, live tensors flat per frame); `-- --ignored --nocapture` checks the real model against the reference fed the
+reference's own codes (`testdata/gen/qwen3_tts.py`: the same top logit at every step, and the same greedy codes) and
+speaks a sentence to `target/qwen3_tts/*.wav`, printing the real-time factor, the first audio and where the time goes.
+`cargo test -p moqui-ml --test qwen3_text` runs both text scripts on a tiny Qwen3 with the checkpoints' tensor
 names against what transformers computes on the same weights, checks batching and that live tensors do not grow, and
 parses the catalog. `-- --ignored --nocapture` runs the real models against references made with sentence-transformers
 and the model card's code (`testdata/gen/qwen3_text.py --real`), and prints their speed; `--features metal,accelerate`
 adds Metal at f32 and bf16. `tests/candle_bench.rs` (ignored) times candle's CPU matmul as `nn.Linear` calls it;
 `MOQUI_ML_BENCH_THREADS` sets the compute threads of these timings. Speed is measured in a release build (`--release`):
 the dev profile builds gemm with debug assertions, which make its matmul about eight times slower.
+
+## Performance
+
+Measured on an M1 Pro (6 performance cores, 32 GB) in release builds, one model per process
+(`crates/moqui-ml/tests/m0b.rs`; plans §2.3 and §2.7 have the whole tables). "CPU" is candle's own kernels, what the
+Linux packages run; `accelerate` and `metal` are build features. RTF is compute time over audio time (under 1 keeps up).
+
+| | CPU | CPU + Accelerate | Metal bf16 |
+| --- | --- | --- | --- |
+| Embedding: 253-token documents, 16 a call | 1.7/s | 4.1/s | 4.2/s |
+| Embedding: a short query alone | 100 ms | 135 ms | 27 ms |
+| Classification: 4 labels in one call | 1.06 s | 0.47 s | 0.26 s |
+| Speech to text: RTF (5.5 s clip / 65 s) | 0.26 / 0.21 | 0.21 / 0.16 | 0.09 / 0.08 |
+| Speech to text: a stream's final after a 5.5 s turn ends | 1.3 s | 0.7 s | 0.3 s |
+| Text to speech: RTF; first audio of a short sentence | 1.6; 0.26 s | 1.5; 0.25 s | 0.9; 0.11 s |
+| Memory after load (CPU: f32; Metal: bf16) | 2.5 / 2.5 / 3.7 / 4.4 GB | the same | about the files' size |
+
+The memory row is embedding / classification / speech to text / text to speech. A further session of a loaded model
+adds tens of MB, however long the first has run. Load takes 0.5 to 0.9 s from the page cache, 0.15 s for a session of
+a model already loaded.
+
+**On a CPU-only server**, expect the CPU column or slower (a server's memory bandwidth per core is usually lower, and
+these models are bound by it at batch 1; 4 compute threads did as well as 6):
+
+- embeddings, classification and transcription of recordings, voicemail and files run well in the background;
+- live captions keep up, but a stream's final text comes about 1.3 s after the speaker stops;
+- text to speech runs slower than real time (1.5x), so it suits prompts spoken ahead of time (`speak#Text`, cached by
+  text), not a live voice agent: the built-in speech worker ([below](#the-built-in-speech-worker)) answers in time but
+  its speech stalls as it plays; it needs a GPU (§2.7 of the plan).
 
 ## The store
 
@@ -166,6 +245,13 @@ It has a thread and a script runtime of its own (a runtime cannot move between t
    `dir`) and `conf` the entry's `settings`. What it returns is the model, kept with any stream's state for as long as
    the session lives.
 
+**Weights are shared by every session.** The weight cache keys a load by its files (path, size, modified time and a
+hash of the header), dtype and device, and holds it only while something has it. A session's runtime holds every load
+its script made until the runtime is dropped, so a script may keep the layers it built and drop the state dict: what
+the layers use stays the cache's one copy, and another session's `load` of the same files finds it (a load of files
+since changed takes the old one's place). A load is freed when the runtime of the last session holding it is dropped
+(idle unload, unload, shutdown, a failed reset or load), and the memory returns.
+
 The session's interface is messages: open (model, mode, options), a request, chunks back and the response on the
 request's own channel, and stop. The options given at open are every call's defaults under its own. A pending request
 cannot outlive its session. A stop reaches only the calls sent before it. A session let go stops what it still runs,
@@ -200,19 +286,19 @@ environment name, `moqui_conf__ml__download=auto`):
 
 ```xml
 <ml enabled="true" models-location="models" model-roots="" download="ask" threads="0" max-concurrent="4"
-    max-memory-mb="0" idle-unload-minutes="30" device="cpu" isolation="in-process"/>
+    max-memory-mb="0" idle-unload-minutes="30" device="auto" isolation="in-process"/>
 ```
 
 | Setting | |
 | --- | --- |
 | `enabled` | Off, no engine runs and every model on the local endpoint (but the fake) answers `notBuiltIn`. |
-| `models-location`, `model-roots` | The store (relative to the runtime, or absolute), and a comma list of other directories a model may be added from by hand. |
+| `models-location`, `model-roots` | The store (relative to the runtime, or absolute), and a comma list of other directories a model may be added from by hand. A model root holds model files and nothing else: the Built-in page lists and measures what is there, and a model's script may read any file in its model's directory. |
 | `download` | `ask`, `auto` or `never` (above). |
 | `threads` | Compute threads: rayon's global pool, on which candle's matmul (gemm) and the tokenizers run, sized once per process. 0 is candle's own count (`RAYON_NUM_THREADS`, else the physical cores, the performance cores on Apple silicon) when that leaves at least two logical cores for requests and calls' media threads, else half the logical cores. candle splits each matmul into its own count of parts whatever the pool's size, so a number set here works best as that count or a divisor of it. candle's element-wise operations do not use this pool: they run on candle's own threads, sized by `CANDLE_NUM_THREADS` (else `RAYON_NUM_THREADS`, else the physical cores) at the normal priority (macOS raises theirs). To keep cores free for the rest of the server, set `CANDLE_NUM_THREADS` and `RAYON_NUM_THREADS` in the server's environment as well. |
 | `max-concurrent` | Session threads, busy or idle. |
 | `max-memory-mb` | What loaded models may hold in all; 0 is no limit beyond the free memory. |
 | `idle-unload-minutes` | How long a model stays loaded with no caller; 0 unloads at once. Half an hour keeps a model warm across a working session's pauses without holding its memory overnight. |
-| `device` | `cpu`, `cuda`, `metal` or `auto` (the best this build has). `cpu` by default: the packages CI builds are CPU only (D19), and on a Mac with a metal build `auto` would move a server's models to the GPU, whose memory, numbers and speed are not those the fit check and the tests assume. A GPU build sets `auto` or `cuda`. |
+| `device` | `cpu`, `cuda`, `metal` or `auto` (the best this build has), the default: CUDA in a `cuda` build ([A CUDA build](../Build-Test.md#a-cuda-build)) whose GPU runs its kernels, else Metal, which every macOS build has (with Accelerate for its CPU path), else the CPU, as in the Linux packages CI builds (D19). Set `cpu` to keep a Mac's models off the GPU. |
 | `isolation` | `in-process`; `worker` (a child process of the same binary) is later. |
 
 - **Queues.** When every session thread is busy, or the caller already holds its share of them (all but one), a
@@ -221,10 +307,10 @@ environment name, `moqui_conf__ml__download=auto`):
   is served, then the one served longest ago.
 - **Admission**, before a load: the model's need (its weights at the dtype it runs in, from the safetensors headers,
   plus its working memory; only the working memory when the same weights at the same dtype and device are already
-  loaded, since the weight cache shares them) against the free memory less what loads under way will take, and
-  `max-memory-mb` less what loaded models hold. A need estimated before a download is measured again from the files. Idle models are unloaded to make
-  room; a model that still does not fit is refused with the numbers. System's fit mark (fits, tight, too large) is the
-  same check.
+  loaded, since the weight cache shares them for as long as a session of them is loaded) against the free memory less
+  what loads under way will take, and `max-memory-mb` less what loaded models hold. A need estimated before a download
+  is measured again from the files. Idle models are unloaded to make room; a model that still does not fit is refused
+  with the numbers. System's fit mark (fits, tight, too large) is the same check.
 - **Load at first use, shared, unloaded when idle.** A session whose caller lets it go stays loaded for the next caller
   of the same model, script and settings, and is unloaded after `idle-unload-minutes` or when its thread or memory is
   wanted.
@@ -274,6 +360,65 @@ catalogs; one that does not start is logged, and local models answer `notBuiltIn
   false, or an engine that failed to start, with why), `NOT_IN_CATALOG` or `NOT_DOWNLOADED` (naming `moqui models
   fetch`, or with `ml@download` `never` the directory to copy into).
 
+### Text to speech: the `speak` binding
+
+`speak` is the text to speech feature (plans §2.6; `crates/moqui-llm/src/speak.rs`). Bound to a built-in `tts` model
+(`<bind feature="speak" model="tts"/>` with `<model id="tts" endpoint="local" name="qwen3-tts-0.6b-customvoice"/>`) it
+speaks on the engine; bound to a model on an OpenAI-compatible endpoint it is `POST <url>/v1/audio/speech` (`model`,
+`input`, `voice`, `response_format` `wav`, `speed`), whose WAV answer is read as it comes, with the address and key
+rules of every model call. A model's `api-config` may name its default `voice` (one of the model's: the Qwen3 model's
+nine speakers, `ryan` by default), and an endpoint model's `response_format` `pcm` (with `sample_rate`, 24000 by default)
+for a server that answers raw PCM, or `send_language` true to send the `language` asked for.
+
+- **Who calls it.** `org.moqui.call.SpeechServices.speak#Text` (text, voice, language, format `ogg-opus`, `wav` or
+  `pcm`, rate, speed; out the `audio` bytes, `mediaType`, `rate`, `durationMs`, `providerLabel`, `local`),
+  `stream#Speech` for a screen transition that streams the audio as it is made (the Built-in page's Hear the speak
+  binding), `get#TextPrompt` and the phone's prompts from text ([SIP](../interfaces/SIP.md#prompts-from-text)), and the
+  gateway's `/audio/speech` ([Gateway](Gateway.md)). Rust reaches it through `moqui_core::llm_hooks::speak` (the
+  server's call, encoded) or `moqui_llm::speak::speak_with` (24 kHz frames from one model).
+- **Rules.** At most 4000 characters a call, and at most ten minutes of audio (a model or endpoint that goes on fails
+  the call; a caller may bound it lower, as the phone's prompts do); a voice is an id; the speed 0.25 to 4; a rate
+  outside 8000 to 48000 is refused. `stream#Speech` runs at most four streams at once and stops the model when the
+  client goes away or takes nothing for 30 seconds. The call is refused to an external
+  user and with a transaction open (unless the caller opts in with `allowInTransaction`, then made with it suspended),
+  counts against the user's `api` quota, and is kept as an `LlmCall` with its use estimated (the text at four
+  characters a token, the audio at ten tokens a second) and no price on the built-in engine. The reasons it answers are
+  `notConfigured` (nothing bound, or a built-in model not downloaded), `notBuiltIn`, `invalid`, `refused`, `quota`,
+  `timeout` and `failed`.
+- **Formats.** The model's 24 kHz frames become Ogg Opus at 48 kHz, a page at a time, or a WAV or raw PCM at the rate
+  asked for (8 to 48 kHz, resampled with the filter's delay taken out, so the output is as long as the speech). A
+  streamed WAV's header names no length; a whole one has its lengths.
+- **Readiness.** A `speak` binding to a built-in model that is not downloaded is named under "Needs attention" as any
+  other feature's.
+
+### The built-in speech worker
+
+A voice agent in a call whose `calls/agent@url` is `local:` talks through the built-in worker
+([Call-Agent](../interfaces/Call-Agent.md#the-built-in-worker), plans §2.7; `crates/moqui-host/src/rtc/worker/`): the
+agent bridge's worker in the media node's process, on two bindings, `speak` and (unless the session's `hear` is
+`barge`) `transcribe-live`, else `transcribe`. Bound to built-in models, it hears through the engine's live
+transcription (each turn streamed 100 ms at a time and finished at the turn's end) and speaks through `speak_with`,
+sentence by sentence; an endpoint model works too (a turn is sent whole at its end). Each leg has a session thread, a
+hearing thread and a speaking thread; no model call runs on a media thread or the service pool, and the session's end
+cancels them at their next step. A turn's stream holds one of the engine's places (`moqui_llm::local::permit`) for the
+turn, as one long call; a node runs at most `calls/agent@local-legs` legs (1 by default). Each sentence and turn is
+an `LlmCall` counted against the leg's principal (the agent user, else the call's host), whose quota is checked at the
+start and before each say and turn. A say waits between sentences while more than 10 s of its audio has not played.
+The worker's turns use the level gate of captions (`rtc/voice.rs`), and its mouth shapes come from the audio's energy.
+The `speak` binding's `language` reaches a built-in model as its session's `language` option.
+
+Measured by its acceptance test (`cargo test -p moqui-host --lib -- --ignored --nocapture --exact
+rtc::agent::tests::acceptance_the_voice_agent_on_local_with_the_qwen3_models`, a debug build with optimized dependencies):
+a person's 5.5 s turn played into the call in real time, then a 70-character answer. The M1 Pro on 2026-12-06; the
+Ryzen 9 9900X on Linux, and its RTX 5070 Ti in a CUDA build ([A CUDA build](../Build-Test.md#a-cuda-build)), on
+2026-12-07.
+
+| §2.7 target | M1 Pro CPU + Accelerate | M1 Pro Metal | Linux CPU | Linux CUDA |
+| --- | --- | --- | --- | --- |
+| First audio within 500 ms of `say` | 283 ms, met | 136 ms, met | 310 ms, met | 80 ms, met |
+| `turn.final` within 1 s of the end of the speech (with the gate's 600 ms of silence) | 1,013 ms (the text 575 ms after the turn closed), missed | 722 ms (282 ms), met | 1,310 ms (877 ms), missed | 482 ms (55 ms), met |
+| The speech keeping up as it plays | RTF 1.56: 19 stalls, 3.2 s waiting in 5.8 s of audio, missed | RTF 0.98: 1 stall of 0.25 s, nearly | RTF 1.84: 22 stalls, 5.7 s waiting in 6.9 s, missed | RTF 0.25: 1 stall of 29 ms at the start, nearly |
+
 ### `moqui models`
 
 The catalog and the store from the command line, with no server running (the runtime's conf and components as the
@@ -295,6 +440,67 @@ resumes at the next fetch), and the server's shutdown closes one in flight at on
 model's `.fetch.lock`, so the server and `moqui models fetch` never write the same parts; the other answers that a
 fetch is already running. Downloads run on a thread with no request's trace, so no `traceparent` goes to the model's
 host.
+
+## The Built-in page
+
+System › LLM and Agents › Models › Built-in (`tools/screen/System/Llm/Models/BuiltIn.xml`), beside the endpoint list
+(plans §2.4, D16), is where built-in models are set up. Its services are `org.moqui.agent.LocalModelServices`
+(`crates/moqui-llm/src/local/admin.rs` and `admin_engine.rs`); the rows are `LlmLocalModel` and `LlmLocalModelSpeed`
+(`local/rows.rs`).
+
+| Box | What it shows and does |
+| --- | --- |
+| Hardware | What the server found (below), and the models' store and roots. |
+| Installed | Each catalog model with files here and each model added from disk: mode, size, dtype or GGUF, device, loaded and the memory it holds, the features bound to it, the speed tried here per device, its script and whether it needs a confirmation, and a fit mark. Load, Unload, Try it, Bind, Settings, Confirm script and Remove. |
+| Catalog | Every catalog model with its licence, attribution and notice, shown again in Download's dialog; its state (not downloaded, partly, downloading with its progress, failed with why, downloaded), Download or Try again, and a fit mark. |
+| Add from disk | A model added by hand (below). |
+
+- **Who.** Every service needs `AgentAdmin`, as the endpoint models do. Download, Remove, Add from disk and Confirm also
+  need `ML_MODEL_ADMIN`: they change what is on the server's disk, or let a script brought with a model run, which
+  chooses code the server runs. It is sealed (only a holder grants it) and seeded on `ADMIN_ADV`, as `CONF_EDIT` is.
+  Without it the page shows Add from disk and Download disabled, saying why.
+- **The fit mark** is the engine's admission check (§2.1.4, `Engine::fit`) against this machine now: fits, tight (more
+  than 80% of what is free, or only once other models are unloaded) or too large (more than the machine or
+  `ml@max-memory-mb` has). With the engine off it is the same check with nothing loaded.
+- **Download** starts the engine's background fetch (the path `ml@download` `auto` uses), whatever `ml@download` but
+  `never`; a failed one is forgotten and tried at once. Refresh the page to see its progress.
+- **Remove** unloads the model and deletes a catalog model's files (its settings stay); it is refused while the model
+  downloads. For a model added from disk it deletes its rows (`LlmLocalModel`, its `LlmModel` rows on the local endpoint
+  and their `LlmModelCapability` rows), and its files only when its directory is one of `ml@models-location`'s own and
+  no catalog model's. It is refused while a feature binding (as the model or the fallback) or a gateway alias names one
+  of those `LlmModel` rows, and while another model added from disk is in the directory it would delete (a catalog
+  model's too).
+- **Settings per model** are an `LlmLocalModel` row, for a catalog model a row with no location: `contextLength` (the
+  script's `max_tokens`), `device` and `dtype` (the memory need measured again at them), `idleUnloadMinutes` (unloads
+  the model sooner than `ml@idle-unload-minutes`; a reaper looks every 30 s) and `settingsJson`, merged over the catalog
+  entry's settings, the `conf` of the script's `load`. They are on the row rather than the `LlmModel`'s `api-config`,
+  which is each session's options: several `LlmModel`s may name one built-in model, and the settings are the model's.
+- **Try it** calls the model once and times it, a first call with its load: an embedder gets text (a text a line) and
+  answers its dimensions and the first values of a vector; a classifier text and labels; speech to text a recording
+  (WAV or Ogg Opus); text to speech a sentence, which plays on the page (the last one per user, under the runtime's
+  `tmp/ml-try/`, named by a hash of the user id; a Try removes the user's last file and any file there older than a
+  day); chat is not built yet. The rate (texts a second, or times real time) is kept per model and device
+  (`LlmLocalModelSpeed`) and shown in Installed. A model named `fake` or `fake:<mode>` is tried on the fake engine.
+- **Bind** writes the `LlmFeatureBinding` the Models page edits, to the `LlmModel` on the local endpoint that names the
+  model, made with the model's id (else `local-<id>`) when there is none.
+
+### A model added from disk
+
+The admin gives an id, a directory or a weight file, a mode and a script (D13). The id is lower case letters, digits,
+`.`, `_` and `-` of at most 40, and not a catalog model's. The directory is held to `ml@models-location` and
+`ml@model-roots` with symbolic links resolved, so a link out of them is refused. The script is a component's model
+script (each component's `ml/*.js`), or the name of a `.js` file directly in the model's directory (a link to a file
+elsewhere is refused). The Confirm dialog shows the file's text (its first 64 KiB, saying so when there is more; a
+script over 4 MiB is refused) and the SHA-256 of the same read, and Confirm script, by a holder of `ML_MODEL_ADMIN`,
+pins the model to it: Confirm is given the hash shown and is refused when the file is not those bytes now. Until then, and
+after the file changes, a call of the model answers `notBuiltIn` saying so; the session checks the hash again at every
+open.
+
+The engine resolves such a model by its `LlmLocalModel` row (through the entity cache, at each call): its files are the
+safetensors and GGUF files of the directory (only the file given, when a file was given) and the JSON and text files
+beside them, three levels down (a link to a file elsewhere is no file of the model); its working memory is its
+settings' `working_memory_mb`, else 256 MiB. Its spec is kept while its row and the size and time of its location,
+directory and script are unchanged; the session hashes the script bytes it runs at every open.
 
 ## Hardware
 

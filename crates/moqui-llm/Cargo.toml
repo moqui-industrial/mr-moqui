@@ -15,6 +15,9 @@ publish.workspace = true
 # (src/local/engine.rs, models.rs); without it a local model that is not the fake answers notBuiltIn (src/local).
 [features]
 ml = ["dep:moqui-ml"]
+# The built-in engine on NVIDIA GPUs (candle's CUDA backend; `ml@device` `cuda` or `auto`). Needs the CUDA toolkit
+# (nvcc) to build; in no package (plans/Machine-Learning.md D19).
+cuda = ["ml", "moqui-ml/cuda"]
 
 [dependencies]
 moqui-core = { workspace = true, features = ["http"] }
@@ -41,6 +44,12 @@ sha2 = { workspace = true }
 tracing = { workspace = true }
 # The Constitution's reference URLs and trusted origins (src/constitution).
 url = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# On macOS the engine always has Apple's Accelerate for its CPU path and Metal for the GPU, which ml@device auto
+# picks (plans/Machine-Learning.md §2.1.1, M0b: Accelerate doubles prefill, Metal bf16 is the only target that speaks
+# faster than real time). Both are the system's own frameworks: nothing to ship.
+moqui-ml = { workspace = true, optional = true, features = ["accelerate", "metal"] }
 
 [dev-dependencies]
 # moqui_core::testing, the in-memory entity facade the tests open; telemetry for the gen_ai spans test.

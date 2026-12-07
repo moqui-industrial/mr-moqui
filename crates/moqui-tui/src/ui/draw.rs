@@ -496,7 +496,13 @@ fn key_line(paint: &mut Painter, session: &Session, row: u16, width: u16) {
         Some(FocusKind::Text) => {
             if matches!(
                 session.field_widget(session.focus_id()),
-                Some(Widget::DateTime { .. } | Widget::DateFind { .. } | Widget::TextFind { .. })
+                Some(
+                    Widget::DateTime { .. }
+                        | Widget::DateFind { .. }
+                        | Widget::DatePeriod { .. }
+                        | Widget::TimeRange { .. }
+                        | Widget::TextFind { .. }
+                )
             ) {
                 actions.push(Action::Prompt);
             }
@@ -957,7 +963,8 @@ fn draw_value(paint: &mut Painter, session: &Session, field: &LaidField, widget:
     let id = &field.id;
     let width = field.value_width.max(4);
     let focus_key = session.focus_id();
-    let after = |paint: &mut Painter, used: usize, key: &str| {
+    // the marks after a part of the value that ends `used` columns from its start, on row `y`
+    let after_at = |paint: &mut Painter, used: usize, key: &str, y: usize| {
         let mut col = x + u16::try_from(used).unwrap_or(0);
         if session.is_dirty(key) {
             col += u16::try_from(paint.text(col, y, paint.theme.glyph(Glyph::Changed), Look::role(Role::Changed), 1))
@@ -976,6 +983,40 @@ fn draw_value(paint: &mut Painter, session: &Session, field: &LaidField, widget:
         // A value Assist filled is tagged, so color is not the only cue (plan 4.11).
         if session.assist_filled(key) {
             paint.text(col, y, " Assist", Look::role(Role::Info), 7);
+        }
+    };
+    let after = |paint: &mut Painter, used: usize, key: &str| after_at(paint, used, key, y);
+    // from – thru of a range of dates, `width` columns from column `at` of row `row`
+    let from_thru = |paint: &mut Painter, at: u16, row: usize, width: usize| {
+        let half = width.saturating_sub(3) / 2;
+        let from = format!("{id}#from");
+        let thru = format!("{id}#thru");
+        paint.spot(&from, at, row);
+        let used = input(paint, session, &from, at, row, half, false, false);
+        after_at(paint, used + usize::from(at - x), &from, row);
+        let thru_x = at + u16::try_from(half + 3).unwrap_or(0);
+        paint.text(
+            at + u16::try_from(half + 1).unwrap_or(0),
+            row,
+            "–",
+            Look::role(Role::Muted),
+            1,
+        );
+        paint.spot(&thru, thru_x, row);
+        let used = input(paint, session, &thru, thru_x, row, half, false, false);
+        after_at(paint, used + usize::from(thru_x - x), &thru, row);
+    };
+    // the choice of a date period or a time range takes the first row; its dates go beside it, or under it when the
+    // field has a second row for them (`layout::lay_field`)
+    let dates_at = |width: usize| {
+        if field.rows > 1 {
+            (x, y + 1, width)
+        } else {
+            (
+                x + u16::try_from(PERIOD_WIDTH + 2).unwrap_or(0),
+                y,
+                width.saturating_sub(PERIOD_WIDTH + 2),
+            )
         }
     };
     match widget {
@@ -1016,7 +1057,64 @@ fn draw_value(paint: &mut Painter, session: &Session, field: &LaidField, widget:
                 );
             }
         }
-        Widget::DateFind { .. } | Widget::RangeFind { .. } | Widget::DatePeriod { .. } => {
+        Widget::DatePeriod { choices, .. } => {
+            // the period choice ("Last 30 Days"), then from – thru for a range of dates when none is chosen
+            let key = format!("{id}#period");
+            let chosen = session.buffer(&key);
+            // the empty choice is a range of dates, labelled by the server in the user's language
+            let label = match label_of(choices, chosen) {
+                label if label.is_empty() => "Range".to_string(),
+                label => label,
+            };
+            paint.spot(&key, x, y);
+            let inner = PERIOD_WIDTH.saturating_sub(4);
+            let shown = format!(
+                "[{:<inner$} {}]",
+                truncate_width(&label, inner),
+                paint.theme.glyph(Glyph::DropDown)
+            );
+            let used = paint.text(
+                x,
+                y,
+                &shown,
+                Look::role(Role::Field).focused(focus_key == key.as_str()),
+                PERIOD_WIDTH,
+            );
+            after(paint, used, &key);
+            if chosen.is_empty() {
+                let (at, row, room) = dates_at(width);
+                from_thru(paint, at, row, room);
+            }
+        }
+        Widget::TimeRange { choices, .. } => {
+            // the range's name ("Last 7 days", or "Custom" for texts no quick range has), then from – thru
+            let key = format!("{id}#range");
+            let from = format!("{id}#from");
+            let thru = format!("{id}#thru");
+            let current = format!("{}|{}", session.buffer(&from), session.buffer(&thru));
+            let label = choices
+                .iter()
+                .find(|choice| choice.value == current)
+                .map_or_else(|| "Custom".to_string(), |choice| choice.label.clone());
+            paint.spot(&key, x, y);
+            let inner = PERIOD_WIDTH.saturating_sub(4);
+            let shown = format!(
+                "[{:<inner$} {}]",
+                truncate_width(&label, inner),
+                paint.theme.glyph(Glyph::DropDown)
+            );
+            let used = paint.text(
+                x,
+                y,
+                &shown,
+                Look::role(Role::Field).focused(focus_key == key.as_str()),
+                PERIOD_WIDTH,
+            );
+            after(paint, used, &key);
+            let (at, row, room) = dates_at(width);
+            from_thru(paint, at, row, room);
+        }
+        Widget::DateFind { .. } | Widget::RangeFind { .. } => {
             let half = width.saturating_sub(3) / 2;
             let from = format!("{id}#from");
             let thru = format!("{id}#thru");
@@ -1724,7 +1822,14 @@ pub(crate) fn filter_summary(session: &Session, list: &crate::model::FormList) -
             let value = session.buffer(id);
             let from = session.buffer(&format!("{id}#from"));
             let thru = session.buffer(&format!("{id}#thru"));
-            if !value.is_empty() {
+            let period = format!("{id}#period");
+            let chosen = session.buffer(&period);
+            if !chosen.is_empty() {
+                parts.push(format!(
+                    "{title} {}",
+                    label_of(session.index().choices(&period), chosen)
+                ));
+            } else if !value.is_empty() {
                 let shown = match w {
                     Widget::DropDown { .. } | Widget::Radio { .. } | Widget::Check { .. } => {
                         let choices = session.index().choices(id);
@@ -1748,6 +1853,9 @@ pub(crate) fn filter_summary(session: &Session, list: &crate::model::FormList) -
     });
     (!parts.is_empty()).then(|| format!("Find: {}", parts.join(", ")))
 }
+
+/// The columns of a date period's period choice, "[Last 30 Days  ▾]".
+const PERIOD_WIDTH: usize = 18;
 
 /// A part of a list cell as drawn: a link with its number, a field of a row form with its current value and marks, or
 /// text.

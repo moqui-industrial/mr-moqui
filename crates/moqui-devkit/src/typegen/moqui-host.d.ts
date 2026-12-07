@@ -976,7 +976,9 @@ interface MoquiUserFacade {
     serverGrant(purpose: string, subject: string, ttlSeconds?: number | null): string;
     /** Whether the token is a serverGrant of this purpose and subject that has not expired; false for a null token. */
     checkServerGrant(purpose: string, subject: string, token: string | null): boolean;
-    /** Such as "This Month (2026-11-01 to 2026-11-30)". */
+    /** The range a period choice gives, in words: "Last 90 Days" for 30d at -3, "This Month", "2 Quarters Ago"; localized. */
+    getPeriodLabel(period: string, poffset?: string | number | null): string;
+    /** The label, the date it counts from and its dates: "Last 90 Days from 2026-10-17 (2026-07-19 to 2026-10-17)". */
     getPeriodDescription(period: string, poffset?: string | number | null, pdate?: string | null): string;
     /** The effective time as a Date. */
     getNowCalendar(): Date;
@@ -2321,6 +2323,39 @@ interface MoquiMlLSTM {
     forward(x: MoquiTensor, state?: [MoquiTensor, MoquiTensor]): [MoquiTensor, [MoquiTensor, MoquiTensor]];
 }
 
+/** A pre-norm decoder layer (Llama, Qwen2, Qwen3, Mistral) in one call. */
+interface MoquiMlDecoderLayer {
+    readonly weight: null;
+    readonly bias: null;
+    /** `h (batch, seq, hidden)` to the next hidden state, appending to `cache` when given. */
+    forward(
+        h: MoquiTensor,
+        options: {
+            /** The rotary angles' cos and sin, `(seq, n)` or `(batch, seq, n)`, per pair or full width. */
+            cos: MoquiTensor;
+            sin: MoquiTensor;
+            /** How cos and sin are laid out; without it the width tells (full when it is the head size). */
+            layout?: "pairs" | "full";
+            cache?: MoquiMlKVCache | null;
+            /** Over the cache and the new positions, broadcastable to `(batch, heads, seq, past + seq)`. */
+            attn_mask?: MoquiTensor | null;
+            /** A longer prefill attends in chunks of this many queries; 0 for one. */
+            chunk?: number;
+            style?: "half" | "interleaved";
+        }
+    ): MoquiTensor;
+}
+
+type MoquiMlDecoderLayerOptions = {
+    heads: number;
+    kv_heads?: number;
+    head_dim?: number;
+    eps?: number;
+    act?: "silu" | "gelu" | "gelu_tanh";
+    /** Other names for the parts under the prefix, by the Hugging Face names (`q_proj`, `input_layernorm` ...). */
+    names?: Record<string, string>;
+};
+
 type MoquiMlConvOptions = {
     stride?: number | number[];
     padding?: number | number[] | "same" | "valid";
@@ -2345,6 +2380,7 @@ interface MoquiMlNN {
     GroupNorm: MoquiMlModuleClass<{ num_groups: number; eps?: number }>;
     BatchNorm1d: MoquiMlModuleClass<{ eps?: number }>;
     LSTM: MoquiMlModuleClass<{ num_layers?: number; batch_first?: boolean }, MoquiMlLSTM>;
+    DecoderLayer: MoquiMlModuleClass<MoquiMlDecoderLayerOptions, MoquiMlDecoderLayer>;
 }
 
 /** `torch.nn.functional`'s names; keyword arguments in PyTorch's positional order or a trailing options object. */
@@ -2486,6 +2522,6 @@ interface MoquiMl {
     keep<T>(value: T): T;
     /** Frees the tensors in `value` (a tensor, or arrays and plain objects of them) now. */
     dispose(value: unknown): void;
-    /** The live tensor objects, the bytes they declare (a loaded weight and its views declare 0), the open scopes. */
-    memory(): { tensors: number; bytes: number; scopes: number };
+    /** The live tensor objects, the bytes they declare (a loaded weight and its views declare 0), the open scopes; with the engine's count of calls on (a measurement's, `moqui_ml::js::count_calls`), the `ec.ml` calls made and the milliseconds spent in them, else 0. */
+    memory(): { tensors: number; bytes: number; scopes: number; calls: number; native_ms: number };
 }

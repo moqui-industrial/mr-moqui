@@ -20,7 +20,8 @@
 //! captions, voicemail, voice notes and recordings) share [`transcribe_with`]; the jobs come through
 //! [`moqui_core::llm_hooks::transcribe`] to [`transcribe`], which resolves the binding, checks the user's `api` quota
 //! (kept for [`QUOTA_TTL`], since a call's captions ask every few seconds) and keeps each call as an `LlmCall` whose use
-//! is estimated (the endpoint reports no tokens).
+//! is estimated (the endpoint reports no tokens). Text to speech ([`crate::speak`]) shares the binding's resolution
+//! ([`provider`] takes `speak`) and the quota check.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -92,14 +93,23 @@ pub fn bound_feature(asked: &'static str, bound: impl Fn(&str) -> bool) -> Optio
     }
 }
 
-/// The model bound to `feature` (as [`bound_feature`] picks it). Not configured when the facade is off or nothing is
-/// bound (a fallback model is a chat model, not a speech one, so it is not used).
-fn target(factory: &ExecutionContextFactory, feature: &str) -> Result<Target, SpeechError> {
+/// The model bound to `feature` (as [`bound_feature`] picks it; `speak` is text to speech's,
+/// [`crate::speak::FEATURE`]). Not configured when the facade is off or nothing is bound (a fallback model is a chat
+/// model, not a speech one, so it is not used). The call worker (moqui-host `rtc/worker`) resolves its two models here.
+///
+/// # Errors
+///
+/// `invalid` for a feature that is not a speech one, `notConfigured` as said.
+pub fn target(factory: &ExecutionContextFactory, feature: &str) -> Result<Target, SpeechError> {
     let llm = crate::facade(factory);
     if !llm.enabled() {
         return Err(SpeechError::new("notConfigured", "the llm-facade is disabled"));
     }
-    let asked = speech_feature(feature)?;
+    let asked = if feature.trim() == crate::speak::FEATURE {
+        crate::speak::FEATURE
+    } else {
+        speech_feature(feature)?
+    };
     let facade = run::facade_of(factory).map_err(|error| SpeechError::new("notConfigured", error.message()))?;
     let registry = quietly(|| llm.registry(&facade));
     let Some(feature) = bound_feature(asked, |name| registry.bindings.contains_key(name)) else {
@@ -113,18 +123,40 @@ fn target(factory: &ExecutionContextFactory, feature: &str) -> Result<Target, Sp
         .map_err(|error| SpeechError::new("notConfigured", error.message()))
 }
 
-/// The provider [`transcribe`] would use for `feature` (empty is `transcribe`): the endpoint and model, and whether the
-/// endpoint is marked local.
+/// The provider [`transcribe`] (or, for `speak`, [`crate::speak::speak`]) would use for `feature` (empty is
+/// `transcribe`): the endpoint and model, whether the endpoint is marked local, and the model's version
+/// ([`provider_of`]).
 ///
 /// # Errors
 ///
 /// `invalid` for a feature that is not a speech one, `notConfigured` as [`transcribe`].
 pub fn provider(factory: &ExecutionContextFactory, feature: &str) -> Result<SpeechProvider, SpeechError> {
-    let target = target(factory, feature)?;
-    Ok(SpeechProvider {
+    Ok(provider_of(&target(factory, feature)?))
+}
+
+/// The provider of `target`: what a notice names, whether it is local, and its version: the endpoint (its id and URL),
+/// the model's provider name, its `api-config` (a default voice) and, on the built-in engine, the installed model's
+/// revision ([`crate::local::revision`]).
+pub fn provider_of(target: &Target) -> SpeechProvider {
+    let config = target
+        .model
+        .api_config
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let revision = if crate::local::is_local(target) {
+        crate::local::revision(&target.model)
+    } else {
+        String::new()
+    };
+    SpeechProvider {
         label: format!("{} ({})", target.endpoint.id, target.model.name),
         local: target.endpoint.local,
-    })
+        version: format!(
+            "{}|{}|{}|{config}|{revision}",
+            target.endpoint.id, target.endpoint.url, target.model.name
+        ),
+    }
 }
 
 /// One transcription for a server job: the audio checked, the binding resolved, the user's `api` quota checked, the
@@ -135,6 +167,7 @@ pub fn provider(factory: &ExecutionContextFactory, feature: &str) -> Result<Spee
 /// A [`SpeechError`]: `invalid` audio, `notConfigured`, `notBuiltIn` (a model on the built-in engine with no engine
 /// here), `quota`, `timeout` or `failed`.
 pub fn transcribe(factory: &ExecutionContextFactory, request: &SpeechRequest<'_>) -> Result<String, SpeechError> {
+    speech_feature(request.feature)?;
     if request.audio.is_empty() {
         return Err(SpeechError::new("invalid", "there is no audio"));
     }
@@ -263,8 +296,13 @@ pub(crate) fn transcribe_local(
 /// Each user's last quota answer and when it was checked.
 type QuotaAnswers = HashMap<String, (Instant, Option<String>)>;
 
-/// Why `user_id` is over a quota now, as last checked within [`QUOTA_TTL`].
-fn quota_exceeded(factory: &ExecutionContextFactory, user_id: &str) -> Result<Option<String>, SpeechError> {
+/// Why `user_id` is over a quota now, as last checked within [`QUOTA_TTL`] (the answer is kept that long, so a caller
+/// that asks often, a call's captions or its agent, asks the database at most that often).
+///
+/// # Errors
+///
+/// `notConfigured` without an entity facade, `failed` when the quota could not be read.
+pub fn quota_exceeded(factory: &ExecutionContextFactory, user_id: &str) -> Result<Option<String>, SpeechError> {
     static CHECKED: OnceLock<Mutex<QuotaAnswers>> = OnceLock::new();
     let checked = CHECKED.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((at, answer)) = lock(checked).get(user_id) {
@@ -280,6 +318,84 @@ fn quota_exceeded(factory: &ExecutionContextFactory, user_id: &str) -> Result<Op
     checked.retain(|_, (at, _)| at.elapsed() < QUOTA_TTL);
     checked.insert(user_id.to_string(), (Instant::now(), status.exceeded.clone()));
     Ok(status.exceeded)
+}
+
+/// What one speech call of a server job used, for [`record_speech_call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechUse {
+    /// Text spoken: its characters and the audio made.
+    Spoken { chars: usize, audio_ms: u64 },
+    /// Audio heard: its length and the characters of the text heard.
+    Heard { audio_ms: u64, chars: usize },
+}
+
+/// One speech call of a server job that makes its own calls (the call agent's built-in worker: a sentence spoken, a
+/// turn heard), for [`record_speech_call`].
+#[derive(Clone, Copy, Debug)]
+pub struct SpeechCall<'a> {
+    pub target: &'a Target,
+    /// The user it counts against.
+    pub user_id: Option<&'a str>,
+    /// Kept as the row's `clientId` (at most 60 characters): `call-agent:<callSessionId>`.
+    pub client_id: &'a str,
+    pub used: SpeechUse,
+    pub took: Duration,
+    pub outcome: Result<(), &'a SpeechError>,
+}
+
+/// Keeps `call` as an `LlmCall` (`source` api), as [`transcribe`] and [`crate::speak::speak`] keep theirs: its use
+/// estimated (text at four characters a token, audio heard at about a token a kilobyte of 16 kHz WAV, audio spoken at
+/// ten tokens a second), and no price on the built-in engine. A row that cannot be written is logged.
+pub fn record_speech_call(factory: &ExecutionContextFactory, call: &SpeechCall<'_>) {
+    let facade = match run::facade_of(factory) {
+        Ok(facade) => facade,
+        Err(error) => {
+            tracing::error!(
+                "the speech call for {} was not recorded: {}",
+                call.client_id,
+                error.message()
+            );
+            return;
+        }
+    };
+    let llm = crate::facade(factory);
+    let mut record = CallRecord::new(CallSource::Api, call.target);
+    record.user_id = call.user_id.filter(|id| !id.is_empty()).map(str::to_string);
+    record.client_id = Some(call.client_id.chars().take(60).collect()).filter(|client: &String| !client.is_empty());
+    record.usage_estimated = true;
+    record.duration_ms = i64::try_from(call.took.as_millis()).unwrap_or(i64::MAX);
+    let (input, output) = match call.used {
+        SpeechUse::Spoken { chars, audio_ms } => ((chars as u64).div_ceil(4).max(1), audio_ms.div_ceil(100)),
+        SpeechUse::Heard { audio_ms, chars } => ((audio_ms * 32 / 1000).max(1), (chars as u64).div_ceil(4)),
+    };
+    record.usage.input = input;
+    match call.outcome {
+        Ok(()) => {
+            record.http_status = Some(200);
+            record.finish = Some("stop".to_string());
+            record.usage.output = output;
+        }
+        Err(error) => {
+            record.finish = Some("error".to_string());
+            record.error_class = Some(
+                match error.code {
+                    "timeout" => "timeout",
+                    "failed" => "server",
+                    _ => "bad_request",
+                }
+                .to_string(),
+            );
+            record.error_text = Some(error.message.chars().take(500).collect());
+        }
+    }
+    let prices = if crate::local::is_local(call.target) {
+        crate::conf::Prices::default()
+    } else {
+        call.target.model.prices.clone()
+    };
+    if let Err(error) = quietly(|| crate::usage::record_call(&facade, &llm.conf().content_log, &prices, &record)) {
+        tracing::error!("the speech call for {} was not recorded: {error}", call.client_id);
+    }
 }
 
 /// One transcription call to `target`: a multipart form with the model's name, the file, and the language and prompt

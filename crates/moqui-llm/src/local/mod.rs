@@ -36,13 +36,19 @@
 //! one), so a burst of requests queues instead of holding every decoded recording at once. A recording is decoded to
 //! 16 kHz floats once ([`pcm16k`]), Ogg Opus at 16 kHz directly, at most the seconds its caller allows. A model's name
 //! is an id ([`valid_name`]), never a path.
+//!
+//! **System's Built-in page** ([`admin`], §2.4) shows the hardware, the installed and catalog models with their fit
+//! marks, downloads, removes, loads and unloads them, adds a model from disk with its confirmed script, keeps each
+//! model's settings ([`rows`], `LlmLocalModel`), tries a model and binds it to a feature.
 
+pub mod admin;
 #[cfg(feature = "ml")]
 pub mod engine;
 pub mod fake;
 #[cfg(feature = "ml")]
 pub mod models;
 pub mod readiness;
+pub mod rows;
 
 #[cfg(test)]
 mod tests;
@@ -190,6 +196,8 @@ pub struct SpeakOptions {
     pub voice: Option<String>,
     /// The speed, 1.0 the model's own.
     pub rate: Option<f32>,
+    /// An ISO 639-1 code; `None` lets the model tell (given to the script as its session's `language`).
+    pub language: Option<String>,
 }
 
 /// A voice of a text to speech model.
@@ -277,6 +285,12 @@ impl std::fmt::Display for LocalError {
 pub trait LocalEngine: Send + Sync {
     /// Whether `model` is known, downloaded and loaded.
     fn status(&self, model: &ModelConf) -> ModelStatus;
+
+    /// What names the installed files of `model`, so audio made by it is made again when they change (its catalog
+    /// revision, or a hand model's hash); `None` when the engine cannot tell.
+    fn revision(&self, _model: &ModelConf) -> Option<String> {
+        None
+    }
 
     /// One vector per text, in order.
     ///
@@ -373,6 +387,15 @@ pub fn engine() -> Option<&'static dyn LocalEngine> {
     ENGINE.get().map(|engine| &**engine)
 }
 
+/// The revision of `model`'s files on its engine ([`LocalEngine::revision`]); empty when there is no engine or it cannot
+/// tell.
+pub fn revision(model: &ModelConf) -> String {
+    engine_for(model)
+        .ok()
+        .and_then(|engine| engine.revision(model))
+        .unwrap_or_default()
+}
+
 /// Whether `name` (a model's provider name) is the fake engine's: `fake`, or `fake:` and anything.
 pub fn is_fake(name: &str) -> bool {
     name == "fake" || name.starts_with("fake:")
@@ -453,6 +476,36 @@ static FREED: Condvar = Condvar::new();
 /// The longest wait between two checks of a waiting call's cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// One of the [`max_concurrent`] places, held until it is dropped ([`permit`]).
+#[must_use = "the place is let go when the permit is dropped"]
+pub struct Permit(());
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *lock(&RUNNING) -= 1;
+        FREED.notify_one();
+    }
+}
+
+/// Waits, within `call`'s bounds, for one of the [`max_concurrent`] places, and holds it until the permit is dropped:
+/// for work that spans several engine calls (a live transcription's stream, held for its turn).
+///
+/// # Errors
+///
+/// [`LocalError::Timeout`] or [`LocalError::Canceled`] when the call's bound comes first.
+pub fn permit(call: &Call<'_>) -> Result<Permit, LocalError> {
+    let mut running = lock(&RUNNING);
+    while *running >= max_concurrent() {
+        call.check()?;
+        let wait = call.deadline.map_or(CANCEL_POLL, |deadline| {
+            deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL)
+        });
+        running = wait_timeout(&FREED, running, wait).0;
+    }
+    *running += 1;
+    Ok(Permit(()))
+}
+
 /// Run `work` (a decode and an engine call) when one of the [`max_concurrent`] places is free, waiting within `call`'s
 /// bounds.
 ///
@@ -460,25 +513,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 ///
 /// [`LocalError::Timeout`] or [`LocalError::Canceled`] when the call's bound comes first, else `work`'s error.
 pub fn with_permit<T>(call: &Call<'_>, work: impl FnOnce() -> Result<T, LocalError>) -> Result<T, LocalError> {
-    {
-        let mut running = lock(&RUNNING);
-        while *running >= max_concurrent() {
-            call.check()?;
-            let wait = call.deadline.map_or(CANCEL_POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL)
-            });
-            running = wait_timeout(&FREED, running, wait).0;
-        }
-        *running += 1;
-    }
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            *lock(&RUNNING) -= 1;
-            FREED.notify_one();
-        }
-    }
-    let _release = Release;
+    let _permit = permit(call)?;
     call.check()?;
     work()
 }

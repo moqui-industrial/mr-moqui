@@ -16,6 +16,9 @@ layouts and meaning; an `Error` names the operation, its operands' shapes and dt
   vocabulary.
 - `src/ops`: the fused blocks: `scaled_dot_product_attention` (causal top left or bottom right, masks, grouped-query;
   a fully masked row stays finite), `rope` (half and interleaved, cos and sin per pair or Hugging Face's full width), `rms_norm`, `layer_norm`, `group_norm`, `softmax`, `log_softmax`, `sample` and `KVCache`.
+  For a decoder step: `linear` (a few rows of f32 on the CPU by weight rows over the compute pool, at memory speed,
+  where candle's matmul is a third of it), attention computed directly for a few queries on the CPU, and
+  `DecoderLayer`, a whole pre-norm decoder layer in one call (`ec.ml.nn.DecoderLayer`).
 - `src/session`: model scripts in sessions (a thread and a quickjs-oxide runtime each, `ec.ml` and `ec.logger` only),
   the mode contracts typed at the boundary, failures kept in their session (`catch_unwind`, a deadline, a stop), and
   the `Engine`: session threads, bounded per-mode queues with a fair share per caller, the compute pool (`ml@threads`,
@@ -43,7 +46,10 @@ cargo test -p moqui-ml                                  # the regression tests, 
 cargo test -p moqui-ml -- --ignored                     # opt-in: the real Qwen3 vocabularies, weights and audio
 cargo test -p moqui-ml --features metal -- --ignored    # and the fused blocks on Metal
 cargo test -p moqui-ml --test qwen3_text                # the framework's Qwen3 text scripts (tests/qwen3_text.rs)
+cargo test -p moqui-ml --test qwen3_asr                 # the speech to text script (tests/qwen3_asr.rs)
+cargo test -p moqui-ml --test qwen3_tts                 # the framework's text to speech script (tests/qwen3_tts.rs)
 cargo test -p moqui-ml --release --test candle_bench -- --ignored --nocapture   # timings of candle's CPU matmul
+cargo test -p moqui-ml --release --test decoder_bench -- --ignored --nocapture  # a decoder step's projections and layer
 ```
 
 The catalog, store, session and engine design and settings, and the framework's model scripts
@@ -67,4 +73,6 @@ target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/js_ops.py      
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/js_chat_template.py # needs qwen3-embedding-0.6b
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_text.py [--real] # the Qwen3 text scripts
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_audio_libs.py  # needs the ASR and TTS models
+target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_asr.py   # qwen_asr's transcripts
+target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_tts.py         # needs the TTS model
 ```

@@ -163,9 +163,33 @@ not tell is an option.
 | `GroupNorm` | `weight`, `bias` | `num_groups`, `eps` |
 | `BatchNorm1d` | `running_mean`, `running_var`, `weight`, `bias` | `eps` |
 | `LSTM` | `weight_ih_l{k}`, `weight_hh_l{k}`, `bias_ih_l{k}`, `bias_hh_l{k}`, `_reverse` | `batch_first`, `num_layers`; `forward(x, [h0, c0])` gives `[output, [h, c]]` |
+| `DecoderLayer` | Hugging Face's Llama and Qwen names under the layer's prefix (below) | `heads`, `kv_heads`, `head_dim`, `eps`, `act`, `names`; `forward(h, {cos, sin, layout, cache, attn_mask, chunk, style})` |
 
 Weight norm (`weight_g` and `weight_v`, or `parametrizations.weight.original0` and `original1`) is folded into the
 weight when the module is made, along the dim `weight_g` keeps (the one it does not reduce to 1).
+
+`Linear` and `F.linear` multiply up to four rows of float32 on the CPU (a decoder step's token, a few tokens) by
+reading each weight row once, the rows split over the compute threads; more rows, other dtypes and the GPU go to
+candle's matrix multiply. A step is bound by reading the weights, which candle's multiply does at a third of the speed
+for one row. `F.scaled_dot_product_attention` likewise computes up to four queries per head of float32 on the CPU
+directly over the keys and values where they are (a `KVCache`'s view), without copying them.
+
+`DecoderLayer` is a whole pre-norm decoder layer in one call (Llama, Qwen2, Qwen3, Mistral without sliding windows),
+for a hot path a script would otherwise make from about thirty calls: `h + attn(rms_norm(h))`, then `a +
+down(act(gate(y)) * up(y))` with `y = rms_norm(a)`. The attention is the query, key and value projections (biases
+where the checkpoint has them), RMSNorm over each head's queries and keys where it has `q_norm` and `k_norm`, rotary
+positions from `cos` and `sin` (`layout` `'pairs'`, one angle per rotated pair, or `'full'`, Hugging Face's width;
+without it the width tells, full when it is the head size; rotary dims short of the head's leave the rest as it is;
+`style` `'half'` by default), the append to
+`cache` (a `KVCache` along dim 2, which `forward` grows and sizes), scaled dot product attention with grouped-query
+heads (`attn_mask` over the cache and the new positions, causal below the cache, a prefill longer than `chunk` in
+chunks of queries) and the output projection. The parts are `input_layernorm`, `self_attn.q_proj`, `k_proj`,
+`v_proj`, `o_proj`, `self_attn.q_norm`, `k_norm`, `post_attention_layernorm`, `mlp.gate_proj`, `up_proj` and
+`down_proj`; `names: {q_proj: 'attention.wq', ...}` renames any of them. `heads` is required; `kv_heads` defaults to
+it, `head_dim` to the query projection's features over `heads`, `eps` to 1e-6 and `act` to `'silu'` (`'gelu'`,
+`'gelu_tanh'`). Plain RMSNorm only: another option (norms that scale by `1 + weight`, capped scores, a sliding
+window) is refused, not ignored. A call that fails after the append leaves the cache's length as it was. It holds the checkpoint's own tensors (it declares no bytes) and computes what the separate calls
+compute, in the same order. `lib/transformer.js` builds one per layer unless its `fused` setting is `false`.
 
 ## Weights
 
@@ -174,6 +198,10 @@ or one `.gguf` and gives a state dict: `get(name)`, `has(name)`, `is_quantized(n
 `prefix(p)`, `meta(key?)`, and `format`, `dtype`, `device`. A relative name is under the model's directory; an
 absolute one must be inside it too. A session with no model directory opens no file. Loads go through a process-wide cache, so every session shares one copy
 ([moqui-ml](../../crates/moqui-ml/README.md)); floating point loads at float32 on the CPU unless a dtype is asked for.
+The session holds each whole load (not only what its layers use) until it ends, so a script may drop the state dict
+once its layers are made and the layers' weights stay the shared copy
+([Built-In-Models, Sessions](../ai/Built-In-Models.md#sessions)). What a session loads only accumulates until then:
+load in `load()`, not per request.
 A pickle (`.bin`, `.pt`) is refused. `ec.ml.state_dict({name: tensor})` makes one from tensors (tests, derived
 weights).
 
@@ -245,8 +273,11 @@ The framework's `ml/lib/transformer.js` is a decoder-only transformer with setti
 by the same settings): `config(json, overrides)` from a checkpoint's `config.json`, `load(sd, settings)` by the
 checkpoint's own weight names, `pad(rows, {pad_id, side})`, and `forward(model, ids, {attention_mask, cache,
 logits_at, vocab_rows})` for a batched prefill or a decode step over `new_cache(model)`, with logits only at the
-positions and for the token ids asked. Its header comment is the reference; `ml/qwen3_embed.js` and
-`ml/qwen3_rerank.js` are written on it ([Built-In-Models](../ai/Built-In-Models.md#the-frameworks-models)).
+positions and for the token ids asked. A model fed embeddings instead of token ids (a speech model's talker) passes
+`inputs_embeds` `(batch, seq, hidden)` with `ids` `null`, and names its embeddings with the `embed` override (`null`
+for none). Its header comment is the reference; `ml/qwen3_embed.js`, `ml/qwen3_rerank.js` and `ml/qwen3_tts.js` are
+written on it, and `ml/qwen3_asr.js` on it and `lib/audio_encoder.js` (a prefill over embeddings it makes itself: a
+view of the model whose `embed.forward` gives them) ([Built-In-Models](../ai/Built-In-Models.md#the-frameworks-models)).
 
 ## Devices
 
@@ -283,8 +314,11 @@ Still, free what you are done with:
 - **`x.dispose()`** or **`ec.ml.dispose(value)`** frees a tensor object's hold on its storage now; the storage goes
   when nothing else holds it (another view, a cache, a layer). A method of a freed tensor throws
   `<method>: the tensor was disposed`.
-- **`ec.ml.memory()`** gives `{tensors, bytes, scopes}`: the live tensor objects, the bytes they declare and the
-  open scopes. A regression test fails a script whose live tensors or bytes grow per step.
+- **`ec.ml.memory()`** gives `{tensors, bytes, scopes, calls, native_ms}`: the live tensor objects, the bytes they
+  declare and the open scopes. A regression test fails a script whose live tensors or bytes grow per step. `calls`
+  and `native_ms` are the `ec.ml` calls the runtime made and the milliseconds spent in them, for measuring a script's
+  overhead: they count only while a measurement has turned the count on (`moqui_ml::js::count_calls`, never on in a
+  server), and stay 0 until it is. `scope` and `require` are counted but not timed, since they run script code.
 
 ## Errors
 
