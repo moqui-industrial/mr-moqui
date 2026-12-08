@@ -19,7 +19,7 @@
 
 use std::cmp::Ordering;
 
-use candle_core::{DType, Device, Tensor};
+use crate::tensor::{DType, Tensor};
 
 use crate::error::{Error, OpContext, Result};
 
@@ -73,10 +73,10 @@ fn moved(op: &str, x: &Tensor, dim: usize) -> Result<(Tensor, usize)> {
 
 /// The moved tensor's values in row-major order as keys of `T`, converted on the CPU (Metal has no f64 or i64
 /// conversions).
-fn keys<T: candle_core::WithDType>(op: &str, x: &Tensor, moved: &Tensor, dtype: DType) -> Result<Vec<T>> {
+fn keys<T: crate::tensor::WithDType>(op: &str, x: &Tensor, moved: &Tensor, dtype: DType) -> Result<Vec<T>> {
     moved
         .flatten_all()
-        .and_then(|t| t.to_device(&Device::Cpu))
+        .and_then(|t| t.to_device(&t.device().host()))
         .and_then(|t| t.to_dtype(dtype))
         .and_then(|t| t.to_vec1())
         .op(op, &[("input", x)])
@@ -145,17 +145,18 @@ fn finish(op: &str, x: &Tensor, dim: usize, moved: &Tensor, idx: Vec<i64>, k: us
     let last = x.rank() - 1;
     let mut dims = moved.dims().to_vec();
     dims[last] = k;
-    let idx = Tensor::from_vec(idx, dims, &Device::Cpu)
+    let host = x.device().host();
+    let idx = Tensor::from_vec(idx, dims, &host)
         .and_then(|t| t.transpose(dim, last))
         .and_then(|t| t.contiguous())
         .op(op, &operands)?;
     let values = x
-        .to_device(&Device::Cpu)
+        .to_device(&host)
         .and_then(|t| t.contiguous())
         .and_then(|t| t.gather(&idx, dim))
-        .and_then(|t| t.to_device(x.device()))
+        .and_then(|t| t.to_device(&x.device()))
         .op(op, &operands)?;
-    let idx = idx.to_device(x.device()).op(op, &operands)?;
+    let idx = idx.to_device(&x.device()).op(op, &operands)?;
     Ok((values, idx))
 }
 
@@ -186,7 +187,7 @@ pub fn sort(x: &Tensor, dim: isize, descending: bool) -> Result<(Tensor, Tensor)
     if x.rank() == 0 {
         return Ok((
             x.clone(),
-            Tensor::zeros((), DType::I64, x.device()).op(OP, &[("input", x)])?,
+            Tensor::zeros((), DType::I64, &x.device()).op(OP, &[("input", x)])?,
         ));
     }
     let dim = dim_index(OP, x, dim)?;
@@ -209,7 +210,7 @@ pub fn cumsum(x: &Tensor, dim: isize) -> Result<Tensor> {
     let n = x.dim(dim).op(OP, &operands)?;
     let data: Vec<f64> = moved
         .flatten_all()
-        .and_then(|t| t.to_device(&Device::Cpu))
+        .and_then(|t| t.to_device(&t.device().host()))
         .and_then(|t| t.to_dtype(DType::F64))
         .and_then(|t| t.to_vec1())
         .op(OP, &operands)?;
@@ -222,9 +223,9 @@ pub fn cumsum(x: &Tensor, dim: isize) -> Result<Tensor> {
         }
     }
     let dtype = if x.dtype().is_float() { x.dtype() } else { DType::I64 };
-    Tensor::from_vec(out, moved.dims(), &Device::Cpu)
+    Tensor::from_vec(out, moved.dims(), &x.device().host())
         .and_then(|t| t.to_dtype(dtype))
-        .and_then(|t| t.to_device(x.device()))
+        .and_then(|t| t.to_device(&x.device()))
         .and_then(|t| t.transpose(dim, last))
         .and_then(|t| t.contiguous())
         .op(OP, &operands)
@@ -246,8 +247,8 @@ pub fn triangle(x: &Tensor, diagonal: i64, upper: bool) -> Result<Tensor> {
             mask.push(u8::from(keep));
         }
     }
-    let mask = Tensor::from_vec(mask, (rows, cols), x.device())
-        .and_then(|m| m.broadcast_as(x.shape()))
+    let mask = Tensor::from_vec(mask, (rows, cols), &x.device())
+        .and_then(|m| m.broadcast_as(x.dims()))
         .op(op, &operands)?;
     let zeros = x.zeros_like().op(op, &operands)?;
     mask.where_cond(x, &zeros).op(op, &operands)
@@ -262,23 +263,23 @@ pub fn round_half_even(x: &Tensor) -> Result<Tensor> {
         DType::F64 => {
             let v: Vec<f64> = x
                 .flatten_all()
-                .and_then(|t| t.to_device(&Device::Cpu))
+                .and_then(|t| t.to_device(&t.device().host()))
                 .and_then(|t| t.to_vec1())
                 .op(OP, &operands)?;
             let v: Vec<f64> = v.into_iter().map(f64::round_ties_even).collect();
-            Tensor::from_vec(v, x.shape(), x.device()).op(OP, &operands)
+            Tensor::from_vec(v, x.dims(), &x.device()).op(OP, &operands)
         }
         DType::F32 | DType::F16 | DType::BF16 => {
             let v: Vec<f32> = x
                 .to_dtype(DType::F32)
                 .and_then(|t| t.flatten_all())
-                .and_then(|t| t.to_device(&Device::Cpu))
+                .and_then(|t| t.to_device(&t.device().host()))
                 .and_then(|t| t.to_vec1())
                 .op(OP, &operands)?;
             let v: Vec<f32> = v.into_iter().map(f32::round_ties_even).collect();
-            Tensor::from_vec(v, x.shape(), &Device::Cpu)
+            Tensor::from_vec(v, x.dims(), &x.device().host())
                 .and_then(|t| t.to_dtype(x.dtype()))
-                .and_then(|t| t.to_device(x.device()))
+                .and_then(|t| t.to_device(&x.device()))
                 .op(OP, &operands)
         }
         _ => Ok(x.clone()),

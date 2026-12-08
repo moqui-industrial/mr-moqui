@@ -190,7 +190,19 @@ these models are bound by it at batch 1; 4 compute threads did as well as 6):
 Models are kept under `ml@models-location` (the runtime's `models/` by default; the desktop and the phone use their app
 data directory), one directory per id with each file at its repository-relative path. That is exactly what
 `hf download <repository> --local-dir <models-location>/<id>` makes, so files copied in by hand on an air-gapped
-server are found as they are (`hf`'s own `.cache` directory is ignored).
+server are found as they are (`hf`'s own `.cache` directory is ignored). On the Burn engine's GPUs
+(`ml@engine` `burn`), CubeCL keeps the kernels it compiles and its autotune results in `.kernels` there, so a model's
+kernels are built once per machine; deleting it costs only the next start's compile. On such a GPU (its
+`ec.ml.devices()` entry `compiles`) the framework's embedder and reranker run a short batch at load, so a first call
+does not wait for the compile.
+
+The models location is the server's to write and no one else's: its weights decide what the models answer, and
+`.kernels` holds code the GPU runs in the server's process (CUDA's compiled PTX, the other GPUs' kernels and autotune
+choices), so a writer there could change answers or read other sessions' tensors on the GPU. Keep it, as
+`runtime/db`, writable by the server's account alone, on no volume another machine or user writes, and not shared by
+two servers (their kernel caches would be one database; an entry CubeCL cannot read it recomputes). A download or a
+model added by hand never reaches `.kernels`: an id cannot start with `.`, and every file resolves inside its own
+model's directory.
 
 ```
 models/
@@ -286,7 +298,7 @@ environment name, `moqui_conf__ml__download=auto`):
 
 ```xml
 <ml enabled="true" models-location="models" model-roots="" download="ask" threads="0" max-concurrent="4"
-    max-memory-mb="0" idle-unload-minutes="30" device="auto" isolation="in-process"/>
+    max-memory-mb="0" idle-unload-minutes="30" engine="candle" device="auto" isolation="in-process"/>
 ```
 
 | Setting | |
@@ -298,7 +310,8 @@ environment name, `moqui_conf__ml__download=auto`):
 | `max-concurrent` | Session threads, busy or idle. |
 | `max-memory-mb` | What loaded models may hold in all; 0 is no limit beyond the free memory. |
 | `idle-unload-minutes` | How long a model stays loaded with no caller; 0 unloads at once. Half an hour keeps a model warm across a working session's pauses without holding its memory overnight. |
-| `device` | `cpu`, `cuda`, `metal` or `auto` (the best this build has), the default: CUDA in a `cuda` build ([A CUDA build](../Build-Test.md#a-cuda-build)) whose GPU runs its kernels, else Metal, which every macOS build has (with Accelerate for its CPU path), else the CPU, as in the Linux packages CI builds (D19). Set `cpu` to keep a Mac's models off the GPU. |
+| `engine` | The tensor engine: `candle`, the default, or `burn` ([ML-Burn-Engine](../../plans/ML-Burn-Engine.md)), in a build with the `burn` feature (Flex, Burn's CPU backend), and `burn-cuda`, `burn-vulkan` or `burn-metal` for its GPUs; in no package yet. One binary runs a script on either. On Burn a GGUF is dequantized at load (to bfloat16 or float16 on a GPU, float32 on the CPU): Burn has no multiply of GGUF's quantized blocks. |
+| `device` | `cpu`, `cuda`, `metal`, `vulkan` or `auto` (the best this build has), the default. On candle: CUDA in a `cuda` build ([A CUDA build](../Build-Test.md#a-cuda-build)) whose GPU runs its kernels, else Metal, which every macOS build has (with Accelerate for its CPU path), else the CPU, as in the Linux packages CI builds (D19); set `cpu` to keep a Mac's models off the GPU. On Burn: CUDA in a `burn-cuda` build (compiled at run time, so no toolkit is needed to build), else Vulkan's discrete GPU in a `burn-vulkan` build, else Metal in a `burn-metal` build (macOS; CubeCL's MSL through wgpu, with float16 and bfloat16 but no float64; `metal:0` alone), else Flex, which `cpu` names there. `vulkan` is Burn's alone; `cuda:1` and `vulkan:1` name another GPU. |
 | `isolation` | `in-process`; `worker` (a child process of the same binary) is later. |
 
 - **Queues.** When every session thread is busy, or the caller already holds its share of them (all but one), a

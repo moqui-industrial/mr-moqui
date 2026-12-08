@@ -35,9 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use candle_core::quantized::{QMatMul, QTensor};
-use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, OpContext, Result};
+use crate::ops::linear::LinearWeight;
+use crate::tensor::{DType, Device, Tensor};
 
 pub use cache::{cached_count, Verify};
 #[cfg(test)]
@@ -47,7 +48,8 @@ pub(crate) use cache::{is_cached, reads};
 #[derive(Debug, Clone)]
 pub enum Weight {
     Dense(Tensor),
-    /// A GGUF k-quant or other block-quantized tensor, kept as it is for matrix multiplies.
+    /// A GGUF k-quant or other block-quantized tensor, kept as it is for matrix multiplies (a candle escape: candle's
+    /// `QTensor`; another engine dequantizes at load, plans/ML-Burn-Engine.md §2, Weights).
     Quantized(Arc<QTensor>),
 }
 
@@ -231,11 +233,12 @@ pub(crate) fn has_ext(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// The dtype floating point tensors load at: the one asked for, else f32 on the CPU and the file's own elsewhere.
+/// The dtype floating point tensors load at: the one asked for, else f32 on the CPU and the file's own elsewhere, or
+/// f32 on a GPU that does not compute in the file's (bf16 on NVIDIA's Vulkan).
 pub(crate) fn target_dtype(asked: Option<DType>, file_dtype: DType, device: &Device) -> DType {
     match asked {
         Some(d) => d,
-        None if device.is_cpu() => DType::F32,
+        None if device.is_cpu() || !device.supports_dtype(file_dtype) => DType::F32,
         None => file_dtype,
     }
 }
@@ -259,8 +262,12 @@ impl StateDict {
         match self.weight_ref(name)? {
             Weight::Dense(t) => Ok(t.clone()),
             Weight::Quantized(q) => {
+                // a quantized weight is candle's, on a candle device (a GGUF on Burn loads dense)
+                let device = self.loaded.device.as_candle().unwrap_or(&candle_core::Device::Cpu);
                 let t = q
-                    .dequantize(&self.loaded.device)
+                    .dequantize(device)
+                    .map_err(crate::tensor::Error::from)
+                    .and_then(Tensor::from_candle)
                     .map_err(|e| Error::op(&format!("dequantize {}", self.full(name)), &[], e))?;
                 t.to_dtype(self.loaded.dtype)
                     .op(&format!("to_dtype {}", self.full(name)), &[("weight", &t)])
@@ -275,10 +282,12 @@ impl StateDict {
 
     /// A linear layer's weight `(out, in)` for `x @ w.T`: quantized weights stay quantized, dense ones are used as they
     /// are. Its `forward` takes `(.., in)` and gives `(.., out)`.
-    pub fn matmul(&self, name: &str) -> Result<QMatMul> {
+    pub fn matmul(&self, name: &str) -> Result<LinearWeight> {
         match self.weight_ref(name)? {
-            Weight::Dense(t) => Ok(QMatMul::Tensor(t.clone())),
+            Weight::Dense(t) => Ok(LinearWeight::Dense(t.clone())),
             Weight::Quantized(q) => QMatMul::from_arc(Arc::clone(q))
+                .map_err(crate::tensor::Error::from)
+                .and_then(LinearWeight::from_qmatmul)
                 .map_err(|e| Error::op(&format!("matmul weight {}", self.full(name)), &[], e)),
         }
     }
@@ -387,7 +396,7 @@ impl StateDict {
     pub fn same_files(&self, other: &StateDict) -> bool {
         self.loaded.files == other.loaded.files
             && self.loaded.dtype == other.loaded.dtype
-            && crate::device::device_name(&self.loaded.device) == crate::device::device_name(&other.loaded.device)
+            && crate::device::device_key(&self.loaded.device) == crate::device::device_key(&other.loaded.device)
     }
 }
 

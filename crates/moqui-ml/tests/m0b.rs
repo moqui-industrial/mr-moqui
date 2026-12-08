@@ -20,7 +20,8 @@
 //! cargo test -p moqui-ml --release --test m0b [--features accelerate|metal] -- --ignored --nocapture --exact embed
 //! ```
 //!
-//! `MOQUI_ML_TEST_DEVICE` (`cpu`, `metal`), `MOQUI_M0B_DTYPE` (`f32`; `bf16` is the checkpoint's own on Metal) and
+//! `MOQUI_ML_TEST_ENGINE` (`candle`, `burn`), `MOQUI_ML_TEST_DEVICE` (`cpu`, `metal`, and on Burn `vulkan`, `cuda`),
+//! `MOQUI_M0B_DTYPE` (`f32`; on a GPU another is the checkpoint's own, `bf16` here, or `f16` asked for) and
 //! `MOQUI_ML_BENCH_THREADS` (the compute pool; 0 is `ml@threads`' default) choose where it runs. Each test prints
 //! `M0B {...}`, one JSON line of its numbers.
 //!
@@ -39,6 +40,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod common;
 
 use moqui_ml::device::DeviceKind;
 use moqui_ml::session::{
@@ -65,12 +68,6 @@ fn models(id: &str) -> PathBuf {
     dir
 }
 
-fn audio_file(name: &str) -> PathBuf {
-    let path = crate_dir().join("../../target/ml-ref/audio").join(name);
-    assert!(path.is_file(), "needs target/ml-ref/audio/{name}");
-    path
-}
-
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m0b-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -79,18 +76,29 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// The device, the settings that give the dtype, and a label: `cpu f32`, `cpu+accelerate f32`, `metal f32`, `metal
-/// bf16`.
+/// bf16`; on Burn `burn flex f32`, `burn metal bf16`, ….
 fn target() -> (DeviceKind, Value, String) {
     let device = std::env::var("MOQUI_ML_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
     let dtype = std::env::var("MOQUI_M0B_DTYPE").unwrap_or_else(|_| "f32".into());
-    match device.as_str() {
-        "metal" => {
-            let settings = if dtype == "f32" {
-                json!({"dtype": "f32"})
-            } else {
+    let burn = common::test_engine() == moqui_ml::device::Engine::Burn;
+    let engine = if burn { "burn " } else { "" };
+    match DeviceKind::parse(&device).expect("MOQUI_ML_TEST_DEVICE") {
+        gpu @ (DeviceKind::Metal(_) | DeviceKind::Vulkan(_) | DeviceKind::Cuda(_)) => {
+            // the checkpoint's own (bf16) unless another is asked for
+            let settings = if dtype == "bf16" {
                 json!({})
+            } else {
+                json!({ "dtype": dtype })
             };
-            (DeviceKind::Metal(0), settings, format!("metal {dtype}"))
+            (gpu, settings, format!("{engine}{device} {dtype}"))
+        }
+        _ if burn => {
+            let settings = if dtype == "f32" {
+                json!({})
+            } else {
+                json!({"dtype": dtype})
+            };
+            (DeviceKind::Cpu, settings, format!("burn flex {dtype}"))
         }
         _ => {
             let cpu = if cfg!(feature = "accelerate") {
@@ -151,6 +159,7 @@ fn engine(log: &Log, device: DeviceKind, max_concurrent: usize) -> Engine {
         max_concurrent,
         caller_session_share: max_concurrent,
         threads: threads(),
+        engine: common::test_engine(),
         device,
         call_timeout: Duration::from_secs(1800),
         load_timeout: Duration::from_secs(600),
@@ -402,10 +411,27 @@ fn audio(path: &Path) -> Vec<f32> {
     moqui_audio::decode::decode_f32(&bytes, 16000, 600).expect("decodes")
 }
 
-/// About a minute of speech: fox16k.wav and tts_ryan.wav (resampled) by turns, half a second of silence between.
+/// The fox recording: target/ml-ref/audio/fox16k.wav, or where the reference's audio is not made, its Ogg Opus copy
+/// committed in testdata (the same speech at 16 kbit/s).
+fn fox() -> Vec<f32> {
+    let wav = crate_dir().join("../../target/ml-ref/audio/fox16k.wav");
+    if wav.is_file() {
+        audio(&wav)
+    } else {
+        audio(&crate_dir().join("testdata/fox16k.opus"))
+    }
+}
+
+/// About a minute of speech: fox16k.wav and tts_ryan.wav (resampled) by turns, half a second of silence between (the
+/// fox alone where tts_ryan.wav is not made).
 fn minute() -> Vec<f32> {
-    let fox = audio(&audio_file("fox16k.wav"));
-    let ryan = audio(&audio_file("tts_ryan.wav"));
+    let fox = fox();
+    let ryan_path = crate_dir().join("../../target/ml-ref/audio/tts_ryan.wav");
+    let ryan = if ryan_path.is_file() {
+        audio(&ryan_path)
+    } else {
+        fox.clone()
+    };
     let mut pcm = Vec::new();
     let mut turn = 0;
     while pcm.len() < 60 * 16000 {
@@ -733,7 +759,7 @@ fn asr() {
         ),
         json!({}),
     );
-    let fox = audio(&audio_file("fox16k.wav"));
+    let fox = fox();
     let fox_s = fox.len() as f64 / 16000.0;
     transcribe(&session, &fox[..16000]);
     let mut walls = Vec::new();
@@ -879,7 +905,7 @@ fn scope() {
     let fox = if std::env::var("MOQUI_M0B_MINUTE").is_ok_and(|v| v == "1") {
         minute()
     } else {
-        audio(&audio_file("fox16k.wav"))
+        fox()
     };
     let rss_loaded = rss_mb();
     let mut rss = Vec::new();
@@ -932,7 +958,7 @@ fn legs() {
         768,
     );
     let _ = dir;
-    let fox = audio(&audio_file("fox16k.wav"));
+    let fox = fox();
     let mut sessions = Vec::new();
     for _ in 0..legs {
         let a = engine.open(&asr, "m0b", json!({})).expect("asr");
@@ -1043,7 +1069,7 @@ fn sessions() {
         println!("  open {i}: {:?}", started.elapsed());
         rss.push(rss_mb());
     }
-    let fox = audio(&audio_file("fox16k.wav"));
+    let fox = fox();
     let calls: usize = std::env::var("MOQUI_M0B_CALLS")
         .ok()
         .and_then(|n| n.parse().ok())

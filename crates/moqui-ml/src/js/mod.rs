@@ -31,11 +31,11 @@
 //! (`require`), `convert` (arguments and typed arrays).
 //! docs/dev/JS-ML.md is the reference.
 
-/// A candle error as an operation's error naming `$name` and its operands, as a closure for `map_err`: the operands
+/// A tensor error as an operation's error naming `$name` and its operands, as a closure for `map_err`: the operands
 /// are read only when it fails.
 macro_rules! op_err {
     ($name:expr, $operands:expr) => {
-        |e: candle_core::Error| $crate::js::Fail::Ml($crate::Error::op($name, $operands, e))
+        |e: $crate::tensor::Error| $crate::js::Fail::Ml($crate::Error::op($name, $operands, e))
     };
 }
 
@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
-use candle_core::Device;
+use crate::tensor::Device;
 use quickjs_oxide::engine::api::core::{
     AccessorValue, CallableRef, Context, DescriptorField, FunctionOptions, Js, JsResult, JsString, NativeErrorKind,
     ObjectRef, OrdinaryPropertyDescriptor, PropertyKey, RuntimeError, Scope, Value,
@@ -116,20 +116,31 @@ pub type DeviceReport = Arc<dyn Fn(&Device) -> serde_json::Value + Send + Sync>;
 
 static DEVICE_REPORT: RwLock<Option<DeviceReport>> = RwLock::new(None);
 
-/// Replaces `ec.ml.devices()`'s answer for every runtime installed from now on, process-wide.
+/// Replaces `ec.ml.devices()`'s answer for every runtime installed from now on, process-wide. Its entries keep the
+/// default's fields (`name`, `kind`, `default`, `compiles`: the framework's scripts warm a `compiles` device at load).
 pub fn set_device_report(report: DeviceReport) {
     *DEVICE_REPORT.write().unwrap_or_else(PoisonError::into_inner) = Some(report);
 }
 
-/// The default device report: one entry per backend built in, the session's own marked `default`.
+/// The default device report: one entry per backend of the session's engine built in, the session's own marked
+/// `default`.
 fn device_report(device: &Device) -> serde_json::Value {
     if let Some(report) = DEVICE_REPORT.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
         return report(device);
     }
     let current = crate::device::device_name(device);
     let built = crate::device::built_with();
+    let backends: &[(&str, bool)] = match device.engine() {
+        crate::tensor::Engine::Candle => &[("cpu", built.cpu), ("metal", built.metal), ("cuda", built.cuda)],
+        crate::tensor::Engine::Burn => &[
+            ("cpu", built.burn),
+            ("cuda", built.burn_cuda),
+            ("vulkan", built.burn_vulkan),
+            ("metal", built.burn_metal),
+        ],
+    };
     let mut list = Vec::new();
-    for (name, on) in [("cpu", built.cpu), ("metal", built.metal), ("cuda", built.cuda)] {
+    for &(name, on) in backends {
         if !on {
             continue;
         }
@@ -142,7 +153,20 @@ fn device_report(device: &Device) -> serde_json::Value {
             "name": full,
             "kind": name,
             "default": current == full,
-            "accelerate": name == "cpu" && built.accelerate,
+            "accelerate": name == "cpu" && built.accelerate && device.engine() == crate::tensor::Engine::Candle,
+            // Burn's GPUs compile their kernels at run time (a model warms its common shapes at load)
+            "compiles": name != "cpu" && device.engine() == crate::tensor::Engine::Burn,
+        }));
+    }
+    // the session's own device when it is not the first of its kind (cuda:1): listed too, as the default
+    if !list.iter().any(|d| d["default"] == true) {
+        let kind = current.split(':').next().unwrap_or("cpu").to_string();
+        list.push(serde_json::json!({
+            "name": current,
+            "kind": kind,
+            "default": true,
+            "accelerate": false,
+            "compiles": !device.is_cpu() && device.engine() == crate::tensor::Engine::Burn,
         }));
     }
     serde_json::Value::Array(list)

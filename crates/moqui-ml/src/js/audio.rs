@@ -19,7 +19,7 @@
 
 use std::rc::Rc;
 
-use candle_core::{DType, Device, Tensor};
+use crate::tensor::{DType, Device, Tensor};
 use quickjs_oxide::engine::api::core::{Context, InitValue, JsResult, ObjectRef, Scope, Value};
 
 use super::convert::{arg_num, arg_tensor, get_bool, get_num, get_string, get_tensor, opts_at, typed_to_tensor};
@@ -55,7 +55,7 @@ fn stft_options(s: &mut Scope<'_>, o: Option<&ObjectRef>) -> Res<StftOptions> {
         Some(w) => Some(
             w.to_dtype(DType::F32)
                 .and_then(|w| w.flatten_all())
-                .and_then(|w| w.to_device(&Device::Cpu))
+                .and_then(|w| w.to_device(&w.device().host()))
                 .and_then(|w| w.to_vec1())
                 .map_err(op_err!("stft window", &[("window", &w)]))?,
         ),
@@ -88,7 +88,7 @@ fn to_pcm(t: &Tensor) -> Res<Vec<i16>> {
     let v: Vec<f32> = t
         .to_dtype(DType::F32)
         .and_then(|x| x.flatten_all())
-        .and_then(|x| x.to_device(&Device::Cpu))
+        .and_then(|x| x.to_device(&x.device().host()))
         .and_then(|x| x.to_vec1())
         .map_err(op_err!("resample", &[("input", t)]))?;
     Ok(v.iter().map(|&x| moqui_audio::to_i16(x)).collect())
@@ -97,7 +97,7 @@ fn to_pcm(t: &Tensor) -> Res<Vec<i16>> {
 fn from_pcm(pcm: &[i16], device: &Device) -> Res<Tensor> {
     let v: Vec<f32> = pcm.iter().map(|&x| f32::from(x) / 32768.0).collect();
     let n = v.len();
-    Tensor::from_vec(v, n, &Device::Cpu)
+    Tensor::from_vec(v, n, &device.host())
         .and_then(|t| t.to_device(device))
         .map_err(|e| Fail::Ml(crate::Error::op("audio", &[], e)))
 }
@@ -137,7 +137,7 @@ pub(crate) fn install(context: &mut Context, ml: &Rc<Ml>, target: &ObjectRef) ->
             )));
         }
         let out = moqui_audio::resample::resample(&to_pcm(&x)?, from, to);
-        let t = from_pcm(&out, x.device())?;
+        let t = from_pcm(&out, &x.device())?;
         wrap(s, ml, t)
     })?;
     func(context, ml, target, "mel_filterbank", 1, |s, ml| {

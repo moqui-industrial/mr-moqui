@@ -77,7 +77,8 @@ pub enum Isolation {
 }
 
 /// The engine's configuration: the facade maps the conf's `<ml enabled models-location model-roots download threads
-/// max-concurrent max-memory-mb idle-unload-minutes device isolation/>` onto it; the rest have no conf attribute yet.
+/// max-concurrent max-memory-mb idle-unload-minutes engine device isolation/>` onto it; the rest have no conf attribute
+/// yet.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub enabled: bool,
@@ -95,6 +96,8 @@ pub struct EngineConfig {
     pub max_memory_mb: u64,
     /// 0 unloads a session as soon as its caller lets it go.
     pub idle_unload_minutes: u64,
+    /// `ml@engine`: the tensor engine every session's device is of (plans/ML-Burn-Engine.md §2).
+    pub engine: crate::tensor::Engine,
     pub device: DeviceKind,
     pub isolation: Isolation,
     /// Waiting places in each mode's queue.
@@ -127,6 +130,7 @@ impl Default for EngineConfig {
             max_concurrent: 4,
             max_memory_mb: 0,
             idle_unload_minutes: 15,
+            engine: crate::tensor::Engine::Candle,
             device: DeviceKind::Auto,
             isolation: Isolation::InProcess,
             queue_depth: 32,
@@ -450,6 +454,11 @@ impl Engine {
     /// An engine with `config`; sizes the compute pool (once per process) and starts the idle unloader.
     pub fn new(config: EngineConfig, hooks: EngineHooks) -> Engine {
         let compute_threads = super::pool::init_compute_pool(config.threads);
+        // Burn's GPU kernels compiled once per machine, under the models (a resolved location: a relative one, the
+        // default a test leaves, keeps CubeCL's own)
+        if config.engine == crate::tensor::Engine::Burn && config.models_location.is_absolute() {
+            crate::device::set_kernel_cache(&config.models_location.join(".kernels"));
+        }
         let inner = Arc::new(Inner {
             config,
             hooks,
@@ -775,7 +784,7 @@ impl Inner {
         if files.is_empty() || !files.iter().all(|f| f.is_file()) {
             return spec.need;
         }
-        let cpu = device::device(self.device_kind(spec)).map_or(true, |d| d.is_cpu());
+        let cpu = device::device(self.config.engine, self.device_kind(spec)).map_or(true, |d| d.is_cpu());
         need_of_files(&files, spec.dtype.as_deref(), cpu, spec.need.working_bytes).unwrap_or(spec.need)
     }
 
@@ -966,7 +975,8 @@ impl Inner {
         need: &Need,
     ) -> Result<Sender<ToWorker>, SessionError> {
         let fail = |kind| SessionError::new(&spec.id, spec.mode, kind);
-        let device = device::device(self.device_kind(spec)).map_err(|e| fail(ErrorKind::Config(e.to_string())))?;
+        let device = device::device(self.config.engine, self.device_kind(spec))
+            .map_err(|e| fail(ErrorKind::Config(e.to_string())))?;
         let heap = script_heap_bytes(self.config.heap_floor_mb, need);
         let (tx, inbox) = mpsc::channel();
         let (loaded_tx, loaded): (Sender<Result<(), SessionError>>, Receiver<_>) = mpsc::channel();

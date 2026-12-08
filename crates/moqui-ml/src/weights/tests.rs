@@ -19,11 +19,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use candle_core::quantized::gguf_file::{self, Value};
-use candle_core::quantized::{GgmlDType, QTensor};
-use candle_core::{DType, Device, Module, Tensor};
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 
 use super::*;
+use crate::ops::linear::{Linear, LinearWeight};
+use crate::tensor::{save_safetensors, DType, Device, Tensor};
 use crate::testdata::{assert_close, dir};
+
+/// candle's tensor of a facade one, for candle's GGUF writer.
+fn candle(t: &Tensor) -> &candle_core::Tensor {
+    t.as_candle().expect("the tests make candle tensors")
+}
 
 /// A fresh directory under the system's temporary one, removed when dropped.
 struct Scratch(PathBuf);
@@ -43,6 +49,14 @@ impl Drop for Scratch {
     }
 }
 
+/// A load on the test device (either engine).
+fn test_opts() -> LoadOptions {
+    LoadOptions {
+        device: crate::testdata::test_device(),
+        ..Default::default()
+    }
+}
+
 fn tiny() -> PathBuf {
     dir("weights").join("tiny.safetensors")
 }
@@ -58,9 +72,13 @@ fn values(t: &Tensor) -> Vec<f32> {
 
 #[test]
 fn reads_the_reference_writers_file_at_f32() {
-    let sd = load(&[tiny()], &LoadOptions::default()).unwrap();
+    let sd = load(&[tiny()], &test_opts()).unwrap();
     assert_eq!(sd.format(), Format::Safetensors);
-    assert_eq!(sd.dtype(), DType::F32);
+    // f32 on a CPU; a GPU keeps the file's own (bf16, f16 and f32 here) where it computes in them
+    let cpu = crate::testdata::test_device().is_cpu();
+    if cpu {
+        assert_eq!(sd.dtype(), DType::F32);
+    }
     assert_eq!(
         sd.keys(),
         [
@@ -71,7 +89,8 @@ fn reads_the_reference_writers_file_at_f32() {
         ]
     );
     let w = sd.get("model.layers.0.weight").unwrap();
-    assert_eq!((w.dims(), w.dtype()), ([2usize, 3].as_slice(), DType::F32));
+    let file_dtype = if cpu { DType::F32 } else { DType::BF16 };
+    assert_eq!((w.dims(), w.dtype()), ([2usize, 3].as_slice(), file_dtype));
     assert_eq!(values(&w), [0.5, -1.25, 3.0, 2.0, -0.125, 1024.0]);
     assert_eq!(values(&sd.get("model.layers.0.bias").unwrap()), [1.5, -2.5]);
     let ids = sd.get("model.position_ids").unwrap();
@@ -82,7 +101,7 @@ fn reads_the_reference_writers_file_at_f32() {
 
 #[test]
 fn a_prefix_view_reads_by_the_short_names() {
-    let sd = load(&[tiny()], &LoadOptions::default()).unwrap();
+    let sd = load(&[tiny()], &test_opts()).unwrap();
     let layer = sd.prefix("model.layers.0");
     assert_eq!(layer.keys(), ["bias", "weight"]);
     assert!(layer.has("weight") && !layer.has("model.norm.weight"));
@@ -94,10 +113,10 @@ fn a_prefix_view_reads_by_the_short_names() {
 
 #[test]
 fn loads_at_a_requested_dtype_as_a_separate_copy() {
-    let f32s = load(&[tiny()], &LoadOptions::default()).unwrap();
+    let f32s = load(&[tiny()], &test_opts()).unwrap();
     let opts = LoadOptions {
         dtype: Some(DType::BF16),
-        ..Default::default()
+        ..test_opts()
     };
     let bf16 = load(&[tiny()], &opts).unwrap();
     assert_eq!(bf16.get("model.norm.weight").unwrap().dtype(), DType::BF16);
@@ -114,12 +133,12 @@ fn shards_are_read_through_their_index() {
     let d = &scratch.0;
     let a = Tensor::new(&[[1f32, 2.0], [3.0, 4.0]], &Device::Cpu).unwrap();
     let b = Tensor::new(&[5f32, 6.0, 7.0], &Device::Cpu).unwrap();
-    candle_core::safetensors::save(
+    save_safetensors(
         &HashMap::from([("a.weight", a.clone())]),
         d.join("model-00001-of-00002.safetensors"),
     )
     .unwrap();
-    candle_core::safetensors::save(
+    save_safetensors(
         &HashMap::from([("b.weight", b)]),
         d.join("model-00002-of-00002.safetensors"),
     )
@@ -130,7 +149,7 @@ fn shards_are_read_through_their_index() {
     });
     let index_path = d.join("model.safetensors.index.json");
     std::fs::write(&index_path, index.to_string()).unwrap();
-    let sd = load(std::slice::from_ref(&index_path), &LoadOptions::default()).unwrap();
+    let sd = load(std::slice::from_ref(&index_path), &test_opts()).unwrap();
     assert_eq!(sd.keys(), ["a.weight", "b.weight"]);
     assert_eq!(sd.files().len(), 2);
     assert_close(&sd.get("a.weight").unwrap(), &a, 0.0, 0.0, "shard a");
@@ -149,7 +168,7 @@ fn shards_are_read_through_their_index() {
     ] {
         let escape = serde_json::json!({"weight_map": {"a.weight": bad}});
         std::fs::write(&index_path, escape.to_string()).unwrap();
-        let err = load(std::slice::from_ref(&index_path), &LoadOptions::default())
+        let err = load(std::slice::from_ref(&index_path), &test_opts())
             .unwrap_err()
             .to_string();
         assert!(
@@ -164,9 +183,9 @@ fn the_cache_shares_frees_and_sees_a_changed_file() {
     let scratch = Scratch::new("cache");
     let path = scratch.0.join("model.safetensors");
     let first = Tensor::new(&[1f32, 2.0], &Device::Cpu).unwrap();
-    candle_core::safetensors::save(&HashMap::from([("w", first)]), &path).unwrap();
+    save_safetensors(&HashMap::from([("w", first)]), &path).unwrap();
     let files = [path.clone()];
-    let opts = LoadOptions::default();
+    let opts = test_opts();
     let one = load(&files, &opts).unwrap();
     let two = load(&files, &opts).unwrap();
     assert!(one.same_load(&two));
@@ -176,12 +195,12 @@ fn the_cache_shares_frees_and_sees_a_changed_file() {
 
     let held = load(&files, &opts).unwrap();
     let changed = Tensor::new(&[3f32, 4.0, 5.0], &Device::Cpu).unwrap();
-    candle_core::safetensors::save(&HashMap::from([("w", changed)]), &path).unwrap();
+    save_safetensors(&HashMap::from([("w", changed)]), &path).unwrap();
     let fresh = load(
         &files,
         &LoadOptions {
             verify: Verify::Sha256,
-            ..Default::default()
+            ..test_opts()
         },
     )
     .unwrap();
@@ -213,10 +232,14 @@ fn gguf_keeps_quantized_weights_quantized_with_its_metadata() {
     let path = scratch.0.join("tiny.gguf");
     let dense: Vec<f32> = (0..4 * 256).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
     let w = Tensor::from_vec(dense, (4, 256), &Device::Cpu).unwrap();
-    let q4k = QTensor::quantize(&w, GgmlDType::Q4K).unwrap();
-    let q8 = QTensor::quantize(&w.narrow(1, 0, 64).unwrap().contiguous().unwrap(), GgmlDType::Q8_0).unwrap();
+    let q4k = QTensor::quantize(candle(&w), GgmlDType::Q4K).unwrap();
+    let q8 = QTensor::quantize(
+        candle(&w.narrow(1, 0, 64).unwrap().contiguous().unwrap()),
+        GgmlDType::Q8_0,
+    )
+    .unwrap();
     let norm = QTensor::quantize(
-        &Tensor::new(&[1f32, 2.0, 3.0, 4.0], &Device::Cpu).unwrap(),
+        candle(&Tensor::new(&[1f32, 2.0, 3.0, 4.0], &Device::Cpu).unwrap()),
         GgmlDType::F32,
     )
     .unwrap();
@@ -240,12 +263,19 @@ fn gguf_keeps_quantized_weights_quantized_with_its_metadata() {
     .unwrap();
     drop(file);
 
-    let sd = load(&[path], &LoadOptions::default()).unwrap();
+    let on_candle = load(std::slice::from_ref(&path), &LoadOptions::default()).unwrap();
+    let sd = load(&[path], &test_opts()).unwrap();
     assert_eq!(sd.format(), Format::Gguf);
-    assert!(matches!(
-        sd.weight("blk.0.ffn_up.weight").unwrap(),
-        Weight::Quantized(_)
-    ));
+    // quantized on candle, dequantized at load on Burn (BE2), every tensor at the load's dtype
+    if crate::testdata::test_engine() == crate::device::Engine::Burn {
+        assert_eq!(sd.get("blk.0.ffn_up.weight").unwrap().dtype(), sd.dtype());
+        assert_eq!(sd.get("output_norm.weight").unwrap().dtype(), sd.dtype());
+    }
+    let quantized_here = matches!(sd.weight("blk.0.ffn_up.weight").unwrap(), Weight::Quantized(_));
+    assert_eq!(
+        quantized_here,
+        crate::testdata::test_engine() == crate::device::Engine::Candle
+    );
     assert!(matches!(sd.weight("output_norm.weight").unwrap(), Weight::Dense(_)));
     assert_eq!(sd.weight("blk.0.ffn_up.weight").unwrap().dims(), [4, 256]);
     assert_eq!(values(&sd.get("output_norm.weight").unwrap()), [1.0, 2.0, 3.0, 4.0]);
@@ -253,19 +283,26 @@ fn gguf_keeps_quantized_weights_quantized_with_its_metadata() {
     assert_eq!(sd.meta()["test.list"], serde_json::json!([1, 2]));
     assert_eq!(sd.meta()["general.architecture"], "qwen3");
 
-    // x @ w.T through the quantized weight, against the same with the dequantized weight.
+    // x @ w.T through the quantized weight on candle's CPU, against the same with the dequantized weight, and against
+    // the test device's weight (Burn's dequantized one)
     let x = Tensor::from_vec(
         (0..2 * 256).map(|i| (i % 7) as f32 / 7.0).collect(),
         (2, 256),
         &Device::Cpu,
     )
     .unwrap();
-    let mm = sd.matmul("blk.0.ffn_up.weight").unwrap();
-    assert!(matches!(mm, candle_core::quantized::QMatMul::QTensor(_)));
-    let quantized = mm.forward(&x).unwrap();
-    let reference = x.matmul(&sd.get("blk.0.ffn_up.weight").unwrap().t().unwrap()).unwrap();
+    let mm = on_candle.matmul("blk.0.ffn_up.weight").unwrap();
+    assert!(matches!(&mm, LinearWeight::Quantized(q) if matches!(q.as_qmatmul(), QMatMul::QTensor(_))));
+    let quantized = Linear::new(mm, None).forward(&x).unwrap();
+    let reference = x
+        .matmul(&on_candle.get("blk.0.ffn_up.weight").unwrap().t().unwrap())
+        .unwrap();
     assert_eq!(quantized.dims(), [2, 4]);
     assert_close(&quantized, &reference, 0.5, 0.02, "q4k matmul");
+    let here = Linear::new(sd.matmul("blk.0.ffn_up.weight").unwrap(), None)
+        .forward(&crate::testdata::on_test_device(&x))
+        .unwrap();
+    assert_close(&here, &quantized, 0.5, 0.02, "q4k matmul on the test device");
 }
 
 #[test]
@@ -297,7 +334,7 @@ fn every_file_must_resolve_inside_the_root() {
     std::fs::create_dir_all(&model).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let w = Tensor::new(&[1f32, 2.0], &Device::Cpu).unwrap();
-    candle_core::safetensors::save(&HashMap::from([("w", w)]), outside.join("real.safetensors")).unwrap();
+    save_safetensors(&HashMap::from([("w", w)]), outside.join("real.safetensors")).unwrap();
     let rooted = LoadOptions {
         root: Some(model.clone()),
         ..Default::default()
@@ -325,7 +362,7 @@ fn no_dtype_on_the_cpu_is_the_f32_load_and_sha256_is_a_check() {
     let scratch = Scratch::new("keys");
     let path = scratch.0.join("model.safetensors");
     let w = Tensor::new(&[1f32, 2.0], &Device::Cpu).unwrap();
-    candle_core::safetensors::save(&HashMap::from([("w", w)]), &path).unwrap();
+    save_safetensors(&HashMap::from([("w", w)]), &path).unwrap();
     let files = [path];
     let plain = load(&files, &LoadOptions::default()).unwrap();
     let f32s = load(
@@ -361,4 +398,31 @@ fn no_dtype_on_the_cpu_is_the_f32_load_and_sha256_is_a_check() {
     )
     .unwrap();
     assert!(again.same_load(&plain) && again.sha256().unwrap()[0] == hash);
+}
+
+/// candle's CPU and Burn's Flex are both `cpu`: the cache keys a load by its engine too, so a Flex load is its own,
+/// of Burn tensors, never candle's cached one.
+#[cfg(feature = "burn")]
+#[test]
+fn a_load_on_another_engine_is_its_own() {
+    let on_candle = load(&[tiny()], &LoadOptions::default()).unwrap();
+    let flex = LoadOptions {
+        device: Device::Burn(crate::tensor::burn_arm::BurnDevice::flex()),
+        ..Default::default()
+    };
+    let on_flex = load(&[tiny()], &flex).unwrap();
+    assert!(!on_flex.same_load(&on_candle) && !on_flex.same_files(&on_candle));
+    let w = on_flex.get("model.norm.weight").unwrap();
+    assert_eq!(w.engine(), crate::tensor::Engine::Burn);
+    assert_eq!(values(&w), values(&on_candle.get("model.norm.weight").unwrap()));
+    assert!(
+        load(&[tiny()], &flex).unwrap().same_load(&on_flex),
+        "a second Flex load is the first one's"
+    );
+    assert_eq!(
+        crate::device::device_key(&Device::Cpu),
+        "cpu",
+        "candle's keys are as they were"
+    );
+    assert_eq!(crate::device::device_key(&flex.device), "burn cpu");
 }

@@ -1,0 +1,213 @@
+/*
+ * This software is in the public domain under CC0 1.0 Universal plus a
+ * Grant of Patent License.
+ *
+ * To the extent possible under law, the author(s) have dedicated all
+ * copyright and related and neighboring rights to this software to the
+ * public domain worldwide. This software is distributed without any
+ * warranty.
+ *
+ * You should have received a copy of the CC0 Public Domain Dedication
+ * along with this software (see the LICENSE.md file). If not, see
+ * <http://creativecommons.org/publicdomain/zero/1.0/>.
+ */
+
+//! Tensors made on a device: filled (`zeros`, `ones`, `full`), ranges, random, from host data (`new`, `from_vec`,
+//! `from_slice`, `from_raw_buffer`), and joined (`cat`, `stack`). The engine is the device's: on Burn, host data is
+//! read through a candle CPU tensor (candle's shapes, dtypes and random numbers) and its bytes handed to Burn.
+
+#[cfg(feature = "burn")]
+use super::burn_arm::{BurnDevice, BurnTensor};
+use super::{
+    candle_all, DType, Device, Dim, Error, FloatDType, NdArray, Result, Shape, ShapeWithOneHole, Tensor, WithDType,
+};
+
+/// Where a tensor is made: a device of candle's or of Burn's.
+enum Target<'a> {
+    Candle(&'a candle_core::Device),
+    #[cfg(feature = "burn")]
+    Burn(&'a BurnDevice),
+}
+
+fn target(device: &Device) -> Target<'_> {
+    match device {
+        Device::Cpu => Target::Candle(&super::CANDLE_CPU),
+        Device::Candle(gpu) => Target::Candle(gpu.as_candle()),
+        #[cfg(feature = "burn")]
+        Device::Burn(d) => Target::Burn(d),
+    }
+}
+
+/// A tensor made on candle's CPU by `make`, on `device`: candle's own device makes it there, Burn's takes its bytes.
+#[inline]
+fn made(
+    device: &Device,
+    make: impl FnOnce(&candle_core::Device) -> candle_core::Result<candle_core::Tensor>,
+) -> Result<Tensor> {
+    match target(device) {
+        Target::Candle(d) => Ok(Tensor::Candle(make(d)?)),
+        #[cfg(feature = "burn")]
+        Target::Burn(d) => Ok(Tensor::Burn(BurnTensor::from_candle_cpu(
+            &make(&super::CANDLE_CPU)?,
+            d,
+        )?)),
+    }
+}
+
+impl Tensor {
+    #[inline]
+    pub fn zeros<S: Into<Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Tensor> {
+        match target(device) {
+            Target::Candle(d) => Ok(Tensor::Candle(candle_core::Tensor::zeros(shape, dtype.to_candle(), d)?)),
+            #[cfg(feature = "burn")]
+            Target::Burn(d) => Ok(Tensor::Burn(BurnTensor::filled(shape.into().dims(), dtype, 0.0, d)?)),
+        }
+    }
+
+    #[inline]
+    pub fn ones<S: Into<Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Tensor> {
+        match target(device) {
+            Target::Candle(d) => Ok(Tensor::Candle(candle_core::Tensor::ones(shape, dtype.to_candle(), d)?)),
+            #[cfg(feature = "burn")]
+            Target::Burn(d) => Ok(Tensor::Burn(BurnTensor::filled(shape.into().dims(), dtype, 1.0, d)?)),
+        }
+    }
+
+    /// A tensor of `value` at its type's dtype.
+    #[inline]
+    pub fn full<T: WithDType, S: Into<Shape>>(value: T, shape: S, device: &Device) -> Result<Tensor> {
+        match target(device) {
+            Target::Candle(d) => Ok(Tensor::Candle(candle_core::Tensor::full(value, shape, d)?)),
+            #[cfg(feature = "burn")]
+            Target::Burn(d) => Ok(Tensor::Burn(BurnTensor::filled(
+                shape.into().dims(),
+                <T as WithDType>::dtype(),
+                value.to_f64(),
+                d,
+            )?)),
+        }
+    }
+
+    #[inline]
+    pub fn zeros_like(&self) -> Result<Tensor> {
+        match self {
+            Tensor::Candle(t) => Ok(Tensor::Candle(t.zeros_like()?)),
+            #[cfg(feature = "burn")]
+            Tensor::Burn(t) => Ok(Tensor::Burn(BurnTensor::filled(t.dims(), t.dtype(), 0.0, &t.device())?)),
+        }
+    }
+
+    #[inline]
+    pub fn ones_like(&self) -> Result<Tensor> {
+        match self {
+            Tensor::Candle(t) => Ok(Tensor::Candle(t.ones_like()?)),
+            #[cfg(feature = "burn")]
+            Tensor::Burn(t) => Ok(Tensor::Burn(BurnTensor::filled(t.dims(), t.dtype(), 1.0, &t.device())?)),
+        }
+    }
+
+    /// `start`, `start + 1`, … below `end`.
+    #[inline]
+    pub fn arange<T: WithDType>(start: T, end: T, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::arange(start, end, d))
+    }
+
+    #[inline]
+    pub fn arange_step<T: WithDType>(start: T, end: T, step: T, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::arange_step(start, end, step, d))
+    }
+
+    /// Uniform values in `[lo, up)`.
+    #[inline]
+    pub fn rand<S: Into<Shape>, T: FloatDType>(lo: T, up: T, shape: S, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::rand(lo, up, shape, d))
+    }
+
+    /// Normal values of `mean` and `std`.
+    #[inline]
+    pub fn randn<S: Into<Shape>, T: FloatDType>(mean: T, std: T, shape: S, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::randn(mean, std, shape, d))
+    }
+
+    /// A tensor of a host scalar, array or nested arrays, in their shape.
+    #[inline]
+    pub fn new<A: NdArray>(array: A, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::new(array, d))
+    }
+
+    /// A tensor that takes `data`'s elements, in `shape`.
+    #[inline]
+    pub fn from_vec<S: ShapeWithOneHole, T: WithDType>(data: Vec<T>, shape: S, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::from_vec(data, shape, d))
+    }
+
+    #[inline]
+    pub fn from_slice<S: ShapeWithOneHole, T: WithDType>(data: &[T], shape: S, device: &Device) -> Result<Tensor> {
+        made(device, |d| candle_core::Tensor::from_slice(data, shape, d))
+    }
+
+    /// A tensor of `dtype` from its elements' little-endian bytes.
+    #[inline]
+    pub fn from_raw_buffer(data: &[u8], dtype: DType, shape: &[usize], device: &Device) -> Result<Tensor> {
+        match target(device) {
+            Target::Candle(d) => Ok(Tensor::Candle(candle_core::Tensor::from_raw_buffer(
+                data,
+                dtype.to_candle(),
+                shape,
+                d,
+            )?)),
+            #[cfg(feature = "burn")]
+            Target::Burn(d) => Ok(Tensor::Burn(BurnTensor::from_bytes(data, dtype, shape, d)?)),
+        }
+    }
+
+    /// `args` joined along `dim`, which each has.
+    #[inline]
+    pub fn cat<A: AsRef<Tensor>, D: Dim>(args: &[A], dim: D) -> Result<Tensor> {
+        if let Some(ts) = candle_all(args.iter().map(AsRef::as_ref)) {
+            return Ok(Tensor::Candle(candle_core::Tensor::cat(&ts, dim)?));
+        }
+        #[cfg(feature = "burn")]
+        if let Some(ts) = burn_all(args.iter().map(AsRef::as_ref)) {
+            return Ok(Tensor::Burn(BurnTensor::cat(&ts, dim)?));
+        }
+        Err(mixed_list("cat", args))
+    }
+
+    /// `args` stacked along a new dim `dim`.
+    #[inline]
+    pub fn stack<A: AsRef<Tensor>, D: Dim>(args: &[A], dim: D) -> Result<Tensor> {
+        if let Some(ts) = candle_all(args.iter().map(AsRef::as_ref)) {
+            return Ok(Tensor::Candle(candle_core::Tensor::stack(&ts, dim)?));
+        }
+        #[cfg(feature = "burn")]
+        if let Some(ts) = burn_all(args.iter().map(AsRef::as_ref)) {
+            return Ok(Tensor::Burn(BurnTensor::stack(&ts, dim)?));
+        }
+        Err(mixed_list("stack", args))
+    }
+}
+
+/// The Burn tensors of a list, `None` when one is of another engine.
+#[cfg(feature = "burn")]
+fn burn_all<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> Option<Vec<&'a BurnTensor>> {
+    ts.into_iter()
+        .map(|t| match t {
+            Tensor::Burn(b) => Some(b),
+            Tensor::Candle(_) => None,
+        })
+        .collect()
+}
+
+/// The error of an operation over a list of tensors of two engines.
+fn mixed_list<A: AsRef<Tensor>>(op: &str, args: &[A]) -> Error {
+    let all: Vec<&Tensor> = args.iter().map(AsRef::as_ref).collect();
+    Error::mixed(op, &all)
+}
+
+impl AsRef<Tensor> for Tensor {
+    #[inline]
+    fn as_ref(&self) -> &Tensor {
+        self
+    }
+}

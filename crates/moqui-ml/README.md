@@ -1,11 +1,22 @@
 # moqui-ml
 
 The machine learning engine's native core ([Machine-Learning](../../plans/Machine-Learning.md) §2.1, §2.1.1, phase
-M5): candle and the small set of native operations model scripts call through `ec.ml`. No framework dependency, so the
-server, the desktop app and the Android app link it. Functions take and give `candle_core::Tensor`s with PyTorch's
-layouts and meaning; an `Error` names the operation, its operands' shapes and dtypes, and why.
+M5): a tensor engine and the small set of native operations model scripts call through `ec.ml`. No framework
+dependency, so the server, the desktop app and the Android app link it. Functions take and give `tensor::Tensor`s with
+PyTorch's layouts and meaning; an `Error` names the operation, its operands' shapes and dtypes, and why.
 
-- `src/device.rs`: the CPU, Metal and CUDA as built (features `metal`, `cuda`, `accelerate`; never `mkl`), and `auto`.
+- `src/tensor`: the one tensor type the crate uses ([ML-Burn-Engine](../../plans/ML-Burn-Engine.md) §2): `Tensor`,
+  `DType`, `Device` and the shape vocabulary with candle's names and semantics, an engine enum of candle's arm and,
+  with the `burn` feature, Burn's (`src/tensor/burn_arm`: the dispatch backend's tensor with candle's checks, dtypes
+  and errors). A device carries its engine; two engines in one operation are an error. What reaches past the facade
+  into candle (the CPU fast paths' storage reads, `snake`'s `CustomOp1`, quantized weights, the GGUF reader) goes
+  through `Tensor::as_candle`, `Tensor::from_candle` and the `Tensor::Candle` arm. On Burn the fused blocks take
+  their general paths (Burn's own convolution and, where it gives the same answer, its attention), `slice_assign`
+  writes a key/value cache's buffer in place, and a GGUF is dequantized at load.
+
+- `src/device.rs`: the engine (`ml@engine`, candle or burn) and its devices as built: on candle the CPU, Metal and
+  CUDA (features `metal`, `cuda`, `accelerate`; never `mkl`), on Burn Flex, CUDA, Vulkan and Metal (features
+  `burn`, `burn-cuda`, `burn-vulkan`, `burn-metal`); and `auto`.
 - `src/weights`: safetensors (single, or sharded through `model.safetensors.index.json`) and GGUF into a `StateDict`
   (`get`, `prefix`, `has`, `keys`, `meta`, `matmul`). Floating point tensors load at f32 on the CPU unless a dtype is
   asked for; GGUF's quantized tensors stay quantized for `QMatMul`. A process-wide cache keyed by canonical path, size,
@@ -45,9 +56,14 @@ The crate builds at opt-level 3 in dev and test (`.cargo/config.toml`), as its a
 cargo test -p moqui-ml                                  # the regression tests, on fixtures in testdata/
 cargo test -p moqui-ml -- --ignored                     # opt-in: the real Qwen3 vocabularies, weights and audio
 cargo test -p moqui-ml --features metal -- --ignored    # and the fused blocks on Metal
+MOQUI_ML_TEST_ENGINE=burn cargo test -p moqui-ml --features burn --lib      # the lib tests on Burn's Flex
+MOQUI_ML_TEST_ENGINE=burn MOQUI_ML_TEST_DEVICE=vulkan cargo test -p moqui-ml --features burn-vulkan --lib
+MOQUI_ML_TEST_ENGINE=burn MOQUI_ML_TEST_DEVICE=metal cargo test -p moqui-ml --features burn-metal --lib   # on a Mac
 cargo test -p moqui-ml --test qwen3_text                # the framework's Qwen3 text scripts (tests/qwen3_text.rs)
 cargo test -p moqui-ml --test qwen3_asr                 # the speech to text script (tests/qwen3_asr.rs)
 cargo test -p moqui-ml --test qwen3_tts                 # the framework's text to speech script (tests/qwen3_tts.rs)
+MOQUI_ML_TEST_ENGINE=burn cargo test -p moqui-ml --features burn-metal --test qwen3_text -- --ignored --nocapture
+cargo test -p moqui-ml --features burn-metal --test kernel_cache   # Burn's kernels kept under the models location
 cargo test -p moqui-ml --release --test candle_bench -- --ignored --nocapture   # timings of candle's CPU matmul
 cargo test -p moqui-ml --release --test decoder_bench -- --ignored --nocapture  # a decoder step's projections and layer
 ```
@@ -58,6 +74,17 @@ The catalog, store, session and engine design and settings, and the framework's 
 `tests/qwen3_audio_libs.rs` runs the framework's audio libraries (`runtime/components/base/framework/ml/lib`, see
 [JS-ML, Libraries](../../docs/dev/JS-ML.md#libraries)) on tiny random weights, and with `--ignored` on the real ones
 against `testdata/qwen3_audio`, printing timings (`MOQUI_ML_TEST_DEVICE=metal` with `--features metal` for the GPU).
+
+The model tests (`tests/qwen3_*.rs`, `tests/m0b.rs`) share `tests/common`: the engine from `MOQUI_ML_TEST_ENGINE`,
+the tiny-weight tests on `MOQUI_ML_TEST_DEVICE`, and the real models on every device of that engine this build has
+(on Burn Flex, and Metal, Vulkan and CUDA in their features' builds), or on `MOQUI_ML_TEST_DEVICE`'s alone when it
+names a GPU.
+
+`MOQUI_ML_TEST_ENGINE` (`candle`, the default, or `burn`) and `MOQUI_ML_TEST_DEVICE` (`cpu`, the default, `cuda`,
+`vulkan`, `metal`) choose the device of the lib tests (`ec.ml`'s, the fused blocks', the weights' and the Burn arm's own:
+fixtures and inputs made there, references on candle's CPU); a check of candle's own CPU path runs on candle alone.
+Burn's CUDA needs `PATH` to hold the CUDA toolkit's `bin`
+to build, and compiles its kernels at run time.
 
 The opt-in tests need `runtime/models/qwen3-asr-0.6b`, `runtime/models/qwen3-embedding-0.6b`,
 `runtime/models/qwen3-reranker-0.6b`, `runtime/models/qwen3-tts-0.6b-customvoice` and `target/ml-ref/audio/fox16k.wav`.

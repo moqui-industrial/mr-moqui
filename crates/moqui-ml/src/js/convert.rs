@@ -17,11 +17,12 @@
 //! buffer's bytes as the elements without an intermediate copy, and a CPU tensor's storage is given to the new
 //! `ArrayBuffer` as bytes).
 
-use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
+use candle_core::{CpuStorage, Storage};
 use quickjs_oxide::engine::api::core::{InitValue, JsBigInt, ObjectRef, PropertyKey, Scope, TypedArrayKind, Value};
 
 use super::tensor::TensorBox;
 use super::{key, Fail, Ml, Res};
+use crate::tensor::{self, DType, Device, Tensor};
 
 /// A binary operation's other side: a tensor or a number (a boolean is 0 or 1).
 pub(crate) enum Operand {
@@ -241,7 +242,7 @@ pub(crate) fn numbers_of(s: &mut Scope<'_>, value: &Value, what: &str) -> Res<Ve
             if let Some(t) = tensor_of(s, value, what)? {
                 return t
                     .flatten_all()
-                    .and_then(|t| t.to_device(&Device::Cpu))
+                    .and_then(|t| t.to_device(&t.device().host()))
                     .and_then(|t| t.to_dtype(DType::F64))
                     .and_then(|t| t.to_vec1::<f64>())
                     .map_err(|e| Fail::Error(format!("{what}: {e}")));
@@ -341,10 +342,11 @@ pub(crate) fn is_dtype_name(name: &str) -> bool {
     parse_dtype(name).is_ok()
 }
 
-/// The device named (`cpu`, `metal`, `cuda:1`, `auto`); the session's own when it is the same.
+/// The device named (`cpu`, `metal`, `cuda:1`, `vulkan`, `auto`) of the session's engine; the session's own when it is
+/// the same.
 pub(crate) fn parse_device(ml: &Ml, name: &str) -> Res<Device> {
     let kind = crate::device::DeviceKind::parse(name)?;
-    let device = crate::device::device(kind)?;
+    let device = crate::device::device(ml.env.device.engine(), kind)?;
     if device.same_device(&ml.env.device) {
         return Ok(ml.env.device.clone());
     }
@@ -417,43 +419,20 @@ pub(crate) fn typed_to_tensor(
         None => vec![length],
     };
     let size = from.size_in_bytes();
+    let host = device.host();
     let made = s.with_array_buffer_bytes(&buffer, |bytes| {
         let end = offset + length * size;
         let Some(bytes) = bytes.get(offset..end) else {
             return Err(Fail::Range("the typed array is outside its buffer".to_string()));
         };
         let built = match from {
-            DType::F32 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, f32>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            DType::F64 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, f64>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            DType::I32 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, i32>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            DType::I16 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, i16>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            DType::U32 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, u32>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            DType::I64 => Tensor::from_vec(
-                bytemuck::pod_collect_to_vec::<u8, i64>(bytes),
-                dims.as_slice(),
-                &Device::Cpu,
-            ),
-            _ => Tensor::from_vec(bytes.to_vec(), dims.as_slice(), &Device::Cpu),
+            DType::F32 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, f32>(bytes), dims.as_slice(), &host),
+            DType::F64 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, f64>(bytes), dims.as_slice(), &host),
+            DType::I32 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, i32>(bytes), dims.as_slice(), &host),
+            DType::I16 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, i16>(bytes), dims.as_slice(), &host),
+            DType::U32 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, u32>(bytes), dims.as_slice(), &host),
+            DType::I64 => Tensor::from_vec(bytemuck::pod_collect_to_vec::<u8, i64>(bytes), dims.as_slice(), &host),
+            _ => Tensor::from_vec(bytes.to_vec(), dims.as_slice(), &host),
         };
         built.map_err(|e| Fail::Error(format!("tensor: {e}")))
     })??;
@@ -461,7 +440,7 @@ pub(crate) fn typed_to_tensor(
         Some(d) if d != from => made.to_dtype(d).map_err(|e| Fail::Error(format!("tensor: {e}")))?,
         _ => made,
     };
-    let made = if device.is_cpu() {
+    let made = if made.on_device(device) {
         made
     } else {
         made.to_device(device)
@@ -487,16 +466,16 @@ fn dtype_kind(dtype: DType) -> (TypedArrayKind, DType) {
 /// into the new buffer.
 pub(crate) fn tensor_to_typed(s: &mut Scope<'_>, t: &Tensor) -> Res<Value> {
     let (kind, dtype) = dtype_kind(t.dtype());
-    let fail = |e: candle_core::Error| Fail::Ml(crate::Error::op("to_array", &[("input", t)], e));
+    let fail = |e: tensor::Error| Fail::Ml(crate::Error::op("to_array", &[("input", t)], e));
     let mut cpu = t.clone();
     if cpu.dtype() != dtype {
         cpu = cpu.to_dtype(dtype).map_err(fail)?;
     }
-    if !cpu.device().is_cpu() {
-        cpu = cpu.to_device(&Device::Cpu).map_err(fail)?;
-    }
+    // the candle escape: one copy from candle's CPU storage into the new buffer (a GPU's or Burn's tensor is read into
+    // a candle CPU tensor first)
+    let mut cpu = cpu.to_host_candle().map_err(fail)?;
     if !cpu.is_contiguous() {
-        cpu = cpu.contiguous().map_err(fail)?;
+        cpu = cpu.contiguous().map_err(|e| fail(e.into()))?;
     }
     let n = cpu.elem_count();
     let buffer = {
@@ -537,7 +516,7 @@ pub(crate) fn nested_to_tensor(s: &mut Scope<'_>, value: &Value, dtype: Option<D
     } else {
         DType::F32
     });
-    Tensor::from_vec(data, shape.as_slice(), &Device::Cpu)
+    Tensor::from_vec(data, shape.as_slice(), &device.host())
         .and_then(|t| t.to_dtype(dtype))
         .and_then(|t| t.to_device(device))
         .map_err(|e| Fail::Error(format!("tensor: {e}")))
@@ -597,10 +576,10 @@ fn check_leaf(shape: &[usize], depth: usize) -> Res<()> {
 
 /// A tensor as nested arrays of numbers (a 0-d tensor as a number), as `tolist()` gives it.
 pub(crate) fn tolist(s: &mut Scope<'_>, t: &Tensor) -> Res<Value> {
-    let fail = |e: candle_core::Error| Fail::Ml(crate::Error::op("tolist", &[("input", t)], e));
+    let fail = |e: tensor::Error| Fail::Ml(crate::Error::op("tolist", &[("input", t)], e));
     let flat: Vec<f64> = t
         .flatten_all()
-        .and_then(|f| f.to_device(&Device::Cpu))
+        .and_then(|f| f.to_device(&f.device().host()))
         .and_then(|f| f.to_dtype(DType::F64))
         .and_then(|f| f.to_vec1())
         .map_err(fail)?;

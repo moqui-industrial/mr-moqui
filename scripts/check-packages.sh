@@ -7,7 +7,7 @@
 # joins) and with only XMPP (xmpp, without the call media) and with only the LAN path (lan), the vault crate natively and as its wasm module (whose
 # tree must hold no getrandom), and the framework with none (what the browser build links); the entity crate alone (without the test-support the workspace's tests turn on); the report crate without
 # xlsx (as the browser links it); the dev kit without its file watcher (as Lite links it); the Tools crate alone (on
-# moqui-core with only the features it asks for); the channels crate without mesh radios; the mesh crate with only its helper protocol; the Overture crate alone (its tests, which no host feature set builds); the audio crate alone; the machine learning crate alone (its CPU build, and its CUDA build where the CUDA toolkit is); the drivers with no
+# moqui-core with only the features it asks for); the channels crate without mesh radios; the mesh crate with only its helper protocol; the Overture crate alone (its tests, which no host feature set builds); the audio crate alone; the machine learning crate alone (its CPU build, its Burn engine on Flex, Vulkan and (on macOS) Metal, and its CUDA builds, candle's and Burn's, where the CUDA toolkit is); the drivers with no
 # database client, with their tests; the mail crate without imap (the send half alone, as Lite links it); the
 # terminal client on its own feature sets (the model alone is what moqui-core's tests link); the lib crate with only its
 # container driver and its fake engine (docker-fake), with its tests and opt-in test; then the scripted TUI
@@ -55,6 +55,23 @@ if grep -E '^(getrandom|wasm-bindgen) ' <<<"$vault_tree"; then
     echo "the vault's wasm module links the crates above; it must take its randomness from the page" >&2
     exit 1
 fi
+# The deserializers moqui-core's lock guard lets Burn's crates name (untrusted_data_is_deserialized_only_into_plain_
+# values_and_fixed_types; plans/ML-Burn-Engine.md §5, open point 6) stay as it allows them, in the graph of every
+# feature on every target (resolved only, so the CUDA and Vulkan features need no SDK here): rmp-serde never built
+# (Burn's remote backend off), ciborium built only under burn-pack, burn-cubecl-fusion and cubecl-environment.
+echo "== cargo tree --workspace --all-features --target all: no rmp-serde; ciborium by Burn's crates alone" >&2
+rmp_tree=$(cargo tree --workspace --all-features --target all -e normal -i rmp-serde 2>/dev/null || true)
+if grep -q '^rmp-serde v' <<<"$rmp_tree"; then
+    echo "$rmp_tree" >&2
+    echo "rmp-serde is built (above): Burn's remote backend, or another crate, brings it in" >&2
+    exit 1
+fi
+cbor_by=$(cargo tree --workspace --all-features --target all -e normal -i ciborium --depth 1 --prefix none --format '{p}' \
+    2>/dev/null | sed 1d | awk '{print $1}' | sort -u)
+if grep -vxE 'burn-pack|burn-cubecl-fusion|cubecl-environment' <<<"$cbor_by" | grep .; then
+    echo "ciborium is built by the crates above, not only by Burn's (burn-pack, burn-cubecl-fusion, cubecl-environment)" >&2
+    exit 1
+fi
 run -p moqui-core --no-default-features --all-targets "$@"
 run -p moqui-entity --all-targets "$@"
 run -p moqui-report --no-default-features --all-targets "$@"
@@ -65,6 +82,16 @@ run -p moqui-maps --all-targets "$@"
 run -p moqui-audio --all-targets "$@"
 # The machine learning engine's native core alone, CPU only as the packages build it (plans/Machine-Learning.md §2.1.1).
 run -p moqui-ml --all-targets "$@"
+# its Burn engine (plans/ML-Burn-Engine.md), in no package yet: Flex alone, with CubeCL's Vulkan, and on macOS with its
+# Metal
+run -p moqui-ml --features burn --all-targets "$@"
+# Vulkan on macOS needs the Vulkan SDK (MoltenVK) to build: there it is linted where VULKAN_SDK is set
+if [ "$(uname -s)" != Darwin ] || [ -n "${VULKAN_SDK:-}" ]; then
+    run -p moqui-ml --features burn-vulkan --all-targets "$@"
+fi
+if [ "$(uname -s)" = Darwin ]; then
+    run -p moqui-ml --features burn-metal --all-targets "$@"
+fi
 # its CUDA build (an operator's own, plans/Machine-Learning.md D19) where the CUDA toolkit is: candle's kernels and
 # cudarc's build need nvcc on the PATH
 nvcc_dir=""
@@ -77,6 +104,8 @@ elif [ -x /usr/local/cuda/bin/nvcc ]; then
 fi
 if [ -n "$nvcc_dir" ]; then
     PATH="$nvcc_dir:$PATH" run -p moqui-ml --features cuda --all-targets "$@"
+    # Burn's CUDA (compiled at run time with NVRTC; its LLVM is downloaded prebuilt at build time)
+    PATH="$nvcc_dir:$PATH" run -p moqui-ml --features burn-cuda --all-targets "$@"
 fi
 run -p moqui-channels --no-default-features --all-targets "$@"
 # The iMessage adapter alone (plans/archive/Comms-Messaging2.md §5).
