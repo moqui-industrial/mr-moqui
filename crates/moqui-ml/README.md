@@ -1,7 +1,7 @@
 # moqui-ml
 
-The machine learning engine's native core ([Machine-Learning](../../plans/Machine-Learning.md) §2.1, §2.1.1, phase
-M5): a tensor engine and the small set of native operations model scripts call through `ec.ml`. No framework
+The machine learning engine's native core ([Machine-Learning](../../plans/archive/Machine-Learning.md) §2.1, §2.1.1,
+phase M5): a tensor engine and the small set of native operations model scripts call through `ec.ml`. No framework
 dependency, so the server, the desktop app and the Android app link it. Functions take and give `tensor::Tensor`s with
 PyTorch's layouts and meaning; an `Error` names the operation, its operands' shapes and dtypes, and why.
 
@@ -19,9 +19,16 @@ PyTorch's layouts and meaning; an `Error` names the operation, its operands' sha
   `burn`, `burn-cuda`, `burn-vulkan`, `burn-metal`); and `auto`.
 - `src/weights`: safetensors (single, or sharded through `model.safetensors.index.json`) and GGUF into a `StateDict`
   (`get`, `prefix`, `has`, `keys`, `meta`, `matmul`). Floating point tensors load at f32 on the CPU unless a dtype is
-  asked for; GGUF's quantized tensors stay quantized for `QMatMul`. A process-wide cache keyed by canonical path, size,
-  modified time and a header hash shares one copy between sessions (the whole file's SHA-256 is a check when asked).
-  Every file, shards included, must resolve inside `LoadOptions::root` when given. Pickles are refused.
+  asked for; GGUF's quantized tensors stay quantized for `QMatMul`. A quantizing load (`quantize`, candle's CPU) reads
+  each tensor at its first use and holds a linear weight only at q8_0, quantized from the file's bytes; `only` keeps
+  the tensors under a prefix. A process-wide cache keyed by canonical path, size, modified time, a header hash, the
+  dtype, device, quantization and prefix shares one copy between sessions (the whole file's SHA-256 is a check when
+  asked).
+  Every file, shards included, must resolve inside `LoadOptions::root` when given. Pickles are refused. A llama, Qwen2
+  or Qwen3 GGUF reads by transformers' names, a Llama's Q and K rows unpermuted, with `StateDict::config` the
+  `config.json` its metadata stands for (`src/weights/hf.rs`, plans §2.11).
+- `src/grammar`: output held to a JSON schema or a tool call (`ec.ml.Grammar`): the schema subset tool calls use,
+  compiled to a pushdown matcher over bytes, and the mask of a step's logits by a trie of the vocabulary's token bytes.
 - `src/tokenizer.rs`: Hugging Face tokenizers (fancy-regex, no C) from `tokenizer.json`, from `vocab.json` and
   `merges.txt` with `tokenizer_config.json`'s added tokens (as Qwen3-ASR and Qwen3-TTS ship), or from a GGUF's `gpt2`
   vocabulary.
@@ -62,6 +69,8 @@ MOQUI_ML_TEST_ENGINE=burn MOQUI_ML_TEST_DEVICE=metal cargo test -p moqui-ml --fe
 cargo test -p moqui-ml --test qwen3_text                # the framework's Qwen3 text scripts (tests/qwen3_text.rs)
 cargo test -p moqui-ml --test qwen3_asr                 # the speech to text script (tests/qwen3_asr.rs)
 cargo test -p moqui-ml --test qwen3_tts                 # the framework's text to speech script (tests/qwen3_tts.rs)
+cargo test -p moqui-ml --test chat                      # GGUFs on lib/transformer.js and ml/chat.js (tests/chat.rs)
+cargo test -p moqui-ml --release --test chat -- --ignored --nocapture   # the real Qwen3 GGUFs, and their timings
 MOQUI_ML_TEST_ENGINE=burn cargo test -p moqui-ml --features burn-metal --test qwen3_text -- --ignored --nocapture
 cargo test -p moqui-ml --features burn-metal --test kernel_cache   # Burn's kernels kept under the models location
 cargo test -p moqui-ml --release --test candle_bench -- --ignored --nocapture   # timings of candle's CPU matmul
@@ -87,11 +96,22 @@ Burn's CUDA needs `PATH` to hold the CUDA toolkit's `bin`
 to build, and compiles its kernels at run time.
 
 The opt-in tests need `runtime/models/qwen3-asr-0.6b`, `runtime/models/qwen3-embedding-0.6b`,
-`runtime/models/qwen3-reranker-0.6b`, `runtime/models/qwen3-tts-0.6b-customvoice` and `target/ml-ref/audio/fox16k.wav`.
+`runtime/models/qwen3-reranker-0.6b` and `runtime/models/qwen3-tts-0.6b-customvoice`. The speech they hear is committed
+in `testdata/audio` (a public domain reading and a voice of Qwen3-TTS; its `NOTICE` says where each is from).
 The fixtures are made once, outside the tests, by the scripts in `testdata/gen` with the reference environment
-(PyTorch, torchaudio, librosa, transformers); `--real` also writes the opt-in tests' summaries from the real models:
+(PyTorch, torchaudio, librosa, transformers, `qwen-asr`, `qwen-tts`); `--real` also writes the opt-in tests' summaries
+from the real models. The environment (Python 3.12; `qwen-tts` pins another transformers than `qwen-asr`, so it goes
+in without its dependencies):
 
 ```sh
+uv venv --python 3.12 target/ml-ref/venv
+uv pip install --python target/ml-ref/venv/bin/python torch torchaudio qwen-asr librosa soundfile \
+    sentence-transformers tokenizers safetensors numpy accelerate einops onnxruntime sox gguf
+uv pip install --python target/ml-ref/venv/bin/python --no-deps qwen-tts
+```
+
+```sh
+target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/recordings.py [<mp3>] [fogg] [ryan] # testdata/audio
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/ops.py
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/audio.py [--real]
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/tokenizer.py [--real]
@@ -102,4 +122,5 @@ target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_text.py [
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_audio_libs.py  # needs the ASR and TTS models
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_asr.py   # qwen_asr's transcripts
 target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/qwen3_tts.py         # needs the TTS model
+target/ml-ref/venv/bin/python -I -B crates/moqui-ml/testdata/gen/chat_gguf.py [--real] # needs `gguf`; --real the 1.7B GGUF
 ```

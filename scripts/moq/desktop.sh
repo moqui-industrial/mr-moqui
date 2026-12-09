@@ -82,13 +82,14 @@ need_cef_build_tools() {
 }
 
 task_desktop() {
-    local command=dev release=
+    local command=dev release= with_gpl_helper=
     local -a cargo_args
     cargo_args=()
     while [ $# -gt 0 ]; do
         case $1 in
             dev | build) command=$1 ;;
             --release) release=1 ;;
+            --with-gpl-helper) with_gpl_helper=1 ;;
             --)
                 shift
                 cargo_args+=("$@")
@@ -124,7 +125,16 @@ task_desktop() {
         stage_client_shell "$ROOT/target/desktop-shell"
         stage_desktop_sidecar "$ROOT/target/desktop-bin"
         stage_desktop_notices "$app/Cargo.lock" "$ROOT/target/desktop-notices"
-        tauri_args+=(--config '{"bundle":{"resources":{"../../target/desktop-runtime/":"runtime/","../../target/desktop-shell/":"shell-assets/","../../target/desktop-notices/":"notices/"},"externalBin":["../../target/desktop-bin/moqui"]}}')
+        # the GPL helper beside the sidecar, where the server looks for it, only when asked (--with-gpl-helper,
+        # MOQ_PACKAGE_GPL_HELPER=1; off until plans/Media.md open point 1 is settled), its source offer in the notices
+        local external='"../../target/desktop-bin/moqui"'
+        if gpl_helper_packaged "$with_gpl_helper"; then
+            stage_desktop_gpl_helper "$ROOT/target/desktop-bin" "$ROOT/target/desktop-notices"
+            external="$external,\"../../target/desktop-bin/mr-gpl-helper\""
+        else
+            run_cmd rm -f "$ROOT/target/desktop-bin"/mr-gpl-helper-* "$ROOT/target/desktop-notices/mr-gpl-helper-SOURCE-OFFER.txt"
+        fi
+        tauri_args+=(--config '{"bundle":{"resources":{"../../target/desktop-runtime/":"runtime/","../../target/desktop-shell/":"shell-assets/","../../target/desktop-notices/":"notices/"},"externalBin":['"$external"']}}')
         local updater
         updater=$(desktop_updater_config) || exit 1
         [ -z "$updater" ] || tauri_args+=(--config "$updater")
@@ -290,7 +300,7 @@ ANDROID_AVD_DEFAULT=moqui-36
 ANDROID_AVD_API=36
 
 task_android() {
-    local command= release= window= phone=
+    local command= release= window= phone= nospeech=
     local -a tauri_args
     tauri_args=()
     while [ $# -gt 0 ]; do
@@ -298,6 +308,8 @@ task_android() {
             --release) release=1 ;;
             --window) window=1 ;;
             --phone) phone=1 ;;
+            --speech) ;; # the default since D40
+            --no-speech) nospeech=1 ;;
             --)
                 shift
                 tauri_args+=("$@")
@@ -321,6 +333,7 @@ task_android() {
     case $command in emulator | init) [ -z "$release" ] || warn "--release is ignored for $command" ;; esac
     [ "$command" = emulator ] || [ -z "$window" ] || warn "--window is ignored for $command"
     case $command in emulator | init) [ -z "$phone" ] || warn "--phone is ignored for $command" ;; esac
+    case $command in emulator | init) [ -z "$nospeech" ] || warn "--no-speech is ignored for $command" ;; esac
     # The SDK, the JDK, and for a build the NDK and its compilers; the emulator needs only the SDK.
     local ANDROID_ENV_NO_NDK=
     [ "$command" != emulator ] || ANDROID_ENV_NO_NDK=1
@@ -384,6 +397,12 @@ task_android() {
         info "The phone APK: $MOQUI_ANDROID_APP_ID (\"$MOQUI_ANDROID_APP_LABEL\"), with the SIM texts and the phone app"
         # cargo tauri android dev starts the Tauri identifier's package (org.moqui.mobile), not this one
         [ "$command" != dev ] || warn "dev starts org.moqui.mobile: for the phone APK use build, then adb install"
+    fi
+    if [ -n "$nospeech" ] && [ "$command" != init ]; then
+        # Dictation and reading aloud on the phone (plans/archive/Machine-Learning.md §2.10, M9) are the app's default
+        # feature (D40); this leaves the built-in engine out (the app has no other default feature)
+        tauri_args+=(--no-default-features)
+        info "Without speech on the device (the shell uses the server's)"
     fi
     [ -n "$phone" ] || [ "$command" = init ] || android_without_phone "$app"
     if [ "$command" = build ] && [ -n "$release" ]; then
@@ -714,10 +733,27 @@ stage_desktop_sidecar() {
     run_cmd cp "$bin" "$stage/moqui-$triple" || die "could not stage $(rel "$bin") for the bundle"
 }
 
+# The GPL helper (the Maximal package's, ./moq build --gpl-helper) in $1 as mr-gpl-helper-<host triple>, the name
+# bundle.externalBin looks for, so the bundle puts it beside the sidecar moqui, which looks for it there; its source
+# offer (GPL-3.0 §6) in the notices $2.
+stage_desktop_gpl_helper() {
+    local stage=$1 notices=$2 helper triple suffix=''
+    helper=$(gpl_helper_for_package release) || exit 1
+    triple=$(rustc -vV | sed -n 's/^host: //p')
+    [ -n "$triple" ] || die "could not get the host target triple from rustc -vV"
+    ! moq_on_windows || suffix=.exe
+    run_cmd mkdir -p "$stage" "$notices" || die "could not create $(rel "$stage")"
+    run_cmd cp "$helper" "$stage/mr-gpl-helper-$triple$suffix" || die "could not stage $(rel "$helper") for the bundle"
+    dry_run || gpl_helper_source_offer "$notices/mr-gpl-helper-SOURCE-OFFER.txt" "$helper" ||
+        die "could not write the GPL helper's source offer"
+}
+
 # The client's shell, in $1, in the layout moqui_client::assets reads (crates/moqui-client/src/assets.rs): the shell's
 # page and scripts as shell/, and the webroot's client and the libraries the shell loads as webroot/js, webroot/css and
-# webroot/libs/<id>. Both apps carry it: a desktop bundle in its resources (target/desktop-shell), the mobile app
-# embedded as its Tauri assets (target/mobile-shell, its frontendDist).
+# webroot/libs/<id>; and the framework's model scripts with their catalog as ml/, which speech on the device runs
+# (moqui_client::speech, plans/archive/Machine-Learning.md §2.10): versioned with the app, only the weights are
+# downloaded. Both apps carry it: a desktop bundle in its resources (target/desktop-shell), the mobile app embedded as
+# its Tauri assets (target/mobile-shell, its frontendDist).
 stage_client_shell() {
     ensure_js
     js_report_fonts || return 1
@@ -734,6 +770,8 @@ stage_client_shell() {
         run_cmd rsync -a --delete --delete-excluded --exclude '.DS_Store' --exclude '/vault/' "$webroot/$lib/" "$stage/webroot/$lib/" \
             || die "could not stage webroot/$lib"
     done
+    run_cmd rsync -a --delete --exclude '.DS_Store' "$ROOT/runtime/$BASE_SET/framework/ml/" "$stage/ml/" \
+        || die "could not stage the framework's model scripts"
     local part files
     while IFS= read -r lib; do
         case $lib in '' | '#'*) continue ;; esac
@@ -940,6 +978,9 @@ and the app has no updates:
 
 Options:
       --release        Optimized (build always is)
+      --with-gpl-helper  build: put the GPL helper (target/release/mr-gpl-helper) beside the sidecar,
+                       with its source offer in the notices; also MOQ_PACKAGE_GPL_HELPER=1. Off by
+                       default until plans/Media.md open point 1 (codec patents) is settled
 EOF
 }
 
@@ -970,6 +1011,11 @@ so it installs beside the default APK, whose id (MOQUI_ANDROID_DEFAULT_APP_ID, d
 org.moqui.mobile) it looks for. A release makes both: build --release, then build --release
 --phone. Native push needs the phone APK's id in google-services.json too.
 
+Speech on the device is in every build (cargo feature speech, the app's default; plans/archive/Machine-Learning.md
+§2.10, D40): dictation and reading aloud by the built-in engine on the CPU while the app is in front,
+its models downloaded as the person allows. --no-speech leaves it out (about 20 MB less in the APK);
+the shell then uses the server's speech.
+
 A release build is signed with the upload key from these variables, else it is unsigned (with a
 warning: an unsigned APK does not install, and Play takes only a signed AAB):
 
@@ -997,6 +1043,7 @@ against on its first build. See crates/moqui-mobile/README.md.
 Options:
       --release        Optimized, for dev and build
       --phone          dev and build: the phone APK (the SIM texts and the default phone app)
+      --speech         dev and build: speech on the device (dictation and reading aloud, off by default)
       --window         emulator: show the emulator's window
 EOF
 }

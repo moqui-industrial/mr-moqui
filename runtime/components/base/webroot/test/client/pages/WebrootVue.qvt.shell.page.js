@@ -217,6 +217,171 @@ test("the key map runs a binding, a chord within its time, a screen's scope befo
     assert.deepEqual(keymap.scopes, []);
 });
 
+// F2 (plans/MR-Upgrade-Framework.md): the screen's keys are the elements with data-shortcut that are shown and enabled, in the
+// open dialog or else outside dialogs; a key is clicked only when no registered binding used it or started a chord with it, and
+// never in a text field.
+test("a screen's key clicks its element, last of all the keys, and only in the open dialog while one is open", () => {
+    keymap.scopes.length = 0;
+    keymap.setOverrides(null);
+    const host = document.createElement("div");
+    host.innerHTML = '<button id="k-hold" data-shortcut="h"><i class="q-icon">pause</i>Hold<span class="m-kbd m-shortcut">h</span></button>' +
+        '<button id="k-again" data-shortcut="h">Again</button><button id="k-close" data-shortcut="c">Close</button>' +
+        '<button id="k-release" data-shortcut="R">Release</button><button id="k-off" data-shortcut="z" disabled>Off</button>' +
+        '<button id="k-hidden" data-shortcut="q" style="display:none">Hidden</button><input id="k-text" type="text">';
+    document.body.appendChild(host);
+    const clicked = [];
+    host.querySelectorAll("button").forEach((button) => button.addEventListener("click", () => clicked.push(button.id)));
+    const ran = [];
+    const off = keymap.registerScope("global", [{ keys: "c", action: "quickCreate", label: "Create", run: () => { ran.push("create"); } },
+        { keys: "g o", label: "Orders", run: () => { ran.push("orders"); } }]);
+    keymap.screenDoc = document;
+    try {
+        assert.deepEqual(keymap.screenBindings().map((binding) => [binding.keys, binding.label]),
+            [["h", "Hold"], ["c", "Close"], ["Shift+r", "Release"]]);
+        // the ? list has the screen's keys a registered key does not take
+        assert.deepEqual(keymap.describe().filter((entry) => entry.scope === "screen").map((entry) => entry.label), ["Hold", "Release"]);
+        assert.equal(keymap.handle(key("h"), 1000), true);
+        assert.equal(keymap.handle(key("R", { shiftKey: true }), 1000), true);
+        assert.equal(keymap.handle(key("r"), 1000), false);
+        // a letter typed alone is the character typed: R with no Shift (Caps Lock, an automation's key) is R; Shift with
+        // Caps Lock types r, which is not R; with Ctrl the Shift key counts as before
+        assert.equal(keymap.matches(keymap.parse("Shift+r")[0], key("R")), true);
+        assert.equal(keymap.matches(keymap.parse("Shift+r")[0], key("r", { shiftKey: true })), false);
+        assert.equal(keymap.matches(keymap.parse("r")[0], key("R")), false);
+        assert.equal(keymap.matches(keymap.parse("Mod+Shift+k")[0], key("K", { ctrlKey: true, shiftKey: true })), true);
+        assert.equal(keymap.matches(keymap.parse("Mod+k")[0], key("K", { ctrlKey: true })), true);
+        // under Caps Lock the letter and the Shift key decide: G is g, Shift with Caps Lock is the capital
+        const caps = { getModifierState: (name) => name === "CapsLock" };
+        assert.equal(keymap.matches(keymap.parse("g")[0], key("G", caps)), true);
+        assert.equal(keymap.matches(keymap.parse("Shift+r")[0], key("R", caps)), false);
+        assert.equal(keymap.matches(keymap.parse("Shift+r")[0], key("r", Object.assign({ shiftKey: true }, caps))), true);
+        // c is the shell's, g starts its chord, a disabled or hidden element has no key, and a text field keeps its typing
+        keymap.handle(key("c"), 2000);
+        keymap.handle(key("g"), 3000);
+        keymap.handle(key("o"), 3100);
+        assert.equal(keymap.handle(key("z"), 4000), false);
+        assert.equal(keymap.handle(key("q"), 4000), false);
+        assert.equal(keymap.handle(key("h", { target: document.getElementById("k-text") }), 5000), false);
+        assert.deepEqual(clicked, ["k-hold", "k-release"]);
+        assert.deepEqual(ran, ["create", "orders"]);
+        // while a dialog is open, its keys and none of the page's
+        const dialog = document.createElement("div");
+        dialog.className = "q-dialog";
+        dialog.innerHTML = '<button id="k-save" data-shortcut="w">Save</button>';
+        document.body.appendChild(dialog);
+        dialog.querySelector("button").addEventListener("click", () => clicked.push("k-save"));
+        assert.equal(keymap.handle(key("h"), 6000), false);
+        assert.equal(keymap.handle(key("w"), 6000), true);
+        assert.deepEqual(clicked, ["k-hold", "k-release", "k-save"]);
+        dialog.remove();
+    } finally {
+        keymap.screenDoc = null;
+        off();
+        host.remove();
+    }
+});
+
+// F5 (plans/MR-Upgrade-Framework.md): a link clicked in a list row keeps the links at its place in every row of the page, those to the
+// same screen, with the list's count and page; the record shown is found among them (or a subscreen of one), and the shell's own [ and ]
+// go to the one before and after it on the same subscreen, never past the page. A column whose rows link different screens counts the
+// links kept; a screen neither in the walk nor its list as it was drops it.
+test("a record opened from a list row walks that list's page: where it is of the whole list, and the one before and after it", () => {
+    const walk = moqui.recordWalk;
+    const options = qvt.rootOptions({});
+    const host = document.createElement("div");
+    const row = (id, customer, extra) => '<div class="tr"><div class="td"><form><fieldset><a href="/qapps/app/Order?orderId=' + id + '">' + id + "</a>" +
+        "</fieldset></form></div>" + '<div class="td">' + (customer ? '<a href="/qapps/app/Party?partyId=' + customer + '">' + customer + "</a>" : "none") + "</div>" +
+        '<div class="td">' + (extra || "") + "</div></div>";
+    host.innerHTML = '<div class="table q-table" data-count="212" data-page-index="1" data-page-size="3"><div class="thead"><div class="tr"><div class="th">Order</div></div></div>' +
+        '<div class="tbody"><div class="tr first"><div class="td"><a href="/qapps/app/Order?orderId=F">F</a></div></div>' +
+        row("O4", "P1", '<a href="/qapps/app/Orders?statusId=X">filter</a>') + row("O5") + row("O6", "P2") +
+        '<div class="tr text-weight-bold m-total-row"><div class="td"><a href="/qapps/app/Order?orderId=T">total</a></div></div></div></div>';
+    document.body.appendChild(host);
+    const links = Array.from(host.querySelectorAll(".tbody a"));
+    const at = (text) => links.find((link) => link.textContent === text);
+    // the shell, as far as [ and ] use it
+    const vm = { labels: Object.assign({}, qvt.shellLabels), recordWalk: null, currentLinkPath: "/qapps/app/Orders", currentParameters: { statusId: "Open" },
+        currentLinkUrl: "/qapps/app/Orders?statusId=Open", currentAppQuickCreate: [], notes: [], urls: [],
+        addNotify(message) { this.notes.push(message); }, setUrl(url) { this.urls.push(url); } };
+    Object.defineProperty(vm, "recordWalkAt", { get: () => options.computed.recordWalkAt.call(vm) });
+    Object.defineProperty(vm, "recordWalkText", { get: () => options.computed.recordWalkText.call(vm) });
+    vm.stepRecord = (delta) => options.methods.stepRecord.call(vm, delta);
+    const go = (path, parameters) => {
+        vm.currentLinkPath = path;
+        vm.currentParameters = parameters;
+        options.watch.currentLinkUrl.call(vm);
+    };
+    keymap.scopes.length = 0;
+    const off = keymap.registerScope("global", options.methods.shellKeyBindings.call(vm));
+    const input = document.createElement("input");
+    host.appendChild(input);
+    try {
+        // a click on the second row's order: the whole list's place
+        options.methods.onListLinkClick.call(vm, { button: 0, target: at("O5") });
+        assert.deepEqual(vm.recordWalk, { list: "/qapps/app/Orders?statusId=Open", links: ["/qapps/app/Order?orderId=O4", "/qapps/app/Order?orderId=O5",
+            "/qapps/app/Order?orderId=O6"], at: 1, offset: 3, total: 212 });
+        assert.deepEqual(walk.load(), vm.recordWalk, "kept for the tab");
+        go("/qapps/app/Order", { orderId: "O5" });
+        assert.equal(vm.recordWalkText, "5 of 212");
+        assert.equal(keymap.handle(key("]"), 1000), true);
+        assert.deepEqual(vm.urls, ["/qapps/app/Order?orderId=O6"]);
+        go("/qapps/app/Order/Items", { orderId: "O6", tab: "x" });
+        assert.equal(vm.recordWalkText, "6 of 212");
+        // past the page's last row: a message; typed into a field: nothing
+        assert.equal(keymap.handle(key("]"), 2000), true);
+        assert.deepEqual([vm.urls.length, vm.notes], [1, [vm.labels.recordLastOfPage]]);
+        assert.equal(keymap.handle(key("[", { target: input }), 3000), false);
+        assert.equal(keymap.handle(key("["), 4000), true);
+        assert.deepEqual(vm.urls, ["/qapps/app/Order?orderId=O6", "/qapps/app/Order/Items?orderId=O5"]);
+        // back on the list as it was: kept; the list found again: dropped, and a record of it then has no place and no keys
+        go("/qapps/app/Orders", { statusId: "Open" });
+        assert.ok(vm.recordWalk);
+        // the list's own client state in its url (the row peeked, the tree's level) is the list as it was
+        go("/qapps/app/Orders", { statusId: "Open", peekId: "O5", treeLevel: "2" });
+        assert.ok(vm.recordWalk);
+        go("/qapps/app/Orders", { statusId: "Held" });
+        assert.equal(vm.recordWalk, null);
+        assert.equal(walk.load(), null);
+        go("/qapps/app/Order", { orderId: "O5" });
+        assert.equal(vm.recordWalkText, "");
+        assert.equal(keymap.handle(key("]"), 5000), false);
+        // the customer column links two of the three rows: counted among themselves; a filter link and a special row walk nothing
+        go("/qapps/app/Orders", { statusId: "Open" });
+        vm.currentLinkUrl = "/qapps/app/Orders?statusId=Open";
+        const customers = walk.fromLink(at("P2"), vm.currentLinkUrl);
+        assert.deepEqual([customers.links, customers.at, customers.offset, customers.total],
+            [["/qapps/app/Party?partyId=P1", "/qapps/app/Party?partyId=P2"], 1, 0, 2]);
+        assert.equal(walk.text(customers, 1, vm.labels.recordOf), "2 of 2");
+        assert.equal(walk.fromLink(at("filter"), vm.currentLinkUrl), null);
+        assert.equal(walk.fromLink(at("F"), vm.currentLinkUrl), null);
+        assert.equal(walk.fromLink(at("total"), vm.currentLinkUrl), null);
+        assert.equal(walk.target(customers, 1, 1, "/qapps/app/Party"), null);
+        // where: another record, or a path that only starts the same, is not in the walk
+        const orders = walk.fromLink(at("O4"), vm.currentLinkUrl);
+        assert.equal(walk.where(orders, "/qapps/app/Order", { orderId: "O9" }), -1);
+        assert.equal(walk.where(orders, "/qapps/app/OrderItems", { orderId: "O4" }), -1);
+        // a session the server ended or that expired (a 401's re-login dialog) drops the walk, as a sign-out does
+        vm.recordWalk = orders;
+        walk.save(orders);
+        let asked = 0;
+        vm.reLoginShowDialog = () => { asked++; };
+        options.methods.reLoginCheckShow.call(vm);
+        assert.deepEqual([vm.recordWalk, walk.load(), asked], [null, null, 1]);
+        // and moqui.handleAjaxError's 401 drops the tab's walk before it asks for the sign-in again
+        walk.save(orders);
+        const savedRoot = moqui.webrootVue;
+        moqui.webrootVue = { reLoginCheckShow: () => { asked++; }, addNotify() {} };
+        const warn = console.warn;
+        console.warn = () => {};
+        try { moqui.handleAjaxError({ status: 401 }); } finally { moqui.webrootVue = savedRoot; console.warn = warn; }
+        assert.deepEqual([walk.load(), asked], [null, 2]);
+    } finally {
+        off();
+        walk.save(null);
+        host.remove();
+    }
+});
+
 test("the KEYMAP preference changes a binding's keys by scope and action, else by its keys", () => {
     keymap.scopes.length = 0;
     const ran = [];
@@ -507,6 +672,78 @@ test("a form in the quick-create dialog closes it when it submits without errors
     assert.equal(moqui.responseHasErrors({ errors: "" }), false);
     assert.equal(moqui.responseHasErrors({ errors: [] }), false);
     assert.equal(moqui.responseHasErrors("text"), false);
+});
+
+// F7 (plans/MR-Upgrade-Framework.md): a form in a keep-open dialog that saves leaves the dialog open: the answer's screen is not
+// gone to and a hide of the dialog does nothing, the form starts again but for the keep-values fields, the first field is focused
+// and the screen behind loads again (only the form's reload container when it names one); the dialog made again on the same
+// screen takes the kept values once, and its forms start with them. A refusal changes nothing.
+test("a keep-open dialog stays after a save, its form started again but for the kept fields, and the screen behind loads again", () => {
+    const comp = qvt.components["m-form"];
+    const keep = moqui.keepOpen;
+    assert.deepEqual(comp.inject.mKeepOpen, { default: null });
+    assert.ok(qvt.components["m-container-dialog"].template.includes(':data-dialog-id="id || undefined"'));
+    assert.ok(qvt.components["m-dynamic-dialog"].template.includes(':data-dialog-id="id || undefined"'));
+    assert.deepEqual(qvt.components["m-container-dialog"].provide.call({ keepOpen: true, me: 1 }).mKeepOpen.me, 1);
+    assert.equal(qvt.components["m-container-dialog"].provide.call({ keepOpen: false }).mKeepOpen, null);
+    const log = [];
+    const dialog = { id: "AddLineDialog", keepValues: "partyId, fromDate", $root: { currentLinkUrl: "/qapps/app/Lines", reloadSubscreens: () => log.push("reload page") },
+        $refs: { dialog: { focusFirst: () => log.push("focus first") } }, $nextTick: (fn) => fn() };
+    const make = (extra) => Object.assign({ $root: { setUrl: (url) => log.push("go " + url), hideContainer: (id) => log.push("hide " + id), reloadContainer: (id) => log.push("reload " + id) },
+        submitHideId: null, submitReloadId: null, submitMessage: "Saved", mSubmitHide: null, mKeepOpen: dialog, fieldErrors: {},
+        fields: { partyId: "P1", productId: "W1", fromDate: "2026-12-09" }, fieldsOriginal: { partyId: "", productId: "", fromDate: "" }, $emit: (name) => log.push(name) }, extra);
+    try {
+        const form = make({ submitHideId: "AddLineDialog" });
+        comp.methods.handleResponse.call(form, { screenUrl: "/qapps/app/Line?lineId=L1", messageInfos: [] });
+        assert.deepEqual(log.splice(0), ["focus first", "reload page", "submitted"]);
+        assert.equal(dialog.$root.reloadTarget, true, "a reload of the same URL, which a cached server-static screen makes again");
+        assert.deepEqual(form.fields, { partyId: "P1", productId: "", fromDate: "2026-12-09" });
+        assert.deepEqual(keep.entries.AddLineDialog.values, { partyId: "P1", fromDate: "2026-12-09" });
+        // what the user types before the page comes again goes with the dialog made anew, as typed
+        form.fields.productId = "W2";
+        keep.leaving(dialog);
+        assert.deepEqual(keep.entries.AddLineDialog.typed, { productId: "W2" });
+        keep.entries = {};
+        // a refusal: the dialog as it was
+        const refused = make();
+        comp.methods.handleResponse.call(refused, { errors: ["no"] });
+        assert.deepEqual(log.splice(0), []);
+        assert.equal(refused.fields.productId, "W1");
+        // a form with a reload container loads only that, and the dialog stays as it is: nothing kept to open it again
+        comp.methods.handleResponse.call(make({ submitReloadId: "Lines" }), {});
+        assert.deepEqual(log.splice(0), ["reload Lines", "focus first", "submitted"]);
+        assert.deepEqual(keep.entries, {});
+        // a link's hidden form, or a row form of a list in the dialog, goes where its answer says
+        const linkForm = document.createElement("form");
+        linkForm.className = "m-link-form";
+        comp.methods.handleResponse.call(make({ $refs: { qForm: { $el: linkForm } } }), { screenUrl: "/qapps/app/Line?lineId=L2" });
+        assert.deepEqual(log.splice(0), ["go /qapps/app/Line?lineId=L2", "submitted"]);
+        // the dialog made again on that screen opens with the kept values, once; another screen or after 30 s, not
+        keep.put("AddLineDialog", { partyId: "P1" }, "/qapps/app/Lines", 1000);
+        const again = { id: "AddLineDialog", $root: { currentLinkUrl: "/qapps/app/Lines" }, isShown: false, keptValues: null };
+        assert.equal(keep.reopen(again), false, "too late");
+        keep.put("AddLineDialog", { partyId: "P1" }, "/qapps/app/Lines");
+        assert.equal(keep.take("AddLineDialog", "/qapps/app/Other"), null);
+        keep.put("AddLineDialog", { partyId: "P1" }, "/qapps/app/Lines");
+        keep.entries.AddLineDialog.typed = { productId: "W2" };
+        assert.equal(keep.reopen(again), true);
+        assert.deepEqual([again.isShown, again.keptValues, again.keptTyped], [true, { partyId: "P1" }, { productId: "W2" }]);
+        assert.equal(keep.reopen(again), false, "taken once");
+        // its form starts with them, for the fields it has: the kept as its first values, the typed as typed
+        const fresh = { mKeepOpen: again, fields: { partyId: "", productId: "" }, fieldsOriginal: { partyId: "", productId: "" }, validationErrorsInitial: null };
+        comp.created.call(fresh);
+        assert.deepEqual([fresh.fields, fresh.fieldsOriginal], [{ partyId: "P1", productId: "W2" }, { partyId: "P1", productId: "" }]);
+        // closed by the user: nothing kept
+        keep.put("AddLineDialog", { partyId: "P1" }, "/qapps/app/Lines");
+        keep.close(again);
+        assert.equal(again.keptValues, null);
+        assert.equal(keep.entries.AddLineDialog, undefined);
+        // a form outside a keep-open dialog goes where the answer says, as before
+        comp.methods.handleResponse.call(make({ mKeepOpen: null }), { screenUrl: "/qapps/app/Line?lineId=L1" });
+        assert.deepEqual(log.splice(0), ["go /qapps/app/Line?lineId=L1", "submitted"]);
+    } finally {
+        keep.entries = {};
+    }
 });
 
 test("shell indicators: set, update, a note, remove, plain text only, and every one cleared by the sign-out hook", () => {

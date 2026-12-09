@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The built-in engine behind the `local` protocol (plans/Machine-Learning.md §2.2, §2.3, §2.6; phase M5a):
+//! The built-in engine behind the `local` protocol (plans/archive/Machine-Learning.md §2.2, §2.3, §2.6; phase M5a):
 //! [`BuiltIn`] is the [`LocalEngine`] on moqui-ml's [`Engine`], and [`install`] registers it when the server starts.
 //! Reference: docs/ai/Built-In-Models.md, "The engine in the facade".
 //!
@@ -66,7 +66,7 @@ use moqui_ml::session::{
     self as ml, Chunk, DownloadPolicy, Engine, EngineHooks, ErrorKind, Event, ModelSpec, OpenBounds, Pcm, Request,
     Response, Session, SessionError,
 };
-use moqui_ml::store::need::{need_of_files, Need};
+use moqui_ml::store::need::{need_of_files, HeldOn, Need};
 use moqui_ml::store::{mib, Fetch, Progress, Status, Store, StoreError};
 
 use moqui_core::context::ExecutionContextFactory;
@@ -74,8 +74,8 @@ use moqui_core::context::ExecutionContextFactory;
 use super::models::{HttpFetch, MlSettings, Sources};
 use super::rows::LocalModelRow;
 use super::{
-    Call, Classified, EmbedKind, LocalEngine, LocalError, ModelStatus, Segment, SpeakOptions, Timing,
-    TranscribeOptions, TranscribeStream, Transcript, Voice,
+    Call, ChatReply, ChatRequest, Classified, EmbedKind, LocalEngine, LocalError, ModelStatus, Segment, SpeakOptions,
+    Timing, TranscribeOptions, TranscribeStream, Transcript, Voice,
 };
 use crate::conf::ModelConf;
 use crate::provider::CancelToken;
@@ -89,6 +89,9 @@ const FETCH_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 /// How often the reaper looks for models idle past their own `idleUnloadMinutes`.
 const REAP_EVERY: Duration = Duration::from_secs(30);
+/// How long a chat model whose info could not be had (its session did not open or answer) is not asked again: its chat
+/// tries the model itself and answers why.
+const INFO_RETRY: Duration = Duration::from_secs(30);
 /// The working memory of a model added by hand whose settings name none (`working_memory_mb`), as a catalog entry's.
 const HAND_WORKING_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -205,6 +208,15 @@ pub fn active() -> Result<Arc<BuiltIn>, String> {
     }
 }
 
+/// Shuts the engine of this process down as the server stops: its sessions closed and their threads waited for (a
+/// bounded wait, `moqui_ml::session::Engine::shutdown`), so none is still on a GPU when the process exits.
+pub fn stop() {
+    let active = read(&ACTIVE).as_ref().ok().cloned();
+    if let Some(engine) = active {
+        engine.shutdown();
+    }
+}
+
 /// The registered engine: the process's [`BuiltIn`], whichever factory made it last.
 struct Dispatch;
 
@@ -278,6 +290,32 @@ impl LocalEngine for Dispatch {
     ) -> Result<(), LocalError> {
         Self::engine(model)?.speak(model, text, options, on_frame, call)
     }
+
+    fn chat(
+        &self,
+        model: &ModelConf,
+        request: &ChatRequest,
+        on_text: &mut dyn FnMut(&str) -> bool,
+        call: &Call<'_>,
+    ) -> Result<ChatReply, LocalError> {
+        Self::engine(model)?.chat(model, request, on_text, call)
+    }
+
+    fn context(&self, model: &ModelConf, call: &Call<'_>) -> Option<u64> {
+        Self::engine(model).ok()?.context(model, call)
+    }
+
+    fn known_context(&self, model: &ModelConf) -> Option<u64> {
+        Self::engine(model).ok()?.known_context(model)
+    }
+
+    fn tool_format(&self, model: &ModelConf, request: &ChatRequest, call: &Call<'_>) -> Option<String> {
+        Self::engine(model).ok()?.tool_format(model, request, call)
+    }
+
+    fn mode(&self, model: &ModelConf) -> Option<String> {
+        Self::engine(model).ok()?.mode(model)
+    }
 }
 
 /// A fetch the engine started for `ml@download` `auto`.
@@ -339,14 +377,18 @@ pub struct BuiltIn {
     lib_roots: Vec<PathBuf>,
     download: DownloadPolicy,
     fetch: Arc<dyn Fetch + Send + Sync>,
-    /// Whether the weights run on the CPU (the memory estimate's dtype).
-    cpu: bool,
+    /// Where the weights are held (the memory estimate's dtype and quantization).
+    on: HeldOn,
     /// The spec of each catalog model that was ready once, with the fingerprint of the row it was made with.
     specs: Mutex<HashMap<String, (String, ModelSpec)>>,
     /// The `LlmLocalModel` row of a name; none once the engine is shut down (its factory's database let go).
     rows: RwLock<Rows>,
     /// When each model was last opened, for its own idle unload.
     used: Mutex<HashMap<String, Instant>>,
+    /// A chat model's tool format and context (its script's info) by what its session is made of ([`format_key`]).
+    infos: Mutex<HashMap<String, ChatInfo>>,
+    /// When a chat model's info last could not be had, by [`format_key`] ([`INFO_RETRY`]).
+    info_failed: Mutex<HashMap<String, Instant>>,
     fetches: Arc<Mutex<HashMap<String, Fetching>>>,
     stopping: Arc<AtomicBool>,
 }
@@ -374,7 +416,7 @@ impl BuiltIn {
         if config.engine == moqui_ml::device::Engine::Burn && config.models_location.is_absolute() {
             moqui_ml::device::set_kernel_cache(&config.models_location.join(".kernels"));
         }
-        let cpu = moqui_ml::device::device(config.engine, config.device).map_or(true, |device| device.is_cpu());
+        let on = HeldOn::on(config.engine, config.device);
         let stopping = Arc::new(AtomicBool::new(false));
         BuiltIn {
             catalog: sources.catalog(),
@@ -384,10 +426,12 @@ impl BuiltIn {
             engine: Engine::new(config, hooks),
             sources,
             fetch: fetch(Arc::clone(&stopping)),
-            cpu,
+            on,
             specs: Mutex::new(HashMap::new()),
             rows: RwLock::new(Arc::new(|_| None)),
             used: Mutex::new(HashMap::new()),
+            infos: Mutex::new(HashMap::new()),
+            info_failed: Mutex::new(HashMap::new()),
             fetches: Arc::new(Mutex::new(HashMap::new())),
             stopping,
         }
@@ -487,7 +531,7 @@ impl BuiltIn {
             name,
             self.row(name).as_ref(),
             self.engine.config().engine,
-            self.cpu,
+            self.on,
         )
     }
 
@@ -577,7 +621,7 @@ impl BuiltIn {
 
     /// Whether the weights run on the CPU on `device` (`None`: the engine's own).
     fn cpu_for(&self, device: Option<DeviceKind>) -> bool {
-        cpu_on(self.engine.config().engine, device, self.cpu)
+        cpu_on(self.engine.config().engine, device, self.on.is_cpu())
     }
 
     /// What a session of `model` in `mode` runs: its catalog entry checked for the mode and its files, with its row's
@@ -608,7 +652,7 @@ impl BuiltIn {
         let failed = |why: String| LocalError::Failed(format!("model {} ({}): {why}", model.id, entry.id));
         let script = self.sources.script(&entry.script).map_err(failed)?;
         let mut spec =
-            ModelSpec::from_catalog(entry, &self.store, script, self.cpu).map_err(|error| failed(error.to_string()))?;
+            ModelSpec::from_catalog(entry, &self.store, script, self.on).map_err(|error| failed(error.to_string()))?;
         spec.lib_roots.clone_from(&self.lib_roots);
         if let Some(row) = &row {
             spec.settings = merged_settings(&spec.settings, row);
@@ -675,7 +719,7 @@ impl BuiltIn {
             &found.weights,
             row.dtype.as_deref(),
             self.cpu_for(device),
-            working_bytes(row),
+            working_bytes(row, &found.weights),
         )
         .map_err(|error| LocalError::Failed(format!("{what}: {error}")))?;
         let given_file = (found.path != found.dir).then_some(found.path.as_path());
@@ -688,6 +732,7 @@ impl BuiltIn {
             files: hand_files(&found.dir, given_file),
             dir: found.dir,
             file_sha256: Vec::new(),
+            file_loads: Vec::new(),
             need,
             dtype: row.dtype.clone(),
             device,
@@ -856,6 +901,20 @@ impl BuiltIn {
 
     /// A session of `model` in `mode` for this call's caller, its options the model's `api-config` under `extra`.
     fn session(&self, model: &ModelConf, mode: Mode, extra: Json, call: &Call<'_>) -> Result<Session, LocalError> {
+        self.session_for(model, mode, extra, call, None, None)
+    }
+
+    /// [`BuiltIn::session`] for `caller` (else the current user's) and with an affinity (a conversation's key: the
+    /// session that last served it is taken first, where its key/value cache is).
+    fn session_for(
+        &self,
+        model: &ModelConf,
+        mode: Mode,
+        extra: Json,
+        call: &Call<'_>,
+        caller_key: Option<&str>,
+        affinity: Option<&str>,
+    ) -> Result<Session, LocalError> {
         call.check()?;
         let spec = self.spec(model, mode)?;
         lock(&self.used).insert(spec.id.clone(), Instant::now());
@@ -873,10 +932,12 @@ impl BuiltIn {
                 .deadline
                 .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             give_up: call.cancel.is_some().then_some(&canceled as &(dyn Fn() -> bool + Sync)),
+            affinity,
         };
+        let who = caller_key.map_or_else(caller, str::to_string);
         let mut session = self
             .engine
-            .open_bounded(&spec, &caller(), Json::Object(options), bounds)
+            .open_bounded(&spec, &who, Json::Object(options), bounds)
             .map_err(|error| local_error(&error, call, self.stopping.load(Ordering::SeqCst)))?;
         call.check()?;
         deadline_on(&mut session, call);
@@ -1124,6 +1185,173 @@ impl LocalEngine for BuiltIn {
             other => Err(unexpected(model, &other)),
         }
     }
+
+    fn chat(
+        &self,
+        model: &ModelConf,
+        request: &ChatRequest,
+        on_text: &mut dyn FnMut(&str) -> bool,
+        call: &Call<'_>,
+    ) -> Result<ChatReply, LocalError> {
+        self.chat_on(model, request, on_text, call)
+    }
+
+    fn mode(&self, model: &ModelConf) -> Option<String> {
+        self.mode_of(&model.name).map(|mode| mode.name().to_string())
+    }
+
+    /// The script's `info(model).context`: the row's `contextLength` (the `max_tokens` setting) held to the file's
+    /// context length, else the file's. Opens (and so loads) the model, unless its info is known.
+    fn context(&self, model: &ModelConf, call: &Call<'_>) -> Option<u64> {
+        self.chat_info(model, &ChatRequest::default(), call)?.context
+    }
+
+    /// The context of the model's info once a session told it ([`BuiltIn::chat_info`]), while its spec is the same.
+    fn known_context(&self, model: &ModelConf) -> Option<u64> {
+        let key = format_key(&self.spec(model, Mode::Chat).ok()?);
+        lock(&self.infos).get(&key)?.context
+    }
+
+    /// The script's `info(model).tool_format` ([`BuiltIn::chat_info`]).
+    fn tool_format(&self, model: &ModelConf, request: &ChatRequest, call: &Call<'_>) -> Option<String> {
+        self.chat_info(model, request, call)?.tool_format
+    }
+}
+
+/// What a chat model's script says of itself (its `info(model)`), kept per spec.
+#[derive(Clone, Debug, Default)]
+struct ChatInfo {
+    tool_format: Option<String>,
+    context: Option<u64>,
+}
+
+/// What a chat session's info depends on: its model, script, settings and files.
+fn format_key(spec: &ModelSpec) -> String {
+    format!(
+        "{}\n{}\n{}\n{:?}\n{:?}",
+        spec.id,
+        spec.script.display(),
+        spec.settings,
+        spec.files,
+        spec.file_sha256
+    )
+}
+
+impl BuiltIn {
+    /// The script's `info(model)` (its tool format and context), asked once of a session of the model (on the request's
+    /// affinity, so the call goes on to the same one) and kept while the model's spec is the same. A session that did not
+    /// open (other than for the call's own cancel or deadline) or answer is not tried again for [`INFO_RETRY`].
+    fn chat_info(&self, model: &ModelConf, request: &ChatRequest, call: &Call<'_>) -> Option<ChatInfo> {
+        let key = format_key(&self.spec(model, Mode::Chat).ok()?);
+        if let Some(info) = lock(&self.infos).get(&key) {
+            return Some(info.clone());
+        }
+        if lock(&self.info_failed)
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < INFO_RETRY)
+        {
+            return None;
+        }
+        let opened = self.session_for(
+            model,
+            Mode::Chat,
+            Json::Object(serde_json::Map::new()),
+            call,
+            request.caller.as_deref(),
+            request.affinity.as_deref(),
+        );
+        let session = match opened {
+            Ok(session) => session,
+            Err(LocalError::Canceled(_) | LocalError::Timeout(_)) => return None,
+            Err(_) => {
+                lock(&self.info_failed).insert(key, Instant::now());
+                return None;
+            }
+        };
+        let Ok(Response::Info(info)) = session.call(Request::Info) else {
+            lock(&self.info_failed).insert(key, Instant::now());
+            return None;
+        };
+        let info = ChatInfo {
+            tool_format: info.get("tool_format").and_then(Json::as_str).map(str::to_string),
+            context: info.get("context").and_then(Json::as_u64).filter(|tokens| *tokens > 0),
+        };
+        lock(&self.info_failed).remove(&key);
+        lock(&self.infos).insert(key, info.clone());
+        Some(info)
+    }
+
+    /// The chat mode (plans/archive/Machine-Learning.md §2.11): one `generate` on a session of the model, its text
+    /// streamed.
+    fn chat_on(
+        &self,
+        model: &ModelConf,
+        request: &ChatRequest,
+        on_text: &mut dyn FnMut(&str) -> bool,
+        call: &Call<'_>,
+    ) -> Result<ChatReply, LocalError> {
+        let session = self.session_for(
+            model,
+            Mode::Chat,
+            Json::Object(serde_json::Map::new()),
+            call,
+            request.caller.as_deref(),
+            request.affinity.as_deref(),
+        )?;
+        let generate = Request::Generate {
+            messages: request.messages.clone(),
+            options: request.options.clone(),
+        };
+        let mut refused = false;
+        let mut bound: Option<LocalError> = None;
+        let mut sent = String::new();
+        let mut pieces = 0u64;
+        let result = run(&session, &self.stopping, generate, call, &mut |chunk| {
+            let Chunk::Token { token } = chunk else {
+                return true;
+            };
+            if refused || bound.is_some() {
+                return false;
+            }
+            if let Err(error) = call.check() {
+                bound = Some(error);
+                return false;
+            }
+            let text = match &token {
+                Json::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            sent.push_str(&text);
+            pieces += 1;
+            if !on_text(&text) {
+                refused = true;
+                return false;
+            }
+            true
+        });
+        if let Some(error) = bound {
+            return Err(error);
+        }
+        match result {
+            Ok(Response::Generated { result, .. }) => Ok(super::chat::reply_of(&result)),
+            Ok(other) => Err(unexpected(model, &other)),
+            // the caller stopped it and the script did not answer (it ran to the deadline): not an error of the call, and
+            // its use counted here, estimated (the prompt at four characters a token, the reply at least a token a
+            // piece streamed), so the quotas see it
+            Err(_) if refused => {
+                let estimator = crate::tokens::Estimator::for_model(model);
+                Ok(ChatReply {
+                    finish: "stop".to_string(),
+                    input: estimator.tokens(&request.messages.to_string()),
+                    output: estimator.tokens(&sent).max(pieces),
+                    text: sent,
+                    estimated: true,
+                    ..ChatReply::default()
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// A transcription stream: its session, kept open until it is finished.
@@ -1185,7 +1413,7 @@ fn merged_settings(base: &Json, row: &LocalModelRow) -> Json {
 
 /// What model `name` needs in memory with `store` and `catalog`: a catalog model's files as they are in the store
 /// (their catalog sizes for those not fetched), a model added by hand's files, each at the dtype and on the device its
-/// row names on `engine` (`cpu`: whether the engine's own device is the CPU), with a model added by hand's working
+/// row names on `engine` (`on`: where the engine's own device holds them), with a model added by hand's working
 /// memory.
 pub fn need_for(
     store: &Store,
@@ -1193,10 +1421,11 @@ pub fn need_for(
     name: &str,
     row: Option<&LocalModelRow>,
     engine: TensorEngine,
-    cpu: bool,
+    on: HeldOn,
 ) -> Option<Need> {
+    let cpu = on.is_cpu();
     if let Some(entry) = catalog.get(name) {
-        let mut need = store.need(entry, cpu);
+        let mut need = store.need(entry, on);
         if let Some(row) = row.filter(|row| !row.is_hand() && (row.dtype.is_some() || row.device.is_some())) {
             let present: Vec<PathBuf> = entry
                 .weight_files()
@@ -1216,7 +1445,13 @@ pub fn need_for(
     let row = row.filter(|row| row.is_hand())?;
     let found = store.inspect_hand_model(Path::new(row.location.as_deref()?)).ok()?;
     let cpu = cpu_on(engine, device_of(row).ok().flatten(), cpu);
-    need_of_files(&found.weights, row.dtype.as_deref(), cpu, working_bytes(row)).ok()
+    need_of_files(
+        &found.weights,
+        row.dtype.as_deref(),
+        cpu,
+        working_bytes(row, &found.weights),
+    )
+    .ok()
 }
 
 /// Whether the weights run on the CPU on `device` of `engine` (`None`: the engine's own, which `default_cpu` says).
@@ -1269,13 +1504,28 @@ pub(crate) fn device_of(row: &LocalModelRow) -> Result<Option<DeviceKind>, Strin
         .transpose()
 }
 
-/// The working memory of a model added by hand: its settings' `working_memory_mb`, else [`HAND_WORKING_BYTES`].
-pub(crate) fn working_bytes(row: &LocalModelRow) -> u64 {
-    row.settings
+/// The working memory of a model added by hand: its settings' `working_memory_mb`; else for a chat model's GGUF its
+/// key/value cache at its `contextLength` (or the chat script's default context) as the file's metadata sizes it
+/// (plans/archive/Machine-Learning.md §2.11, "Adding one"); else [`HAND_WORKING_BYTES`].
+pub(crate) fn working_bytes(row: &LocalModelRow, weights: &[PathBuf]) -> u64 {
+    if let Some(mb) = row
+        .settings
         .as_ref()
         .and_then(|settings| settings.get("working_memory_mb"))
         .and_then(Json::as_u64)
-        .map_or(HAND_WORKING_BYTES, |mb| mb.saturating_mul(1024 * 1024))
+    {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    if row.mode.as_deref() == Some("chat") {
+        let context = row
+            .context_length
+            .map_or(moqui_ml::weights::hf::DEFAULT_CHAT_CONTEXT, u64::from);
+        let gguf = weights.iter().find(|file| extension(&file.to_string_lossy()) == "gguf");
+        if let Some(bytes) = gguf.and_then(|file| moqui_ml::weights::hf::chat_working_bytes(file, context)) {
+            return bytes;
+        }
+    }
+    HAND_WORKING_BYTES
 }
 
 /// A file name's extension, lower case (`model.SafeTensors` is `safetensors`).
@@ -1399,6 +1649,8 @@ fn run(
     call: &Call<'_>,
     on_chunk: &mut dyn FnMut(Chunk) -> bool,
 ) -> Result<Response, LocalError> {
+    // a chat script honours its callback's false and answers with its usage and its kept cache: asked, not interrupted
+    let ask = matches!(request, Request::Generate { .. });
     let result = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel::<()>();
         if let Some(cancel) = call.cancel {
@@ -1420,7 +1672,11 @@ fn run(
             match event {
                 Event::Chunk(chunk) => {
                     if !on_chunk(chunk) {
-                        session.stop();
+                        if ask {
+                            session.ask_stop();
+                        } else {
+                            session.stop();
+                        }
                     }
                 }
                 Event::Done(done) => {
@@ -1563,3 +1819,11 @@ fn describe(progress: Option<&Progress>, entry: &CatalogEntry) -> String {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "real_chat_tests.rs"]
+mod real_chat;
+
+#[cfg(test)]
+#[path = "real_gateway_tests.rs"]
+mod real_gateway;

@@ -94,6 +94,7 @@ fn spec(scratch: &Scratch, id: &str, mode: Mode, script: &str, need_mb: u64) -> 
         files: vec!["config.json".to_string()],
         script_sha256: None,
         file_sha256: Vec::new(),
+        file_loads: Vec::new(),
         need: Need {
             weights_bytes: need_mb * 1024 * 1024,
             working_bytes: 1024 * 1024,
@@ -367,6 +368,51 @@ fn a_stop_the_script_ignores_is_interrupted_after_the_grace() {
     assert!(matches!(result.kind, ErrorKind::Interrupted(_)), "{result}");
     assert!(result.to_string().contains("stopped and did not return"), "{result}");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A chat script that honours its callback's `false`, then takes 300 ms (past the grace) to finish its answer.
+const SLOW_TO_END: &str = r"
+({
+  load() { return {} },
+  info() { return {context: 16} },
+  generate(model, messages, opts, onToken) {
+    let n = 0;
+    while (onToken('x') !== false) n++;
+    const t = Date.now();
+    while (Date.now() - t < 300) {}
+    return {text: 'x'.repeat(n), finish: 'stop', usage: {input: 1, cached: 0, output: n}};
+  },
+})
+";
+
+/// An ask to stop lets the script end the call itself, however long it takes, and its answer comes back; a stop
+/// interrupts it past the grace, and an earlier call's stop does not make a later call's ask one.
+#[test]
+fn an_ask_to_stop_lets_the_script_answer_where_a_stop_interrupts() {
+    let scratch = Scratch::new("ask");
+    let engine = Engine::new(config(), Log::default().hooks(None));
+    let model = spec(&scratch, "ask", Mode::Chat, SLOW_TO_END, 1);
+    let session = engine.open(&model, "a", serde_json::json!({})).expect("opens");
+    let generate = || Request::Generate {
+        messages: serde_json::json!([]),
+        options: serde_json::json!({}),
+    };
+    let mut pending = session.send(generate());
+    assert!(matches!(pending.next(), Some(Event::Chunk(_))));
+    session.stop();
+    let stopped = pending.wait().expect_err("interrupted");
+    assert!(matches!(stopped.kind, ErrorKind::Interrupted(_)), "{stopped}");
+
+    let mut pending = session.send(generate());
+    assert!(matches!(pending.next(), Some(Event::Chunk(_))));
+    session.ask_stop();
+    match pending.wait() {
+        Ok(Response::Generated { result, stopped, .. }) => {
+            assert!(stopped);
+            assert!(result["usage"]["output"].as_u64().is_some(), "{result}");
+        }
+        other => panic!("not an answer: {other:?}"),
+    }
 }
 
 const STT: &str = r"
@@ -690,6 +736,42 @@ fn shutdown_interrupts_and_refuses() {
     let later = embed(&session, &["a"]).expect_err("closed");
     assert!(matches!(later.kind, ErrorKind::Closed(_)), "{later}");
     let _ = LogLevel::Info;
+}
+
+#[test]
+fn shutdown_waits_for_the_session_threads_and_dropping_the_last_handle_shuts_down() {
+    let scratch = Scratch::new("shutdown-wait");
+    let model = spec(&scratch, "endless", Mode::Embed, EMBED, 1);
+    // one session in a call that never ends, one idle: shutdown returns with neither thread left
+    let engine = Engine::new(config(), Log::default().hooks(None));
+    let live = engine.live_workers();
+    let busy = engine.open(&model, "a", serde_json::json!({})).expect("opens");
+    let pending = busy.send(Request::Embed {
+        texts: vec!["loop".to_string()],
+        kind: EmbedKind::Query,
+    });
+    drop(engine.open(&model, "b", serde_json::json!({})).expect("opens"));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(live(Duration::ZERO), 2);
+    engine.shutdown();
+    assert!(pending.wait().is_err());
+    // the busy session's thread waits for its caller to let it go; then it ends
+    drop(busy);
+    assert_eq!(live(Duration::from_secs(5)), 0, "the threads ended");
+
+    // the last handle dropped with no session open shuts down and waits
+    let engine = Engine::new(config(), Log::default().hooks(None));
+    let live = engine.live_workers();
+    let second = engine.clone();
+    drop(engine.open(&model, "c", serde_json::json!({})).expect("opens"));
+    drop(engine);
+    assert_eq!(live(Duration::ZERO), 1, "a handle is left: the idle session stays");
+    drop(second);
+    assert_eq!(
+        live(Duration::ZERO),
+        0,
+        "dropping the last handle waited for the thread"
+    );
 }
 
 const SLOW: &str = r"
@@ -1032,4 +1114,47 @@ fn sessions_share_the_weights_after_the_collector_frees_the_state_dict_and_free_
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// A session that says which it is: its id, made at its load and kept by its reset.
+const WHICH: &str = r"
+function load(weights, conf) { return {id: 1 + Math.floor(Math.random() * 1e6)}; }
+function reset(model) { return model; }
+function embed(model, texts) { return texts.map(() => Float32Array.of(model.id)); }
+;({load, reset, embed})
+";
+
+/// A session serves several conversations: a conversation's next open goes to the session that served it, though
+/// that session served another conversation after it.
+#[test]
+fn an_affinity_finds_the_session_that_served_it_among_several() {
+    let scratch = Scratch::new("affinity");
+    let engine = Engine::new(config(), Log::default().hooks(None));
+    let model = spec(&scratch, "which", Mode::Embed, WHICH, 1);
+    let open = |caller: &str, affinity: &str| {
+        let bounds = OpenBounds {
+            affinity: Some(affinity),
+            ..OpenBounds::default()
+        };
+        engine
+            .open_bounded(&model, caller, serde_json::json!({}), bounds)
+            .expect("opens")
+    };
+    let id = |session: &Session| embed(session, &["x"]).expect("embeds")[0][0];
+    // two sessions: the first serves x, the second a
+    let (x, a) = (open("u1", "x"), open("u2", "a"));
+    let (first, second) = (id(&x), id(&a));
+    assert_ne!(first, second);
+    drop((x, a));
+    settled(&engine);
+    // while the first is held, d goes to the second, which served a before it
+    let x = open("u1", "x");
+    assert_eq!(id(&x), first);
+    let d = open("u2", "d");
+    assert_eq!(id(&d), second);
+    drop((x, d));
+    settled(&engine);
+    // a goes back to the second (it once went to the first: the second remembered only d)
+    let a = open("u2", "a");
+    assert_eq!(id(&a), second);
 }

@@ -3,7 +3,8 @@
 The built-in machine learning engine runs models in the server's own process: each model is its publisher's weight
 files and a JavaScript model script on `ec.ml` (the [JS-ML](../dev/JS-ML.md) reference). This page is the catalog
 format that lists a component's models, the store that keeps their files, the sessions that run them and the engine's
-settings. The design is [plans/Machine-Learning.md](../../plans/Machine-Learning.md) (§2.1.3, §2.1.4, §2.3, §2.4).
+settings. The design is [plans/archive/Machine-Learning.md](../../plans/archive/Machine-Learning.md) (§2.1.3, §2.1.4,
+§2.3, §2.4).
 
 The code: `crates/moqui-ml/src/catalog` (the catalog), `src/store` (the store, a model added by hand, the memory
 estimate), `src/session` (sessions, the engine, the compute pool) and `src/hardware` (detection); the facade's side is
@@ -56,14 +57,14 @@ is its publisher's own at a pinned revision: no mirror, no conversion, no script
 | `script` | The model script's location (`component://…`), resolved by the framework. |
 | `settings` | A JSON object: the `conf` the script's `load(weights, conf)` gets. One script serves a family with different settings. |
 | `repository`, `revision` | The Hugging Face repository and a 40-hex commit (never a branch). A file's URL is then `https://huggingface.co/<repository>/resolve/<revision>/<path>`. |
-| `files` | Each file's `path` (relative to the model's directory, the repository's own path), `sha256` (lower case hex), `size` in bytes, and `url` when it is not made from the repository (https only). Only safetensors, GGUF and JSON or text files of at most 64 MiB (`.json`, `.txt`, `.jinja`, `.md`, `.model`, `.tiktoken`); a pickle (`.bin`, `.pth`, `.pt`, `.ckpt`, `.pkl`) is code and is refused. |
+| `files` | Each file's `path` (relative to the model's directory, the repository's own path), `sha256` (lower case hex), `size` in bytes, and `url` when it is not made from the repository (https only). Only safetensors, GGUF and JSON or text files of at most 64 MiB (`.json`, `.txt`, `.jinja`, `.md`, `.model`, `.tiktoken`); a pickle (`.bin`, `.pth`, `.pt`, `.ckpt`, `.pkl`) is code and is refused. A weight file may say how its script loads it, for the memory need: `only` (the tensors under a name prefix: Qwen3-TTS's codec decoder) and `quantize: false` (loaded dense, without the settings' `quantize`). |
 | `licence` | `code` and `weights`, both required, shown before a download. |
 | `attribution` | The credit the licence asks for, shown in System and in the app's notices. |
 | `notice` | A publisher's request shown with the model (Kyutai's on its voices). |
 | `languages` | Language codes. |
 | `voices` | For `tts`: `id`, and optional `name`, `language`, `gender`. |
 | `embedding` | For `embed`, required: `dims`, `query_prefix`, `document_prefix`. |
-| `dtype` | What the script runs the weights at (`f32`, `f16`, `bf16`); absent is f32 on a CPU and the file's own on a GPU. |
+| `dtype` | What the script runs the weights at (`f32`, `f16`, `bf16`); absent is f32 on a CPU and the file's own on a GPU. Qwen3-TTS's script loads f16 at f32 (its code predictor overflows at f16) and, with none, f32 on Burn's CUDA (bf16 with TF32 drifts its speech). |
 | `working_memory_mb` | The working memory a session needs beyond its weights at the default context (256 when absent). |
 
 An entry that does not parse or check (an unknown field, a floating revision, a pickle, a path with `..`, a repeated id)
@@ -78,8 +79,10 @@ pinned revision with only the files its script reads:
 | --- | --- | --- | --- |
 | `qwen3-embedding-0.6b` | `embed` | `qwen3_embed.js` | `task`, `max_tokens` (8192), `batch_tokens` (4096), `dims` |
 | `qwen3-reranker-0.6b` | `classify` | `qwen3_rerank.js` | `task`, `scores_mode`, `max_tokens` (8192), `batch_tokens` (4096) |
-| `qwen3-asr-0.6b` | `stt` | `qwen3_asr.js` | `max_new_tokens` (512), `max_chunk_seconds` (30), `context`, `partial_ms` (1000), `stream_max_seconds` (15) |
-| `qwen3-tts-0.6b-customvoice` | `tts` | `qwen3_tts.js` | `voice` (ryan), `language` (auto), `first_push_frames` (1), `push_frames` (4), `max_frames` (2400), `max_text_tokens` (512), the sampling settings, `codec_dtype` (float32) |
+| `qwen3-asr-0.6b` | `stt` | `qwen3_asr.js` | `max_new_tokens` (512), `max_chunk_seconds` (30), `context`, `partial_ms` (1000), `stream_max_seconds` (15), `quantize` (q8_0: its linear weights and output head held only at 8 bits on candle's CPU and its token embeddings at bf16, a decode step twice as fast with the same transcripts in about a third of f32's memory; nothing on a GPU) |
+| `qwen3-tts-0.6b-customvoice` | `tts` | `qwen3_tts.js` | `voice` (ryan), `language` (auto), `first_push_frames` (1), `push_frames` (4), `max_frames` (2400), `max_text_tokens` (512), the sampling settings, `codec_dtype` (float32), `quantize` (q8_0: the talker's and code predictor's linear weights and heads held only at 8 bits on candle's CPU and their embeddings at bf16; real time, RTF 0.79 against 1.72, but less faithful and its end of speech sometimes late; nothing on a GPU) |
+| `qwen3-1.7b-q8_0` | `chat` | `chat.js` | `max_tokens` (8192: the context, held to the file's 40960), `temperature` (0.7), `top_p` (0.8), `top_k` (20): Qwen's own GGUF (`Qwen/Qwen3-1.7B-GGUF`), 1.8 GB |
+| `qwen3-4b-q4_k_m` | `chat` | `chat.js` | the same; `Qwen/Qwen3-4B-GGUF`'s Q4_K_M, 2.5 GB |
 
 - Both text scripts are written on `ml/lib/transformer.js` and read the checkpoint's `config.json` with
   `ec.ml.read_json`. Every script also takes `dtype` (what `ec.ml.load` loads the weights at: absent is f32 on a CPU
@@ -137,12 +140,50 @@ pinned revision with only the files its script reads:
   bf16), and up to half again for a moment while a buffer doubles; the catalog's `working_memory_mb` (1536) covers it
   with the prefill's attention (chunks of 512 queries) and the codec's stream. A larger `max_frames` or
   `max_text_tokens` needs a larger `working_memory_mb`.
+- **Chat models** (plans §2.11, D41: small ones in full) run `ml/chat.js` on `lib/transformer.js`, from the publisher's
+  GGUF as it is: its tensors read by transformers' names and its settings from its metadata (`sd.config()`, JS-ML,
+  Weights), quantized weights multiplied quantized on candle (dequantized at load on Burn, BE2), its tokenizer and
+  chat template from the file. A safetensors model brings `config.json`, its tokenizer and its template
+  (`tokenizer_config.json`'s or `chat_template.jinja`; or the `chat_template` setting). The script's header is the
+  reference:
+  - **The prompt** is the template's rendering of the messages (Hugging Face's: an assistant's `tool_calls`, a tool's
+    result) with the tools and `enable_thinking`; every added token's text (the vocabulary's control and user-defined
+    tokens: `<|im_end|>`, and Qwen's `<tool_call>`, `<tool_response>` and `<think>`, which match anywhere) in a user,
+    system or tool message, in the tools and in an assistant's call arguments is made ordinary text first, so a
+    document cannot close a turn or forge a call; an assistant's own text is left as the model wrote it. It ends at an end token (the config's, `generation_config.json`'s and the family's:
+    `<|im_end|>`, `<|eot_id|>`, ...), a stop string (never streamed), `max_tokens` new tokens (1024 by default) or
+    the context; a prompt the context cannot hold is `context_overflow`, which the facade compacts on. Sampling is the
+    catalog's settings (Qwen3's non-thinking ones), each overridable by an option; `seed` makes it reproducible.
+  - **Tool calls** are the template family's: Hermes' and Qwen's `<tool_call>` (when the template writes it) and
+    Llama 3's JSON reply. When the model opens one, a grammar (`ec.ml.Grammar`) holds what follows to `{"name": <a
+    tool's name>, "arguments": <its parameters>}` until the JSON is complete, so the arguments parse; a response
+    schema holds the whole reply the same way. The `local` protocol reads the calls out of the text (below).
+  - **The cache between turns.** A call with the conversation's key keeps its key/value cache in the session, and the
+    next turn computes only the tokens past the longest prefix it shares with what the cache holds (the history up to
+    the new messages; where the template rewrites an old turn, as Qwen3's renders an earlier reply without the
+    generation prompt's empty think block, from there), appending over the rest in the same buffers. The kept caches
+    are counted in the bytes of their buffers, the running conversation's included, within the model's working
+    memory less 256 MiB (at least one context; the `cache_bytes` setting), the least recently used dropped first; at
+    most `max_conversations` (8), each dropped once idle `cache_idle_minutes` (30); they go with the session
+    (`ml@idle-unload-minutes`), and `info` reports them. A conversation's next turn goes to the session that kept it
+    (the engine's affinity: a session remembers every conversation it served; waiting up to 2 s for it to finish its
+    release).
+  - **Its memory** beyond the weights is the key/value cache at f32: 224 KiB a token for the 1.7B (28 layers, 8
+    key/value heads of 128), 288 KiB for the 4B, so 1.8 and 2.3 GiB at 8192 tokens, and up to half again while a
+    buffer grows, with the kept conversations within the rest; the catalog's `working_memory_mb` (3072 and 3584)
+    covers it. A larger `contextLength` needs a larger
+    `working_memory_mb`.
+  - Measured (`cargo test -p moqui-ml --test chat -- --ignored`, debug build at opt-level 3, Ryzen 9 9900X CPU,
+    2026-12-09): Qwen3-1.7B Q8_0's logits within 1.05 of transformers' on the dequantized weights at every position
+    of a 20-token prompt, the same top token everywhere (candle multiplies activations at 8 bits too, as llama.cpp
+    does); a title in 0.9 s and a 40-word summary in 1.5 s through their bindings. The comparison with llama.cpp is the
+    coordinator's (the `timings_of_the_real_ggufs` test below).
 
 Tests: `cargo test -p moqui-ml --test qwen3_asr` runs the speech script on a tiny Qwen3-ASR (the checkpoint's names)
 whose text model follows a fixed chain of tokens, for the prompt's layout, the decode's end, the parse, long audio and a
 stream's partials; `-- --ignored --nocapture` runs the real model against `qwen_asr`'s tokens and text
-(`testdata/gen/qwen3_asr.py`), on WAV, 24 kHz and Ogg Opus input (`testdata/fox16k.opus`), and prints the real-time
-factor and a stream's partial latency.
+(`testdata/gen/qwen3_asr.py`), on WAV, 24 kHz and Ogg Opus input (the committed recordings, `testdata/audio/`), and
+prints the real-time factor and a stream's partial latency.
 `cargo test -p moqui-ml --test qwen3_tts` runs the text to speech script on a tiny model with the
 checkpoint's names (voices, frames and their timings, a seed's reproducibility, a stop within one push, the end of
 speech, live tensors flat per frame); `-- --ignored --nocapture` checks the real model against the reference fed the
@@ -153,7 +194,16 @@ names against what transformers computes on the same weights, checks batching an
 parses the catalog. `-- --ignored --nocapture` runs the real models against references made with sentence-transformers
 and the model card's code (`testdata/gen/qwen3_text.py --real`), and prints their speed; `--features metal,accelerate`
 adds Metal at f32 and bf16. `tests/candle_bench.rs` (ignored) times candle's CPU matmul as `nn.Linear` calls it;
-`MOQUI_ML_BENCH_THREADS` sets the compute threads of these timings. Speed is measured in a release build (`--release`):
+`MOQUI_ML_BENCH_THREADS` sets the compute threads of these timings. `cargo test -p moqui-ml --test chat` writes tiny GGUFs as llama.cpp's converter does (a Qwen3, a Qwen2 with biases, a
+Llama with Llama 3's scaling and its Q and K permuted) and checks their logits against transformers' on the same weights
+(`testdata/gen/chat_gguf.py`, which checks its GGUF writing against transformers' own GGUF loader), at f32 and Q8_0;
+then runs `ml/chat.js` on a tiny Qwen3 GGUF with a tokenizer and template in its metadata: streaming, the ends, a stop
+string, the cache between turns (fewer tokens computed, the same text), a reply held to a schema and a tool call whose
+arguments parse. `-- --ignored --nocapture` runs Qwen3-1.7B Q8_0 against transformers' logits
+(`testdata/chat/real.json`) and writes a title and a summary; `timings_of_the_real_ggufs` (`--release`) prints each real
+GGUF's load, time to the first token of a 500-token prompt, prefill and decode tokens a second and resident memory
+(`MOQUI_ML_CHAT_MODELS` names others, `dir/file` comma separated; `MOQUI_ML_TEST_DEVICE` a GPU).
+Speed is measured in a release build (`--release`):
 the dev profile builds gemm with debug assertions, which make its matmul about eight times slower.
 
 ## Performance
@@ -191,7 +241,7 @@ Models are kept under `ml@models-location` (the runtime's `models/` by default; 
 data directory), one directory per id with each file at its repository-relative path. That is exactly what
 `hf download <repository> --local-dir <models-location>/<id>` makes, so files copied in by hand on an air-gapped
 server are found as they are (`hf`'s own `.cache` directory is ignored). On the Burn engine's GPUs
-(`ml@engine` `burn`), CubeCL keeps the kernels it compiles and its autotune results in `.kernels` there, so a model's
+(`ml@engine` `burn`), CubeCL keeps the kernels it compiles (and on Metal its autotune results) in `.kernels` there, so a model's
 kernels are built once per machine; deleting it costs only the next start's compile. On such a GPU (its
 `ec.ml.devices()` entry `compiles`) the framework's embedder and reranker run a short batch at load, so a first call
 does not wait for the compile.
@@ -252,13 +302,16 @@ It has a thread and a script runtime of its own (a runtime cannot move between t
 3. The script is evaluated; its value is an object of functions, as a script module is written.
 4. The catalog's SHA-256 of each file is checked first (once per file identity, so a file copied in by hand is
    checked before its first use), and a script confirmed by an admin must still have its confirmed SHA-256.
-5. `load(weights, conf)` runs once, with `weights` as `{dir, files: {"<path>": "<absolute path>"}}` (the model's
-   directory and its files by the catalog's names, which `ec.ml.load` and `ec.ml.tokenizer` may open, only inside
-   `dir`) and `conf` the entry's `settings`. What it returns is the model, kept with any stream's state for as long as
+5. `load(weights, conf)` runs once, with `weights` as `{dir, files: {"<path>": "<absolute path>"}, working_bytes}`
+   (the model's directory and its files by the catalog's names, which `ec.ml.load` and `ec.ml.tokenizer` may open,
+   only inside `dir`, and the working memory its admission counted) and `conf` the entry's `settings`. What it returns is the model, kept with any stream's state for as long as
    the session lives.
 
 **Weights are shared by every session.** The weight cache keys a load by its files (path, size, modified time and a
-hash of the header), dtype and device, and holds it only while something has it. A session's runtime holds every load
+hash of the header), dtype, device, quantization and prefix (`only`), and holds it only while something has it. A
+quantizing load (`quantize`, candle's CPU) holds its linear weights only at 8 bits and reads each tensor at its first
+use, so it is not shared with a dense load of the same files (plans/archive/Machine-Learning.md D40, in place of D35's
+one shared load). A session's runtime holds every load
 its script made until the runtime is dropped, so a script may keep the layers it built and drop the state dict: what
 the layers use stays the cache's one copy, and another session's `load` of the same files finds it (a load of files
 since changed takes the old one's place). A load is freed when the runtime of the last session holding it is dropped
@@ -278,7 +331,7 @@ has returned. The contracts:
 | `stt` | `transcribe(model, pcm16k, {language, timestamps})` → `{language, segments: [{start, end, text, words}]}`; `open(model, opts)` → `{push(pcm) → partial, finish() → final}` | PCM in as a `Float32Array`, or an `Int16Array` when given as 16-bit samples |
 | `tts` | `voices(model)`; `speak(model, text, {voice, rate}, onFrame)`, `onFrame(pcm24k, timings)` per chunk | each frame streams back (an `Int16Array` frame is made [-1, 1]); `onFrame` answers `false` once the caller stops or goes away |
 | `vad` | `open(model)` → `{push(pcm) → [{speech, start, end}]}` | |
-| `chat` | `info(model)` → `{context, template}`; `generate(model, messages, opts, onToken)` | each token streams back; `onToken` answers `false` on a stop |
+| `chat` | `info(model)` → `{context, template, tool_format}`; `generate(model, messages, opts, onToken)` | each token streams back; `onToken` answers `false` on a stop, and the script ends the call with its answer (a stop the caller asks of a chat interrupts nothing) |
 
 A contract function may be `async`; its promise is settled before the response. A failure stays in its session:
 
@@ -310,8 +363,8 @@ environment name, `moqui_conf__ml__download=auto`):
 | `max-concurrent` | Session threads, busy or idle. |
 | `max-memory-mb` | What loaded models may hold in all; 0 is no limit beyond the free memory. |
 | `idle-unload-minutes` | How long a model stays loaded with no caller; 0 unloads at once. Half an hour keeps a model warm across a working session's pauses without holding its memory overnight. |
-| `engine` | The tensor engine: `candle`, the default, or `burn` ([ML-Burn-Engine](../../plans/ML-Burn-Engine.md)), in a build with the `burn` feature (Flex, Burn's CPU backend), and `burn-cuda`, `burn-vulkan` or `burn-metal` for its GPUs; in no package yet. One binary runs a script on either. On Burn a GGUF is dequantized at load (to bfloat16 or float16 on a GPU, float32 on the CPU): Burn has no multiply of GGUF's quantized blocks. |
-| `device` | `cpu`, `cuda`, `metal`, `vulkan` or `auto` (the best this build has), the default. On candle: CUDA in a `cuda` build ([A CUDA build](../Build-Test.md#a-cuda-build)) whose GPU runs its kernels, else Metal, which every macOS build has (with Accelerate for its CPU path), else the CPU, as in the Linux packages CI builds (D19); set `cpu` to keep a Mac's models off the GPU. On Burn: CUDA in a `burn-cuda` build (compiled at run time, so no toolkit is needed to build), else Vulkan's discrete GPU in a `burn-vulkan` build, else Metal in a `burn-metal` build (macOS; CubeCL's MSL through wgpu, with float16 and bfloat16 but no float64; `metal:0` alone), else Flex, which `cpu` names there. `vulkan` is Burn's alone; `cuda:1` and `vulkan:1` name another GPU. |
+| `engine` | The tensor engine: `candle`, the default, or `burn` ([ML-Burn-Engine](../../plans/ML-Burn-Engine.md)), in a build with the `burn` feature (Flex, Burn's CPU backend), and `burn-cuda`, `burn-vulkan` or `burn-metal` for its GPUs: build options, in no package, `burn-vulkan` the one recommended, for AMD and Intel GPUs ([A Burn build](../Build-Test.md#a-burn-build)). One binary runs a script on either. On Burn a GGUF is dequantized at load (to bfloat16 or float16 on a GPU, float32 on the CPU): Burn has no multiply of GGUF's quantized blocks. |
+| `device` | `cpu`, `cuda`, `metal`, `vulkan` or `auto` (the best this build has), the default. On candle: CUDA in a `cuda` build ([A CUDA build](../Build-Test.md#a-cuda-build)) whose GPU runs its kernels, else Metal, which every macOS build has (with Accelerate for its CPU path), else the CPU, as in the Linux packages CI builds (D19); set `cpu` to keep a Mac's models off the GPU. On Burn: CUDA in a `burn-cuda` build (its kernels compiled at run time, so not tied to the build machine's GPU; the build needs the CUDA toolkit's `nvcc` on the `PATH`), else Vulkan's discrete GPU in a `burn-vulkan` build (an integrated GPU only by name: `vulkan` is the first discrete GPU, else the integrated one), else Metal in a `burn-metal` build (macOS; CubeCL's MSL through wgpu, with float16 and bfloat16 but no float64; `metal:0` alone), else Flex, which `cpu` names there. `vulkan` is Burn's alone; `cuda:1` and `vulkan:1` name another GPU. |
 | `isolation` | `in-process`; `worker` (a child process of the same binary) is later. |
 
 - **Queues.** When every session thread is busy, or the caller already holds its share of them (all but one), a
@@ -319,7 +372,8 @@ environment name, `moqui_conf__ml__download=auto`):
   call, a user); past either, or after the queue timeout, it is refused as busy. When a thread frees, the modes take turns, and within a mode the caller holding the fewest sessions
   is served, then the one served longest ago.
 - **Admission**, before a load: the model's need (its weights at the dtype it runs in, from the safetensors headers,
-  plus its working memory; only the working memory when the same weights at the same dtype and device are already
+  with `quantize` on candle's CPU as the framework's scripts hold them: linear weights at 8 bits, token and codec tables
+  at the file's dtype, a tied output head at both; plus its working memory; only the working memory when the same weights at the same dtype and device are already
   loaded, since the weight cache shares them for as long as a session of them is loaded) against the free memory less
   what loads under way will take, and `max-memory-mb` less what loaded models hold. A need estimated before a download
   is measured again from the files. Idle models are unloaded to make room; a model that still does not fit is refused
@@ -330,7 +384,10 @@ environment name, `moqui_conf__ml__download=auto`):
 - **Low priority.** On Linux the compute threads and the session threads run at a nice value of 10, so a
   transcription does not break a call's audio. macOS and other systems leave the normal priority (macOS's thread QoS
   has no safe binding); there the bounded compute pool is what leaves cores for requests and calls.
-- **Shutdown** closes every session for good: a load or call running is interrupted, a later call refused.
+- **Shutdown** closes every session for good: a load or call running is interrupted, a later call refused. It waits,
+  for at most twice the stop grace, for the session threads to end and free what they hold (on a Burn GPU, giving its
+  memory back), so a process that exits next does not leave one running on the GPU; a session a caller still holds
+  ends when it is let go.
 
 ## The engine in the facade
 
@@ -357,6 +414,27 @@ catalogs; one that does not start is logged, and local models answer `notBuiltIn
   well. `embed` passes the kind (the facade embeds as documents: Semantic Find puts its own prefixes on), `classify`
   the labels, the schema and the caller's question as the `instruction` option, `transcribe` the 16 kHz samples, the
   live transcription a stream of pushes and a finish, `speak` its 24 kHz frames back as they come.
+- **Chat** (plans §2.11): a feature bound to a chat model on the local endpoint (`title`, `summarize`, `classify`,
+  Assist) is answered through the `local` protocol as an endpoint's is (`crates/moqui-llm/src/local/chat.rs`): the
+  request becomes the chat script's messages, tools and options (`max_tokens` the request's output limit, else the
+  model's; `enable_thinking` for a reasoning level of medium or more unless the model's `api-config` says; a response
+  schema as `schema`; the user and the conversation as `cache`), the call runs on a thread of its own within the
+  engine's permits, and its text streams back as the facade's events: text, `<think>` as reasoning, and tool calls,
+  only when tools were offered, read per the template family the script's `info` names (`<tool_call>{json}</tool_call>`,
+  an unclosed one at the end too; for Llama 3's family alone its JSON reply naming an offered tool, so a JSON answer
+  is text; arguments given as a JSON string read as their object). The usage is the script's (the prompt, the cached
+  part, the reply and its reasoning); a reply the caller stops ends in the script, which reports its usage and keeps
+  its cache, and one the script does not end is counted from what streamed and logged as estimated. An engine's
+  refusal is an error of its code (`notBuiltIn`, `notDownloaded`, `invalid`), not retried; its failure is a server
+  error. The context the model runs with (its `contextLength`, else 8192, held to its file's) is reported to
+  `probe#Model` as a local server's is, and kept once a call has asked the script (the gateway's `/models` gives it as
+  `context_length` without loading the model). `fake:chat` is the fake engine's chat (its `stop`, `max_tokens` and,
+  with `api-config` `think`, a `<think>` block as a model's); any other fake name is the scripted fake protocol.
+- **Through the gateway** a chat model on the local endpoint answers `/chat/completions` and `/responses` with the
+  caller's key, client and quotas ([Gateway, Chat on the built-in engine](Gateway.md#chat-on-the-built-in-engine)),
+  so a desktop in client mode, an agent, another node or another server uses this server's small models. The script's
+  `neutral_assistant` option makes the added tokens in the assistant's messages ordinary text too there, since the
+  gateway's caller writes them.
 - **Not downloaded.** A model whose files are not all in the store (by size; the hashes are checked before the first
   load) answers `notDownloaded`, which callers see as a model not configured. By `ml@download`:
   - `ask`: the answer names `moqui models fetch <id>`;
@@ -492,7 +570,8 @@ System › LLM and Agents › Models › Built-in (`tools/screen/System/Llm/Mode
   answers its dimensions and the first values of a vector; a classifier text and labels; speech to text a recording
   (WAV or Ogg Opus); text to speech a sentence, which plays on the page (the last one per user, under the runtime's
   `tmp/ml-try/`, named by a hash of the user id; a Try removes the user's last file and any file there older than a
-  day); chat is not built yet. The rate (texts a second, or times real time) is kept per model and device
+  day); a chat model a message, which it answers (128 tokens at most, no thinking) with the time to its first token and
+  its tokens a second. The rate (texts a second, times real time, or tokens a second) is kept per model and device
   (`LlmLocalModelSpeed`) and shown in Installed. A model named `fake` or `fake:<mode>` is tried on the fake engine.
 - **Bind** writes the `LlmFeatureBinding` the Models page edits, to the `LlmModel` on the local endpoint that names the
   model, made with the model's id (else `local-<id>`) when there is none.
@@ -512,8 +591,72 @@ open.
 The engine resolves such a model by its `LlmLocalModel` row (through the entity cache, at each call): its files are the
 safetensors and GGUF files of the directory (only the file given, when a file was given) and the JSON and text files
 beside them, three levels down (a link to a file elsewhere is no file of the model); its working memory is its
-settings' `working_memory_mb`, else 256 MiB. Its spec is kept while its row and the size and time of its location,
+settings' `working_memory_mb`, else for a chat model's GGUF its key/value cache at its `contextLength` (else 8192) as
+the file's metadata sizes it, half again, and 256 MiB, else 256 MiB.
+
+**Adding a GGUF** (plans §2.11): a Llama-like model published as a GGUF (`llama`, `qwen2` or `qwen3` in its
+`general.architecture`, Mistral's included) is added with mode `chat` and the component script
+`component://framework/ml/chat.js`: no script of its own, so no confirmation (D13's confirmation is for a script
+brought with the model). Its settings come from the file's metadata, its tokenizer and template too; `contextLength`
+sets its context, `settingsJson` the sampling settings and `working_memory_mb`. Try it answers a message with its
+speed, which Installed then shows. Another architecture's GGUF (Gemma, Phi) keeps llama.cpp's names, which the script
+does not read. Its spec is kept while its row and the size and time of its location,
 directory and script are unchanged; the session hashes the script bytes it runs at every open.
+
+## On the desktop
+
+The desktop app with its own node runs everything here in the node, in process. As a client of a server (no node
+started) it runs the framework's speech models itself for dictation and reading aloud (plans §2.10, M9;
+`crates/moqui-client/src/speech`, the commands in moqui-client-tauri's `speech`): the same engine, catalog and store
+with no facade, conf or database. Its scripts are the framework's `ml/` staged with the app's shell, only the catalog's
+`stt` and `tts` models with the framework's scripts are offered, and the models live in the node's own store
+(`runtime/models/` of the app's data directory for the bundled runtime, shared with the node's mode), downloaded only when the person agrees in the shell (the size, licence and attribution shown first) and
+fetched over the client's own HTTP client, https only, resumed and checked as `moqui models fetch` does. The engine
+takes two session threads, keeps a model loaded for 10 minutes, picks its device by `auto`, and shuts down with the app.
+How the shell chooses between it, the server's gateway and the browser is [Desktop-Client, Speech on this
+computer](../ui/Desktop-Client.md#speech-on-this-computer).
+
+Measured on 2026-12-09 (`cargo test -p moqui-client --features speech --lib speech -- --ignored --nocapture`: the
+catalog's settings, `q8_0` on candle's CPU, an AMD Ryzen 9 9900X, 12 cores, Linux), the call the desktop's commands make:
+
+| | First call (the model loads) | Warm |
+| --- | --- | --- |
+| Dictation: 9.7 s of speech (`testdata/audio/fogg16k.wav`) by Qwen3-ASR | 6.0 s (RTF 0.62) | 1.6 s (RTF 0.16) |
+| Read aloud: two sentences (17 words), 6.5 s of speech, by Qwen3-TTS (`ryan`) | 10.2 s, first audio at 5.2 s | 5.1 s (RTF 0.78), first audio at 280 ms |
+
+The text came back right in both rounds. A warm read-aloud keeps ahead of its playback, so the shell's pieces play
+without a gap after the first.
+
+## On Android
+
+The Android app with its `speech` feature (on by default, D40;
+[Mobile-Client, Speech on this device](../ui/Mobile-Client.md#speech-on-this-device)) runs the same engine, catalog
+and store in its own process (`DeviceSpeech::phone`, `phone_config`): the CPU alone, one session thread (a dictation's
+model unloads for a reading's, so both are never in memory), the models held to 60% of the phone's memory (admission
+refuses one over it, as the free memory a phone reports does not count what Android's low-memory killer takes back),
+a model unloaded 2 minutes after its last use, and in the background the engine shut down (a load or call under way
+interrupted) and the allocator's free memory given back to the system (`mallopt(M_PURGE_ALL)`), calls refused there;
+the scripts staged from the app's embedded files and the models in the app's data directory, downloaded only when the
+person agrees, with the choice of unmetered networks only, and a download failed on the network resumed by range a few
+times.
+
+Measured on 2026-12-09 on the moqui-36 emulator with 6 GB of memory (x86_64, Android 16, 4 cores of the same Ryzen 9
+9900X without AVX2 or FMA, so slower than its host and not a phone's figure), offline, through the shell's commands as
+the page calls them (a debug build with `--speech`, its dependencies and moqui-ml optimized as always), the host busy
+with other builds:
+
+| | First call (the model loads) | Warm | Peak resident memory |
+| --- | --- | --- | --- |
+| Dictation: 9.7 s of speech (`fogg16k.wav`) by Qwen3-ASR | 28.0 s (RTF 2.9) | 16.5 s (RTF 1.7) | about 2.4 GB |
+| Read aloud: two sentences (23 words), about 9.5 s of speech, by Qwen3-TTS (`ryan`) | 67.1 s, first audio at 12.5 s | 56.4 s (RTF 5.7), first audio at 2.9 s | about 2.2 GB |
+
+Both transcripts came back right, and both models ran in 6 GB, where before the quantized loads kept only their
+8-bit weights (about 4.6 and 5.1 GB resident) the low-memory killer ended the app as Qwen3-TTS loaded. In the
+background the app's resident memory fell from 2.1 GB to 0.27 GB within seconds; a dictation whose model was loading
+when the app went to the background was refused 1.5 s later and its memory given back. The dictation's step is slower
+here than before the change, as the output head is now multiplied at 8 bits too and this CPU has no AVX2 for candle's
+8-bit kernels (on the desktop's CPU the step went from 21 to 14 ms); a phone's arm64 cores with NEON and dot products
+have them.
 
 ## Hardware
 
@@ -522,5 +665,7 @@ System's Built-in page shows what the server found: the CPU's model, physical an
 `sysctl` and `vm_stat` commands on macOS, `/proc/meminfo` held to a cgroup v2 limit on Linux); each GPU with its memory
 and whether this build uses it (the Metal device in a metal build, Apple's GPU on Apple silicon otherwise, NVIDIA cards by
 `nvidia-smi`, the DRM cards of `/sys/class/drm` on Linux); what the binary was built with (`cpu`, `metal`, `cuda`,
-`accelerate`); and the hints: an NVIDIA card on a build without CUDA would be used by a CUDA build, an Apple GPU by a
-metal build, and an AMD or Intel GPU is not used (candle has no backend for them).
+`accelerate`, and Burn's `burn`, `burn-cuda`, `burn-vulkan`, `burn-metal`); and the hints: an NVIDIA card on a build
+without CUDA would be used by a CUDA build (or by the burn engine in a `burn-cuda` or `burn-vulkan` build), an Apple
+GPU by a metal build, and an AMD or Intel GPU only by Burn's Vulkan in a `burn-vulkan` build, a discrete one by `auto`
+and an integrated one by `ml@device vulkan` (candle has no backend for them).

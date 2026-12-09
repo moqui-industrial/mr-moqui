@@ -12,8 +12,8 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The engine around sessions (plans/Machine-Learning.md §2.1.4): how many session threads run, who waits and who is
-//! served next, whether a model fits before it loads, and how long a loaded model stays.
+//! The engine around sessions (plans/archive/Machine-Learning.md §2.1.4): how many session threads run, who waits and
+//! who is served next, whether a model fits before it loads, and how long a loaded model stays.
 //!
 //! - **Threads.** At most `max_concurrent` session threads, busy or idle. A session counts as busy while a caller
 //!   holds it, while it loads, and after its caller let it go until its thread has finished what it was running and
@@ -34,7 +34,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -43,11 +43,11 @@ use serde::Serialize;
 
 use super::worker::{self, Control, Start, ToWorker};
 use super::{ErrorKind, Event, Mode, Request, Response, SessionError};
-use crate::catalog::{extension, CatalogEntry};
+use crate::catalog::{extension, CatalogEntry, FileLoad};
 use crate::device::{self, DeviceKind};
 use crate::hardware::{self, Memory};
 use crate::js::LogLevel;
-use crate::store::need::{need_of_files, Need};
+use crate::store::need::{need_of_files_with, HeldOn, Need};
 use crate::store::{mib, Store, StoreError};
 
 const MIB: u64 = 1024 * 1024;
@@ -189,6 +189,9 @@ pub struct ModelSpec {
     /// The catalog's SHA-256 of its files (relative path, hash), checked before the first load of each file's
     /// identity: a file copied in by hand is checked before it is used.
     pub file_sha256: Vec<(String, String)>,
+    /// How the script loads the weight files the catalog says something of (`only`, `quantize: false`), for the need
+    /// measured again after a download; the others take the entry's settings.
+    pub file_loads: Vec<(String, FileLoad)>,
     pub need: Need,
     /// What the weights run at (`f32`, `f16`, `bf16`); part of what sessions share weights by.
     pub dtype: Option<String>,
@@ -199,12 +202,12 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
-    /// A catalog model in `store`, run by `script` (its `script` location resolved).
+    /// A catalog model in `store`, run by `script` (its `script` location resolved), its weights held `on`.
     pub fn from_catalog(
         entry: &CatalogEntry,
         store: &Store,
         script: PathBuf,
-        cpu: bool,
+        on: HeldOn,
     ) -> Result<ModelSpec, StoreError> {
         Ok(ModelSpec {
             id: entry.id.clone(),
@@ -215,7 +218,12 @@ impl ModelSpec {
             dir: store.model_dir(&entry.id)?,
             files: entry.files.iter().map(|f| f.path.clone()).collect(),
             file_sha256: entry.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect(),
-            need: store.need(entry, cpu),
+            file_loads: entry
+                .weight_files()
+                .filter(|f| f.load != FileLoad::default())
+                .map(|f| (f.path.clone(), f.load.clone()))
+                .collect(),
+            need: store.need(entry, on),
             dtype: entry.dtype.clone(),
             device: None,
             lib_roots: Vec::new(),
@@ -235,6 +243,12 @@ impl ModelSpec {
     }
 }
 
+/// How long an open with an affinity waits for its session to finish its last release.
+const AFFINITY_WAIT: Duration = Duration::from_secs(2);
+
+/// The affinities a session remembers, the most recent kept (a chat script keeps at most 16 conversations' caches).
+const AFFINITIES_KEPT: usize = 64;
+
 /// How often a waiting caller's [`OpenBounds::give_up`] is asked.
 const GIVE_UP_POLL: Duration = Duration::from_millis(25);
 
@@ -245,6 +259,10 @@ pub struct OpenBounds<'a> {
     pub wait: Option<Duration>,
     /// Asked while the caller waits; true stops the wait, refused as busy (a canceled call).
     pub give_up: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// An idle session that last served this affinity is taken before another (a conversation's next turn goes where
+    /// its key/value cache is kept, plans/archive/Machine-Learning.md §2.11). A session remembers the affinities of the
+    /// opens it served (each only in the session that served it last), since one session keeps several conversations.
+    pub affinity: Option<&'a str>,
 }
 
 impl fmt::Debug for OpenBounds<'_> {
@@ -252,6 +270,7 @@ impl fmt::Debug for OpenBounds<'_> {
         f.debug_struct("OpenBounds")
             .field("wait", &self.wait)
             .field("give_up", &self.give_up.is_some())
+            .field("affinity", &self.affinity)
             .finish()
     }
 }
@@ -339,11 +358,35 @@ struct Slot {
     control: Arc<Control>,
     /// `None` while it loads.
     tx: Option<Sender<ToWorker>>,
+    /// The affinities of the opens it served (OpenBounds::affinity), the most recent last, at most
+    /// [`AFFINITIES_KEPT`].
+    affinities: VecDeque<String>,
 }
 
 impl Slot {
     fn reusable(&self, key: &str) -> bool {
         !self.busy && self.key == key && self.tx.is_some() && !self.control.dead() && !self.control.closed()
+    }
+
+    fn serves(&self, affinity: &str) -> bool {
+        self.affinities.iter().any(|a| a == affinity)
+    }
+}
+
+impl State {
+    /// Slot `index` now serves `affinity` (the most recent), and no other slot does: the conversation's newest cache
+    /// is the one this session will keep.
+    fn serve(&mut self, index: usize, affinity: Option<&str>) {
+        let Some(affinity) = affinity else { return };
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            slot.affinities.retain(|a| a != affinity);
+            if i == index {
+                slot.affinities.push_back(affinity.to_string());
+                while slot.affinities.len() > AFFINITIES_KEPT {
+                    slot.affinities.pop_front();
+                }
+            }
+        }
     }
 }
 
@@ -434,12 +477,75 @@ struct Inner {
     compute_threads: usize,
     /// The engine has shut down (read without the lock by a session's send).
     shut: AtomicBool,
+    workers: Arc<Workers>,
+    /// The [`Engine`] handles: the last one dropped shuts the engine down. Counted apart from `Arc<Inner>`, which a
+    /// session, a session thread and the idle unloader hold too.
+    handles: AtomicUsize,
+}
+
+/// The session threads still running, counted until each has dropped its runtime and tensors, so that a shutdown can
+/// wait for them: a thread still on a GPU when the process exits crashes it on NVIDIA's Vulkan driver, and an engine
+/// opened next would load its weights beside the ones not yet freed (plans/ML-Burn-Engine.md §7).
+#[derive(Default)]
+struct Workers {
+    live: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Workers {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until no session thread runs, for at most `limit`; the threads still running.
+    fn wait(&self, limit: Duration) -> usize {
+        let deadline = Instant::now() + limit;
+        let mut live = self.count();
+        while *live > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            live = self
+                .ended
+                .wait_timeout(live, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *live
+    }
+}
+
+/// Held by a session thread for its whole run, the last thing it drops: it counts the thread as ended.
+struct WorkerGuard(Arc<Workers>);
+
+impl WorkerGuard {
+    fn new(workers: &Arc<Workers>) -> WorkerGuard {
+        *workers.count() += 1;
+        WorkerGuard(Arc::clone(workers))
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut live = self.0.count();
+        *live = live.saturating_sub(1);
+        self.0.ended.notify_all();
+    }
 }
 
 /// The engine: opens sessions and keeps their threads, queues and memory in bounds. Cloning shares it.
-#[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
+}
+
+impl Clone for Engine {
+    fn clone(&self) -> Engine {
+        self.inner.handles.fetch_add(1, Ordering::SeqCst);
+        Engine {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl fmt::Debug for Engine {
@@ -466,6 +572,8 @@ impl Engine {
             changed: Condvar::new(),
             compute_threads,
             shut: AtomicBool::new(false),
+            workers: Arc::default(),
+            handles: AtomicUsize::new(1),
         });
         if inner.config.idle_unload_minutes > 0 {
             let weak = Arc::downgrade(&inner);
@@ -527,12 +635,39 @@ impl Engine {
         if st.shutdown {
             return Err(fail(ErrorKind::Closed("the engine has shut down".to_string())));
         }
+        // A conversation's session still giving its model a fresh state after the last call is waited for (briefly),
+        // not passed over for a new one without its cache.
+        if let Some(affinity) = bounds.affinity {
+            let until = Instant::now() + AFFINITY_WAIT;
+            let releasing = |st: &State| {
+                st.slots.iter().any(|s| {
+                    s.key == key && s.releasing && s.serves(affinity) && !s.control.dead() && !s.control.closed()
+                })
+            };
+            while releasing(&st) {
+                let now = Instant::now();
+                if now >= until {
+                    break;
+                }
+                st = inner
+                    .changed
+                    .wait_timeout(st, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
         if st.queued() > 0 || st.busy() + st.reserved >= max || st.holding(caller) >= inner.session_share() {
             st = inner.wait_turn(st, spec, caller, &bounds).map_err(fail)?;
         }
         // A thread is ours from here: take a slot before the lock goes, or give the thread back.
         st.take(caller);
-        if let Some(slot) = st.slots.iter_mut().find(|s| s.reusable(&key)) {
+        let affine = bounds
+            .affinity
+            .and_then(|a| st.slots.iter().position(|s| s.reusable(&key) && s.serves(a)));
+        let reuse = affine.or_else(|| st.slots.iter().position(|s| s.reusable(&key)));
+        if let Some(index) = reuse {
+            st.serve(index, bounds.affinity);
+            let slot = &mut st.slots[index];
             slot.busy = true;
             slot.caller = Some(caller.to_string());
             let (id, tx, control) = (slot.id, slot.tx.clone().expect("reusable"), Arc::clone(&slot.control));
@@ -563,7 +698,10 @@ impl Engine {
             charged,
             control: Arc::clone(&control),
             tx: None,
+            affinities: VecDeque::new(),
         });
+        let index = st.slots.len() - 1;
+        st.serve(index, bounds.affinity);
         drop(st);
         let started = Inner::spawn(inner, spec, id, Arc::clone(&control), &need);
         let mut st = inner.lock();
@@ -688,16 +826,52 @@ impl Engine {
     }
 
     /// Stops everything: idle sessions unload; running calls, loads and every later call on an open session are
-    /// interrupted or refused; waiters are refused; no session opens.
+    /// interrupted or refused; waiters are refused; no session opens. Then waits, for at most twice `stop_grace`, for
+    /// the session threads to end and free what they hold (one a caller still holds a session of ends when it lets
+    /// the session go); those still running are logged.
     pub fn shutdown(&self) {
         self.inner.shut.store(true, Ordering::SeqCst);
-        let mut st = self.inner.lock();
-        st.shutdown = true;
-        st.slots.retain(|s| s.busy);
-        for slot in &st.slots {
-            slot.control.kill();
+        {
+            let mut st = self.inner.lock();
+            st.shutdown = true;
+            st.slots.retain(|s| s.busy);
+            for slot in &st.slots {
+                slot.control.kill();
+            }
+            self.inner.changed.notify_all();
         }
-        self.inner.changed.notify_all();
+        let limit = self.inner.config.stop_grace.saturating_mul(2);
+        let left = self.inner.workers.wait(limit);
+        if left > 0 {
+            tracing::warn!(
+                "the built-in engine shut down with {left} session thread(s) still running after {:.1} s",
+                limit.as_secs_f64()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    /// The session threads still running, read through a handle that outlives the engine: waiting at most `limit`
+    /// for them to end.
+    pub(super) fn live_workers(&self) -> impl Fn(Duration) -> usize {
+        let workers = Arc::clone(&self.inner.workers);
+        move |limit| workers.wait(limit)
+    }
+}
+
+impl Drop for Engine {
+    /// The last handle shuts the engine down (and waits for its threads) when no caller holds a session; one still
+    /// held keeps the engine running for it, and the engine's threads end, unwaited, as their sessions are let go.
+    fn drop(&mut self) {
+        if self.inner.handles.fetch_sub(1, Ordering::SeqCst) != 1 || self.inner.shut.load(Ordering::SeqCst) {
+            return;
+        }
+        let held = self.inner.lock().slots.iter().any(|s| s.caller.is_some());
+        if !held {
+            self.shutdown();
+        }
     }
 }
 
@@ -706,12 +880,16 @@ impl Engine {
 /// the collector (admission accounts for them), while the tensors a script makes as it computes do count toward the
 /// cap as the runtime's external bytes, and they are what the working memory is.
 pub(super) fn script_heap_bytes(heap_floor_mb: u64, need: &Need) -> u64 {
-    let working = if need.working_bytes > 0 {
+    heap_floor_mb.saturating_mul(MIB).saturating_add(working_of(need))
+}
+
+/// A session's working memory: the model's own, or a quarter of its weights when it has none.
+fn working_of(need: &Need) -> u64 {
+    if need.working_bytes > 0 {
         need.working_bytes
     } else {
         need.weights_bytes / 4
-    };
-    heap_floor_mb.saturating_mul(MIB).saturating_add(working)
+    }
 }
 
 /// A confirmed script must still be the one confirmed.
@@ -775,17 +953,22 @@ impl Inner {
         if spec.need.exact {
             return spec.need;
         }
-        let files: Vec<PathBuf> = spec
+        let load = |f: &String| {
+            let found = spec.file_loads.iter().find(|(path, _)| path == f);
+            found.map(|(_, load)| load.clone()).unwrap_or_default()
+        };
+        let files: Vec<(PathBuf, FileLoad)> = spec
             .files
             .iter()
             .filter(|f| matches!(extension(f).as_str(), "safetensors" | "gguf"))
-            .map(|f| spec.dir.join(f))
+            .map(|f| (spec.dir.join(f), load(f)))
             .collect();
-        if files.is_empty() || !files.iter().all(|f| f.is_file()) {
+        if files.is_empty() || !files.iter().all(|(f, _)| f.is_file()) {
             return spec.need;
         }
-        let cpu = device::device(self.config.engine, self.device_kind(spec)).map_or(true, |d| d.is_cpu());
-        need_of_files(&files, spec.dtype.as_deref(), cpu, spec.need.working_bytes).unwrap_or(spec.need)
+        let on = HeldOn::on(self.config.engine, self.device_kind(spec));
+        let quantize = spec.settings.get("quantize").is_some_and(|q| q.is_string());
+        need_of_files_with(&files, spec.dtype.as_deref(), on, quantize, spec.need.working_bytes).unwrap_or(spec.need)
     }
 
     /// Waits in the mode's queue until a thread is granted, or refuses.
@@ -977,6 +1160,7 @@ impl Inner {
         let fail = |kind| SessionError::new(&spec.id, spec.mode, kind);
         let device = device::device(self.config.engine, self.device_kind(spec))
             .map_err(|e| fail(ErrorKind::Config(e.to_string())))?;
+        let memory = device.clone();
         let heap = script_heap_bytes(self.config.heap_floor_mb, need);
         let (tx, inbox) = mpsc::channel();
         let (loaded_tx, loaded): (Sender<Result<(), SessionError>>, Receiver<_>) = mpsc::channel();
@@ -995,6 +1179,7 @@ impl Inner {
             lib_roots: spec.lib_roots.clone(),
             device,
             heap_bytes: usize::try_from(heap).unwrap_or(usize::MAX),
+            working_bytes: working_of(need),
             load_timeout: self.config.load_timeout,
             logger: Arc::new(move |level, text| hook(&model, level, text)),
             released: Box::new(move |fresh| {
@@ -1004,10 +1189,19 @@ impl Inner {
             }),
         };
         let thread_control = Arc::clone(&control);
+        let guard = WorkerGuard::new(&self.workers);
         std::thread::Builder::new()
             .name(format!("ml-{}", spec.id))
             .stack_size(worker::STACK)
-            .spawn(move || worker::run(start, thread_control, loaded_tx, inbox))
+            .spawn(move || {
+                // dropped after the run, and with it the session's runtime and tensors
+                let _guard = guard;
+                worker::run(start, thread_control, loaded_tx, inbox);
+                // what the session's tensors held, given back rather than kept by a stream no thread uses
+                if let Err(e) = memory.release_memory() {
+                    tracing::warn!("a session's memory on its device was not released: {e}");
+                }
+            })
             .map_err(|e| fail(ErrorKind::Load(format!("the session thread did not start: {e}"))))?;
         let limit = self.config.load_timeout.saturating_add(self.config.stop_grace);
         match loaded.recv_timeout(limit) {
@@ -1157,6 +1351,13 @@ impl Session {
     /// running one is interrupted if it does not return within the engine's stop grace. Later calls are not touched.
     pub fn stop(&self) {
         self.control.stop_upto(self.last_seq.load(Ordering::SeqCst));
+    }
+
+    /// Asks the calls sent so far to stop, as [`Session::stop`] does, but interrupts none: a script that honours its
+    /// callback's `false` ends the call itself with its answer (a chat's reply, its usage and its kept cache); one
+    /// that does not runs on to the call's deadline.
+    pub fn ask_stop(&self) {
+        self.control.ask_upto(self.last_seq.load(Ordering::SeqCst));
     }
 }
 

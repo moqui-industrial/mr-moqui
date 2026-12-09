@@ -12,8 +12,8 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The machine learning engine's native core (plans/Machine-Learning.md §2.1, §2.1.1, phase M5): a tensor engine and
-//! the small set of native operations around it that model scripts, written against `ec.ml`, call.
+//! The machine learning engine's native core (plans/archive/Machine-Learning.md §2.1, §2.1.1, phase M5): a tensor
+//! engine and the small set of native operations around it that model scripts, written against `ec.ml`, call.
 //!
 //! - [`tensor`]: the one tensor type every module uses, an engine enum over candle and Burn (plans/ML-Burn-Engine.md
 //!   §2), with candle's names and semantics.
@@ -22,6 +22,7 @@
 //! - [`weights`]: safetensors (single or sharded) and GGUF into a [`weights::StateDict`], through a process-wide cache
 //!   so every session shares one copy; quantized GGUF weights stay quantized for matrix multiplies.
 //! - [`tokenizer`]: Hugging Face tokenizers from `tokenizer.json`, from `vocab.json` and `merges.txt`, or from a GGUF.
+//! - [`grammar`]: output held to a JSON schema, as a mask on a decoding step's logits (a tool call's arguments).
 //! - [`ops`]: the fused blocks: scaled dot product attention, RoPE, the norms, softmax, sampling and a key/value cache.
 //! - [`audio`]: the FFT, STFT and its inverse, mel filter banks and spectrograms, Whisper's log-mel features.
 //! - [`session`]: model scripts run in sessions, a thread and a script runtime each, behind messages, and the
@@ -41,6 +42,7 @@ pub mod audio;
 pub mod catalog;
 pub mod device;
 pub mod error;
+pub mod grammar;
 pub mod hardware;
 pub mod js;
 pub mod ops;

@@ -29,7 +29,7 @@ if (sri.doBoundaryComments()) sri.write("<!-- BEGIN form-list[@name=Selectable] 
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         },
             "summary": () => {  let $t = ""; sri.pushContext(); try {  $t += $v.valueText({"name":"text-find","attrs":{},"parent":{"name":"header-field","attrs":{"show-order-by":"case-insensitive"},"parent":{"name":"field","attrs":{"name":"id"},"parent":{"name":"form-list","attrs":{"name":"Selectable"}}}}}); } finally { sri.popContext(); } return $t.trim(); },
             "cell": ($m) => {
@@ -124,7 +124,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox(null, "", false);
         sri.pushContext();
         try {
@@ -132,7 +132,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.formClose({"name":"form-single","attrs":{"name":"UpdateSelected","transition":"save"}}, $form);
     }
 } finally {
@@ -159,7 +159,7 @@ if (sri.doBoundaryComments()) sri.write("<!-- END   form-single[@name=UpdateSele
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         }}
     ],
     "allFields": [
@@ -293,7 +293,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox(null, "", false);
         sri.pushContext();
         try {
@@ -301,15 +301,15 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
-        $v.fieldBox(null, "", false);
+        $v.fieldBoxClose();
+        $v.fieldBox(null, "", false, null, true);
         sri.pushContext();
         try {
             $v.displayEntity({"name":"display-entity","attrs":{"entity-name":"moqui.basic.Enumeration","text":"${description}","default-text":"nobody"},"parent":{"name":"default-field","attrs":{},"parent":{"name":"field","attrs":{"name":"who"},"parent":{"name":"form-single","attrs":{"name":"Choices","map":"fv"}}}}});
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox({"name":"visible-when","attrs":{"field":"pick","value":"B,C"}}, "", false);
         sri.pushContext();
         try {
@@ -317,7 +317,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox({"name":"visible-when","attrs":{"field":"pick","operator":"not-empty"}}, "", false);
         sri.pushContext();
         try {
@@ -325,15 +325,15 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
-        $v.fieldBox(null, "", false);
+        $v.fieldBoxClose();
+        $v.fieldBox(null, "", false, null, true);
         sri.pushContext();
         try {
             $v.display({"name":"display","attrs":{"dynamic-transition":"treeItems"},"children":[{"name":"depends-on","attrs":{"field":"pick","parameter":"p"}}],"parent":{"name":"default-field","attrs":{},"parent":{"name":"field","attrs":{"name":"watch"},"parent":{"name":"form-single","attrs":{"name":"Choices","map":"fv"}}}}});
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox(null, "", false);
         sri.pushContext();
         try {
@@ -341,7 +341,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.fieldBox(null, "", false);
         sri.pushContext();
         try {
@@ -349,7 +349,7 @@ try {
         } finally {
             sri.popContext();
         }
-        sri.write("</div>");
+        $v.fieldBoxClose();
         $v.formClose({"name":"form-single","attrs":{"name":"Choices","map":"fv","transition":"save"}}, $form);
     }
 } finally {

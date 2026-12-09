@@ -18,7 +18,8 @@
 //!
 //! Keys go through the layers of section 3.3, the first that takes one stops it: the confirmation, the login, the help
 //! and info boxes, an open drop-down or date picker, the drawer, link numbering, the focused field's editing keys, a
-//! list's rows, and last the keymap.
+//! list's rows, the keymap, and last a screen action's key (`shortcut`). The go-to chord's second key (`g` then a key)
+//! comes before them all.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -39,8 +40,12 @@ mod lists;
 mod mouse;
 mod overlays;
 mod shell;
+mod shortcuts;
 mod structure;
 mod submit;
+mod walk;
+
+use walk::RecordWalk;
 
 pub use lists::page_count_of;
 use overlays::filtered;
@@ -297,6 +302,9 @@ pub struct Session {
     submitted: Option<Submitted>,
     /// A save's message, shown when the screen asked for after it arrives.
     after_level: Option<String>,
+    /// The screen path and the field a form's submit answered with this screen asks the cursor back to (its
+    /// `focus-field`), taken when that screen arrives; another reload keeps the focus where it is.
+    focus_after: Option<(String, String)>,
     keys: KeyMap,
     key_skips: Vec<MergeSkip>,
     /// The key scheme in use, and the one `--keys` (or an agent) asked for, which wins over the shell's.
@@ -304,6 +312,10 @@ pub struct Session {
     scheme_override: Option<KeyScheme>,
     shell: ShellInfo,
     numbering: bool,
+    /// `g` was pressed with go-to chords for the app, and the next key is the chord's (F4).
+    go_wait: Option<shortcuts::GoWait>,
+    /// The list the record shown was opened from, for `[` and `]` (F5).
+    walk: Option<RecordWalk>,
     /// The link pushes notifications, so the counters are read on a push rather than each minute.
     pushed: bool,
     /// The loop sends the components' frames on the push channel ([`Self::take_frames`]), so they push rather than
@@ -352,6 +364,9 @@ pub struct Session {
     tray_tab: usize,
     /// Boxes the user opened or closed.
     collapsed: BTreeMap<String, bool>,
+    /// How the user left each box, by the screen's path and the box's id (`path#id`), for the session: a screen come
+    /// again shows its boxes so (MR-Upgrade §5.4), as the browser keeps them.
+    box_memory: BTreeMap<String, bool>,
     trees: BTreeMap<String, TreeState>,
     components: BTreeMap<String, ComponentState>,
     /// What the screen Back asked for held when it was left, by the id of Back's request: put back when that reply
@@ -417,6 +432,9 @@ impl Session {
             scheme_override: None,
             shell: ShellInfo::default(),
             numbering: false,
+            go_wait: None,
+            focus_after: None,
+            walk: None,
             pushed: false,
             frames: false,
             joined: BTreeMap::new(),
@@ -445,6 +463,7 @@ impl Session {
             extras: Vec::new(),
             tray_tab: 0,
             collapsed: BTreeMap::new(),
+            box_memory: BTreeMap::new(),
             trees: BTreeMap::new(),
             components: BTreeMap::new(),
             back_kept: None,
@@ -788,6 +807,10 @@ impl Session {
     /// The time is `now`: run the timers that are due. Returns true when the screen changed.
     pub fn on_time(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        if self.go_wait_over(now) {
+            self.drop_go_wait();
+            changed = true;
+        }
         if self.message.until.is_some_and(|until| now >= until) && !self.message.text.is_empty() {
             self.clear_message();
             changed = true;
@@ -1306,7 +1329,8 @@ impl Session {
                 self.focus_key(&id);
             }
         }
-        let handled = self.overlay_key(press)
+        let handled = self.go_key(press)
+            || self.overlay_key(press)
             || self.assist_key(press)
             || self.number_key(press)
             || self.field_key(press)
@@ -1314,8 +1338,13 @@ impl Session {
             || self.tree_key(press)
             || self.component_key(press);
         if !handled {
-            if let Some(action) = self.keys.action(press) {
-                self.act(action);
+            match self.keys.action(press) {
+                Some(Action::GoTo) => self.start_go(press),
+                Some(action) => self.act(action),
+                // a screen action's key, which no layer and no key of the scheme took
+                None => {
+                    self.shortcut_key(press);
+                }
             }
         }
         self.quit
@@ -1607,6 +1636,8 @@ impl Session {
             Action::Back => self.back(),
             Action::Cancel => self.cancel(),
             Action::Help => self.overlays.push(Overlay::Help),
+            Action::RecordPrev => self.step_record(-1),
+            Action::RecordNext => self.step_record(1),
             Action::Palette => self.open_palette(false),
             Action::GoTo => self.open_palette(true),
             Action::QuickCreate => self.open_quick_create(),
@@ -1968,6 +1999,7 @@ impl Session {
         else {
             return false;
         };
+        self.keep_walk(list, at);
         if self.index.links.contains_key(&id) {
             self.follow_link(&id);
         } else {
@@ -2089,6 +2121,7 @@ impl Session {
 
     /// A screen came. `back`: what it held when it was left, when this is the reply to Back.
     fn level_reply(&mut self, id: u64, result: Result<ScreenModel, LinkError>, back: Option<(Location, Kept)>) {
+        self.drop_go_wait();
         let (intent, parameters) = self
             .intents
             .remove(&id)
@@ -2126,6 +2159,7 @@ impl Session {
             Vec::new()
         };
         let missing = self.nav.set_leaf(model, parameters.clone());
+        self.check_walk();
         // each parent names the page it is loaded for, so one the user may not open alone answers as the page's frame
         let page = self.path().to_string();
         for path in missing {
@@ -2170,6 +2204,26 @@ impl Session {
         self.restoring.clear();
         if let Some(kept) = back {
             self.focus_back(kept.focus);
+        }
+        // a dialog the screen was asked with (`_openDialog`: a transition's answer, a link), opened as the browser
+        // opens it; only when the screen is gone to, not on its reloads, which keep the parameter
+        if navigate {
+            if let Some(id) = parameters
+                .get("_openDialog")
+                .filter(|id| self.index.dialogs.contains_key(*id))
+                .cloned()
+            {
+                self.open_dialog(&id);
+            }
+        }
+        // the entry row: the submitted form's focus-field, when its answer was this screen
+        if let Some((path, field)) = self.focus_after.take() {
+            // not behind a dialog the answer opened (`_openDialog`): the cursor is the dialog's
+            if path == self.path() && matches!(self.scope(), Scope::Main) {
+                if let Some(at) = self.focus.iter().position(|item| item.node == field) {
+                    self.focus_at = at;
+                }
+            }
         }
         for (id, state) in kept_editors {
             if self.index.components.get(&id).is_some_and(|info| info.name == "code") {
@@ -2272,6 +2326,33 @@ impl Session {
 
     fn focus_first_in_scope(&mut self) {
         self.focus_at = 0;
+    }
+
+    /// A keep-open dialog's next entry: the focus on the screen's `focus-field` when it is in the scope, else on the
+    /// first field of the scope (a field of `form` first), else on the scope's first item.
+    fn focus_first_field_in_scope(&mut self, form: Option<&str>) {
+        let fields = form
+            .and_then(|form| self.index.forms.get(form))
+            .map(|form| form.fields.clone())
+            .unwrap_or_default();
+        let model_focus = self.model().focus.clone();
+        let is_field = |item: &crate::forms::FocusItem| {
+            matches!(
+                item.kind,
+                FocusKind::Text | FocusKind::DropDown | FocusKind::Check | FocusKind::Radio
+            )
+        };
+        self.focus_at = self
+            .focus
+            .iter()
+            .position(|item| !model_focus.is_empty() && item.key == model_focus)
+            .or_else(|| {
+                self.focus
+                    .iter()
+                    .position(|item| is_field(item) && fields.contains(&item.node))
+            })
+            .or_else(|| self.focus.iter().position(is_field))
+            .unwrap_or(0);
     }
 
     fn scope(&self) -> Scope {

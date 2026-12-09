@@ -3434,7 +3434,7 @@
               ]))
             }
         } },
-        "m-assist-thread": { hash: "a871e389", make: function (Vue) {
+        "m-assist-thread": { hash: "aae11e34", make: function (Vue) {
             const { resolveComponent: _resolveComponent, createVNode: _createVNode, openBlock: _openBlock, createElementBlock: _createElementBlock, createCommentVNode: _createCommentVNode, toDisplayString: _toDisplayString, renderList: _renderList, Fragment: _Fragment, createTextVNode: _createTextVNode, withCtx: _withCtx, createBlock: _createBlock, createElementVNode: _createElementVNode, withModifiers: _withModifiers, withKeys: _withKeys } = Vue
 
             return function render(_ctx, _cache) {
@@ -3637,6 +3637,29 @@
                                       "aria-label": _ctx.labels.copy,
                                       onClick: $event => (_ctx.copy(row.text))
                                     }, null, 8, ["aria-label", "onClick"]),
+                                    (_ctx.canRead)
+                                      ? (_openBlock(), _createBlock(_component_q_btn, {
+                                          key: 0,
+                                          flat: "",
+                                          round: "",
+                                          dense: "",
+                                          size: "xs",
+                                          icon: _ctx.reading && _ctx.reading.key === row.key ? 'sym_o_stop_circle' : 'sym_o_volume_up',
+                                          "data-assist-action": "read-aloud",
+                                          "aria-label": _ctx.reading && _ctx.reading.key === row.key ? _ctx.labels.stopReading : _ctx.labels.readAloud,
+                                          onClick: $event => (_ctx.readAloud(row))
+                                        }, {
+                                          default: _withCtx(() => [
+                                            _createVNode(_component_q_tooltip, null, {
+                                              default: _withCtx(() => [
+                                                _createTextVNode(_toDisplayString(_ctx.reading && _ctx.reading.key === row.key ? _ctx.labels.stopReading : _ctx.labels.readAloud), 1)
+                                              ]),
+                                              _: 2
+                                            }, 1024)
+                                          ]),
+                                          _: 2
+                                        }, 1032, ["icon", "aria-label", "onClick"]))
+                                      : _createCommentVNode("", true),
                                     _createVNode(_component_q_btn, {
                                       flat: "",
                                       round: "",
@@ -3681,7 +3704,7 @@
                                       }, 1032, ["icon", "aria-label", "data-assist-response-action", "onClick"]))
                                     }), 128)),
                                     (_ctx.codeOf(row))
-                                      ? (_openBlock(true), _createElementBlock(_Fragment, { key: 0 }, _renderList(_ctx.codeActions, (action) => {
+                                      ? (_openBlock(true), _createElementBlock(_Fragment, { key: 1 }, _renderList(_ctx.codeActions, (action) => {
                                           return (_openBlock(), _createBlock(_component_q_btn, {
                                             key: action.key,
                                             flat: "",
@@ -6467,8 +6490,8 @@
               }, 8, ["class"]))
             }
         } },
-        "m-container-dialog": { hash: "eb983cc2", make: function (Vue) {
-            const { renderSlot: _renderSlot, resolveComponent: _resolveComponent, normalizeClass: _normalizeClass, createVNode: _createVNode, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, withCtx: _withCtx, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementVNode: _createElementVNode, createElementBlock: _createElementBlock } = Vue
+        "m-container-dialog": { hash: "99b96184", make: function (Vue) {
+            const { renderSlot: _renderSlot, toDisplayString: _toDisplayString, openBlock: _openBlock, createElementBlock: _createElementBlock, createCommentVNode: _createCommentVNode, resolveComponent: _resolveComponent, normalizeClass: _normalizeClass, withCtx: _withCtx, createVNode: _createVNode, createTextVNode: _createTextVNode, createBlock: _createBlock, createElementVNode: _createElementVNode } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_btn = _resolveComponent("q-btn")
@@ -6477,7 +6500,9 @@
 
               return (_openBlock(), _createElementBlock("span", null, [
                 _createElementVNode("span", {
-                  onClick: $event => (_ctx.show())
+                  onClick: $event => (_ctx.show()),
+                  "data-shortcut": _ctx.shortcut || undefined,
+                  "data-dialog-id": _ctx.id || undefined
                 }, [
                   _renderSlot(_ctx.$slots, "button", {}, () => [
                     _createVNode(_component_q_btn, {
@@ -6487,8 +6512,20 @@
                       icon: _ctx.buttonIcon,
                       label: _ctx.buttonText,
                       "aria-label": !_ctx.buttonText ? (_ctx.tooltip || _ctx.title) : undefined,
+                      "aria-keyshortcuts": _ctx.shortcut ? _ctx.moqui.keymap.shortcutAria(_ctx.shortcut) : undefined,
                       class: _normalizeClass(_ctx.moqui.tonalClass(_ctx.color, _ctx.buttonClass))
-                    }, null, 8, ["icon", "label", "aria-label", "class"])
+                    }, {
+                      default: _withCtx(() => [
+                        (_ctx.shortcut)
+                          ? (_openBlock(), _createElementBlock("span", {
+                              key: 0,
+                              class: "m-kbd m-shortcut",
+                              "aria-hidden": "true"
+                            }, _toDisplayString(_ctx.shortcut), 1))
+                          : _createCommentVNode("", true)
+                      ]),
+                      _: 1
+                    }, 8, ["icon", "label", "aria-label", "aria-keyshortcuts", "class"])
                   ]),
                   (_ctx.tooltip)
                     ? (_openBlock(), _createBlock(_component_q_tooltip, { key: 0 }, {
@@ -6498,8 +6535,9 @@
                         _: 1
                       }))
                     : _createCommentVNode("", true)
-                ], 8, ["onClick"]),
+                ], 8, ["onClick", "data-shortcut", "data-dialog-id"]),
                 _createVNode(_component_m_dialog, {
+                  ref: "dialog",
                   modelValue: _ctx.isShown,
                   "onUpdate:modelValue": $event => ((_ctx.isShown) = $event),
                   id: _ctx.id,
@@ -7131,28 +7169,76 @@
               }, 16, ["model-value", "onUpdate:modelValue", "id", "onShow", "onHide", "maximized", "allow-focus-outside"]))
             }
         } },
-        "m-display": { hash: "ccb7f263", make: function (Vue) {
-            const { toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, resolveComponent: _resolveComponent, withCtx: _withCtx, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, renderSlot: _renderSlot, createElementBlock: _createElementBlock } = Vue
+        "m-display": { hash: "91b71304", make: function (Vue) {
+            const { toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createTextVNode: _createTextVNode, withCtx: _withCtx, createElementBlock: _createElementBlock, renderSlot: _renderSlot } = Vue
 
             return function render(_ctx, _cache) {
+              const _component_q_spinner = _resolveComponent("q-spinner")
               const _component_q_tooltip = _resolveComponent("q-tooltip")
               const _component_q_input = _resolveComponent("q-input")
 
-              return (_ctx.labelWrapper)
-                ? (_openBlock(), _createBlock(_component_q_input, {
+              return (_ctx.labelWrapper && _ctx.textForm)
+                ? (_openBlock(), _createElementBlock("dl", {
                     key: 0,
-                    dense: "",
-                    outlined: "",
-                    readonly: "",
-                    "stack-label": "",
-                    autogrow: "",
-                    "model-value": _ctx.displayValue,
-                    label: _ctx.label,
-                    for: _ctx.id,
-                    name: _ctx.name,
-                    loading: _ctx.loading
-                  }, {
-                    default: _withCtx(() => [
+                    class: "m-field-text"
+                  }, [
+                    _createElementVNode("dt", {
+                      class: "m-field-text-label",
+                      id: _ctx.id ? _ctx.id + '_label' : undefined,
+                      title: _ctx.label
+                    }, _toDisplayString(_ctx.label), 9, ["id", "title"]),
+                    _createElementVNode("dd", {
+                      class: "m-field-text-value",
+                      id: _ctx.id
+                    }, [
+                      _createTextVNode(_toDisplayString(_ctx.displayValue), 1),
+                      (_ctx.loading)
+                        ? (_openBlock(), _createBlock(_component_q_spinner, {
+                            key: 0,
+                            size: "1em",
+                            class: "q-ml-xs"
+                          }))
+                        : _createCommentVNode("", true),
+                      (_ctx.tooltip)
+                        ? (_openBlock(), _createBlock(_component_q_tooltip, { key: 1 }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(_ctx.tooltip), 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true)
+                    ], 8, ["id"])
+                  ]))
+                : (_ctx.labelWrapper)
+                  ? (_openBlock(), _createBlock(_component_q_input, {
+                      key: 1,
+                      dense: "",
+                      outlined: "",
+                      readonly: "",
+                      "stack-label": "",
+                      autogrow: "",
+                      "model-value": _ctx.displayValue,
+                      label: _ctx.label,
+                      for: _ctx.id,
+                      name: _ctx.name,
+                      loading: _ctx.loading
+                    }, {
+                      default: _withCtx(() => [
+                        (_ctx.tooltip)
+                          ? (_openBlock(), _createBlock(_component_q_tooltip, { key: 0 }, {
+                              default: _withCtx(() => [
+                                _createTextVNode(_toDisplayString(_ctx.tooltip), 1)
+                              ]),
+                              _: 1
+                            }))
+                          : _createCommentVNode("", true)
+                      ]),
+                      _: 1
+                    }, 8, ["model-value", "label", "for", "name", "loading"]))
+                  : (_openBlock(), _createElementBlock("span", {
+                      key: 2,
+                      id: _ctx.id
+                    }, [
                       (_ctx.tooltip)
                         ? (_openBlock(), _createBlock(_component_q_tooltip, { key: 0 }, {
                             default: _withCtx(() => [
@@ -7160,25 +7246,10 @@
                             ]),
                             _: 1
                           }))
-                        : _createCommentVNode("", true)
-                    ]),
-                    _: 1
-                  }, 8, ["model-value", "label", "for", "name", "loading"]))
-                : (_openBlock(), _createElementBlock("span", {
-                    key: 1,
-                    id: _ctx.id
-                  }, [
-                    (_ctx.tooltip)
-                      ? (_openBlock(), _createBlock(_component_q_tooltip, { key: 0 }, {
-                          default: _withCtx(() => [
-                            _createTextVNode(_toDisplayString(_ctx.tooltip), 1)
-                          ]),
-                          _: 1
-                        }))
-                      : _createCommentVNode("", true),
-                    _renderSlot(_ctx.$slots, "default"),
-                    _createTextVNode(_toDisplayString(_ctx.displayValue), 1)
-                  ], 8, ["id"]))
+                        : _createCommentVNode("", true),
+                      _renderSlot(_ctx.$slots, "default"),
+                      _createTextVNode(_toDisplayString(_ctx.displayValue), 1)
+                    ], 8, ["id"]))
             }
         } },
         "m-drop-down": { hash: "72dcac29", make: function (Vue) {
@@ -7264,8 +7335,8 @@
               return (_openBlock(), _createBlock(_resolveDynamicComponent(_ctx.curComponent), { ref: "screen" }, null, 512))
             }
         } },
-        "m-dynamic-dialog": { hash: "9c4723b0", make: function (Vue) {
-            const { resolveComponent: _resolveComponent, normalizeClass: _normalizeClass, createVNode: _createVNode, resolveDynamicComponent: _resolveDynamicComponent, openBlock: _openBlock, createBlock: _createBlock, withCtx: _withCtx, createElementBlock: _createElementBlock } = Vue
+        "m-dynamic-dialog": { hash: "3c64a436", make: function (Vue) {
+            const { toDisplayString: _toDisplayString, openBlock: _openBlock, createElementBlock: _createElementBlock, createCommentVNode: _createCommentVNode, resolveComponent: _resolveComponent, normalizeClass: _normalizeClass, withCtx: _withCtx, createVNode: _createVNode, resolveDynamicComponent: _resolveDynamicComponent, createBlock: _createBlock } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_btn = _resolveComponent("q-btn")
@@ -7279,8 +7350,22 @@
                   icon: _ctx.buttonIcon,
                   label: _ctx.buttonText,
                   class: _normalizeClass(_ctx.moqui.tonalClass(_ctx.color, _ctx.buttonClass)),
-                  onClick: $event => (_ctx.isShown = true)
-                }, null, 8, ["icon", "label", "class", "onClick"]),
+                  onClick: $event => (_ctx.isShown = true),
+                  "data-dialog-id": _ctx.id || undefined,
+                  "data-shortcut": _ctx.shortcut || undefined,
+                  "aria-keyshortcuts": _ctx.shortcut ? _ctx.moqui.keymap.shortcutAria(_ctx.shortcut) : undefined
+                }, {
+                  default: _withCtx(() => [
+                    (_ctx.shortcut)
+                      ? (_openBlock(), _createElementBlock("span", {
+                          key: 0,
+                          class: "m-kbd m-shortcut",
+                          "aria-hidden": "true"
+                        }, _toDisplayString(_ctx.shortcut), 1))
+                      : _createCommentVNode("", true)
+                  ]),
+                  _: 1
+                }, 8, ["icon", "label", "class", "onClick", "data-dialog-id", "data-shortcut", "aria-keyshortcuts"]),
                 _createVNode(_component_m_dialog, {
                   ref: "dialog",
                   modelValue: _ctx.isShown,
@@ -7598,27 +7683,41 @@
               }), 128))
             }
         } },
-        "m-field": { hash: "15d75803", make: function (Vue) {
-            const { renderSlot: _renderSlot, resolveComponent: _resolveComponent, mergeProps: _mergeProps, withCtx: _withCtx, openBlock: _openBlock, createBlock: _createBlock } = Vue
+        "m-field": { hash: "c39a8ad4", make: function (Vue) {
+            const { toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, renderSlot: _renderSlot, openBlock: _openBlock, createElementBlock: _createElementBlock, createCommentVNode: _createCommentVNode, resolveComponent: _resolveComponent, mergeProps: _mergeProps, withCtx: _withCtx, createBlock: _createBlock } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_field = _resolveComponent("q-field")
 
-              return (_openBlock(), _createBlock(_component_q_field, _mergeProps({
-                dense: "",
-                outlined: !_ctx.borderless,
-                borderless: _ctx.borderless,
-                "stack-label": "",
-                "hide-bottom-space": "",
-                label: _ctx.label,
-                "bg-color": _ctx.bgColor,
-                disable: _ctx.disable
-              }, _ctx.$attrs, { "model-value": 1 }), {
-                control: _withCtx(() => [
-                  _renderSlot(_ctx.$slots, "default")
-                ]),
-                _: 3
-              }, 16, ["outlined", "borderless", "label", "bg-color", "disable"]))
+              return (_ctx.textForm)
+                ? (_openBlock(), _createElementBlock("dl", {
+                    key: 0,
+                    class: "m-field-text"
+                  }, [
+                    _createElementVNode("dt", {
+                      class: "m-field-text-label",
+                      title: _ctx.label
+                    }, _toDisplayString(_ctx.label), 9, ["title"]),
+                    _createElementVNode("dd", { class: "m-field-text-value" }, [
+                      _renderSlot(_ctx.$slots, "default")
+                    ])
+                  ]))
+                : (_openBlock(), _createBlock(_component_q_field, _mergeProps({
+                    key: 1,
+                    dense: "",
+                    outlined: !_ctx.borderless,
+                    borderless: _ctx.borderless,
+                    "stack-label": "",
+                    "hide-bottom-space": "",
+                    label: _ctx.label,
+                    "bg-color": _ctx.bgColor,
+                    disable: _ctx.disable
+                  }, _ctx.$attrs, { "model-value": 1 }), {
+                    control: _withCtx(() => [
+                      _renderSlot(_ctx.$slots, "default")
+                    ]),
+                    _: 3
+                  }, 16, ["outlined", "borderless", "label", "bg-color", "disable"]))
             }
         } },
         "m-file": { hash: "4423bd8", make: function (Vue) {
@@ -8524,7 +8623,7 @@
               }, 8, ["onSubmit", "onReset"]))
             }
         } },
-        "m-form-list": { hash: "7553f3aa", make: function (Vue) {
+        "m-form-list": { hash: "6f96a952", make: function (Vue) {
             const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, renderSlot: _renderSlot, resolveComponent: _resolveComponent, withCtx: _withCtx, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementVNode: _createElementVNode, createVNode: _createVNode, normalizeClass: _normalizeClass } = Vue
 
             return function render(_ctx, _cache) {
@@ -8616,7 +8715,10 @@
                   ]),
                   _createElementVNode("div", {
                     class: "table q-table",
-                    id: _ctx.idVal+'_table'
+                    id: _ctx.idVal+'_table',
+                    "data-count": _ctx.paginate && _ctx.paginate.count,
+                    "data-page-index": _ctx.paginate && _ctx.paginate.pageIndex,
+                    "data-page-size": _ctx.paginate && _ctx.paginate.pageSize
                   }, [
                     (!_ctx.skipHeader)
                       ? (_openBlock(), _createElementBlock("div", {
@@ -8665,7 +8767,8 @@
                       (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.rowList, (fields, rowIndex) => {
                         return (_openBlock(), _createElementBlock(_Fragment, { key: rowIndex }, [
                           _createElementVNode("div", {
-                            class: _normalizeClass(["tr", {selected:_ctx.selected[rowIndex]}])
+                            class: _normalizeClass(["tr", {selected:_ctx.selected[rowIndex]}]),
+                            tabindex: rowIndex === 0 ? 0 : -1
                           }, [
                             (_ctx.selection)
                               ? (_openBlock(), _createElementBlock("div", {
@@ -8685,7 +8788,7 @@
                               rowIndex: rowIndex,
                               selected: !!_ctx.selected[rowIndex]
                             })
-                          ], 2),
+                          ], 10, ["tabindex"]),
                           (fields.aggregateSubList && fields.aggregateSubList.length)
                             ? (_openBlock(true), _createElementBlock(_Fragment, { key: 0 }, _renderList(fields.aggregateSubList, (subRow, subIndex) => {
                                 return (_openBlock(), _createElementBlock("div", {
@@ -8711,7 +8814,7 @@
                           ]))
                         : _createCommentVNode("", true)
                     ])
-                  ], 8, ["id"]),
+                  ], 8, ["id", "data-count", "data-page-index", "data-page-size"]),
                   (_ctx.paginate && _ctx.paginate.pageMaxIndex > 0)
                     ? (_openBlock(), _createElementBlock("div", {
                         key: 0,
@@ -10374,7 +10477,7 @@
                 : _createCommentVNode("", true)
             }
         } },
-        "m-qapps-root": { hash: "c2f4053b", make: function (Vue) {
+        "m-qapps-root": { hash: "5ac643a1", make: function (Vue) {
             const { resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, withCtx: _withCtx, createVNode: _createVNode, renderList: _renderList, Fragment: _Fragment, withModifiers: _withModifiers, withKeys: _withKeys, resolveDirective: _resolveDirective, withDirectives: _withDirectives, normalizeClass: _normalizeClass, createElementVNode: _createElementVNode, resolveDynamicComponent: _resolveDynamicComponent, vShow: _vShow } = Vue
 
             return function render(_ctx, _cache) {
@@ -10724,6 +10827,58 @@
                                   _: 1
                                 }))
                               : _createCommentVNode("", true),
+                            (_ctx.recordWalkText)
+                              ? (_openBlock(), _createElementBlock("span", {
+                                  key: 5,
+                                  id: "m-record-walk",
+                                  class: "m-record-walk row no-wrap items-center q-ml-sm"
+                                }, [
+                                  _createVNode(_component_q_btn, {
+                                    flat: "",
+                                    dense: "",
+                                    round: "",
+                                    size: "sm",
+                                    icon: "chevron_left",
+                                    "aria-label": _ctx.labels.recordPrevious,
+                                    "aria-keyshortcuts": "[",
+                                    onClick: $event => (_ctx.stepRecord(-1))
+                                  }, {
+                                    default: _withCtx(() => [
+                                      _createVNode(_component_q_tooltip, null, {
+                                        default: _withCtx(() => [
+                                          _createTextVNode(_toDisplayString(_ctx.labels.recordPrevious) + " [", 1)
+                                        ]),
+                                        _: 1
+                                      })
+                                    ]),
+                                    _: 1
+                                  }, 8, ["aria-label", "onClick"]),
+                                  _createElementVNode("span", {
+                                    class: "m-record-walk-text",
+                                    "aria-live": "polite"
+                                  }, _toDisplayString(_ctx.recordWalkText), 1),
+                                  _createVNode(_component_q_btn, {
+                                    flat: "",
+                                    dense: "",
+                                    round: "",
+                                    size: "sm",
+                                    icon: "chevron_right",
+                                    "aria-label": _ctx.labels.recordNext,
+                                    "aria-keyshortcuts": "]",
+                                    onClick: $event => (_ctx.stepRecord(1))
+                                  }, {
+                                    default: _withCtx(() => [
+                                      _createVNode(_component_q_tooltip, null, {
+                                        default: _withCtx(() => [
+                                          _createTextVNode(_toDisplayString(_ctx.labels.recordNext) + " ]", 1)
+                                        ]),
+                                        _: 1
+                                      })
+                                    ]),
+                                    _: 1
+                                  }, 8, ["aria-label", "onClick"])
+                                ]))
+                              : _createCommentVNode("", true),
                             _createVNode(_component_q_space),
                             (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.shellIndicatorList, (indicator) => {
                               return (_openBlock(), _createBlock(_component_q_chip, {
@@ -10752,7 +10907,7 @@
                               }, 1032, ["id", "color", "icon", "aria-label", "onClick"]))
                             }), 128)),
                             (!_ctx.handheld)
-                              ? (_openBlock(), _createElementBlock(_Fragment, { key: 5 }, [
+                              ? (_openBlock(), _createElementBlock(_Fragment, { key: 6 }, [
                                   _createVNode(_component_q_btn, {
                                     flat: "",
                                     dense: "",
@@ -11367,10 +11522,10 @@
                               _: 1
                             }, 8, ["aria-label"]),
                             (_ctx.terminalOn && !_ctx.handheld)
-                              ? (_openBlock(), _createBlock(_component_m_terminal_button, { key: 6 }))
+                              ? (_openBlock(), _createBlock(_component_m_terminal_button, { key: 7 }))
                               : _createCommentVNode("", true),
                             (_ctx.assistOn && !_ctx.handheld)
-                              ? (_openBlock(), _createBlock(_component_m_assist_button, { key: 7 }))
+                              ? (_openBlock(), _createBlock(_component_m_assist_button, { key: 8 }))
                               : _createCommentVNode("", true)
                           ]),
                           _: 1
@@ -13180,7 +13335,7 @@
                 : _createCommentVNode("", true)
             }
         } },
-        "m-status-bar": { hash: "bbb0c182", make: function (Vue) {
+        "m-status-bar": { hash: "161da308", make: function (Vue) {
             const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, resolveComponent: _resolveComponent, createBlock: _createBlock, createCommentVNode: _createCommentVNode, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, mergeProps: _mergeProps, withCtx: _withCtx, createVNode: _createVNode, createElementVNode: _createElementVNode } = Vue
 
             return function render(_ctx, _cache) {
@@ -13244,8 +13399,21 @@
                             }, { ref_for: true }, item.button, {
                               label: item.label,
                               "data-confirm": item.confirm,
-                              "data-to-status": item.toStatusId
-                            }), null, 16, ["label", "data-confirm", "data-to-status"])
+                              "data-to-status": item.toStatusId,
+                              "data-shortcut": _ctx.keys[item.toStatusId] || undefined,
+                              "aria-keyshortcuts": _ctx.keys[item.toStatusId] ? _ctx.moqui.keymap.shortcutAria(_ctx.keys[item.toStatusId]) : undefined
+                            }), {
+                              default: _withCtx(() => [
+                                (_ctx.keys[item.toStatusId])
+                                  ? (_openBlock(), _createElementBlock("span", {
+                                      key: 0,
+                                      class: "m-kbd m-shortcut",
+                                      "aria-hidden": "true"
+                                    }, _toDisplayString(_ctx.keys[item.toStatusId]), 1))
+                                  : _createCommentVNode("", true)
+                              ]),
+                              _: 2
+                            }, 1040, ["label", "data-confirm", "data-to-status", "data-shortcut", "aria-keyshortcuts"])
                           ]),
                           _: 2
                         }, 1032, ["action", "fields-initial"]))

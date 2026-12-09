@@ -188,7 +188,8 @@ const $addPart = ($parts, $start, $piece) => {
         return;
     }
     const $text = String($piece);
-    if (!$text) return;
+    // a blank text (a display text=" " between a cell's links) adds no line of its own
+    if (!$text.trim()) return;
     const $lines = $text.includes("\\n") ? $text.split("\\n").map(($line) => $line.trim()).filter(($line) => $line) : [$text];
     if (!$lines.length) return;
     // the field's text before this joins its last line, as one line of text did
@@ -370,6 +371,21 @@ $w("]");
     };
     const screenUrlExpr = `(() => { const $info = sri.getScreenUrlInfo(); const $names = $info && $info.fullPathNameList; if ($names && $names.length) return "/" + $names.join("/"); const $screen = sri.getActiveScreenDef(); return ($screen && $screen.location) || ""; })()`;
 
+    // A screen action's key (shortcut), as a property of its node: `,shortcut:"h"`, or nothing; none in a form-list, where
+    // every row (or the find) would have it.
+    const inFormList = (node) => {
+        for (let up = node.parent; up; up = up.parent) if (up.name === "form-list") return true;
+        return false;
+    };
+    const keyOfNode = (node) => (inFormList(node) ? "" : S.shortcutOf(node));
+    const shortcutProp = (node) => (keyOfNode(node) ? `,shortcut:${jsString(keyOfNode(node))}` : "");
+    // keep-open on a dialog: it stays open after a good submit, its form started again but for the keep-values fields
+    // (plans/MR-Upgrade-Framework.md F7)
+    const keepProp = (node) => {
+        if (attr(node, "keep-open") !== "true") return "";
+        const names = String(attr(node, "keep-values") || "").split(",").map((name) => name.trim()).filter((name) => name);
+        return `,keepOpen:true${names.length ? `,keepValues:${JSON.stringify(names)}` : ""}`;
+    };
     const linkIdExpr = (node, inList) => {
         if (attr(node, "id")) return jsString(attr(node, "id"));
         const field = fieldNodeOf(node);
@@ -397,7 +413,7 @@ $w("]");
             const $isTransition = !!$made && $made.isTransition();
             if ($isTransition && !$made.isReadOnly()) $link.writes = true;
             ${kind ? `$link.kind = ${jsString(kind)};` : ""}
-            ${attr(node, "btn-type") ? `$link.btnType = ${jsString(attr(node, "btn-type"))};` : ""}
+            ${attr(node, "btn-type") ? `$link.btnType = ${jsString(attr(node, "btn-type"))};` : ""}${keyOfNode(node) ? `$link.shortcut = ${jsString(keyOfNode(node))};` : ""}
             ${attr(node, "icon") ? `$link.icon = String(${S.expandExpr(attr(node, "icon"))} || "");` : ""}
             ${attr(node, "badge") ? `$link.badge = String(${S.expandNoL10nExpr(attr(node, "badge"))} || "");` : ""}
             ${attr(node, "tooltip") ? `$link.tooltip = String(${S.expandExpr(attr(node, "tooltip"))} || "");` : ""}
@@ -628,7 +644,7 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
             // an icon button whose field says title="" has no text (not the field name), so it is labelled from its icon
             const emptyTitle = has(widget.parent, "title") && !attr(widget.parent, "title");
             const buttonText = attr(widget, "text") ? `String(${S.expandExpr(attr(widget, "text"))} || "")` : emptyTitle ? '""' : `String(${S.localizedTitle(widget.parent)} || "")`;
-            return `{kind:${jsString(widget.name)},text:${attr(widget, "icon") ? `(${buttonText}.trim() ? ${buttonText} : $iconLabel(${jsString(attr(widget, "icon"))}, ""))` : buttonText}${widget.name === "submit" && attr(widget, "confirmation") ? `,confirm:String(${titleOf(attr(widget, "confirmation"))} || "")` : ""}}`;
+            return `{kind:${jsString(widget.name)},text:${attr(widget, "icon") ? `(${buttonText}.trim() ? ${buttonText} : $iconLabel(${jsString(attr(widget, "icon"))}, ""))` : buttonText}${widget.name === "submit" && attr(widget, "confirmation") ? `,confirm:String(${titleOf(attr(widget, "confirmation"))} || "")` : ""}${widget.name === "submit" ? shortcutProp(widget) : ""}}`;
         }
         if (widget.name === "label") {
             // a label whose condition fails shows nothing
@@ -764,8 +780,14 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
                         }
                     });
                 } else if (kid.name === "field-row" || kid.name === "field-row-big" || kid.name === "field-col-row") {
+                    const id = formNameOf(form) + ".l" + seq++;
+                    // a field-row-big's title is the label of its row (Edit Payment Method's card, address and phone rows,
+                    // whose fields have no titles of their own), as the browser's title column
+                    const title = kid.name === "field-row-big" && (attr(kid, "title") || "").trim()
+                        ? `{\n    const $rowTitle = String(${titleOf(attr(kid, "title"))} || "");\n    if ($rowTitle.trim()) $emit({t:"text",id:$uid(${jsString(id + ".title")}),text:$rowTitle + ":"});\n}\n`
+                        : "";
                     const inner = walk(kid);
-                    code += `$openChildren({t:"row",id:$uid(${jsString(formNameOf(form) + ".l" + seq++)})});\n${inner}$closeChildren();\n`;
+                    code += `$openChildren({t:"row",id:$uid(${jsString(id)})});\n${title}${inner}$closeChildren();\n`;
                 } else if (kid.name === "field-col") {
                     const inner = walk(kid);
                     code += `$openChildren({t:"col",id:$uid(${jsString(formNameOf(form) + ".l" + seq++)}),xs:${jsString(attr(kid, "xs"))},sm:${jsString(attr(kid, "sm"))},md:${jsString(attr(kid, "md"))},lg:${jsString(attr(kid, "lg"))}});\n${inner}$closeChildren();\n`;
@@ -904,7 +926,7 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
                 const $made = sri.makeUrlByType(${jsString(attr(widget, "transition") || "")}, "transition", ${S.nodeLit(widget, true)}, "true");
                 let $button = String(${S.expandExpr(attr(widget, "button-text") || "")} || "");${attr(widget, "icon") ? `
                 if (!$button.trim()) $button = $iconLabel(${jsString(attr(widget, "icon"))}, "");` : ""}
-                return {t:"dynamicDialog",id:$uid(${jsString(idOf(widget) + ".")} + $rowKey),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(widget, "title") ? `String(${S.expandExpr(attr(widget, "title"))} || "") || $button` : "$button"}};
+                return {t:"dynamicDialog",id:$uid(${jsString(idOf(widget) + ".")} + $rowKey),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(widget, "title") ? `String(${S.expandExpr(attr(widget, "title"))} || "") || $button` : "$button"}${keepProp(widget)}};
             })()`;
         }
         if (list.hasForm) {
@@ -1080,7 +1102,7 @@ try {
             $hidden.push({name:String($key),value:String($value)});
         }
     }
-    ` : ""}${focusCode}$openChildren({t:"form",id:$uid(${jsString(id)}),name:${jsString(name)},kind:"single",excludeEmptyFields:${attr(node, "exclude-empty-fields") === "true"},${multipart ? "multipart:true," : ""}transitionUrl:$transitionUrl,domId:${domIdExpr(node)},writes:$formWrites,method:${transition ? "$formMethod" : '""'},hidden:$hidden,submitMessage:${attr(node, "submit-message") ? S.expandExpr(attr(node, "submit-message")) : '""'},backgroundReloadId:${exprOf(attr(node, "background-reload-id") || "")},backgroundHideId:${exprOf(attr(node, "background-hide-id") || "")}});
+    ` : ""}${focusCode}$openChildren({t:"form",id:$uid(${jsString(id)}),name:${jsString(name)},kind:"single",excludeEmptyFields:${attr(node, "exclude-empty-fields") === "true"},${multipart ? "multipart:true," : ""}transitionUrl:$transitionUrl,domId:${domIdExpr(node)},writes:$formWrites,method:${transition ? "$formMethod" : '""'},hidden:$hidden,submitMessage:${attr(node, "submit-message") ? S.expandExpr(attr(node, "submit-message")) : '""'},backgroundReloadId:${exprOf(attr(node, "background-reload-id") || "")},backgroundHideId:${exprOf(attr(node, "background-hide-id") || "")}${focus ? ",focusField:($focusName && $focusName !== \"null\" ? $focusName : \"\")" : ""}});
     ${body}$closeChildren();
 } finally {
     sri.popContext();
@@ -1601,12 +1623,14 @@ ${actionDialogs ? "        " + ifSelOn(actionDialogs) : ""}    } finally {
         if ($made && !$made.getDisableLink()) {
             const $title = ${title};
             const $confirm = String(${exprNoL10n(attr(node, "confirm"))}) !== "false";
+            const $barKeys = ${JSON.stringify(inFormList(node) ? {} : S.statusShortcutsOf(node))};
             for (const $tr of $bar.transitions) {
                 const $to = $tr.toStatusId == null ? "" : String($tr.toStatusId);
                 if (!$to) continue;
                 const $label = $tr.label == null || $tr.label === "" ? $to : String($tr.label);
                 const $link = {t:"link",id:$uid($barId + "." + $to),text:$label,url:$made.cloneUrlInstance().addParameter(${jsString(attr(node, "parameter-name") || "statusId")}, $to).getUrlWithParams() || "",method:"post",kind:"hidden-form-link",btnType:$tr.isNext ? "primary" : ($tr.isDanger ? "danger" : "")};
                 if ($confirm) $link.confirm = $label + ($title ? ": " + $title : "") + "?";
+                if (Object.prototype.hasOwnProperty.call($barKeys, $to)) $link.shortcut = $barKeys[$to];
                 if ($writes($made)) $link.writes = true;
                 $emit($link);
             }
@@ -1735,12 +1759,12 @@ ${regionCode(node, child(node, "box-toolbar"), "toolbar")}${body}$closeChildren(
         "container-dialog": stmt((node, children) => {
             const button = attr(node, "button-text") || "";
             const title = attr(node, "title") || button;
-            const dialog = `$openChildren({t:"dialog",id:$uid(${idLit(node)}),title:${titleOf(title)},button:${titleOf(button)}});\n${children}$closeChildren();\n`;
+            const dialog = `$openChildren({t:"dialog",id:$uid(${idLit(node)}),title:${titleOf(title)},button:${titleOf(button)}${shortcutProp(node)}${keepProp(node)}});\n${children}$closeChildren();\n`;
             const disable = attr(node, "disable-condition");
             if (!disable) return guarded(node, dialog);
             // disable-condition: its button as a disabled link with the reason (disable-message), and no dialog
             return guarded(node, `if (${disable}) $emit({t:"link",id:$uid(${idLit(node)}),text:String(${titleOf(button || title)} || ""),url:"",kind:"anchor-button",` +
-                `disabled:true,reason:String(${titleOf(attr(node, "disable-message"))} || "")});\nelse {\n${dialog}}\n`);
+                `disabled:true,reason:String(${titleOf(attr(node, "disable-message"))} || "")${shortcutProp(node)}});\nelse {\n${dialog}}\n`);
         }),
         "container-split": stmt((node) => {
             const width = /^\d+$/.test(attr(node, "side-width")) ? `,sideWidth:${attr(node, "side-width")}` : "";
@@ -1833,7 +1857,7 @@ ${children}$closeChildren();
     const $made = sri.makeUrlByType(${jsString(attr(node, "transition") || "")}, "transition", ${S.nodeLit(node, true)}, "true");
     let $button = String(${S.expandExpr(attr(node, "button-text") || "")} || "");${attr(node, "icon") ? `
     if (!$button.trim()) $button = $iconLabel(${jsString(attr(node, "icon"))}, "");` : ""}
-    $emit({t:"dynamicDialog",id:$uid(${idLit(node)}),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(node, "title") ? `String(${S.expandExpr(attr(node, "title"))} || "") || $button` : "$button"}});
+    $emit({t:"dynamicDialog",id:$uid(${idLit(node)}),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(node, "title") ? `String(${S.expandExpr(attr(node, "title"))} || "") || $button` : "$button"}${shortcutProp(node)}${keepProp(node)}});
 }
 `)),
         "dynamic-container": stmt((node) => `{

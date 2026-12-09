@@ -2266,6 +2266,8 @@ interface MoquiMlStateDict {
     readonly format: "safetensors" | "gguf" | "tensors";
     readonly dtype: string;
     readonly device: string;
+    /** The quantization the load makes of its linear weights (`q8_0` on candle's CPU); `null` elsewhere. */
+    readonly quantize: "q8_0" | null;
     get(name: string): MoquiTensor;
     has(name: string): boolean;
     is_quantized(name: string): boolean;
@@ -2275,6 +2277,8 @@ interface MoquiMlStateDict {
     /** safetensors' `__metadata__`, or a GGUF's keys; one key's value when named. */
     meta(): Record<string, unknown>;
     meta(key: string): unknown;
+    /** The `config.json` (transformers' names) a llama, Qwen2 or Qwen3 GGUF's metadata stands for; else null. */
+    config(): Record<string, unknown> | null;
 }
 
 interface MoquiMlTokenizer {
@@ -2284,6 +2288,8 @@ interface MoquiMlTokenizer {
     decode(ids: MoquiMlNumberList, options?: { skip_special_tokens?: boolean }): string;
     token_to_id(token: string): number | null;
     id_to_token(id: number): string | null;
+    /** The text of every added token, special or not, by id: what an encode turns into those tokens anywhere. */
+    readonly added_tokens: string[];
 }
 
 interface MoquiMlKVCache {
@@ -2291,9 +2297,14 @@ interface MoquiMlKVCache {
     readonly v: MoquiTensor | null;
     readonly length: number;
     readonly max_len: number;
+    /** The positions the buffers have room for. */
+    readonly capacity: number;
+    /** The bytes of the key and value buffers. */
+    readonly bytes: number;
     /** Appends along the cache's dim; the keys and values of every position so far. */
     append(k: MoquiTensor, v: MoquiTensor): [MoquiTensor, MoquiTensor];
-    truncate(length: number): void;
+    /** `in_place`: append into the same buffers (no view past `length` is held). */
+    truncate(length: number, options?: { in_place?: boolean }): void;
     reset(): void;
     clone(): MoquiMlKVCache;
 }
@@ -2312,11 +2323,33 @@ interface MoquiMlSampler {
     sample(logits: MoquiTensor, options?: MoquiMlSampleOptions): number | number[];
 }
 
+/** Output held to a JSON schema, or to a tool call, by a mask on a step's logits. */
+interface MoquiMlGrammar {
+    /** Whether the value is complete (only whitespace may follow). */
+    readonly done: boolean;
+    /** The logits `(..., vocab)` with every token the grammar does not allow next at minus infinity. */
+    mask(logits: MoquiTensor): MoquiTensor;
+    /** Takes a token as the next output; false, the state unchanged, when it is not allowed. */
+    accept(id: number): boolean;
+    accept_text(text: string): boolean;
+    reset(): void;
+}
+
+interface MoquiMlGrammarTool {
+    name: string;
+    parameters?: Record<string, unknown> | null;
+}
+
 /** A layer of `ec.ml.nn`. */
 interface MoquiMlModule {
     readonly weight: MoquiTensor | null;
     readonly bias: MoquiTensor | null;
     forward(x: MoquiTensor): MoquiTensor;
+}
+
+interface MoquiMlLinear extends MoquiMlModule {
+    /** The Linear of only the outputs `ids` (a vocabulary's few rows of an output head); a quantized weight's rows as they are. */
+    rows(ids: MoquiMlNumberList): MoquiMlLinear;
 }
 
 interface MoquiMlLSTM {
@@ -2370,11 +2403,12 @@ interface MoquiMlModuleClass<O, M = MoquiMlModule> {
 }
 
 interface MoquiMlNN {
-    Linear: MoquiMlModuleClass<{}>;
+    Linear: MoquiMlModuleClass<{}, MoquiMlLinear>;
     Conv1d: MoquiMlModuleClass<MoquiMlConvOptions>;
     Conv2d: MoquiMlModuleClass<MoquiMlConvOptions>;
     ConvTranspose1d: MoquiMlModuleClass<MoquiMlConvOptions>;
-    Embedding: MoquiMlModuleClass<{}>;
+    /** `hold: 'file'`: a quantizing load's table at the file's dtype, its rows given at the load's. A quantized table (a GGUF's) stays quantized, its rows dequantized as looked up. */
+    Embedding: MoquiMlModuleClass<{ hold?: "file" | "load" }>;
     LayerNorm: MoquiMlModuleClass<{ eps?: number }>;
     RMSNorm: MoquiMlModuleClass<{ eps?: number }>;
     GroupNorm: MoquiMlModuleClass<{ num_groups: number; eps?: number }>;
@@ -2498,7 +2532,7 @@ interface MoquiMl {
     devices(): { name: string; kind: string; default: boolean; compiles: boolean; [key: string]: unknown }[];
     // weights
     /** Safetensors (one, several, or `model.safetensors.index.json`) or one GGUF, under the model's directory; loaded once per process. */
-    load(files: string | string[], options?: MoquiMlPlace & { verify?: boolean }): MoquiMlStateDict;
+    load(files: string | string[], options?: MoquiMlPlace & { verify?: boolean; quantize?: "q8_0"; only?: string }): MoquiMlStateDict;
     /** A state dict of tensors (tests, derived weights). */
     state_dict(tensors: Record<string, MoquiTensor>): MoquiMlStateDict;
     /** A shared library of the model scripts (`lib/transformer.js`): its value, run once per runtime. */
@@ -2509,6 +2543,14 @@ interface MoquiMl {
         new (dim?: number, max_len?: number): MoquiMlKVCache;
     };
     Sampler: { new (seed?: number): MoquiMlSampler };
+    Grammar: {
+        new (
+            tokenizer: MoquiMlTokenizer,
+            spec:
+                | { schema: Record<string, unknown> | boolean }
+                | { tools: (MoquiMlGrammarTool | { type?: string; function: MoquiMlGrammarTool })[]; name_key?: string; args_key?: string },
+        ): MoquiMlGrammar;
+    };
     sample(logits: MoquiTensor, options?: MoquiMlSampleOptions): number | number[];
     chat_template(template: string, messages: Record<string, unknown>[], options?: { tools?: unknown[]; add_generation_prompt?: boolean; [extra: string]: unknown }): string;
     // tokens
