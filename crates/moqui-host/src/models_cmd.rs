@@ -16,7 +16,10 @@
 //! catalog models arrive", §2.4 "Detection"): the built-in engine's catalog and store from the command line, as
 //! System's Built-in page does them, with no server running. The runtime's conf and components are read as `moqui conf
 //! env` reads them (the `ml` element, each component's `ml/catalog.json`); downloads go through the same outbound HTTP
-//! client and store as the server's (moqui-llm `local::models`). In builds with the `ml` feature.
+//! client and store as the server's (moqui-llm `local::models`). In builds with the `ml` feature. `hardware` is this
+//! machine's detection (moqui-ml-meta's) with what the engine's helper says of itself: the helper `ml@helper` chooses
+//! is started and its hello read (what it was built with, the GPUs it opened); without one found, the detection alone,
+//! as a CPU helper would have it (plans/ML-Helper.md §2.1).
 
 use moqui_lib::error::Error;
 
@@ -45,11 +48,13 @@ mod built_in {
     use std::io::Write;
 
     use moqui_lib::error::Error;
-    use moqui_llm::local::models::moqui_ml::catalog::{Catalog, CatalogEntry};
-    use moqui_llm::local::models::moqui_ml::hardware::{self, Hardware};
-    use moqui_llm::local::models::moqui_ml::session::DownloadPolicy;
-    use moqui_llm::local::models::moqui_ml::store::{mib, sha256_file, Progress, Status, Store};
+    use moqui_llm::local::models::moqui_ml_meta::catalog::{Catalog, CatalogEntry};
+    use moqui_llm::local::models::moqui_ml_meta::device::DeviceKind;
+    use moqui_llm::local::models::moqui_ml_meta::hardware::Hardware;
+    use moqui_llm::local::models::moqui_ml_meta::store::{mib, sha256_file, Progress, Status, Store};
+    use moqui_llm::local::models::moqui_ml_proto::types::DownloadPolicy;
     use moqui_llm::local::models::{HttpFetch, MlSettings, Sources, SCRIPTS_SCRATCH};
+    use moqui_llm::local::{engine, remote};
 
     /// The runtime's settings, catalog and store.
     struct Models {
@@ -107,16 +112,37 @@ mod built_in {
             }
             [sub, id] if sub == "remove" => remove(&models()?, id),
             [sub] if sub == "hardware" => {
-                print!("{}", hardware_text(&hardware::detect()));
+                print!("{}", hardware_text(&hardware(&models()?.settings)));
                 Ok(())
             }
             [sub, flag] if sub == "hardware" && flag == "--json" => {
-                let json = serde_json::to_string_pretty(&hardware::detect()).map_err(|e| Error::new(e.to_string()))?;
+                let found = hardware(&models()?.settings);
+                let json = serde_json::to_string_pretty(&found).map_err(|e| Error::new(e.to_string()))?;
                 println!("{json}");
                 Ok(())
             }
             _ => Err(usage()),
         }
+    }
+
+    /// The hardware with the hello of the helper `ml@helper` chooses (started and asked); the detection alone, said
+    /// on standard error, when none answers.
+    fn hardware(settings: &MlSettings) -> Hardware {
+        let chosen = remote::choose(&settings.helper, settings.engine);
+        let hello = match chosen.hello {
+            Some(hello) => Some(hello),
+            None => match remote::probe(&chosen.program) {
+                Ok(hello) => Some(hello),
+                Err(why) => {
+                    eprintln!(
+                        "the engine's helper {} did not answer ({why}): this machine's hardware alone is shown",
+                        chosen.program
+                    );
+                    None
+                }
+            },
+        };
+        remote::hardware_of(hello.as_ref())
     }
 
     fn entry<'a>(models: &'a Models, id: &str) -> Result<&'a CatalogEntry, Error> {
@@ -160,6 +186,7 @@ mod built_in {
                 ));
             }
         }
+        out.push_str(&families(models));
         let others: Vec<String> = models
             .store
             .list()
@@ -172,6 +199,69 @@ mod built_in {
         }
         print!("{out}");
         Ok(())
+    }
+
+    /// The catalog's families (plans/ML-Helper.md §2.2, H-6), each variant with its devices, and what a binding of the
+    /// family would open here with nothing loaded: on the GPU the helper `ml@helper` chooses reports (a GPU helper
+    /// probed), else on the CPU.
+    fn families(models: &Models) -> String {
+        let mut names: Vec<&str> = models
+            .catalog
+            .models
+            .iter()
+            .filter_map(|m| m.family.as_deref())
+            .collect();
+        names.dedup();
+        if names.is_empty() {
+            return String::new();
+        }
+        let chosen = remote::choose(&models.settings.helper, models.settings.engine);
+        let gpu = chosen.hello.as_ref().and_then(|hello| {
+            let kind = match models.settings.device {
+                DeviceKind::Cpu => return None,
+                kind => kind,
+            };
+            hello.devices.iter().find(|d| {
+                d.kind
+                    .known()
+                    .is_some_and(|k| k != DeviceKind::Cpu && (kind == DeviceKind::Auto || k == kind))
+            })
+        });
+        let mut out =
+            String::from("Families (a binding may name one; each session opens the variant it resolves to):\n");
+        let mut seen = Vec::new();
+        for name in names {
+            if seen.contains(&name) {
+                continue;
+            }
+            seen.push(name);
+            let members = models.catalog.family(name);
+            let variants: Vec<String> = members
+                .iter()
+                .map(|m| {
+                    let devices: Vec<&str> = m
+                        .devices
+                        .iter()
+                        .map(|d| match d {
+                            moqui_llm::local::models::moqui_ml_meta::catalog::DeviceHint::Gpu => "gpu",
+                            moqui_llm::local::models::moqui_ml_meta::catalog::DeviceHint::Cpu => "cpu",
+                        })
+                        .collect();
+                    let devices = if devices.is_empty() {
+                        "cpu, gpu".to_string()
+                    } else {
+                        devices.join(", ")
+                    };
+                    format!("{} ({devices})", m.id)
+                })
+                .collect();
+            let here = match engine::family_choice(&members, &models.store, models.settings.engine, gpu) {
+                Some((entry, device)) => format!("{} on {}", entry.id, device.name()),
+                None => "none (no variant is downloaded)".to_string(),
+            };
+            out.push_str(&format!("  {name}: {}; here: {here}\n", variants.join(", ")));
+        }
+        out
     }
 
     fn fetch(models: &Models, id: &str) -> Result<(), Error> {

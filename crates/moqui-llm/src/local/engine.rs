@@ -13,8 +13,9 @@
  */
 
 //! The built-in engine behind the `local` protocol (plans/archive/Machine-Learning.md §2.2, §2.3, §2.6; phase M5a):
-//! [`BuiltIn`] is the [`LocalEngine`] on moqui-ml's [`Engine`], and [`install`] registers it when the server starts.
-//! Reference: docs/ai/Built-In-Models.md, "The engine in the facade".
+//! [`BuiltIn`] is the [`LocalEngine`] on the engine in its helper process ([`super::remote::RemoteEngine`],
+//! plans/ML-Helper.md H-4), and [`install`] registers it when the server starts. Reference: docs/ai/Built-In-Models.md,
+//! "The engine in the facade".
 //!
 //! - **A model on the local endpoint names a catalog id** (`LlmModel.providerModel`, conf `model@name`), such as
 //!   `qwen3-embedding-0.6b`: the entry of that id in the components' catalogs ([`super::models::Sources::catalog`]).
@@ -33,7 +34,8 @@
 //!   thread and is the session's timeout; a cancel ends the wait or stops the request (a watcher polls the token, and is
 //!   woken when the call ends). A first load once started runs to its end, so the model is there for the next call. A
 //!   speech frame the callback refuses stops the request and ends the call with `Ok`. A restart or shutdown during a
-//!   call answers `notBuiltIn`.
+//!   call answers `notBuiltIn`, and so does a call in flight when the helper ends (its next call opens a session in the
+//!   helper started again).
 //! - **A model added by hand or with settings of its own** has an `LlmLocalModel` row ([`super::rows`]), which the
 //!   engine reads by the name through [`Rows`] (the entity cache) at each call. A row with a location is a model added
 //!   from disk (D13): its directory or weight file held to `ml@models-location` and `ml@model-roots` (symbolic links
@@ -43,6 +45,15 @@
 //!   `settingsJson`, `contextLength` as the script's `max_tokens`, `device`, `dtype` (the memory need measured again at
 //!   it), and `idleUnloadMinutes`, which unloads an idle model sooner than `ml@idle-unload-minutes` ([`install`]'s
 //!   reaper looks every 30 s).
+//! - **A family** (plans/ML-Helper.md §2.2, H-6): a model on the local endpoint may name a catalog family
+//!   (`qwen3-asr`) in place of a model's id. Each session resolves it from the helper's GPUs ([`family_order`]): with
+//!   a GPU, the variants meant for one (those for a GPU alone first) on it, each passed over when it does not fit the
+//!   GPU's memory and, when it does not open there ([`fallback_of`]: not fitting, the device failing, its load out of
+//!   the GPU's memory), given up for the next; then the variants for a CPU on the CPU; a variant's row that names a
+//!   device decides its own ([`family_plan`]). A fallback is logged once per model; the last failure answers when none
+//!   opens. What it resolved to last is kept ([`BuiltIn::resolution`]) for the Built-in page and `moqui models list`;
+//!   each call tells its caller the variant it opened ([`super::Opened`]), which its `LlmCall` row names. A family's
+//!   other uses (its status, mode, voices, chat) take that variant, or before any the first for a CPU.
 //! - **System's Built-in page** ([`super::admin`]) asks the engine for a model's fit mark ([`BuiltIn::fit_of`]), starts
 //!   a download with progress ([`BuiltIn::start_download`], [`BuiltIn::fetch_state`]), loads and unloads a model
 //!   ([`BuiltIn::warm`], [`BuiltIn::unload`]) and forgets a cached spec when a row changes ([`BuiltIn::forget`]).
@@ -51,7 +62,7 @@
 //!   takes its place. An engine that does not start, or `ml@enabled` false, is logged, and local models answer
 //!   [`LocalError::NotBuiltIn`] with why.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -60,19 +71,20 @@ use std::time::{Duration, Instant};
 use moqui_lib::sync::{lock, read, write};
 use serde_json::Value as Json;
 
-use moqui_ml::catalog::FileLoad;
-use moqui_ml::catalog::{Catalog, CatalogEntry, Mode};
-use moqui_ml::device::{DeviceKind, Engine as TensorEngine};
-use moqui_ml::session::{
-    self as ml, Chunk, DownloadPolicy, Engine, EngineHooks, ErrorKind, Event, ModelSpec, OpenBounds, Pcm, Request,
-    Response, Session, SessionError,
+use moqui_helper::process::Spawn;
+use moqui_ml_meta::catalog::FileLoad;
+use moqui_ml_meta::catalog::{Catalog, CatalogEntry, Mode};
+use moqui_ml_meta::device::DeviceKind;
+use moqui_ml_meta::store::need::{need_of_files_with, HeldOn, Need};
+use moqui_ml_meta::store::{mib, Fetch, Progress, Status, Store, StoreError};
+use moqui_ml_proto::types::{
+    self as ml, Chunk, DownloadPolicy, ErrorKind, ModelSpec, Pcm, Request, Response, SessionError,
 };
-use moqui_ml::store::need::{held_on, need_of_files_with, HeldOn, Need};
-use moqui_ml::store::{mib, Fetch, Progress, Status, Store, StoreError};
 
 use moqui_core::context::ExecutionContextFactory;
 
 use super::models::{HttpFetch, MlSettings, Sources};
+use super::remote::{Event, HelperConf, OpenBounds, RemoteEngine as Engine, RemoteSession as Session};
 use super::rows::LocalModelRow;
 use super::{
     Call, ChatReply, ChatRequest, Classified, EmbedKind, LocalEngine, LocalError, ModelStatus, Segment, SpeakOptions,
@@ -95,6 +107,15 @@ const REAP_EVERY: Duration = Duration::from_secs(30);
 const INFO_RETRY: Duration = Duration::from_secs(30);
 /// The working memory of a model added by hand whose settings name none (`working_memory_mb`), as a catalog entry's.
 const HAND_WORKING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long `calls/agent@local-legs` `auto` waits for the helper to say what GPU it has.
+const AUTO_WAIT: Duration = Duration::from_secs(10);
+
+/// `calls/agent@local-legs` `auto` on the running engine ([`BuiltIn::auto_legs`]), with the call agent's chat model
+/// when it is on the built-in engine (its local name); 1 with none.
+pub fn auto_legs(chat: Option<&str>) -> usize {
+    active().map_or(1, |engine| engine.auto_legs(chat))
+}
 
 /// How the engine reads the `LlmLocalModel` row of a model's name ([`super::rows`]); `None` when there is none.
 pub type Rows = Arc<dyn Fn(&str) -> Option<LocalModelRow> + Send + Sync>;
@@ -122,13 +143,8 @@ pub fn install(factory: &ExecutionContextFactory) {
     } else if settings.enabled {
         let sources = Sources::of_factory(factory);
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            BuiltIn::new(
-                &settings,
-                sources,
-                |stop| Arc::new(HttpFetch::stopped_by(stop)),
-                EngineHooks::default(),
-            )
-            .with_rows(rows_of(factory))
+            BuiltIn::new(&settings, sources, |stop| Arc::new(HttpFetch::stopped_by(stop)), None)
+                .with_rows(rows_of(factory))
         }));
         match started {
             Ok(engine) => {
@@ -209,8 +225,8 @@ pub fn active() -> Result<Arc<BuiltIn>, String> {
     }
 }
 
-/// Shuts the engine of this process down as the server stops: its sessions closed and their threads waited for (a
-/// bounded wait, `moqui_ml::session::Engine::shutdown`), so none is still on a GPU when the process exits.
+/// Shuts the engine of this process down as the server stops: its helper told to shut down (its sessions closed and
+/// their threads waited for) and ended, a bounded wait, so none is still on a GPU when the process exits.
 pub fn stop() {
     let active = read(&ACTIVE).as_ref().ok().cloned();
     if let Some(engine) = active {
@@ -314,6 +330,10 @@ impl LocalEngine for Dispatch {
         Self::engine(model).ok()?.tool_format(model, request, call)
     }
 
+    fn resolved(&self, name: &str) -> Option<String> {
+        active().ok()?.resolution(name).map(|resolved| resolved.model)
+    }
+
     fn mode(&self, model: &ModelConf) -> Option<String> {
         Self::engine(model).ok()?.mode(model)
     }
@@ -369,7 +389,7 @@ fn retried(error: &StoreError) -> bool {
     )
 }
 
-/// The built-in engine: the components' catalogs, the store and moqui-ml's [`Engine`].
+/// The built-in engine: the components' catalogs, the store and the engine in its helper ([`Engine`]).
 pub struct BuiltIn {
     engine: Engine,
     catalog: Catalog,
@@ -378,8 +398,6 @@ pub struct BuiltIn {
     lib_roots: Vec<PathBuf>,
     download: DownloadPolicy,
     fetch: Arc<dyn Fetch + Send + Sync>,
-    /// Where the weights are held (the memory estimate's dtype and quantization).
-    on: HeldOn,
     /// The spec of each catalog model that was ready once, with the fingerprint of the row it was made with.
     specs: Mutex<HashMap<String, (String, ModelSpec)>>,
     /// The `LlmLocalModel` row of a name; none once the engine is shut down (its factory's database let go).
@@ -392,6 +410,68 @@ pub struct BuiltIn {
     info_failed: Mutex<HashMap<String, Instant>>,
     fetches: Arc<Mutex<HashMap<String, Fetching>>>,
     stopping: Arc<AtomicBool>,
+    /// What each family resolved to when a session of it last opened.
+    resolved: Mutex<HashMap<String, Resolved>>,
+    /// `auto` legs as last worked out, for the GPU (its name and memory) and the chat model they were for.
+    auto: Mutex<Option<(AutoKey, usize)>>,
+    /// The variants whose fallback has been logged (once per model).
+    fell_back: Mutex<HashSet<String>>,
+}
+
+/// What `auto` legs were worked out for: the GPU's name and memory, and the agent's chat model.
+type AutoKey = (String, Option<u64>, Option<String>);
+
+/// What a family resolved to when a session of it last opened (plans/ML-Helper.md §2.2, H-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The variant's catalog id.
+    pub model: String,
+    /// The device it opened on.
+    pub device: DeviceKind,
+    /// Why it is not the first choice, when it is not (a GPU variant that did not fit or open).
+    pub fallback: Option<String>,
+}
+
+/// A family's variants in the order a session tries them, each with the device it opens on: with a GPU, the variants
+/// meant for a GPU, those for a GPU alone first, on it; then the variants meant for a CPU on the CPU (every variant when
+/// none is, so a family always has one there).
+pub fn family_order<'a>(members: &[&'a CatalogEntry], gpu: Option<DeviceKind>) -> Vec<(&'a CatalogEntry, DeviceKind)> {
+    let mut order = Vec::new();
+    if let Some(gpu) = gpu {
+        let alone = members.iter().filter(|m| m.gpu_only());
+        let shared = members.iter().filter(|m| m.for_gpu() && !m.gpu_only());
+        order.extend(alone.chain(shared).map(|m| (*m, gpu)));
+    }
+    let cpu: Vec<&&CatalogEntry> = members.iter().filter(|m| m.for_cpu()).collect();
+    let cpu = if cpu.is_empty() && gpu.is_none() {
+        members.iter().collect()
+    } else {
+        cpu
+    };
+    order.extend(cpu.into_iter().map(|m| (*m, DeviceKind::Cpu)));
+    order
+}
+
+/// What family `members` would resolve to with nothing loaded, on a helper whose GPU is `gpu` (its hello's; none on a
+/// CPU helper): the first variant in [`family_order`] whose files are all here and, on the GPU, whose need there does not
+/// pass the GPU's memory. `moqui models list` says it without a server.
+pub fn family_choice<'a>(
+    members: &[&'a CatalogEntry],
+    store: &Store,
+    engine: ml::TensorEngine,
+    gpu: Option<&moqui_ml_proto::message::DeviceInfo>,
+) -> Option<(&'a CatalogEntry, DeviceKind)> {
+    let kind = gpu.and_then(|gpu| gpu.kind.known());
+    family_order(members, kind).into_iter().find(|(entry, device)| {
+        store.status(entry) == Status::Present
+            && match gpu.filter(|_| *device != DeviceKind::Cpu) {
+                Some(gpu) => {
+                    let need = super::remote::gpu_need_of(store, entry, engine, gpu);
+                    !gpu.total_bytes.is_some_and(|total| need.total() > total)
+                }
+                None => true,
+            }
+    })
 }
 
 impl std::fmt::Debug for BuiltIn {
@@ -405,29 +485,37 @@ impl std::fmt::Debug for BuiltIn {
 
 impl BuiltIn {
     /// An engine with `settings`, the models of `sources`' catalogs, downloads by the fetch `fetch` makes from the
-    /// engine's stop flag (set at [`BuiltIn::shutdown`]: a download in flight stops).
+    /// engine's stop flag (set at [`BuiltIn::shutdown`]: a download in flight stops), run in the helper `ml@helper`
+    /// names, or in the one `spawn` starts (a test's).
     pub fn new(
         settings: &MlSettings,
         sources: Sources,
         fetch: impl FnOnce(Arc<AtomicBool>) -> Arc<dyn Fetch + Send + Sync>,
-        hooks: EngineHooks,
+        spawn: Option<Arc<dyn Spawn>>,
     ) -> BuiltIn {
         let config = settings.engine_config();
-        // Burn's kernel cache before its GPU opens (opening one compiles its probe's kernels)
-        if config.engine == moqui_ml::device::Engine::Burn && config.models_location.is_absolute() {
-            moqui_ml::device::set_kernel_cache(&config.models_location.join(".kernels"));
-        }
-        let on = held_on(config.engine, config.device);
+        let catalog = sources.catalog();
+        let lib_roots = sources.lib_roots();
+        let conf = HelperConf {
+            helper: settings.helper.clone(),
+            idle_exit: settings.helper_idle_exit(),
+            lib_roots: lib_roots.clone(),
+            script_roots: script_roots(&sources, &catalog),
+            spill: settings.spill.clone(),
+        };
+        let engine = match spawn {
+            Some(spawn) => Engine::with_spawn(config, conf, spawn),
+            None => Engine::new(config, conf),
+        };
         let stopping = Arc::new(AtomicBool::new(false));
         BuiltIn {
-            catalog: sources.catalog(),
-            lib_roots: sources.lib_roots(),
+            catalog,
+            lib_roots,
             store: settings.store(),
             download: settings.download,
-            engine: Engine::new(config, hooks),
+            engine,
             sources,
             fetch: fetch(Arc::clone(&stopping)),
-            on,
             specs: Mutex::new(HashMap::new()),
             rows: RwLock::new(Arc::new(|_| None)),
             used: Mutex::new(HashMap::new()),
@@ -435,7 +523,92 @@ impl BuiltIn {
             info_failed: Mutex::new(HashMap::new()),
             fetches: Arc::new(Mutex::new(HashMap::new())),
             stopping,
+            resolved: Mutex::new(HashMap::new()),
+            auto: Mutex::new(None),
+            fell_back: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// `calls/agent@local-legs` `auto` (plans/ML-Helper.md §2.2, H-6): on the helper's GPU, two legs per 16 GB of it
+    /// (`legs_per_gpu`), and no more than the GPU holds at the speech families' GPU variants and the call agent's
+    /// `chat` model when it is on that GPU (their weights once and each leg's working memory, within 90% of it); 1 on a
+    /// CPU helper, or when no helper has said what it has within [`AUTO_WAIT`] (it is started for it when none has).
+    /// Kept for the GPU and the chat model it was worked out for: a leg's start after the first does not wait for the
+    /// helper or read the files again.
+    pub fn auto_legs(&self, chat: Option<&str>) -> usize {
+        let Some(gpu) = self
+            .engine
+            .hello_within(AUTO_WAIT, None)
+            .and_then(|_| self.engine.gpu(None))
+        else {
+            return 1;
+        };
+        let key = (gpu.kind.name(), gpu.total_bytes, chat.map(str::to_string));
+        if let Some((kept, legs)) = &*lock(&self.auto) {
+            if *kept == key {
+                return *legs;
+            }
+        }
+        let legs = self.legs_on(&gpu, chat);
+        *lock(&self.auto) = Some((key, legs));
+        legs
+    }
+
+    /// [`BuiltIn::auto_legs`] on the GPU `gpu`, worked out.
+    fn legs_on(&self, gpu: &moqui_ml_proto::message::DeviceInfo, chat: Option<&str>) -> usize {
+        let Some(total) = gpu.total_bytes else {
+            return 1;
+        };
+        let by_compute = moqui_ml_meta::hardware::legs_per_gpu(total);
+        let engine = self.engine.config().engine;
+        let (mut weights, mut working) = (0u64, 0u64);
+        for mode in [Mode::Stt, Mode::Tts] {
+            let family = self
+                .catalog
+                .models
+                .iter()
+                .filter(|m| m.mode == mode)
+                .find_map(|m| m.family.as_deref());
+            let Some(family) = family else { continue };
+            let members = self.catalog.family(family);
+            if let Some((entry, _)) = family_order(&members, gpu.kind.known()).first() {
+                let need = super::remote::gpu_need_of(&self.store, entry, engine, gpu);
+                weights = weights.saturating_add(need.weights_bytes);
+                working = working.saturating_add(need.working_bytes);
+            }
+        }
+        // the agent's chat model, when it loads on this GPU: its weights once, a conversation's cache per leg
+        let chat = chat.and_then(|name| self.spec_named(name)).filter(|spec| {
+            self.engine
+                .gpu(spec.device)
+                .is_some_and(|on| on.kind.known() == gpu.kind.known())
+        });
+        if let Some(spec) = chat {
+            let need = super::remote::gpu_need(engine, &spec, gpu);
+            weights = weights.saturating_add(need.weights_bytes);
+            working = working.saturating_add(need.working_bytes);
+        }
+        let by_memory = match working {
+            0 => by_compute,
+            working => usize::try_from((total / 10 * 9).saturating_sub(weights) / working).unwrap_or(usize::MAX),
+        };
+        by_compute.min(by_memory).max(1)
+    }
+
+    /// What family `name` resolved to when a session of it last opened; `None` for a model's id, or a family no session
+    /// has opened yet.
+    pub fn resolution(&self, name: &str) -> Option<Resolved> {
+        lock(&self.resolved).get(name).cloned()
+    }
+
+    /// The variant of family `name` its other uses take (its status, mode, voices, chat): the last it resolved to, else
+    /// the first meant for a CPU, else the first.
+    fn variant_of(&self, name: &str) -> Option<&CatalogEntry> {
+        let members = self.catalog.family(name);
+        let last = self.resolution(name).map(|resolved| resolved.model);
+        let last = last.and_then(|id| members.iter().find(|m| m.id == id).copied());
+        last.or_else(|| members.iter().find(|m| m.for_cpu()).copied())
+            .or_else(|| members.first().copied())
     }
 
     /// The same engine reading the `LlmLocalModel` rows through `rows` (the server's database; a test's own).
@@ -526,20 +699,39 @@ impl BuiltIn {
     /// What model `name` needs in memory here: a catalog model's files as they are in the store (their catalog sizes
     /// for those not fetched), a model added by hand's files, each at the dtype and on the device its row names.
     pub fn need_of(&self, name: &str) -> Option<Need> {
-        need_for(
-            &self.store,
-            &self.catalog,
-            name,
-            self.row(name).as_ref(),
-            self.engine.config().engine,
-            self.on,
-        )
+        need_for(&self.store, &self.catalog, name, self.row(name).as_ref(), &|device| {
+            self.engine.held_on(device)
+        })
     }
 
     /// The fit mark of model `name` on this machine now (§2.1.4's admission check), when its need is known.
-    pub fn fit_of(&self, name: &str) -> Option<moqui_ml::session::Fit> {
-        let need = self.need_of(name)?;
-        Some(self.engine.fit(name, &need))
+    pub fn fit_of(&self, name: &str) -> Option<ml::Fit> {
+        self.fit_report(name).map(|report| report.fit)
+    }
+
+    /// The fit of model `name` now and where (plans/ML-Helper.md H-6): on the device it would load on, its need there
+    /// and that memory's free and total bytes. A family's is its variant's ([`BuiltIn::variant_of`]).
+    pub fn fit_report(&self, name: &str) -> Option<ml::FitReport> {
+        let spec = self.spec_named(name)?;
+        Some(self.engine.fit_report(&spec))
+    }
+
+    /// What a session of model `name` would run (a family's on the device it last resolved to), whether or not its
+    /// files are here.
+    fn spec_named(&self, name: &str) -> Option<ModelSpec> {
+        match self.named(name)? {
+            Named::Catalog(entry, row) => {
+                let mut spec = self.catalog_spec(entry, row.as_ref()).ok()?;
+                if let Some(resolved) = self.resolution(name).filter(|resolved| resolved.model == entry.id) {
+                    spec.device = Some(resolved.device);
+                }
+                Some(spec)
+            }
+            Named::Hand(row) => {
+                let model = ModelConf::new(&row.id, "", &row.id);
+                self.hand_spec(&model, &row, None).ok()
+            }
+        }
     }
 
     /// Opens a session of model `name` and lets it go, so it is loaded for the next caller (System's Load).
@@ -602,13 +794,13 @@ impl BuiltIn {
         *write(&self.rows) = Arc::new(|_| None);
     }
 
-    /// What `name` resolves to: a catalog entry first, else a model added by hand.
+    /// What `name` resolves to: a catalog entry first, else a family's variant ([`BuiltIn::variant_of`]), else a model
+    /// added by hand.
     fn named(&self, name: &str) -> Option<Named<'_>> {
-        let row = self.row(name);
-        if let Some(entry) = self.catalog.get(name) {
-            return Some(Named::Catalog(entry, row.filter(|row| !row.is_hand())));
+        if let Some(entry) = self.catalog.get(name).or_else(|| self.variant_of(name)) {
+            return Some(Named::Catalog(entry, self.row(&entry.id).filter(|row| !row.is_hand())));
         }
-        row.filter(LocalModelRow::is_hand).map(Named::Hand)
+        self.row(name).filter(LocalModelRow::is_hand).map(Named::Hand)
     }
 
     /// The answer for a name that is neither a catalog model nor one added here.
@@ -620,9 +812,9 @@ impl BuiltIn {
         ))
     }
 
-    /// Where the weights are held on `device` (`None`: the engine's own).
+    /// Where the weights are held on `device` (`None`: the engine's own), as the helper's devices are.
     fn held_on_for(&self, device: Option<DeviceKind>) -> HeldOn {
-        held_on_device_of(self.engine.config().engine, device, self.on)
+        self.engine.held_on(device)
     }
 
     /// What a session of `model` in `mode` runs: its catalog entry checked for the mode and its files, with its row's
@@ -650,14 +842,23 @@ impl BuiltIn {
                 return Ok(spec.clone());
             }
         }
-        let failed = |why: String| LocalError::Failed(format!("model {} ({}): {why}", model.id, entry.id));
-        let script = self.sources.script(&entry.script).map_err(failed)?;
-        let mut spec =
-            ModelSpec::from_catalog(entry, &self.store, script, self.on).map_err(|error| failed(error.to_string()))?;
+        let spec = self
+            .catalog_spec(entry, row.as_ref())
+            .map_err(|why| LocalError::Failed(format!("model {} ({}): {why}", model.id, entry.id)))?;
+        specs.insert(entry.id.clone(), (fingerprint, spec.clone()));
+        Ok(spec)
+    }
+
+    /// What a session of catalog model `entry` runs, with its row's settings, whether or not its files are here (the
+    /// need then estimated from their catalog sizes).
+    fn catalog_spec(&self, entry: &CatalogEntry, row: Option<&LocalModelRow>) -> Result<ModelSpec, String> {
+        let script = self.sources.script(&entry.script)?;
+        let mut spec = ModelSpec::from_catalog(entry, &self.store, script, self.held_on_for(None))
+            .map_err(|error| error.to_string())?;
         spec.lib_roots.clone_from(&self.lib_roots);
-        if let Some(row) = &row {
+        if let Some(row) = row {
             spec.settings = merged_settings(&spec.settings, row);
-            spec.device = device_of(row).map_err(failed)?;
+            spec.device = device_of(row)?;
             if row.dtype.is_some() {
                 spec.dtype.clone_from(&row.dtype);
             }
@@ -672,10 +873,9 @@ impl BuiltIn {
                     quantizes(&spec.settings),
                     spec.need.working_bytes,
                 )
-                .map_err(|error| failed(error.to_string()))?;
+                .map_err(|error| error.to_string())?;
             }
         }
-        specs.insert(entry.id.clone(), (fingerprint, spec.clone()));
         Ok(spec)
     }
 
@@ -923,7 +1123,150 @@ impl BuiltIn {
         affinity: Option<&str>,
     ) -> Result<Session, LocalError> {
         call.check()?;
+        if self.catalog.get(&model.name).is_none() && self.catalog.is_family(&model.name) {
+            return self.family_session(model, mode, extra, call, caller_key, affinity);
+        }
         let spec = self.spec(model, mode)?;
+        let mut session = self
+            .open_spec(&spec, model, extra, call, caller_key, affinity)
+            .map_err(|error| local_error(&error, call, self.stopping.load(Ordering::SeqCst)))?;
+        call.check()?;
+        deadline_on(&mut session, call);
+        Ok(session)
+    }
+
+    /// A session of family `model.name` (plans/ML-Helper.md §2.2, H-6): its variants tried in [`family_order`] on the
+    /// GPU the helper says it has, each on its row's own device when it names one ([`family_plan`]), each GPU variant
+    /// passed over when it would not fit the GPU's memory or does not open there ([`fallback_of`]: it does not fit,
+    /// the device fails to open, its load runs out of the GPU's memory), logged once per model; what it resolved to is
+    /// kept ([`BuiltIn::resolution`]). The last failure answers when none opens.
+    fn family_session(
+        &self,
+        model: &ModelConf,
+        mode: Mode,
+        extra: Json,
+        call: &Call<'_>,
+        caller_key: Option<&str>,
+        affinity: Option<&str>,
+    ) -> Result<Session, LocalError> {
+        let family = model.name.as_str();
+        let members = self.catalog.family(family);
+        // the helper's GPUs, from its hello (started for it when none said one yet, within the call's bound)
+        let canceled = || call.cancel.is_some_and(CancelToken::is_canceled);
+        let wait = call.deadline.map_or(super::remote::HELLO_WAIT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let gpu_info = self
+            .engine
+            .hello_within(
+                wait,
+                call.cancel.is_some().then_some(&canceled as &(dyn Fn() -> bool + Sync)),
+            )
+            .and_then(|_| self.engine.gpu(None));
+        let gpu = gpu_info.as_ref().and_then(|info| info.kind.known());
+        let plan = family_plan(&family_order(&members, gpu), |entry| {
+            self.row(&entry.id).and_then(|row| device_of(&row).ok().flatten())
+        });
+        let stopping = || self.stopping.load(Ordering::SeqCst);
+        let mut fallback: Option<String> = None;
+        // the GPUs that did not open, or were lost: the family's other variants are not tried there
+        let mut failed: Vec<DeviceKind> = Vec::new();
+        let mut last: Option<LocalError> = None;
+        for (index, (entry, device)) in plan.iter().enumerate() {
+            let on_gpu = *device != DeviceKind::Cpu;
+            if failed.contains(device) {
+                continue;
+            }
+            let variant = ModelConf {
+                name: entry.id.clone(),
+                ..model.clone()
+            };
+            let more = index + 1 < plan.len();
+            let mut spec = match self.spec(&variant, mode) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    // not downloaded (a fetch started with ml@download auto) or not readable: the next variant
+                    last = Some(error);
+                    continue;
+                }
+            };
+            spec.device = Some(*device);
+            if on_gpu && more {
+                let report = self.engine.fit_report(&spec);
+                if report.fit == ml::Fit::TooLarge {
+                    let why = format!(
+                        "{} does not fit {}'s memory ({} needed, {} free)",
+                        entry.id,
+                        device.name(),
+                        mib(report.need.total()),
+                        report.free.map_or_else(|| "unknown".to_string(), mib)
+                    );
+                    self.said_fallback(family, &entry.id, &why);
+                    fallback.get_or_insert(why);
+                    continue;
+                }
+            }
+            match self.open_spec(&spec, model, extra.clone(), call, caller_key, affinity) {
+                Ok(mut session) => {
+                    lock(&self.resolved).insert(
+                        family.to_string(),
+                        Resolved {
+                            model: entry.id.clone(),
+                            device: *device,
+                            fallback,
+                        },
+                    );
+                    call.check()?;
+                    deadline_on(&mut session, call);
+                    return Ok(session);
+                }
+                Err(error) => {
+                    let next = if on_gpu && more {
+                        fallback_of(&error.kind)
+                    } else {
+                        Fallback::Answer
+                    };
+                    match next {
+                        Fallback::Answer => return Err(local_error(&error, call, stopping())),
+                        Fallback::Next | Fallback::DeviceOut => {
+                            if next == Fallback::DeviceOut {
+                                failed.push(*device);
+                            }
+                            let why = format!("{} on {}: {error}", entry.id, device.name());
+                            self.said_fallback(family, &entry.id, &why);
+                            fallback.get_or_insert(why);
+                            last = Some(local_error(&error, call, stopping()));
+                        }
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            LocalError::NotBuiltIn(format!(
+                "model {} names the family {family}, which has no variant to open",
+                model.id
+            ))
+        }))
+    }
+
+    /// Logs once per model that family `family`'s variant `model` was passed over, and why.
+    fn said_fallback(&self, family: &str, model: &str, why: &str) {
+        if lock(&self.fell_back).insert(model.to_string()) {
+            tracing::warn!("the model family {family} passed over {why}; the next variant is used (said once)");
+        }
+    }
+
+    /// Opens a session of `spec` for this call's caller (or `caller_key`), its options the model's `api-config` under
+    /// `extra`, within the call's bounds.
+    fn open_spec(
+        &self,
+        spec: &ModelSpec,
+        model: &ModelConf,
+        extra: Json,
+        call: &Call<'_>,
+        caller_key: Option<&str>,
+        affinity: Option<&str>,
+    ) -> Result<Session, SessionError> {
         lock(&self.used).insert(spec.id.clone(), Instant::now());
         let mut options = match &model.api_config {
             Some(Json::Object(config)) => config.clone(),
@@ -942,18 +1285,15 @@ impl BuiltIn {
             affinity,
         };
         let who = caller_key.map_or_else(caller, str::to_string);
-        let mut session = self
-            .engine
-            .open_bounded(&spec, &who, Json::Object(options), bounds)
-            .map_err(|error| local_error(&error, call, self.stopping.load(Ordering::SeqCst)))?;
-        call.check()?;
-        deadline_on(&mut session, call);
+        let session = self.engine.open_bounded(spec, &who, Json::Object(options), bounds)?;
+        call.note_opened(&spec.id);
         Ok(session)
     }
 
-    /// The model's voices from its catalog entry, when its script gives none.
+    /// The model's voices from its catalog entry (a family's variant's), when its script gives none.
     fn catalog_voices(&self, model: &ModelConf) -> Vec<Voice> {
-        self.catalog.get(&model.name).map_or_else(Vec::new, |entry| {
+        let entry = self.catalog.get(&model.name).or_else(|| self.variant_of(&model.name));
+        entry.map_or_else(Vec::new, |entry| {
             entry
                 .voices
                 .iter()
@@ -1037,7 +1377,7 @@ impl LocalEngine for BuiltIn {
             kind,
         };
         match run(&session, &self.stopping, request, call, &mut |_| true)? {
-            Response::Embeddings(vectors) => Ok(vectors),
+            Response::Embeddings { vectors } => Ok(vectors),
             other => Err(unexpected(model, &other)),
         }
     }
@@ -1223,6 +1563,10 @@ impl LocalEngine for BuiltIn {
     fn tool_format(&self, model: &ModelConf, request: &ChatRequest, call: &Call<'_>) -> Option<String> {
         self.chat_info(model, request, call)?.tool_format
     }
+
+    fn resolved(&self, name: &str) -> Option<String> {
+        self.resolution(name).map(|resolved| resolved.model)
+    }
 }
 
 /// What a chat model's script says of itself (its `info(model)`), kept per spec.
@@ -1361,6 +1705,25 @@ impl BuiltIn {
     }
 }
 
+/// The directories of the catalog's model scripts (which the helper may read), each once.
+fn script_roots(sources: &Sources, catalog: &Catalog) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for entry in &catalog.models {
+        let Some(dir) = sources
+            .script(&entry.script)
+            .ok()
+            .and_then(|script| script.parent().map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        if !roots.iter().any(|root| dir.starts_with(root)) {
+            roots.retain(|root| !root.starts_with(&dir));
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
 /// A transcription stream: its session, kept open until it is finished.
 struct Stream {
     session: Session,
@@ -1420,22 +1783,21 @@ fn merged_settings(base: &Json, row: &LocalModelRow) -> Json {
 
 /// What model `name` needs in memory with `store` and `catalog`: a catalog model's files as they are in the store
 /// (their catalog sizes for those not fetched), a model added by hand's files, each at the dtype and on the device its
-/// row names on `engine` (`on`: where the engine's own device holds them), with a model added by hand's working
-/// memory.
+/// row names (`held_on`: where a device holds the weights, `None` the engine's own), with a model added by hand's
+/// working memory.
 pub fn need_for(
     store: &Store,
     catalog: &Catalog,
     name: &str,
     row: Option<&LocalModelRow>,
-    engine: TensorEngine,
-    on: HeldOn,
+    held_on: &dyn Fn(Option<DeviceKind>) -> HeldOn,
 ) -> Option<Need> {
     if let Some(entry) = catalog.get(name) {
-        let mut need = store.need(entry, on);
+        let mut need = store.need(entry, held_on(None));
         if let Some(row) = row.filter(|row| !row.is_hand() && (row.dtype.is_some() || row.device.is_some())) {
             let present = weight_files(store, entry, true);
             let dtype = row.dtype.as_deref().or(entry.dtype.as_deref());
-            let on = held_on_device_of(engine, device_of(row).ok().flatten(), on);
+            let on = held_on(device_of(row).ok().flatten());
             let quantize = quantizes(&merged_settings(&entry.settings, row));
             if need.exact && !present.is_empty() {
                 if let Ok(measured) = need_of_files_with(&present, dtype, on, quantize, need.working_bytes) {
@@ -1447,7 +1809,7 @@ pub fn need_for(
     }
     let row = row.filter(|row| row.is_hand())?;
     let found = store.inspect_hand_model(Path::new(row.location.as_deref()?)).ok()?;
-    let on = held_on_device_of(engine, device_of(row).ok().flatten(), on);
+    let on = held_on(device_of(row).ok().flatten());
     let settings = merged_settings(&Json::Object(serde_json::Map::new()), row);
     need_of_files_with(
         &dense_loads(&found.weights),
@@ -1457,12 +1819,6 @@ pub fn need_for(
         working_bytes(row, &found.weights),
     )
     .ok()
-}
-
-/// Where the weights are held on `device` of `engine` (`None`: the engine's own, held `on`); a device that does not
-/// open holds them on the engine's CPU, as a session then runs there.
-pub fn held_on_device_of(engine: TensorEngine, device: Option<DeviceKind>, on: HeldOn) -> HeldOn {
-    device.map_or(on, |kind| held_on(engine, kind))
 }
 
 /// Whether a model's settings ask its script to quantize (`quantize: "q8_0"`), as the store's need reads them.
@@ -1545,9 +1901,9 @@ pub(crate) fn working_bytes(row: &LocalModelRow, weights: &[PathBuf]) -> u64 {
     if row.mode.as_deref() == Some("chat") {
         let context = row
             .context_length
-            .map_or(moqui_ml::weights::hf::DEFAULT_CHAT_CONTEXT, u64::from);
+            .map_or(moqui_ml_meta::store::gguf::DEFAULT_CHAT_CONTEXT, u64::from);
         let gguf = weights.iter().find(|file| extension(&file.to_string_lossy()) == "gguf");
-        if let Some(bytes) = gguf.and_then(|file| moqui_ml::weights::hf::chat_working_bytes(file, context)) {
+        if let Some(bytes) = gguf.and_then(|file| moqui_ml_meta::store::gguf::chat_working_bytes(file, context)) {
             return bytes;
         }
     }
@@ -1646,6 +2002,67 @@ pub fn own_script_path(store: &Store, dir: &Path, location: &str) -> Result<Path
     Ok(real)
 }
 
+/// What a family's session does when a GPU variant does not open ([`fallback_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    /// Answers the call with the error.
+    Answer,
+    /// Tries the next variant.
+    Next,
+    /// Tries the next variant, none of the family's others on that GPU (it does not open, or was lost).
+    DeviceOut,
+}
+
+/// Whether a GPU variant that did not open gives way to a family's next variant: it does not fit (admission), its
+/// device does not open (and is not tried for the others), or its load ran out of the GPU's memory (the driver's
+/// out-of-memory: CUDA's `CUDA_ERROR_OUT_OF_MEMORY`, wgpu's `OutOfMemory`) or lost the device (wgpu's device lost, which
+/// rules the GPU out too). A busy engine answers busy: its session threads are the engine's whatever the device, so a
+/// CPU variant would wait in the same queue, and with the call's bound spent; a live call's leg is better told busy at
+/// once than made to wait twice past its turn.
+pub(crate) fn fallback_of(kind: &ErrorKind) -> Fallback {
+    let gpu_failure = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        let lost = ["device lost", "devicelost", "device_lost", "lost the device"];
+        let oom = ["out of memory", "out_of_memory", "outofmemory"];
+        if lost.iter().any(|said| text.contains(said)) {
+            Fallback::DeviceOut
+        } else if oom.iter().any(|said| text.contains(said)) {
+            Fallback::Next
+        } else {
+            Fallback::Answer
+        }
+    };
+    match kind {
+        ErrorKind::Admission(_) => Fallback::Next,
+        ErrorKind::Config(_) => Fallback::DeviceOut,
+        ErrorKind::Load(text) | ErrorKind::Panic(text) => gpu_failure(text),
+        _ => Fallback::Answer,
+    }
+}
+
+/// A family's tries ([`family_order`]) with each variant's own device (`row_device`, its `LlmLocalModel` row's when it
+/// names one other than `auto`): on the GPU, a variant whose row says `cpu` is not tried there and one set to a GPU is
+/// tried on that GPU; on the CPU, one set to a GPU is tried on it (a model set to a device does not move). Each variant
+/// is tried once on a device.
+pub fn family_plan<'a>(
+    order: &[(&'a CatalogEntry, DeviceKind)],
+    row_device: impl Fn(&CatalogEntry) -> Option<DeviceKind>,
+) -> Vec<(&'a CatalogEntry, DeviceKind)> {
+    let mut plan: Vec<(&CatalogEntry, DeviceKind)> = Vec::new();
+    for (entry, device) in order {
+        let own = row_device(entry).filter(|own| *own != DeviceKind::Auto);
+        let device = match (own, *device) {
+            (Some(DeviceKind::Cpu), DeviceKind::Cpu) | (None, _) => *device,
+            (Some(DeviceKind::Cpu), _) => continue,
+            (Some(own), _) => own,
+        };
+        if !plan.iter().any(|(e, d)| e.id == entry.id && *d == device) {
+            plan.push((entry, device));
+        }
+    }
+    plan
+}
+
 /// The key of the engine's fair share: the user making the call, else `system`.
 fn caller() -> String {
     moqui_core::user::current_user_id()
@@ -1725,19 +2142,25 @@ fn run(
     }
 }
 
-/// A session's error as the facade's: the engine stopping (a restart or shutdown) is not built in now; an interrupt
-/// is the call's timeout or cancel, and so is a wait for a thread past the call's deadline; the rest are the engine's
-/// failures.
+/// A session's error as the facade's: this engine stopping (a restart or shutdown) and a configuration error (the
+/// engine off, its helper not found or refused, a device named that does not open) are not built in, which a caller
+/// does not try again; the helper ending, killed as hung or not started in time is a failure, which a caller may try
+/// again (the helper is started again for its next open); an interrupt is the call's timeout or cancel, and so is a
+/// wait for a thread past the call's deadline; the rest are the engine's failures.
 fn local_error(error: &SessionError, call: &Call<'_>, stopping: bool) -> LocalError {
     if call.cancel.is_some_and(CancelToken::is_canceled) {
         return LocalError::Canceled(format!("the built-in engine's call was canceled: {error}"));
     }
-    if stopping || matches!(error.kind, ErrorKind::Closed(_)) {
+    if stopping {
         return LocalError::NotBuiltIn(format!(
-            "the built-in engine stopped (a restart or shutdown) during the call: {error}"
+            "the built-in engine stopped (a restart or a shutdown) during the call: {error}"
         ));
     }
     match &error.kind {
+        ErrorKind::Config(_) => LocalError::NotBuiltIn(format!("the built-in engine is not available: {error}")),
+        ErrorKind::Closed(_) => LocalError::Failed(format!(
+            "the built-in engine's helper ended, or is starting again; try again: {error}"
+        )),
         ErrorKind::Interrupted(_) => LocalError::Timeout(error.to_string()),
         _ if call.deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
             LocalError::Timeout(format!("the built-in engine's call ran out of time: {error}"))

@@ -378,7 +378,7 @@ fn a_model_added_from_disk_is_held_to_the_roots_and_its_script_runs_only_while_c
         &settings,
         Sources::new(&dir.join("fw"), &[], dir.join("tmp")),
         |_| std::sync::Arc::new(crate::local::models::HttpFetch::default()),
-        EngineHooks::default(),
+        Some(crate::local::remote::in_process::in_process(EngineHooks::default())),
     )
     .with_rows(std::sync::Arc::new(move |name| {
         rows::read(&facade, name).ok().flatten()
@@ -779,6 +779,31 @@ fn remove_takes_only_files_no_other_model_uses_and_nothing_still_referred_to() {
     let (_, refused) = remove("ref-b");
     assert!(refused.contains("gateway alias my-alias"), "{refused}");
     assert!(local_model(&bed.facade, "ref-a").is_some() && local_model(&bed.facade, "ref-b").is_some());
+
+    // a catalog variant's files go, saying what still uses it: a binding of its family opens another variant
+    write(&bed.dir.join("models/qwen3-asr-0.6b/config.json"), b"{}");
+    row(
+        &bed.facade,
+        "moqui.llm.LlmModel",
+        &[
+            ("modelId", "stt-family"),
+            ("endpointId", "local"),
+            ("providerModel", "qwen3-asr"),
+        ],
+    );
+    row(
+        &bed.facade,
+        "moqui.llm.LlmFeatureBinding",
+        &[("featureId", "transcribe"), ("modelId", "stt-family")],
+    );
+    let (removed, errors) = remove("qwen3-asr-0.6b");
+    assert!(errors.is_empty(), "{errors}");
+    let text = out_text(&removed, "removedText");
+    assert!(
+        text.contains("feature transcribe uses its family qwen3-asr, which opens another of its variants"),
+        "{text}"
+    );
+    assert!(!bed.dir.join("models/qwen3-asr-0.6b").exists());
 }
 
 /// A model's device is any name `ml@device` takes, Burn's Vulkan with its ordinal included.

@@ -494,6 +494,85 @@ The levels checked stop at 6 and at the listing's deadline (a check cut short is
   the capital (above). Its palette rows start no walk, and it has no peek.
 - `m-form-list` has no grid roles.
 
+## Round 2 terminal fixes
+
+Batch `r2tui`, Dec 9, 2026: what two terminal validation passes of Marble found in the terminal client and its agent mode.
+
+- **Capital screen keys** (`keys.rs parse_chord`). A chord's letter kept the case of nothing (names were lowered whole),
+  so `key L` pressed `l`. A letter alone keeps its case, `Shift+L` is the capital (as a terminal sends it), and with Ctrl
+  or Alt case does not matter (`Ctrl+K`).
+- **Radios** (`ui/agent.rs choose_radio`). `set <radio> <value or label>` chooses the option as Right does; one it does
+  not have is refused with its options. `do` on a radio still points to `set`.
+- **Drop-downs with no value** (`forms::takes_first`). As the browser's `m-drop-down` (and qvt's render): a drop-down that
+  may not be empty, is not multiple and whose first choice has a value takes it; a `required-manual-select` (now sent,
+  `requiredManualSelect`) only with one choice and no submit on select. From its own options it is the value the screen
+  starts with (an original, not an edit, `Edits::set_start`); from loaded options (`apply_choices`) it is an edit when
+  the value was emptied by an edit. A dynamic drop-down that depends on another field loads its options as the screen comes
+  (`load_start_choices`, the browser's `options-load-init`), so its one choice is taken. A dependent list whose new options
+  lack the value now takes the first rather than staying empty (the old `keys.rs` test asserted the empty value).
+- **The row editor's labels** (`ScreenTui.js fieldTitleExpr`, `rowFieldOpts listTitle`). A list row's field with no title
+  of its own (a `conditional-field`) is titled as its column: the header-field's, else the default-field's title, not the
+  name ("Type", not "Item Type Enum ID"). The add row's fields use the same rule.
+- **`set` on a drop-down that opened no list, or a multiple one** (`choose`, `choose_many`). Whatever F4 opened instead is
+  closed again; a multiple drop-down takes values or labels separated by commas (Enter in its list toggles nothing, so the
+  one-choice path chose nothing or the wrong one, MIGRATION-REVIEW-NOTES' "Fiscal Bi-Week"). The plain one-choice `set`
+  in the row editor closed its list in every case tried.
+- **`field-row-big`** (`ScreenTui.js $titledRow`; `layout.rs flow_row`, `FormLine::Parts`). The title is written only when
+  a field of the row is not hidden (the row's nodes are captured first); an address's rows in a phone-only form draw
+  nothing. A field row of short parts (a title, label widgets, untitled inputs) lays out on one line where it fits, the
+  title in the form's label column, each titled field with a label as wide as its title, wrapping under the first part
+  with a label widget kept beside its input; rows of titled inputs keep the cells rule.
+- **Narrow boxes** (`LaidBox.toolbar` is lines). A box's toolbar wraps inside the box (`wrap_inline` at its inner width),
+  and is drawn after the box's right edge is set, so it is clipped there; it ran past the border before.
+- **Scrolling back up** (`draw.rs`). Going up to the first item of the focus order (a list at its first row) scrolls the
+  lines above it into view as far as it stays shown.
+- **Server-search labels** (`load_start_choices`). The render's label lookup (`getFieldTransitionValue`) needs the fields
+  a drop-down depends on, which only the form has, so a dependent search drop-down showed its id; as the browser's
+  `options-load-init`, it asks for its value as the term as the screen comes and takes the label from the answer.
+- **Screen keys in a placed focus field** (added by the coordinator). As the browser's `formFocus.placed`: the text field a
+  form-single's `focus-field` put the cursor in as a screen was gone to (not after its submit, not in a dialog, not a list's
+  `<list>_last` add row) takes the screen's own keys while empty, until any key (`Session.placed`, `placed_shortcut`).
+
+**Tests.** `moqui-tui`: `tests/agent.rs` `key_presses_a_capital_screen_key`, `set_chooses_a_radios_option_by_value_or_label`,
+`set_on_the_row_editors_drop_down_closes_its_list`; `tests/dynamic.rs`
+`a_drop_down_with_no_value_takes_its_first_choice_as_the_browser_does`, `a_search_drop_down_shows_its_values_label_before_a_search`;
+`tests/keys.rs` `a_screen_key_acts_in_the_untouched_field_a_focus_field_placed` and the country test renamed
+`..._a_missing_value_becomes_the_first_choice`; `tests/layout.rs` `a_box_toolbar_wraps_inside_a_narrow_box`,
+`a_field_row_of_labels_and_untitled_inputs_is_one_line`; `tests/mouse.rs` `back_up_to_the_first_focus_shows_the_lines_above_it`.
+`moqui-core`: `screen::tests::tui::a_rows_field_is_titled_as_its_column_and_a_manual_select_is_marked`, and
+`a_blank_cell_text_adds_no_line_and_a_big_rows_title_is_its_label` with a row of ignored and hidden fields (fixture
+`tui-rows.xml`).
+
+**Run.** `cargo lint` and `cargo lint-min` clean; `cargo test -p moqui-tui` 391 passed; `cargo test -p moqui-core --lib
+screen::tests` 473 passed after the tui script golden was rewritten (`UPDATE_GOLDEN=1`; the diff is the row field's title
+expression); framework specs ScreenTui, HomeWidgets, EdgeScreens, AiOptOut, MapsPackages on the debug build, 29 features
+passed. No macro shared with the browser changed, so `moqui test-client webroot` was not run. Checked in the agent on a
+loaded runtime: the Phone dialog's row on one line with no Address titles, the invoice row editor's Product, Type and
+Override GL Account labels, `key z` from Edit Product's New price opening its Audit log.
+
+**After review** (same batch). A start load ran on every reindex (each reload asked again and dropped the chosen value,
+so a save in between posted it empty): it is asked once per screen gone to (`Session.start_loads`), its choices put back
+on each reload, and a value the client chose to start with is kept by a reload that keeps edits while the server sends
+the value it replaced (`Edits.starts`); a start load that drops a value resets it as the starting value, never dirty.
+The placed field's screen keys end on any mouse event, a paste, the agent's `type` and a focus move, as the browser's
+mousedown, input and blur; an add row is told by its form node's `kind` `row` (`FormInfo.list_row`), not its name. The
+column chooser offers a column titled `""` by its field's name. qvt's render (`ScreenQvt.js` drop-down) no longer gives a
+`required-manual-select` of several options its first, as `m-drop-down`'s mount does not. TUI.md says a theme's
+`STRT_TUI_KEYS` capital is the capital. Tests: `tests/dynamic.rs` `a_reload_keeps_a_start_loads_value_and_asks_once`,
+`a_start_load_that_drops_a_value_leaves_the_screen_unchanged`; `tests/mouse.rs` `a_click_ends_the_screen_keys_of_a_placed_field`;
+`tests/agent.rs` `type_in_a_placed_field_types_and_key_presses_the_screen_key`; `tests/keys.rs` `a_theme_keys_capital_is_the_capital`;
+`moqui-core` `screen::tests::tui::a_qvt_manual_select_of_several_options_is_left_empty` and the chooser test's blank
+title. Run: `cargo lint`, `cargo lint-min` clean; `moqui-tui` 396 passed; `moqui-core --lib screen::tests` 474 passed
+(goldens, qvt included); `moqui test-client webroot --offline` 698 passed; the five framework specs, 29 features passed.
+
+**Left.**
+
+- An overlay menu over rows the agent's answer folds as empty losing its lower rows was not reproduced: the Actions menu,
+  a box's button menu and the drawer over folded rows, at 132x43, drew whole. The menu and drop-down boxes are placed by
+  the anchor's spot in screen rows and flip above it when they do not fit below; the agent folds only rows that are blank
+  after the overlays are drawn. A repro (screen, size, keys) is needed.
+- A row of links in a narrow box was read as the box's toolbar (now wrapped and clipped); a body's links already wrap.
+
 ## Always-actions errors
 
 Batch `fw5`, Dec 9, 2026 (security). A record-scope guard in a screen's `always-actions` (`<return error="true">`, an
@@ -551,3 +630,118 @@ assign runs first, so `one` found nothing and the create failed as a duplicate; 
 connection specs, Mantle's GatewayConnections and SmsSends, BOSS's AdminRelays). An equality set on its own
 (`condition(field, value)`, a `field-map`) has always been kept beside the key, with or without the cache: a scope check
 is written so (JS-Core-API, EntityFind). Test `script::actions::tests::a_find_one_by_key_applies_the_equalities_set_on_their_own`.
+
+## Round 2 browser check
+
+Batch `r2bfw`, Dec 9, 2026: what the orchestrator's check of Marble's lead screens in `/qapps/marble` at 1440×900, as
+non-ADMIN demo users, found in the framework.
+
+- **A day-old client after an upgrade** (`Footer.html.fancy`, `MoquiLib.js`). The status bar's `shortcuts` reached Order
+  Detail's root div as a plain attribute and no `recentRecord` went out because the browser ran a WebrootVue.qvt.js of a
+  day before (its `m-status-bar` had no `shortcuts` prop, its shell no `noteRecentRecord`), while the style sheet was
+  current: the header's scripts and style sheets carry the server's `?v=` (`getResourceDistinctValue`, the start), the
+  footer's (the qvt client and its libraries) did not, and an unversioned file is `max-age=86400`, which a browser serves
+  from its cache without asking. The footer's paths of this server now carry it too (and so the long `immutable` cache of
+  a versioned file), and `moqui.loadScript` and `loadStylesheet` give a later load (WebrootCode.js, WebrootMap.js) the
+  page's version (`moqui.assetVersion`, read from MoquiLib.js's own script element; `versionedAsset`). The macros, the
+  prop and the client's recent-record post were right; tests now hold each (below).
+- **Compact fields** (`WebrootVue.qvt.css`). Compact set the control to 32 px and the labeled native's padding to 12 px
+  over Quasar's dense sizes, so a drop-down (auto-height: the label's room is the control-container's padding, and the
+  native has a 24–40 px minimum) drew its chosen option under the box, and a text's or a date's value ran into the
+  floated label. A labeled field is now 34 px: the label at 2 px, scaled to 0.8 (no translate), the value on an 18 px
+  line under it at 14 px, the same for a select's container and a text area's; an unlabeled one (a list row editor) 32 px
+  with its value centered. A single select keeps its chosen option and its search input on one line (the option cut
+  with Quasar's ellipsis), which in Order Detail's line row had pushed the input to a second line (52 px). A field that
+  grows (chips, a text area) keeps its minimum. A labeled field is at least 6rem wide, so "Quantity" over a
+  five-character input is whole.
+- **One-line list rows under compact** (`WebrootVue.qvt.css`, `moqui.clippedCell`). A form-list cell of text is a grid of
+  `minmax(0, max-content)` columns side by side (the widget, and the `&nbsp;` a conditional field writes beside a link,
+  which as a grid row had made Find Order's customer cells two lines), so it has no min-content width: its text stays on
+  one line, the columns share the width and a long text is clipped with an ellipsis; the pointer over a clipped one sets
+  its title to the whole text (and takes it off when it is no longer clipped). A number (right aligned, or a number
+  field's display) is never cut (the invoice line's Total showed "5,600…."), nor a cell of buttons or inputs, each on one
+  line; a field styled `m-wrap` (new, or the existing `m-wrap-anywhere`) or a `pre` wraps as it did.
+- **A focus-field far down** (`m-form`, `m-form-link`). The field a form's `focus-field` puts the cursor in as a screen
+  is drawn is focused with `preventScroll`, so Order Detail's entry row no longer takes the page down to the lines; the
+  screen's keys already act from the placed field. In a dialog or a dynamic container, or after the form's own submit,
+  it is scrolled to as before. (Quasar's select needs nothing more: its search input is the element focused.)
+- **Another form's focus-field after a submit** (`formFocus.navigate`, `formFocus.quiet`; from the Marble worker). On
+  Shipment Detail a post answered with the same screen let every form with a `focus-field` take the cursor, the last
+  drawn (Pack Item's required Product) winning. `setUrl` took only the exact address for "the screen again"; a
+  transition's `url="."` answers with the screen's own parameters, which need not be the address's (the posted fields
+  that are screen parameters), so it counted as another screen and cleared the submitted form. The same path while a
+  submit waits is now the screen again: only the submitted form focuses. And a field a form focused itself, left
+  without input, has its validation reset after Quasar's blur check, so a required field the user never typed in does
+  not say Required when the cursor leaves it (its rules still run on submit).
+- **Empty home widgets** (`home_widgets.rs`). A `saved-find-pins` or `recent-records` with a title says "None yet" beside
+  it while its list is empty, rather than a heading over nothing; the title and links of either are a wrapping line with
+  gaps (`.m-home-pins`, `.m-home-recent`), as the links ran together.
+
+**Tests.** Page specs (`moqui test-client webroot --offline`): `WebrootVue.qvt.fields` "compact fields keep their value
+inside the box under the label, and a list row is one line" (fails on the old CSS: the description's label over its
+value, the select's option under the box; and without the select's nowrap, a row editor's drop-down two lines high);
+`WebrootVue.qvt.entry` "opening a record screen with a context posts its record once to recentRecord" (the shell's own
+watcher and method in a Vue app), and the focus-field feature with its entry row below the first screen (the page stays
+at its top; fails with a plain `focus()`) and a required field that lost the cursor without a Required (fails without
+`quiet`); `WebrootVue.qvt` the shell's `setUrl` to the same path at other parameters after a submit (only that form
+focuses; another screen lets all); `MoquiLib` "a script or style sheet of this server loaded later gets the page's ?v=".
+The status bar's keys in a page were already held by the entry spec's first feature. `moqui-core`:
+`screen::tests::forms::the_footer_scripts_and_style_sheets_carry_the_server_version`, the static status-bar test now
+asserts `shortcuts`, the `home_widgets` unit test the "None yet" line; framework spec `HomeWidgets` an empty widget's line
+in the terminal's render (a pins widget of nothing added to `HomeDash.xml`).
+
+**Run.** `cargo lint`, `cargo lint-min` clean; `cargo test -p moqui-core --lib screen::` 592 passed, no golden changed;
+`moqui test-client webroot --offline` 701 passed (webroot 71.5 s of feature time on the debug build on a loaded machine,
+over its 53 s budget but under the 1.5× failure line; the features added here take about 1.2 s); framework spec
+`HomeWidgets` 5 passed. Checked on a worktree runtime with Mantle's demo data (debug build, as `marble.full`, 1440×900,
+compact): Edit Invoice's 15 fields and Order Detail's 12 (Shipping Address, Shipment Method, the line row and the add
+row) each with its value inside its box and under a whole label; Find Order and Find Asset rows 25 px, one line, long
+names cut with a title on hover, totals whole; Order Detail opens at its top with the cursor in the line row's Product,
+its status bar's Approve carrying `a` (pressing it asks the confirmation), and posts its record to `recentRecord`, which
+the home's Recent then lists; the home's My finds says None yet.
+
+**Left.**
+
+- A file served without a version (a screen's own `.js` or `.css` beside it, an image) is still `max-age=86400` and may
+  be a day old after an upgrade; the `?v=` covers the shell's scripts and style sheets and what `loadScript` loads.
+- A file `loadScript` loads later carries the client's version, not its own, so it is revalidated on each load (a 304)
+  rather than kept a year.
+
+**After review** (same batch).
+
+- **Content versions** (`static_files::content_version`, `sri.assetVersion`). A page's `?v=` was the server's start: every
+  restart invalidated every file, nodes of a cluster disagreed, and a file edited while the server ran kept its URL. A
+  link's `?v=` is now its file's content version, the first 16 hex digits of its SHA-256, kept per location while its size
+  and time hold (`DIGESTS`, which `asked_version` reads too, so a 900 KB client is not hashed on each request). Only a `v`
+  that names the file's content (that version or the whole digest) is kept a year `immutable`; any other has the day's
+  cache. Header.html.fancy and Footer.html.fancy use `sri.assetVersion(path)`; a file missing has no `?v=`. A later
+  `loadScript` takes the client's version (`moqui.pageAssetVersion`), so its URL changes with each release; the server
+  gives it the day's cache.
+- **The service worker** (`sw.js`, cache `moqui-shell-v3`) keeps a `?v=` file only when the answer is `immutable` (its `v`
+  names its content), and a new version of a file drops its copies under other `v`s (`otherVersions`).
+- **"The screen again" is the server's word.** A `url="."` answer says `screenAgain: true` (`send_json_redirect`); the
+  form's submit records it and only the first navigation after it is the screen again (`formFocus.navigate`). A copy
+  landing on another record at the same path, or a record walk within the 15 s, is another screen.
+- **Quiet blur without hiding a submit's errors.** This Quasar validates a field on every blur (the focused watcher), as a
+  debounced timeout set after its own focus-out timeout; `formFocus.quiet` resets the field in a timeout set within a
+  timeout from the blur, which falls between the two, so the validation is cancelled before it shows. A submit (the
+  form's submit event: Enter, a tap on Submit) or an error already shown ends it.
+- **One-line cells** apply only to a cell of one widget (`:has(> :only-child)`): stacked blocks stay stacked. On a touch
+  screen a tap on a clipped text that is not a link opens it whole (`moqui.clippedTap`, `m-clip-open`). The mouseover
+  listener returns at once outside compact and a list's body. `min-width:6rem` leaves a list header's filters alone.
+  `m-wrap` is in Practices-App-Dev, Lists.
+- The recent-record check moved into the `m-screen-context` page test (no page of its own).
+
+Tests: `screen::tests::tui` `only_a_dot_url_answer_is_the_screen_again` and `screenAgain` on the dot answer;
+`screen::tests::files` the day's cache for a `v` that names no content and the year for the content version;
+`screen::tests::forms::the_footer_scripts_and_style_sheets_carry_their_content_version` (a file changed in place gets a
+new link); `gate3` `static_files_are_served_...` (run alone); page specs: the entry spec's submit-then-blur keeps
+Required, `WebrootVue.qvt` setUrl after a `screenAgain` submit and after another answer at the same path,
+`WebrootServiceWorker` `keepableFor` and `otherVersions`, `MoquiLib` `pageAssetVersion`, the fields spec's stacked cell
+and touch tap. Typegen golden rewritten (`sri.assetVersion`).
+
+**Second review.** A `v` that names no content of the file had the conf's day: in a rolling deploy a new page's
+`?v=<new>` answered by an old node kept the old bytes a day. `static_files::asked_version` now says `None`, `Own` or
+`Other`, and an `Other` (also a file `loadScript` loads with the client's version, and a `.qvue` source) is answered
+`no-cache` with its `ETag`, so the browser asks again each time and gets a 304 while the bytes are the same. Tests:
+`screen::tests::files` (a mismatched `v`, also on a `.min.` file, is `no-cache` with an `ETag`), gate3's static test.

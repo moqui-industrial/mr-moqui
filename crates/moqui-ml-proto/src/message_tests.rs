@@ -100,6 +100,7 @@ fn spec() -> ModelSpec {
             FileLoad {
                 only: Some("decoder.".to_string()),
                 quantize: false,
+                ..FileLoad::default()
             },
         )],
         need: need(),
@@ -217,6 +218,18 @@ fn calls() -> Vec<Body> {
             available: Some(1 << 30),
             limit: None,
             held: 0,
+            gpu: None,
+        }),
+        ErrorKind::Admission(Refusal {
+            need: need(),
+            need_now: 300 << 20,
+            available: Some(1 << 30),
+            limit: None,
+            held: 0,
+            gpu: Some(Box::new(crate::types::OnGpu {
+                device: "cuda:0".to_string(),
+                available: Some(100 << 20),
+            })),
         }),
         ErrorKind::Load("no such file".to_string()),
         ErrorKind::Script("TypeError: x is undefined".to_string()),
@@ -243,6 +256,7 @@ fn every_message_round_trips() {
         name: "NVIDIA GeForce RTX 4090".to_string(),
         total_bytes: Some(24_564 << 20),
         free_bytes: Some(23_000 << 20),
+        bf16: Some(true),
     };
     let memory = Memory {
         total_bytes: Some(64 << 30),
@@ -252,6 +266,7 @@ fn every_message_round_trips() {
         Body::Hello(Hello {
             protocol: (1, 3),
             version: "0.0.1".to_string(),
+            revision: Some("4644703bb0c1".to_string()),
             engine: EngineName::Candle,
             built_with: vec!["cpu".to_string(), "cuda".to_string()],
             devices: vec![device.clone()],
@@ -261,7 +276,13 @@ fn every_message_round_trips() {
         Body::Refused {
             reason: "versions 2..3 do not meet 1..1".to_string(),
         },
-        Body::Configure(config()),
+        Body::Configure(Configure {
+            engine: config(),
+            lib_roots: vec![PathBuf::from("/srv/moqui/runtime/components/base/framework/ml")],
+            script_roots: vec![PathBuf::from("/srv/moqui/runtime/components/base/framework/ml/models")],
+            kernel_cache: Some(PathBuf::from("/srv/moqui/runtime/models/.kernels")),
+            spill: Some(PathBuf::from("/srv/moqui/runtime/tmp/ml-helper")),
+        }),
         Body::Open {
             spec: spec(),
             caller: "user-100000".to_string(),
@@ -279,6 +300,15 @@ fn every_message_round_trips() {
             need: need(),
         },
         Body::Fit(Fit::TooLarge),
+        Body::AskPlace { spec: Box::new(spec()) },
+        Body::Placed(FitReport {
+            fit: Fit::Tight,
+            device: Some("cuda:0".to_string()),
+            need: need(),
+            free: Some(2 << 30),
+            total: Some(16 << 30),
+            note: None,
+        }),
         Body::Unload {
             model: "qwen3-asr-0.6b".to_string(),
         },
@@ -528,6 +558,8 @@ fn a_hello_is_agreed_on_its_versions_before_the_rest_of_it_reads() {
     assert_eq!(agreed, PROTOCOL.1);
     assert_eq!(hello.engine, EngineName::Other("onnx".to_string()));
     assert_eq!(hello.engine.known(), None);
+    // a helper from before the hello carried its revision: unknown, and written back without one
+    assert_eq!(hello.revision, None);
     assert_eq!(EngineName::from(TensorEngine::Burn).known(), Some(TensorEngine::Burn));
     assert_eq!(hello.devices[0].kind.known(), Some(DeviceKind::Cpu));
     assert_eq!(hello.devices[1].kind, DeviceName::Other("rocm:0".to_string()));

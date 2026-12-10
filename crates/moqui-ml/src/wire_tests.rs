@@ -156,6 +156,10 @@ fn events_round_trip() {
             available: None,
             limit: Some(1 << 33),
             held: 7,
+            gpu: Some(Box::new(crate::session::OnGpu {
+                device: "cuda:1".to_string(),
+                available: Some(9),
+            })),
         })))),
         Event::Done(Err(error(ErrorKind::Load("l".to_string())))),
         Event::Done(Err(error(ErrorKind::Script("s".to_string())))),
@@ -165,6 +169,11 @@ fn events_round_trip() {
         Event::Done(Err(error(ErrorKind::Closed("x".to_string())))),
     ];
     for event in events {
+        // a failure says on the server what the engine says (the protocol's Display mirrors the engine's)
+        if let Event::Done(Err(error)) = &event {
+            let wire: w::SessionError = error.clone().into();
+            assert_eq!(wire.to_string(), error.to_string());
+        }
         let back = body_event(crossed(event_body(event.clone()))).expect("an event");
         assert_eq!(back, event);
     }
@@ -186,10 +195,17 @@ fn the_engine_s_types_round_trip() {
         stop_grace: Duration::from_millis(1500),
         ..EngineConfig::default()
     };
-    let Body::Configure(back) = crossed(Body::Configure(config.clone().into())) else {
+    let Body::Configure(back) = crossed(Body::Configure(moqui_ml_proto::message::Configure::of(
+        config.clone().into(),
+    ))) else {
         panic!("a configure");
     };
-    assert_eq!(format!("{:?}", EngineConfig::from(back)), format!("{config:?}"));
+    assert_eq!(format!("{:?}", EngineConfig::from(back.engine)), format!("{config:?}"));
+    // the protocol's defaults are the engine's, so a server without the engine configures it as the engine would
+    assert_eq!(
+        format!("{:?}", EngineConfig::from(w::EngineConfig::default())),
+        format!("{:?}", EngineConfig::default())
+    );
 
     let spec = ModelSpec {
         id: "qwen3-asr-0.6b".to_string(),
@@ -205,6 +221,7 @@ fn the_engine_s_types_round_trip() {
             FileLoad {
                 only: Some("thinker.".to_string()),
                 quantize: true,
+                ..FileLoad::default()
             },
         )],
         need: need(),

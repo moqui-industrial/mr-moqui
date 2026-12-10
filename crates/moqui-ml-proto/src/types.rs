@@ -35,10 +35,11 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-pub use moqui_ml_meta::catalog::{FileLoad, Mode};
+pub use moqui_ml_meta::catalog::{CatalogEntry, FileLoad, Mode};
 pub use moqui_ml_meta::device::DeviceKind;
 pub use moqui_ml_meta::hardware::Memory;
-pub use moqui_ml_meta::store::need::Need;
+pub use moqui_ml_meta::store::need::{HeldOn, Need};
+use moqui_ml_meta::store::{Store, StoreError};
 
 // ---- A session's messages (moqui_ml::session) ----
 
@@ -220,6 +221,18 @@ pub struct Refusal {
     pub available: Option<u64>,
     pub limit: Option<u64>,
     pub held: u64,
+    /// The GPU it would load on, whose memory `need` is of (plans/ML-Helper.md H-6); absent on a CPU, and from a
+    /// helper before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Box<OnGpu>>,
+}
+
+/// The GPU a load would be on (`cuda:0`), and its free memory less what loads under way there will take
+/// (`moqui_ml::session::OnGpu`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnGpu {
+    pub device: String,
+    pub available: Option<u64>,
 }
 
 // ---- The engine (moqui_ml::session::Engine) ----
@@ -329,7 +342,33 @@ pub enum Isolation {
     Worker,
 }
 
-/// The engine's settings (`moqui_ml::session::EngineConfig`).
+impl TensorEngine {
+    /// `candle` or `burn`, as `ml@engine` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            TensorEngine::Candle => "candle",
+            TensorEngine::Burn => "burn",
+        }
+    }
+
+    /// `ml@engine`'s value (any case, trimmed).
+    pub fn parse(text: &str) -> Result<TensorEngine, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "candle" => Ok(TensorEngine::Candle),
+            "burn" => Ok(TensorEngine::Burn),
+            other => Err(format!("unknown engine '{other}': candle or burn")),
+        }
+    }
+}
+
+impl std::fmt::Display for TensorEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The engine's settings (`moqui_ml::session::EngineConfig`); its defaults are the engine's (a moqui-ml wire test
+/// holds them the same).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub enabled: bool,
@@ -353,6 +392,32 @@ pub struct EngineConfig {
     pub heap_floor_mb: u64,
 }
 
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            enabled: true,
+            models_location: PathBuf::from("models"),
+            model_roots: Vec::new(),
+            download: DownloadPolicy::Ask,
+            threads: 0,
+            max_concurrent: 4,
+            max_memory_mb: 0,
+            idle_unload_minutes: 15,
+            engine: TensorEngine::Candle,
+            device: DeviceKind::Auto,
+            isolation: Isolation::InProcess,
+            queue_depth: 32,
+            caller_queue_share: 4,
+            caller_session_share: 0,
+            queue_timeout: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(120),
+            load_timeout: Duration::from_secs(600),
+            stop_grace: Duration::from_secs(2),
+            heap_floor_mb: 256,
+        }
+    }
+}
+
 /// A model as the engine runs it (`moqui_ml::session::ModelSpec`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
@@ -371,6 +436,37 @@ pub struct ModelSpec {
     pub lib_roots: Vec<PathBuf>,
 }
 
+impl ModelSpec {
+    /// A catalog model in `store`, run by `script` (its `script` location resolved), its weights held `on`
+    /// (`moqui_ml::session::ModelSpec::from_catalog`, which converts this one).
+    pub fn from_catalog(
+        entry: &CatalogEntry,
+        store: &Store,
+        script: PathBuf,
+        on: HeldOn,
+    ) -> Result<ModelSpec, StoreError> {
+        Ok(ModelSpec {
+            id: entry.id.clone(),
+            mode: entry.mode,
+            script,
+            script_sha256: None,
+            settings: entry.settings.clone(),
+            dir: store.model_dir(&entry.id)?,
+            files: entry.files.iter().map(|f| f.path.clone()).collect(),
+            file_sha256: entry.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect(),
+            file_loads: entry
+                .weight_files()
+                .filter(|f| f.load != FileLoad::default())
+                .map(|f| (f.path.clone(), f.load.clone()))
+                .collect(),
+            need: store.need(entry, on),
+            dtype: entry.dtype.clone(),
+            device: None,
+            lib_roots: Vec::new(),
+        })
+    }
+}
+
 /// The bounds of an open (`moqui_ml::session::OpenBounds`). Its `give_up` is a `Cancel` of the open's call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenBounds {
@@ -378,13 +474,42 @@ pub struct OpenBounds {
     pub affinity: Option<String>,
 }
 
-/// How a model would fit now (System's mark).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How a model would fit now (System's mark), from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Fit {
     Fits,
     Tight,
     TooLarge,
+}
+
+/// How a model would fit now and where (`moqui_ml::session::FitReport`): the GPU it would load on (none for the CPU),
+/// its need there at the dtype it loads at, and that memory's free and total bytes; and what those figures do not see
+/// ([`burn_gpu_note`]), absent from a helper before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitReport {
+    pub fit: Fit,
+    pub device: Option<String>,
+    pub need: Need,
+    pub free: Option<u64>,
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a fit on one of Burn's GPUs does not see (its runtime says nothing of the device's free memory): with `known`,
+/// the free memory is an estimate, the system's figure when the helper started less what this helper reserved since,
+/// blind to other processes' use since; without, nothing is known and admission does not check the GPU's memory.
+pub fn burn_gpu_note(known: bool) -> String {
+    if known {
+        "an estimate: what the system reported free when the ML helper started, less what it has reserved since; \
+         other programs' use of the GPU since then is not seen"
+            .to_string()
+    } else {
+        "the GPU's free memory is not known (the system reported none when the ML helper started), so its memory is \
+         not checked before a load"
+            .to_string()
+    }
 }
 
 /// A model with sessions.
@@ -426,5 +551,78 @@ pub mod finite {
 
     pub fn map<S: Serializer>(numbers: &BTreeMap<String, f64>, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_map(numbers.iter().map(|(key, number)| (key, of(*number))))
+    }
+}
+
+/// As the engine's own says it (`moqui_ml::session::SessionError`; a moqui-ml wire test holds them the same).
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "model '{}' ({}): ", self.model, self.mode)?;
+        match &self.kind {
+            ErrorKind::Config(m) | ErrorKind::Script(m) | ErrorKind::Contract(m) => write!(f, "{m}"),
+            ErrorKind::Busy(m) => write!(f, "busy: {m}"),
+            ErrorKind::Admission(refusal) => write!(f, "{refusal}"),
+            ErrorKind::Load(m) => write!(f, "load failed: {m}"),
+            ErrorKind::Interrupted(m) => write!(f, "interrupted: {m}"),
+            ErrorKind::Panic(m) => write!(f, "panicked, the session has ended: {m}"),
+            ErrorKind::Closed(m) => write!(f, "the session has ended: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use moqui_ml_meta::store::mib;
+        match &self.gpu {
+            Some(gpu) => write!(f, "does not fit on {}", gpu.device)?,
+            None => write!(f, "does not fit in memory")?,
+        }
+        write!(
+            f,
+            ": it needs {} ({} of weights and {} of working memory)",
+            mib(self.need.total()),
+            mib(self.need.weights_bytes),
+            mib(self.need.working_bytes)
+        )?;
+        if self.need_now != self.need.total() {
+            write!(f, ", {} now as its weights are loaded", mib(self.need_now))?;
+        }
+        if let Some(OnGpu {
+            device,
+            available: Some(available),
+        }) = self.gpu.as_deref()
+        {
+            write!(f, "; {} of {device}'s memory is free", mib(*available))?;
+        }
+        if let Some(available) = self.available {
+            match self.gpu {
+                Some(_) => write!(f, "; {} of the host's memory is available", mib(available))?,
+                None => write!(f, "; {} is available", mib(available))?,
+            }
+        }
+        if let Some(limit) = self.limit {
+            write!(
+                f,
+                "; ml@max-memory-mb allows {} and loaded models hold {}",
+                mib(limit),
+                mib(self.held)
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Transcript {
+    /// The text: the script's own, or the segments' joined (`moqui_ml::session::Transcript::full_text`).
+    pub fn full_text(&self) -> String {
+        match &self.text {
+            Some(text) => text.clone(),
+            None => {
+                let parts: Vec<&str> = self.segments.iter().map(|s| s.text.trim()).collect();
+                parts.join(" ")
+            }
+        }
     }
 }
