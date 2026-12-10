@@ -308,13 +308,13 @@ fn a_quantizing_load_holds_linears_at_8_bits_and_tables_at_the_files_dtype() {
          const e = emb.forward(ec.ml.tensor(new Uint32Array([2, 0])));
          const dense = ec.ml.load('m.safetensors');
          JSON.stringify([sd.quantize, dense.quantize, sd.is_quantized('lin.weight'), lin.weight,
-             rows.shape, rows.sub(ec.ml.cat([all.narrow(1, 3, 1), all.narrow(1, 0, 1)], 1)).abs().max().item(),
+             rows.shape, rows.sub(ec.ml.cat([all.narrow(1, 3, 1), all.narrow(1, 0, 1)], 1)).abs().max().item() < 1e-5,
              emb.weight.dtype, e.dtype, e.shape, e.select(0, 0).select(0, 1).item(),
              ec.ml.load('m.safetensors', {only: 'lin.'}).keys()])",
     );
     assert_eq!(
-        r,
-        r#"["q8_0",null,true,null,[2,2],0,"bfloat16","float32",[2,32],16.25,["lin.weight"]]"#
+        r, r#"["q8_0",null,true,null,[2,2],true,"bfloat16","float32",[2,32],16.25,["lin.weight"]]"#,
+        "the rows taken alone are the whole product's to an ulp (macOS sums them in another order)"
     );
     assert!(js
         .error("ec.ml.nn.Embedding(ec.ml.load('m.safetensors'), 'emb', {hold: 'gpu'})")
@@ -528,6 +528,17 @@ fn a_huge_tensor_is_refused_before_it_is_allocated() {
         .contains("rate"));
 }
 
+/// The bytes a tensor of `own` bytes declares on the test device, as `own` where they are at least it on Metal, whose
+/// buffers candle rounds up to a power of two and pools (a tensor declares the buffer it keeps alive), and as they are
+/// elsewhere.
+fn held(declared: usize, own: usize) -> usize {
+    if crate::testdata::test_device().is_metal() && declared >= own {
+        own
+    } else {
+        declared
+    }
+}
+
 #[test]
 fn loaded_weights_declare_nothing_and_what_is_made_from_them_does() {
     let js = runtime_with(64 * 1024 * 1024, Some(testdata("weights")));
@@ -539,7 +550,9 @@ fn loaded_weights_declare_nothing_and_what_is_made_from_them_does() {
          const made = w.mul(2);
          JSON.stringify([b0, b1 - b0, ec.ml.memory().bytes - b1])",
     );
-    assert_eq!(r, "[0,0,24]");
+    let declared: Vec<usize> = serde_json::from_str(&r).unwrap();
+    assert_eq!(declared[..2], [0, 0], "{r}");
+    assert_eq!(held(declared[2], 24), 24, "{r}");
 }
 
 #[test]
@@ -557,7 +570,7 @@ fn caches_dicts_and_layers_declare_what_they_hold() {
     assert!(size("c") >= 2 * 2 * 3 * 4 * 4, "a cache declares its buffers");
     js.eval("c.reset()").unwrap();
     assert_eq!(size("c"), 0);
-    assert_eq!(size("ec.ml.state_dict({w: ec.ml.zeros(10, 10)})"), 400);
+    assert_eq!(held(size("ec.ml.state_dict({w: ec.ml.zeros(10, 10)})"), 400), 400);
     // a folded weight is the layer's own; a weight read as it is stays the state dict's
     assert_eq!(
         size("new ec.ml.nn.Linear(ec.ml.state_dict({weight_g: ec.ml.ones(4, 1), weight_v: ec.ml.ones(4, 4)}))"),

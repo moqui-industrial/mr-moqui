@@ -1,8 +1,9 @@
 # moqui-ml-helper
 
 The built-in machine learning engine as a helper process the server starts and supervises
-([ML-Helper](../../plans/ML-Helper.md) §2.1, H1, H-4): one [moqui-ml](../moqui-ml/README.md) engine, many sessions,
-over its standard input and output in [moqui-ml-proto](../moqui-ml-proto/README.md)'s frames. The server (moqui-llm's
+([ML-Helper](../../plans/archive/ML-Helper.md) §2.1, H1, H-4): one [moqui-ml](../moqui-ml/README.md) engine, many
+sessions, over its standard input and output in [moqui-ml-proto](../moqui-ml-proto/README.md)'s frames. The server
+(moqui-llm's
 `local::remote`) links no candle or Burn. The protocol is [Ml-Helper](../../docs/interfaces/Ml-Helper.md); the
 settings (`ml@helper`, `ml@helper-idle-exit-minutes`) and what happens when it ends are in
 [Built-in models](../../docs/ai/Built-In-Models.md#the-helper-process).
@@ -46,4 +47,5 @@ cargo test -p moqui-ml-helper                                       # its loop o
 cargo build -p moqui-ml-helper && cargo test -p moqui-llm --features ml --test ml_helper   # the binary, killed and restarted
 # a GPU build under its sandbox: tiny weights on its device
 MOQUI_ML_HELPER=<target>/debug/moqui-ml-helper MOQUI_ML_HELPER_DEVICE=cuda cargo test -p moqui-llm --features ml --test ml_helper
+MOQUI_ML_HELPER_DEVICE=metal cargo test -p moqui-llm --features ml --test ml_helper   # on a Mac, the plain build's Metal
 ```

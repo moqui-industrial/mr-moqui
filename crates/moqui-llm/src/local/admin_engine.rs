@@ -74,16 +74,17 @@ impl Here {
         })
     }
 
-    /// The fit of `name` and where (its budget, plans/ML-Helper.md H-6), or none (its files cannot be measured).
+    /// The fit of `name` and where (its budget, plans/archive/ML-Helper.md H-6), or none (its files cannot be
+    /// measured).
     fn fit_of(&self, name: &str, row: Option<&LocalModelRow>) -> Option<FitReport> {
         if let Ok(engine) = &self.engine {
             return engine.fit_report(name);
         }
         // as the engine would: the row's device, dtype and working memory (on the CPU: no helper has said what GPUs
         // it has)
-        let (engine, device) = (self.settings.engine, self.settings.device);
-        let need = engine::need_for(&self.store, &self.catalog, name, row, &|kind| {
-            remote::held_on(engine, kind.unwrap_or(device), &[])
+        let (config, device) = (self.settings.engine_config(), self.settings.device);
+        let need = engine::need_for(&self.store, &self.catalog, name, row, &|kind, asked| {
+            remote::held_on(&config, asked, kind.unwrap_or(device), None)
         })?;
         let memory = hardware::memory();
         Some(FitReport {
@@ -893,7 +894,8 @@ pub(super) fn download(parameters: &Parameters, _facade: &EntityFacade) -> Out {
 
 /// What a catalog model's removal leaves using it, said after "Removed the files of {id}": the bindings and aliases of
 /// the local models named `id` (which answer that it is not downloaded until it is fetched again), and of those named
-/// its `family` (which open another of its variants meanwhile, plans/ML-Helper.md H-6). Empty when nothing does.
+/// its `family` (which open another of its variants meanwhile, plans/archive/ML-Helper.md H-6). Empty when nothing
+/// does.
 fn still_using(facade: &EntityFacade, id: &str, family: Option<&str>) -> Result<String, moqui_lib::error::Error> {
     let Some(endpoint) = registry(facade).and_then(|registry| local_endpoint(&registry)) else {
         return Ok(String::new());

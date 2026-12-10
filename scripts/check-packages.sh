@@ -43,7 +43,7 @@ run -p moqui-host --no-default-features --features lan --all-targets "$@"
 run -p moqui-host --no-default-features --features presenter --all-targets "$@"
 # the built-in machine learning engine alone (ml, with llm; plans/archive/Machine-Learning.md D18)
 run -p moqui-host --no-default-features --features ml --all-targets "$@"
-# media processing alone (media: the media helpers' pool on moqui-helper and moqui-media; plans/Media.md §2.3)
+# media processing alone (media: the media helpers' pool on moqui-helper and moqui-media; plans/archive/Media.md §2.3)
 run -p moqui-host --no-default-features --features media --all-targets "$@"
 # the agent runtime and its tests without the engine (the workspace lint builds it with ml, as the host does)
 run -p moqui-llm --all-targets "$@"
@@ -113,8 +113,8 @@ if [ -n "$nvcc_dir" ]; then
     # Burn's CUDA (compiled at run time with NVRTC; its LLVM is downloaded prebuilt at build time)
     PATH="$nvcc_dir:$PATH" run -p moqui-ml --features burn-cuda --all-targets "$@"
 fi
-# The engine's helper binary (plans/ML-Helper.md §2.1, H-4) on each of its builds: the CPU (Metal and Accelerate on
-# macOS), Burn's Vulkan (moqui-ml-helper-vulkan) and candle's CUDA (moqui-ml-helper-cuda) where nvcc is.
+# The engine's helper binary (plans/archive/ML-Helper.md §2.1, H-4) on each of its builds: the CPU (Metal and Accelerate
+# on macOS), Burn's Vulkan (moqui-ml-helper-vulkan) and candle's CUDA (moqui-ml-helper-cuda) where nvcc is.
 run -p moqui-ml-helper --all-targets "$@"
 if [ "$(uname -s)" != Darwin ] || [ -n "${VULKAN_SDK:-}" ]; then
     run -p moqui-ml-helper --features burn-vulkan --all-targets "$@"
@@ -133,8 +133,8 @@ for args in "-p moqui" "-p moqui --no-default-features --features enterprise" "-
         exit 1
     fi
 done
-# The engine's catalog, store, need and hardware detection, and the helper protocol, alone (plans/ML-Helper.md §2.1):
-# the server links them without the engine, so neither may bring candle, Burn or gemm into its tree.
+# The engine's catalog, store, need and hardware detection, and the helper protocol, alone (plans/archive/ML-Helper.md
+# §2.1): the server links them without the engine, so neither may bring candle, Burn or gemm into its tree.
 run -p moqui-ml-meta --all-targets "$@"
 run -p moqui-ml-proto --all-targets "$@"
 for crate in moqui-ml-meta moqui-ml-proto; do
@@ -148,7 +148,7 @@ done
 run -p moqui-channels --no-default-features --all-targets "$@"
 # The iMessage adapter alone (plans/archive/Comms-Messaging2.md §5).
 run -p moqui-channels --no-default-features --features imessage --all-targets "$@"
-# The mesh helper protocol alone, as the helper (mr-gpl-helper) links it.
+# The mesh helper protocol alone, as the helper (moqui-gpl-helper) links it.
 run -p moqui-mesh --no-default-features --features helper-proto --lib "$@"
 # The helpers' shared crate on each feature: the lookup alone, the framing (as the protocol crates link it for the
 # helper), and the supervisor.

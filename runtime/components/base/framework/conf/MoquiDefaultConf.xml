@@ -121,9 +121,9 @@
         session of a registered address; logged at start); any other value is off, logged as an error.
         admin-session-minutes, how long an unlocked session lasts; confirm-seconds, how long a confirmation waits for its
         number. helper-command (plans/archive/Chat-Mesh.md §4.9, CM11b): the program that drives a radio running Meshtastic,
-        mr-gpl-helper (GPL-3.0, not bundled; started as a process, never linked). The default, or empty, looks for
-        mr-gpl-helper beside the moqui executable first (where ./moq build puts it), then on the PATH; any other value
-        is used as it is, a name on the PATH or a path. -->
+        moqui-gpl-helper (GPL-3.0, beside moqui in the packages; started as a process, never linked). The default, or
+        empty, looks for moqui-gpl-helper beside the moqui executable first (where ./moq build and the packages put it),
+        then on the PATH; any other value is used as it is, a name on the PATH or a path. -->
     <!-- Wiki boards (Excalidraw): max-image-bytes, one image; max-images, the images of one board; max-total-image-bytes,
         the bytes of all of one board's files together; max-update-bytes and max-document-bytes, one co-editing update
         and the whole co-edited board. -->
@@ -140,7 +140,7 @@
         <stickers root="dbresource://chat-stickers" max-bytes="524288" max-side="512" pack-max="200" server-packs-max="50"
                 user-packs-max="10" user-pack-max="100" uploads-per-hour="60"/>
         <mesh tcp-public-hosts="false" admin-commands="off" admin-session-minutes="10" confirm-seconds="60"
-                helper-command="mr-gpl-helper"/>
+                helper-command="moqui-gpl-helper"/>
     </chat>
 
     <!-- Texts (C4-SMS; plans/archive/Comms-Framework.md §5.6, docs/interfaces/SMS.md): a number's SMS and MMS go through its
@@ -1343,7 +1343,7 @@
 
     <!-- The built-in engine (plans/archive/Machine-Learning.md §2.1.4, §2.3; docs/ai/Built-In-Models.md), the models of
         the local endpoint: each a catalog model of a component's ml/catalog.json, run in a helper process the server
-        starts at the first use and supervises (moqui-ml-helper, plans/ML-Helper.md §2.1). Read once at
+        starts at the first use and supervises (moqui-ml-helper, plans/archive/ML-Helper.md §2.1). Read once at
         boot. enabled false answers notBuiltIn for every local model. models-location is the store (relative to the
         runtime), model-roots a comma list of other directories a model may be added from by hand, which should hold
         model files and nothing else (an admin of the Built-in page sees the files there, and a model's script reads its
@@ -1356,29 +1356,30 @@
         session threads (auto: on a GPU helper two for each live leg it serves, two per 16 GB, and two more, at least
         4), max-memory-mb what loaded models may hold in all (0: no cap beyond the free memory),
         idle-unload-minutes how long a model with no caller stays loaded (0: unloaded at once). engine is the tensor
-        engine, candle or burn (plans/ML-Burn-Engine.md; burn needs a build with the burn feature, and burn-cuda or
-        burn-vulkan for its GPUs). device is cpu, metal, cuda, vulkan or auto: auto by default, the best the build has
-        (CUDA in a cuda build, else Metal, which every macOS build has, else the CPU, as in the Linux packages; on Burn
-        CUDA, then Vulkan's discrete GPU, then Flex); cpu keeps the models off a GPU. metal is candle's, vulkan Burn's,
-        and on Burn cpu is its Flex backend. isolation is
-        in-process (within the helper's process; worker, a child process of the helper, is later). helper is the helper
-        program: auto takes moqui-ml-helper-cuda, then moqui-ml-helper-vulkan, when one is installed (beside the
-        server's binary, else on the PATH) and reports a working GPU of its kind, else moqui-ml-helper (the CPU, Metal on
-        a Mac); any other value is a program's name on the PATH or a path. helper-idle-exit-minutes is how long the
-        helper runs with no session open and no call before it is stopped, giving its memory back (0: never); it starts
-        again at the next use. -->
+        engine: auto by default, each session on the engine its device needs (plans/archive/ML-Helper.md H7: the CPU on
+        candle's, with its q8_0 loads, in any helper; Vulkan on Burn's; CUDA and Metal on the engine the helper runs
+        them on), or candle or burn for every session (plans/ML-Burn-Engine.md; burn needs a helper built with the burn
+        feature, and burn-cuda or burn-vulkan for its GPUs; its CPU is Flex). device is cpu, metal, cuda, vulkan or
+        auto: auto by default, the best GPU the helper has (CUDA, then Metal, then Vulkan's discrete GPU), else the CPU;
+        cpu keeps the models off a GPU; cuda:1 names nvidia-smi's second GPU. metal is either engine's, vulkan Burn's.
+        isolation is in-process (within the helper's process; worker, a child process of the helper, is later). helper
+        is the helper program: auto takes moqui-ml-helper-cuda, then moqui-ml-helper-vulkan (for a discrete GPU), when
+        one is installed (beside the server's binary, else on the PATH) and reports a working GPU of its kind (of
+        engine's engine when it is candle or burn), else moqui-ml-helper (the CPU, Metal on a Mac); any other value is
+        a program's name on the PATH or a path. helper-idle-exit-minutes is how long the helper runs with no session
+        open and no call before it is stopped, giving its memory back (0: never); it starts again at the next use. -->
     <ml enabled="true" models-location="models" model-roots="" download="ask" threads="0" max-concurrent="4"
-            max-memory-mb="0" idle-unload-minutes="30" engine="candle" device="auto" isolation="in-process"
+            max-memory-mb="0" idle-unload-minutes="30" engine="auto" device="auto" isolation="in-process"
             helper="auto" helper-idle-exit-minutes="30"/>
 
-    <!-- Media processing (plans/Media.md §2.2, §2.3; docs/interfaces/Media-Helper.md): video and audio probed,
-        thumbnailed and transcoded by the media helper, `mr-gpl-helper media`, a separate GPL-3.0 program that links FFmpeg
+    <!-- Media processing (plans/archive/Media.md §2.2, §2.3; docs/interfaces/Media-Helper.md): video and audio probed,
+        thumbnailed and transcoded by the media helper, `moqui-gpl-helper media`, a separate GPL-3.0 program that links FFmpeg
         (never linked into moqui), through org.moqui.media.MediaServices. Read on each job: a change applies to the next
         one, the helpers started again when what they run with changed. The media build feature (Maximal and Enterprise,
         not Lite); without it, without a helper, or with enabled false, the services answer notAvailable and everything
         else works as it does without media.
         enabled: whether the helpers start; with it on and no helper found, a readiness check under Needs attention says so.
-        helper-command: the helper's program, by default mr-gpl-helper beside the server's own executable (where
+        helper-command: the helper's program, by default moqui-gpl-helper beside the server's own executable (where
         ./moq build puts it), else on the PATH; any other value is used as it is, a name on the PATH or a path (a program
         alone: no arguments are read from it).
         workers: the helpers, each a long-running process that runs one job at a time.
@@ -1408,7 +1409,7 @@
         was built with. For example:
         <preset name="small-webm" container="webm" video-codec="libvpx-vp9" audio-codec="libopus"
                 options="crf=40 b:v=0 deadline=good" filter="scale=-2:480"/> -->
-    <media enabled="true" helper-command="mr-gpl-helper" workers="2" threads="0" queue="32" job-timeout-seconds="1800"
+    <media enabled="true" helper-command="moqui-gpl-helper" workers="2" threads="0" queue="32" job-timeout-seconds="1800"
             memory-limit-mb="4096" max-input-mb="4096" hwaccel="none" web-format="webm"
             variant-location="runtime://tmp/media-variant" variant-days="30" variants-at-upload="false"
             stream-sessions="4"/>

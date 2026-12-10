@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The engine in the built `moqui-ml-helper` binary (plans/ML-Helper.md H-4, "Done when"): the server's
+//! The engine in the built `moqui-ml-helper` binary (plans/archive/ML-Helper.md H-4, "Done when"): the server's
 //! `RemoteEngine` starts it (held by Landlock to this test's directories on Linux), and through it a session opens,
 //! a stream transcribes (pushes, the partial of an empty push, its finish), speech comes back as frames of samples,
 //! texts embed, a chat streams its tokens, a call is canceled in the middle, and a helper killed during a call fails
@@ -20,8 +20,9 @@
 //! (`cargo build -p moqui-ml-helper`; `cargo test --workspace` builds it), or `MOQUI_ML_HELPER`'s: with none built the
 //! tests say so and pass over, and one of another version than this test's is refused (rebuild it).
 //!
-//! On a GPU: `MOQUI_ML_HELPER_DEVICE=cuda` (a `cuda` build of the helper) or `vulkan` (a `burn-vulkan` build) runs the
-//! tiny weights on that device through the helper under its sandbox; without it that test passes over.
+//! On a GPU: `MOQUI_ML_HELPER_DEVICE=cuda` (a `cuda` build of the helper), `vulkan` (a `burn-vulkan` build) or `metal`
+//! (the helper as built on macOS) runs the tiny weights on that device through the helper under its sandbox (none on
+//! macOS), and its hello reports the device's free memory as admission reads it; without it that test passes over.
 
 #![cfg(unix)]
 
@@ -144,11 +145,12 @@ struct Bed {
 impl Bed {
     /// A bed on the CPU, in a directory of its own (`name`).
     fn new(name: &str) -> Option<Bed> {
-        Bed::on(DeviceKind::Cpu, TensorEngine::Candle, name)
+        Bed::on(DeviceKind::Cpu, Some(TensorEngine::Candle), name)
     }
 
-    /// A bed whose sessions run on `device` with `engine`, in a directory of its own (`name`).
-    fn on(device: DeviceKind, engine: TensorEngine, name: &str) -> Option<Bed> {
+    /// A bed whose sessions run on `device` with `engine` (`None`: `ml@engine` `auto`, each session on its device's
+    /// engine), in a directory of its own (`name`).
+    fn on(device: DeviceKind, engine: Option<TensorEngine>, name: &str) -> Option<Bed> {
         let program = helper()?;
         let dir = std::env::temp_dir().join(format!("moqui-ml-helper-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -169,7 +171,8 @@ impl Bed {
         let config = EngineConfig {
             models_location: dir.join("models"),
             device,
-            engine,
+            engine: engine.unwrap_or(TensorEngine::Candle),
+            per_device: engine.is_none(),
             idle_unload_minutes: 0,
             ..EngineConfig::default()
         };
@@ -200,6 +203,7 @@ impl Bed {
             need: Need::default(),
             dtype: None,
             device: None,
+            engine: None,
             lib_roots: Vec::new(),
         }
     }
@@ -391,16 +395,18 @@ fn the_built_helper_reads_no_model_outside_the_directories_it_was_given() {
 #[test]
 fn the_built_helper_computes_on_its_gpu_under_its_sandbox_when_one_is_named() {
     let named = std::env::var("MOQUI_ML_HELPER_DEVICE").unwrap_or_default();
-    let (device, engine) = match named.as_str() {
+    let device = match named.as_str() {
         "" => {
-            eprintln!("passed over: MOQUI_ML_HELPER_DEVICE names no GPU (cuda or vulkan)");
+            eprintln!("passed over: MOQUI_ML_HELPER_DEVICE names no GPU (cuda, vulkan or metal)");
             return;
         }
-        "cuda" => (DeviceKind::Cuda(0), TensorEngine::Candle),
-        "vulkan" => (DeviceKind::Vulkan(0), TensorEngine::Burn),
-        other => panic!("MOQUI_ML_HELPER_DEVICE is cuda or vulkan, not {other}"),
+        "cuda" => DeviceKind::Cuda(0),
+        "vulkan" => DeviceKind::Vulkan(0),
+        "metal" => DeviceKind::Metal(0),
+        other => panic!("MOQUI_ML_HELPER_DEVICE is cuda, vulkan or metal, not {other}"),
     };
-    let Some(bed) = Bed::on(device, engine, &format!("gpu-{named}")) else {
+    // ml@engine auto, the conf's default: each session on its device's engine (Vulkan's on Burn)
+    let Some(bed) = Bed::on(device, None, &format!("gpu-{named}")) else {
         return;
     };
     let mut spec = bed.spec("tensor", Mode::Embed);
@@ -411,11 +417,20 @@ fn the_built_helper_computes_on_its_gpu_under_its_sandbox_when_one_is_named() {
         .open_bounded(&spec, "user-1", json!({}), OpenBounds::default())
         .unwrap_or_else(|error| panic!("a session on {named}: {error}"));
     let hello = bed.engine.hello().expect("its hello");
-    assert!(
-        hello.devices.iter().any(|said| said.kind.known() == Some(device)),
-        "its hello reports {named}: {:?}",
-        hello.devices
-    );
+    let said = hello
+        .devices
+        .iter()
+        .find(|said| said.kind.known() == Some(device))
+        .unwrap_or_else(|| panic!("its hello reports {named}: {:?}", hello.devices));
+    if !matches!(device, DeviceKind::Vulkan(_)) {
+        // candle's CUDA and Metal read their own free memory, as admission does (plans/archive/ML-Helper.md H-6);
+        // Burn's Vulkan has it only where the system reported it before the sandbox
+        let (total, free) = (said.total_bytes.unwrap_or(0), said.free_bytes.unwrap_or(0));
+        assert!(
+            free > 0 && free <= total,
+            "its hello reports {named}'s free memory: {said:?}"
+        );
+    }
     let vectors = session
         .call(Request::Embed {
             texts: vec!["abc".to_string()],
@@ -428,4 +443,31 @@ fn the_built_helper_computes_on_its_gpu_under_its_sandbox_when_one_is_named() {
             vectors: vec![vec![6.0, 2.0, 0.0, 3.0]]
         }
     );
+    if matches!(device, DeviceKind::Vulkan(_)) {
+        // Burn's kernels kept under the models, which the sandbox lets the helper write with ml@engine auto too, so
+        // they are not compiled again at the next start
+        let kernels = bed.dir.join("models/.kernels");
+        assert!(
+            files_under(&kernels) > 0,
+            "the helper wrote its kernel cache in {}",
+            kernels.display()
+        );
+    }
+}
+
+/// How many files are under `dir`, at any depth.
+fn files_under(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    files_under(&path)
+                } else {
+                    1
+                }
+            })
+            .sum()
+    })
 }

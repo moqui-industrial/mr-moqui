@@ -13,12 +13,14 @@
  */
 
 //! `moqui-ml-helper`: the built-in machine learning engine as a process the server starts and talks to over its
-//! standard input and output (plans/ML-Helper.md §2.1; docs/interfaces/Ml-Helper.md). It takes no arguments but
+//! standard input and output (plans/archive/ML-Helper.md §2.1; docs/interfaces/Ml-Helper.md). It takes no arguments but
 //! `--version`; everything it runs with comes in the server's configure.
 
 use std::io::{Read, Write};
 
 fn main() {
+    // before anything starts a thread or a GPU runtime
+    moqui_ml_helper::hello::set_own_env();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!(
             "moqui-ml-helper {} (revision {})",

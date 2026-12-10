@@ -19,7 +19,7 @@
 //! client and store as the server's (moqui-llm `local::models`). In builds with the `ml` feature. `hardware` is this
 //! machine's detection (moqui-ml-meta's) with what the engine's helper says of itself: the helper `ml@helper` chooses
 //! is started and its hello read (what it was built with, the GPUs it opened); without one found, the detection alone,
-//! as a CPU helper would have it (plans/ML-Helper.md §2.1).
+//! as a CPU helper would have it (plans/archive/ML-Helper.md §2.1).
 
 use moqui_lib::error::Error;
 
@@ -128,7 +128,7 @@ mod built_in {
     /// The hardware with the hello of the helper `ml@helper` chooses (started and asked); the detection alone, said
     /// on standard error, when none answers.
     fn hardware(settings: &MlSettings) -> Hardware {
-        let chosen = remote::choose(&settings.helper, settings.engine);
+        let chosen = remote::choose(&settings.helper, settings.engine_choice());
         let hello = match chosen.hello {
             Some(hello) => Some(hello),
             None => match remote::probe(&chosen.program) {
@@ -201,9 +201,9 @@ mod built_in {
         Ok(())
     }
 
-    /// The catalog's families (plans/ML-Helper.md §2.2, H-6), each variant with its devices, and what a binding of the
-    /// family would open here with nothing loaded: on the GPU the helper `ml@helper` chooses reports (a GPU helper
-    /// probed), else on the CPU.
+    /// The catalog's families (plans/archive/ML-Helper.md §2.2, H-6), each variant with its devices, and what a binding
+    /// of the family would open here with nothing loaded: on the GPU the helper `ml@helper` chooses reports (a GPU
+    /// helper probed), else on the CPU.
     fn families(models: &Models) -> String {
         let mut names: Vec<&str> = models
             .catalog
@@ -215,7 +215,7 @@ mod built_in {
         if names.is_empty() {
             return String::new();
         }
-        let chosen = remote::choose(&models.settings.helper, models.settings.engine);
+        let chosen = remote::choose(&models.settings.helper, models.settings.engine_choice());
         let gpu = chosen.hello.as_ref().and_then(|hello| {
             let kind = match models.settings.device {
                 DeviceKind::Cpu => return None,
@@ -255,7 +255,10 @@ mod built_in {
                     format!("{} ({devices})", m.id)
                 })
                 .collect();
-            let here = match engine::family_choice(&members, &models.store, models.settings.engine, gpu) {
+            let config = models.settings.engine_config();
+            let hello = chosen.hello.as_ref();
+            let engine_of = |kind| remote::engine_on(&config, None, kind, hello);
+            let here = match engine::family_choice(&members, &models.store, &engine_of, gpu) {
                 Some((entry, device)) => format!("{} on {}", entry.id, device.name()),
                 None => "none (no variant is downloaded)".to_string(),
             };

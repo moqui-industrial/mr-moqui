@@ -29,7 +29,7 @@ is left, by stream; the designs are in the archived plan and the interface guide
   and text to speech on the server, the desktop and Android, prompts from text, call transcripts from captions, a
   recording or a file, and Assist in calls; what is left of it is in [Machine learning](#machine-learning).
 - **Recording** ([Call-Recording](../docs/interfaces/Call-Recording.md)): no composited video export (planned in
-  [Media §2.4](Media.md#24-call-recordings)); the quota can pass
+  [Media §2.4](archive/Media.md#24-call-recordings)); the quota can pass
   by what the drive gained since the last stored segment (an exact reservation would count the open recording in
   uploads).
 - **Captions**: the terminal call shows whether they are on, not the lines (the server keeps none unless
@@ -96,7 +96,7 @@ After them:
   read them"); Signal can change its protocol or unlink a device idle for a few weeks. Left out of Comms-Messaging2 on
   2026-11-30 for those reasons. Decided for when it is built ([Comms-Messaging2 §7](archive/Comms-Messaging2.md#7-decisions)):
   MR Moqui does not bundle `signal-cli`, the operator installs and runs it as a service at an address the bridge names,
-  and a System screen shows its health. It waits for community interest ([Media](Media.md) D4, 2026-12-05).
+  and a System screen shows its health. It waits for community interest ([Media](archive/Media.md) D4, 2026-12-05).
 - **History imports** ([its §15](archive/Comms-Messaging.md#15-moving-history-in)): GroupMe's whole history (phase 14
   catches a room up from its last message only), the old XMPP account's archive (MAM) or an export, and an export of a
   user's own history again. Each idempotent on an outside id. The SIM and iMessage backfills come with their pieces in
@@ -367,10 +367,26 @@ Offline packages and shared live location are built ([Maps-Offline](archive/Maps
 
 ## Media
 
-From [Media](Media.md), built through M4 on 2026-12-08 (HEIC in the image module, the media helper and its jobs,
-media in Files, chat and phone audio, recording exports); its checks on Linux and Windows are its open point 3, and
-the codec-patent read before the helper ships in a package its open point 1. Moved here on 2026-12-09:
-- **Streaming groundwork for mr-home (M10**, [Media §2.6](Media.md#26-groundwork-for-streaming-in-mr-home)), when
+From [Media](archive/Media.md), built through M4 on 2026-12-08 (HEIC in the image module, the media helper and its
+jobs, media in Files, chat and phone audio, recording exports), checked on Linux x86-64 and archived on 2026-12-10, when
+the packages began to carry the GPL helper and the source release its source (Media D30). Moved here on 2026-12-09 and
+2026-12-10:
+- **The codec-patent read before a public release.** The helper the packages carry encodes only royalty-free codecs
+  (D22), but decodes H.264, AAC and HEVC, and the main binary decodes HEVC for HEIC. That is a legal read, not a
+  technical one ([Media, open points](archive/Media.md#6-open-points)).
+- **The helper on Linux aarch64**: FFmpeg's build (time, size), the helper's tests with Landlock and `setrlimit`, and
+  the real-helper checks, as [Media §2.2](archive/Media.md#22-the-media-helper-ffmpeg-in-moqui-gpl-helper) has them for
+  macOS arm64 and Linux x86-64.
+- **The helper on Windows** (D28): the static FFmpeg build under MSVC, a job object for the memory limit, and its job in
+  `windows.yml`. Until then a Windows server or desktop answers that media processing is not available.
+- **Hardware video in the helper's build**: VAAPI (libva) and NVENC and NVDEC (nv-codec-headers) on Linux, each used
+  only where `media@hwaccel` allows and the device answers; only VideoToolbox on macOS is built today. Hardware
+  decoding through ffmpeg-next needs unsafe code.
+- **A seccomp filter for the helper on Linux** (D27), beside Landlock; hardware video makes one hard to get right.
+- **The test client's video on the helper**, instead of the installed `ffmpeg` it runs (a developer tool).
+- **The helper in the container images**: `podman/build.sh` builds with `--no-gpl-helper`, so an image carries moqui
+  alone and a radio running Meshtastic or media processing needs the helper installed in a derived image.
+- **Streaming groundwork for mr-home (M10**, [Media §2.6](archive/Media.md#26-groundwork-for-streaming-in-mr-home)), when
   mr-home's Media starts; mr-home's own plan decides the library and the players. Done when a 4K HEVC file plays in
   Chromium over HLS, transcoded to a royalty-free profile, with VAAPI where present. It needs M2's helper and job
   runner, built.
@@ -384,7 +400,7 @@ the codec-patent read before the helper ships in a package its open point 1. Mov
     `media@stream-sessions`, already in the conf.
   - **Music**: FLAC and ALAC to Opus or AAC for a phone on a metered network; tags and cover art from `probe`.
 - **A photo's date taken and position from EXIF**, for mr-home's Photos. Nothing reads them today, for any format;
-  only the orientation is read ([Media §2.1](Media.md#21-heic-and-heif-in-the-image-module)). The JPEG rendition made
+  only the orientation is read ([Media §2.1](archive/Media.md#21-heic-and-heif-in-the-image-module)). The JPEG rendition made
   for chat, and rich-text uploads, carry no EXIF, and stay so.
 
 ## Machine learning
@@ -406,8 +422,17 @@ branch `burn-update-0-23`, BE10; `ring`; admission's estimate on a GPU). Moved h
   [§2.11](archive/Machine-Learning.md#211-chat-models)); admission counts a GGUF by its file, and a q8_0 speech load
   by its 8-bit copy. Count the tiles where candle makes them (`store/need.rs`), or ask candle upstream for a mode that
   keeps only the tiles once made.
-- **Moved to [ML-Helper](ML-Helper.md) on 2026-12-09** (H1 to H6): ASR's cheaper end of a turn, the live path on a
-  GPU with the 1.7B speech variants, the engine in helper binaries, and the gateway's cache key.
+- **Built since in [ML-Helper](archive/ML-Helper.md)** (archived 2026-12-10): the engine in helper binaries (a CPU
+  helper, optional candle CUDA and Burn Vulkan ones), each session on its device's engine, the 1.7B speech models as
+  the GPU default, GPU memory in admission, a cheaper end of a live turn and the gateway's cache key. What it left:
+- **Burn's Vulkan against candle's CUDA on the same card.** On the RTX 5070 Ti, Qwen3-TTS 1.7B speaks at RTF 2.1
+  through Burn's Vulkan against 0.24 on candle's CUDA, and ASR 1.7B runs at 0.1 against 0.024: Burn's per-operation
+  dispatch on decode loops ([ML-Burn-Engine](ML-Burn-Engine.md) §5, BE8; Burn's main, BE10, moved the GPU work but
+  is host-bound). Live speech on AMD and Intel GPUs waits on it; until then their TTS runs on candle's CPU (ML-Helper
+  H7).
+- **The server's side of a helper's stream bounded.** The engine holds a call's chunks to 64 (a slow reader slows
+  the script), but the server's link queues each call's chunks without a bound; bounding it needs credit-based flow
+  control in the helper protocol ([Ml-Helper](../docs/interfaces/Ml-Helper.md)).
 - **Hardware detection on Windows** beyond logical cores and SIMD features (§2.4, M5a).
 - **Diarization**: several people around one microphone (D36); each leg is one speaker today.
 - **Captions in an end-to-end encrypted call**, made on each device from its own microphone and shared in the
@@ -520,6 +545,21 @@ archived plan:
   and focus, Assist and calls' parts) into files loaded in order, or built into one served file from those sources,
   keeping one content version for the set and the service worker's one version a file; then `docs/ui/Qvt-Client.md`
   (230 KB) by the same lines.
+
+- **Lists by width, the rest** (from [MR-Upgrade-Framework](archive/MR-Upgrade-Framework.md), Round 3): a list
+  with no header row is not fitted to its width; the shown-all state of a list (its `+n` control) is kept on the grid
+  element, not across page loads; the `+n` cell stands in the header row only, so the body rows' separators stop short of
+  it.
+- **Versions of a screen's own files**: a file served without a `?v=` (a screen's own `.js` or `.css` beside it, an
+  image) keeps `max-age=86400` and may be a day old after an upgrade, and a file `loadScript` loads later carries the
+  client's version, not its own, so it is revalidated on each load (a 304) rather than kept a year. A content version per
+  file, as the shell's scripts have since the MR Upgrade's round 2, would cover both.
+
+## The terminal client
+
+- **Peek and the palette's walk** (from [MR-Upgrade-Framework](archive/MR-Upgrade-Framework.md), F5): the terminal has
+  no peek pane, and its palette's provider rows start no record walk (`[`/`]`); its walk starts from a list's row open
+  only. The browser has both.
 
 ## Component JavaScript libraries
 Built ([JS-Build](archive/JS-Build.md#component-javascript-libraries-in-dev-aide-built-2026-11-23); guide [Build-Test](../docs/Build-Test.md#add-a-component-library)). Next: removing a library (`add-js` adds and `update-js --component` changes a pin, but taking one out of `js-build.json`, its pin and lock, its outputs and its `.gitignore` lines is by hand), and client libraries in the desktop shell's bundled screens (`precompiled_qvue` registers no library list, so a bundled `.qvue` that declares one does not load it).

@@ -12,7 +12,8 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The messages (plans/ML-Helper.md §2.1): an [`Envelope`] of a [`Body`], a call id and a session id, as one frame.
+//! The messages (plans/archive/ML-Helper.md §2.1): an [`Envelope`] of a [`Body`], a call id and a session id, as one
+//! frame.
 //!
 //! - **The handshake.** The helper's first message is its [`Hello`] (its protocol versions, version and source
 //!   revision, engine, build, devices and host memory). The server reads it with [`read_hello`], which agrees on the version both speak
@@ -108,7 +109,8 @@ pub enum Body {
     /// Helper: the fit.
     Fit(Fit),
     /// Server, a call: how the model `spec` would fit now and where, on the device it would load on at the dtype it
-    /// loads at there (plans/ML-Helper.md H-6). A helper before it answers `error`, and the server asks `AskFit`.
+    /// loads at there (plans/archive/ML-Helper.md H-6). A helper before it answers `error`, and the server asks
+    /// `AskFit`.
     AskPlace { spec: Box<ModelSpec> },
     /// Helper: the fit, the device and its memory.
     Placed(FitReport),
@@ -206,6 +208,10 @@ pub struct DeviceInfo {
     /// a helper before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bf16: Option<bool>,
+    /// Whether it is an integrated GPU (Burn's Vulkan tells; `ml@helper` `auto` takes the Vulkan helper only for a
+    /// discrete one); absent is unknown, and from a helper before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated: Option<bool>,
 }
 
 /// What a helper holds and waits on.
@@ -246,6 +252,13 @@ pub struct LogRecord {
 /// The server's side of the handshake: the version both speak, or why the hello is refused.
 pub fn agree(hello: &Hello) -> Result<u32, ProtoError> {
     agree_range(hello.protocol)
+}
+
+/// Whether the helper of `hello` runs each session on its device's engine when the configure asks it (`per_device`,
+/// `ml@engine` `auto`): at the version agreed, [`crate::PER_DEVICE`] or later. One before it runs every session on the
+/// configure's engine, and the server takes it so.
+pub fn runs_per_device(hello: &Hello) -> bool {
+    agree(hello).is_ok_and(|version| version >= crate::PER_DEVICE)
 }
 
 fn agree_range(theirs: (u32, u32)) -> Result<u32, ProtoError> {

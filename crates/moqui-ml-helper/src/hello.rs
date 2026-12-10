@@ -12,10 +12,11 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! What the helper says of itself in its hello (plans/ML-Helper.md §2.1): its versions, the engine its GPU runs on,
-//! what it was built with, the host's memory and the devices it computes on, the CPU first. A GPU is in the list only
-//! when this build has its backend and the device opened and ran its probe, so the server's `ml@helper` `auto` takes a
-//! GPU helper only where its GPU works; each GPU's name and memory are the hardware report's (nvidia-smi, sysfs, Metal).
+//! What the helper says of itself in its hello (plans/archive/ML-Helper.md §2.1): its versions, the engine its GPU runs
+//! on, what it was built with, the host's memory and the devices it computes on, the CPU first. A GPU is in the list
+//! only when this build has its backend and the device opened and ran its probe, so the server's `ml@helper` `auto`
+//! takes a GPU helper only where its GPU works; each GPU's name and memory are the hardware report's (nvidia-smi,
+//! sysfs, Metal).
 
 use moqui_ml::device::{self, DeviceKind, Engine};
 use moqui_ml::hardware::{self, Gpu, GpuVendor, Hardware};
@@ -24,6 +25,19 @@ use moqui_ml_proto::types::TensorEngine;
 
 /// The most GPUs of one kind looked for.
 const MAX_GPUS: usize = 8;
+
+/// The environment the helper sets for itself first, before a GPU runtime starts: CUDA numbers its GPUs (`cuda:N`) in
+/// the PCI bus's order, as nvidia-smi does (the server's detection, this hello's names and memory), not its default
+/// fastest first, so `ml@device` `cuda:1` names the same GPU on both sides. The server passes none of its own
+/// (moqui-helper's scrubbed environment); `ml@device` is how a GPU is picked.
+pub const OWN_ENV: [(&str, &str); 1] = [("CUDA_DEVICE_ORDER", "PCI_BUS_ID")];
+
+/// Sets [`OWN_ENV`]: called first in the helper's `main`, while it has one thread and before CUDA starts.
+pub fn set_own_env() {
+    for (name, value) in OWN_ENV {
+        std::env::set_var(name, value);
+    }
+}
 
 /// The hello of this helper: the hardware detected and each GPU this build has opened; with `devices`, those (a test's,
 /// which opens no GPU and runs no `nvidia-smi`).
@@ -64,6 +78,7 @@ pub fn devices(found: &Hardware) -> Vec<DeviceInfo> {
         total_bytes: found.memory.total_bytes,
         free_bytes: found.memory.available_bytes,
         bf16: None,
+        integrated: None,
     }];
     let built = device::built_with();
     let engine = match gpu_engine(&built) {
@@ -108,8 +123,8 @@ pub fn devices(found: &Hardware) -> Vec<DeviceInfo> {
 }
 
 /// The device `kind` of `engine` when it opens (and runs its probe), named from the hardware report's `gpu` and sized
-/// as admission measures it (plans/ML-Helper.md H-6): candle's CUDA and Metal by their own reading, Burn's GPUs from
-/// the report's, which is the base of their estimate from now on (`device::set_reported_memory`).
+/// as admission measures it (plans/archive/ML-Helper.md H-6): candle's CUDA and Metal by their own reading, Burn's GPUs
+/// from the report's, which is the base of their estimate from now on (`device::set_reported_memory`).
 fn opened(engine: Engine, kind: DeviceKind, gpu: Option<&Gpu>) -> Option<DeviceInfo> {
     match device::device(engine, kind) {
         Ok(device) => {
@@ -122,6 +137,7 @@ fn opened(engine: Engine, kind: DeviceKind, gpu: Option<&Gpu>) -> Option<DeviceI
                 total_bytes: measured.and_then(|m| m.total_bytes).or(total),
                 free_bytes: measured.and_then(|m| m.available_bytes).or(free),
                 bf16: Some(device.supports_bf16()),
+                integrated: Some(device::is_integrated_gpu(&device)),
             })
         }
         Err(error) => {
@@ -130,3 +146,7 @@ fn opened(engine: Engine, kind: DeviceKind, gpu: Option<&Gpu>) -> Option<DeviceI
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hello_tests.rs"]
+mod tests;

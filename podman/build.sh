@@ -79,8 +79,8 @@ if [ ! -x "$binary" ]; then
     echo "No release binary at $binary. Run ./moq build --release, or drop --nobuild." >&2
     exit 1
 fi
-# The built-in engine's CPU helper, which ./moq build puts beside the binary (plans/ML-Helper.md H-5): both images carry
-# it beside moqui, where the server looks for it. The GPU helpers are not in the images.
+# The built-in engine's CPU helper, which ./moq build puts beside the binary (plans/archive/ML-Helper.md H-5): both
+# images carry it beside moqui, where the server looks for it. The GPU helpers are not in the images.
 ml_helper=$(dirname "$binary")/moqui-ml-helper
 if [ ! -x "$ml_helper" ]; then
     echo "No ML helper at $ml_helper. Run ./moq build --release (without --no-ml-helper), or drop --nobuild." >&2
@@ -106,8 +106,8 @@ fi
 copy_tree() {
     local src=$1 dest=$2
     mkdir -p "$dest"
-    tar -C "$src" --exclude=.git --exclude=target --exclude=node_modules --exclude=mr-gpl-helper \
-        --exclude=mr-gpl-helper.exe -cf - . | tar -C "$dest" -xf -
+    tar -C "$src" --exclude=.git --exclude=target --exclude=node_modules --exclude=moqui-gpl-helper \
+        --exclude=moqui-gpl-helper.exe -cf - . | tar -C "$dest" -xf -
 }
 
 stage=$(mktemp -d)

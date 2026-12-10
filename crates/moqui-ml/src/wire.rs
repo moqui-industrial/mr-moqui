@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The engine's types to and from the helper protocol's (plans/ML-Helper.md §2.1, H-3): `moqui_ml_proto::types`
+//! The engine's types to and from the helper protocol's (plans/archive/ML-Helper.md §2.1, H-3): `moqui_ml_proto::types`
 //! mirrors [`crate::session`]'s field for field, so the protocol crate has no candle; these are the conversions, each
 //! way, by value (a request's PCM and a response's embeddings are moved, not copied). The mode, the need, a file's
 //! load and device names are the same types on both sides (moqui-ml-meta's). An open's `give_up` closure does not
@@ -97,6 +97,7 @@ impl From<EngineConfig> for w::EngineConfig {
             max_memory_mb: c.max_memory_mb,
             idle_unload_minutes: c.idle_unload_minutes,
             engine: c.engine.into(),
+            per_device: c.per_device,
             device: c.device,
             isolation: c.isolation.into(),
             queue_depth: c.queue_depth,
@@ -123,6 +124,7 @@ impl From<w::EngineConfig> for EngineConfig {
             max_memory_mb: c.max_memory_mb,
             idle_unload_minutes: c.idle_unload_minutes,
             engine: c.engine.into(),
+            per_device: c.per_device,
             device: c.device,
             isolation: c.isolation.into(),
             queue_depth: c.queue_depth,
@@ -152,6 +154,7 @@ impl From<ModelSpec> for w::ModelSpec {
             need: s.need,
             dtype: s.dtype,
             device: s.device,
+            engine: s.engine.map(Into::into),
             lib_roots: s.lib_roots,
         }
     }
@@ -172,6 +175,7 @@ impl From<w::ModelSpec> for ModelSpec {
             need: s.need,
             dtype: s.dtype,
             device: s.device,
+            engine: s.engine.map(Into::into),
             lib_roots: s.lib_roots,
         }
     }
