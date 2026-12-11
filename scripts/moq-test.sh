@@ -1160,6 +1160,14 @@ lacks "test-apps runs no cargo" 'cargo|moq-test.sh' -- dry "$M" test-apps
 lacks "test-framework runs no app suite" '\(apps\)' -- dry "$M" test-framework
 # the client crates: moqui-client in the workspace, the others each in a workspace of its own
 check "help test-clients" 0 'crates/moqui-client-tauri' -- "$M" help test-clients
+check "help test-baseline" 0 'baseline-reference.json' -- "$M" help test-baseline
+check "test-baseline runs the baseline test alone" 0 \
+    'cargo test -p moqui-host --test it baseline:: -- --ignored --test-threads=1 --nocapture$' -- dry "$M" test-baseline
+check "test-baseline refuses another option" 1 'test-baseline takes --record' -- "$M" test-baseline --nope
+check "test-framework runs the speed baseline first" 0 '^== speed baseline' -- \
+    sh -c "MOQ_DRY_RUN=1 '$M' test-framework 2>&1 | grep '^== ' | head -n 1"
+check "test-framework skips the baseline with a pinned speed" 0 'not run: MOQUI_TEST_SPEED is 2' -- \
+    sh -c "MOQUI_TEST_SPEED=2 MOQ_DRY_RUN=1 '$M' test-framework 2>&1"
 check "test-clients runs the client's tests" 0 'cargo test -p moqui-client$' -- dry "$M" test-clients
 check "test-clients runs the apps' tests" 0 'cargo test --manifest-path crates/moqui-mobile/Cargo.toml$' -- dry "$M" test-clients
 check "test-clients runs the phone APK's and its plugins' tests" 0 \
@@ -1265,6 +1273,27 @@ check "accept-all runs the opt-in host tests" 0 'cargo test -p moqui-host --test
 check "accept-all runs gate3_browser" 0 'cargo test -p moqui-host --test gate3_browser$' -- dry "$M" accept-all
 check "accept-all writes a dated junit directory" 0 '--junit .*/junit/[0-9]{8}-[0-9]{6}$' -- dry "$M" accept-all --junit junit
 check "accept-all takes no component" 1 'unknown argument' -- "$M" accept-all app-x
+# the release tasks (scripts/moq/release.sh): crates/moqui-release does the work, release-test runs the suites with their
+# output kept for its report
+check "help release-audit names its report" 0 'release-audit-<version>.md' -- "$M" help release-audit
+check "release-audit needs a version without a workspace" 1 'give --version' -- dry "$M" release-audit
+check "release-audit runs the audit with the apps, writing here" 0 \
+    'cargo run -q -p moqui-release -- audit --root .* --version 9.9.9 --moq .*/moq --out .*/release-audit-9.9.9.md --app crates/moqui-client-tauri=x86_64-unknown-linux-gnu --app crates/moqui-mobile=aarch64-linux-android .*--app crates/moqui-desktop=x86_64-unknown-linux-gnu$' -- \
+    dry "$M" release-audit --version 9.9.9
+check "release-test refuses an unknown step" 1 'no step docs to skip' -- dry "$M" release-test --version 9.9.9 --skip docs
+check "release-test writes its report from the results directory" 0 \
+    'moqui-release -- test-report --root .* --dir .*/target/release-test/9.9.9-[0-9]{8}-[0-9]{6} --version 9.9.9 --out .*/release-test-9.9.9.md$' -- \
+    dry "$M" release-test --version 9.9.9 --skip lints,regression,acceptance,clients,android,source
+check "release-test archives into its results directory" 0 'moq archive .*/target/release-test/9.9.9-[0-9-]+/mr-moqui-9.9.9.zip$' -- \
+    dry "$M" release-test --version 9.9.9 --skip lints,regression,acceptance,clients,android,source
+check "release-test lists a skipped step" 0 'skipped acceptance suite \(--skip acceptance\)' -- \
+    dry "$M" release-test --version 9.9.9 --skip lints,regression,acceptance,clients,android,build,source
+check "release-test keeps each suite's JUnit" 0 'demo --junit .*/target/release-test/9.9.9-[0-9-]+/junit/moqui-test-demo$' -- \
+    dry "$M" release-test --version 9.9.9 --skip lints,acceptance,clients,android,build,source
+check "release-version needs a version" 1 'needs the version' -- dry "$M" release-version
+check "release-version passes its arguments" 0 'moqui-release -- version --root .* 1.0.0 mr-x --check$' -- \
+    dry "$M" release-version 1.0.0 mr-x --check
+check "release-tag pushes only when asked" 0 'moqui-release -- tag --root .* --push$' -- dry "$M" release-tag --push
 rm -rf "$R/runtime/components/addon/app-x" "$R/runtime/components/addon/app-y" "$R/runtime/components/base/fw-x"
 check "test still resolves to test" 0 'moqui test$' -- dry "$M" test
 check "chromium-download unknown option" 1 'unknown option --full' -- "$M" chromium-download --full

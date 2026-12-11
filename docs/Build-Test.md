@@ -1088,8 +1088,26 @@ crate: the tree is not rustfmt-clean, and the change gets lost among unrelated r
 
 ### Before a release
 
-On a clean tree, every repository at the release's commits (`./moq git-status`; `./moq component-get` for the
-components `addons.xml` names), in this order:
+Two commands make the record a release is judged on, each a Markdown report written to the current directory to send
+with the release proposal ([Releasing](#releasing)); a customized build runs them the same way, with `--version` for
+its own version:
+
+- `./moq release-audit` writes `release-audit-<version>.md`, in seconds: the dependency advisories (cargo deny for the
+  workspace and the apps' targets, `./moq audit-js`); each repository's state; each commit author of each repository
+  against both lists of its `AUTHORS.md` ([Contributions, At a release](dev/Contributions.md#at-a-release)); the
+  versions (the framework, the app crates, each `component.xml` and its `depends-on`, `addons.xml`); the licenses
+  (each repository's, cargo deny's licenses, bans and sources, and every crate of the locks and library of the
+  components' `MANIFEST.json` by the Contribution Policy: permissive or weak copyleft, never GPL or AGPL); and each
+  repository's `ReleaseNotes.md` section for its version. Needs cargo-deny.
+- `./moq release-test` runs steps 1 to 4 and 6 below, with the source archive and its offline check, and writes
+  `release-test-<version>.md`: the security proofs first (the ASVS proofs of `test/proofs`, the clients' MASVS tests),
+  then each step's result, time and counts, each failure with its message and log, the budget lines, the steps not run
+  and why, and the archives' SHA-256. Each step's log, JUnit and test-client output stay under
+  `target/release-test/<version>-<time>/`. It runs the acceptance suite, so it takes hours; `--skip` leaves steps out.
+
+Each fails (exit 1) on a failed check and writes its report either way. The steps, on a clean tree, every repository
+at the release's commits (`./moq git-status`; `./moq component-get` for the components `addons.xml` names), in this
+order:
 
 1. The lints of the whole tree: `cargo lint`, `cargo lint-min`, `scripts/check-packages.sh`.
 2. The whole regression suite: `./moq test-all` (`./moq test-framework`, then `./moq test-apps`).
@@ -1106,6 +1124,25 @@ components `addons.xml` names), in this order:
 7. For an upgrade, the target runtime's conf: boot it once (a conf with a retired `default-property` or a `${}` in an
    attribute refuses to start, naming each), and check its names with `moqui conf env`
    ([Run-Deploy, Settings and the environment](Run-Deploy.md#settings-and-the-environment)).
+
+### Releasing
+
+The Governance proposal's [Release Process](https://moqui.org/docs/moqui/Proposal+for+Moqui+Governance) (its
+Addendum 2), with the commands for each step:
+
+1. **The proposal.** A Board member proposes the release to the Board with `release-audit-<version>.md` and
+   `release-test-<version>.md`: the audit shows the Contribution Policy was followed (every commit author signed, no
+   strong copyleft) and the version numbers, and each repository's Moderators write its `ReleaseNotes.md` section
+   (`## Release <version>`), every incompatible change with its migration notes first.
+2. **The versions**, once it is approved: `./moq release-version <version>` (`--check` first) sets the framework's, the
+   app crates', each component's, their `depends-on` and `addons.xml`'s; `./moq release-version <version> <component>`
+   a component released on its own. Commit them in each repository just before tagging.
+3. **The tags**: `./moq git fetch`, then `./moq release-tag --push` tags `v<version>` in each repository at that version,
+   with its release notes section as the message, and for a major or minor release makes `release<major>.<minor>`
+   there. It refuses unless the version checks pass and each of those repositories is clean, on its default branch
+   and even with its upstream.
+4. **The builds**: a `v*` tag starts CI's `release` pipeline (`ci.xml`): the source archive, the release build and
+   archive, and the offline source check. The announcements follow.
 
 ## Rust tests and lints
 
@@ -1232,6 +1269,18 @@ budget, and fails over 1.5 times it, or when one spec takes over 15 seconds. A c
 large data set may set its own spec limit with a `spec = 60` line, with the user's agreement. The margin keeps a slower
 machine from failing a run; the warning keeps the growth visible. A new app adds its own budget. A budget is raised only with the
 user's agreement, like any other performance regression; cut duplicates or move scenarios to acceptance instead.
+
+A Rust regression test keeps to 15 seconds too (else `#[ignore]` or an opt-in test); one that holds itself to it ends
+with `moqui_lib::test_budget::assert_within(started)`. The 15 seconds, a spec's 15 seconds and the budgets above are the
+**reference machine's** (the Linux desktop's), stretched on a slower one by its **speed factor**: `./moq test-baseline`
+times the work integration tests spend their time on (moqui-host's ignored `baseline` test, alone: a test server's
+boot and sign-in, entity writes and reads, screen renders) against the reference machine's times in
+`crates/moqui-host/tests/baseline-reference.json`, and writes the factor, the median of the parts' ratios and at least 1,
+to `target/test-speed.json`, which every test run reads (`MOQUI_TEST_SPEED_FILE` names another). `./moq test-framework`
+and `test-all` run it first, before anything else loads the machine; `MOQUI_TEST_SPEED` pins the factor instead, for a
+CI runner. `./moq test-baseline --record`, run on the reference machine, writes its times as the reference (for a
+commit). A Rust test's limit is stretched again past it by the machine's **load** (the 1-minute load average per CPU, at
+least 1): `cargo test --workspace` runs tests side by side, and a test of 6 seconds alone took 17 there.
 
 ### Rendering screens in tests
 
@@ -1362,12 +1411,15 @@ moqui test tools --agents --llm-profile local-qwen --feature "approval" --db sna
 | `--seed S` | Run n sends `seed` S + n - 1 to a Chat Completions model (in the model row's `apiConfigJson`; other protocols take none) |
 | `--min-pass F` | The pass@1 a live run needs, 0.75 by default (6 of 8). A replay needs every task to pass |
 | `--write-baseline` | Write `test/agent/baseline-<profile>.json` (`baseline-replay.json`, `baseline-replay-small.json` for the replay sets) from this run |
+| `--reasoning level` | A live run's agents at this reasoning level (`none`, `low`, `medium`, `high`, `max`) over their own `reasoningLevel`, put back after; the profile is `<model>-<level>` in reports, the run directory and the baseline's name |
+| `--compare dir` | Runs nothing: the summaries of earlier runs (each a `runtime/log/agent-eval/<run>` directory; the option once for each) side by side, a table for each component with each task's pass@1, mean tokens and mean cost by profile, its rows by role, and each role's and the suite's line at its foot; printed and written to `runtime/log/agent-eval/compare-<stamp>.md` |
 
 `--spec` picks agent spec files by name (without `.agent.js`), `--feature` tasks by name, and `--db` works as for the
 specs. A live profile is a model of the conf, such as the commented `local-qwen` example of `MoquiDefaultConf.xml` (Qwen
 in LM Studio at `http://127.0.0.1:1234`): copy it into the runtime's conf, or set the default endpoint's
-`llm-facade/endpoint[default]@url` and `llm-facade/model[default]@name` and use `--llm-profile default`. The dev conf has `claude-haiku` (Claude Haiku
-5.5 on the Claude API), live once `llm-facade/endpoint[anthropic]@api-key` is set in `runtime/.env`: `--llm-profile claude-haiku`. The
+`llm-facade/endpoint[default]@url` and `llm-facade/model[default]@name` and use `--llm-profile default`. The dev conf has `claude-haiku`, `claude-sonnet`,
+`claude-opus` and `claude-fable` (Claude Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable 5.2 on the Claude API), live once
+`llm-facade/endpoint[anthropic]@api-key` is set in `runtime/.env`: `--llm-profile claude-sonnet`. The
 tests boot on a scratch runtime with no `.env`; a live run takes the `moqui_conf__llm_facade__*` entries of the real one (an endpoint's key, the
 default model) and nothing else of it.
 
@@ -1384,7 +1436,9 @@ the user's messages, each model reply (text, tool calls, usage) with its calls a
 the questions, the answer and the screen, and the result with its measures. The console has a line per task run, and a
 summary per component, also written as `summary-<component>.json`: pass@1, pass^k, model and tool calls, wrong calls,
 argument repairs, invented references, held writes against the expectation, the wrong calls' share of the tool calls, prompt, completion and cached tokens, the
-cache-hit ratio, the prompt prefix size, compactions and wall time.
+cache-hit ratio, the prompt prefix size, compactions and wall time; the cost of the model calls at the model's prices
+(`LlmCall.cost`, in its currency); and the same pass rates, tokens and cost for each role of the tasks (`nav`, `dev`,
+`analysis`, [Agent specs](dev/JS-Testkit.md#agent-specs)), so models can be compared by the work they would do.
 
 A transcript is also a recording: `--replay` takes its `model` lines (a line's `raw`, the text a model wrote in JSON tool
 mode or a call it wrote as text, is played as that text) and compares its `tool` lines with what the tools

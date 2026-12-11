@@ -1765,9 +1765,15 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:element name="limits" minOccurs="0"><xs:complexType>
                 <xs:attribute name="max-concurrent-runs" type="xs:string" default="8"/>
                 <xs:attribute name="run-queue" type="xs:string" default="64"/>
-                <xs:attribute name="max-steps" type="xs:string" default="40"/>
-                <xs:attribute name="max-run-seconds" type="xs:string" default="900"/>
-                <xs:attribute name="user-daily-tokens" type="xs:string" default="2000000"/>
+                <xs:attribute name="max-steps" type="xs:string" default="100">
+                    <xs:annotation><xs:documentation>A run's steps (model calls) when its agent sets none; a standard model's
+                        tool calls in a run follow it. An interactive run that reaches it asks the user whether to
+                        continue.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="user-max-steps" type="xs:string" default="400">
+                    <xs:annotation><xs:documentation>The most steps a user's Turns allowed setting (Assist settings) may
+                        give a drawer or terminal run, above or below its agent's; 0 is no ceiling.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="max-run-seconds" type="xs:string" default="1800"/>
+                <xs:attribute name="user-daily-tokens" type="xs:string" default="10000000"/>
                 <xs:attribute name="user-daily-cost" type="xs:string" default="20"/>
                 <xs:attribute name="approval-ttl-minutes" type="xs:string" default="30"/>
                 <xs:attribute name="lease-seconds" type="xs:string" default="60"/>
@@ -1904,6 +1910,33 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="request-state-key" type="xs:string"/>
                 <xs:attribute name="approval-wait" type="xs:string" default="20"/>
                 <xs:attribute name="max-direct-tools" type="xs:string" default="40"/>
+                <xs:attribute name="oauth-enabled" type="boolean-expandable" default="false"><xs:annotation><xs:documentation>
+                    Serve OAuth 2.1 for the MCP server (docs/ai/MCP.md "OAuth"): the protected resource and authorization
+                    server metadata, client registration, the consent page /oauth/mcp/authorize and the token endpoint;
+                    off (or with the server off) they answer 404. Read on each request. Set public-url in production (the
+                    issuer and resource are the request's Host without it); OAuth stays off when public-url has a path.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="oauth-access-minutes" type="xs:string" default="60"><xs:annotation><xs:documentation>
+                    How long an access token (a UserLoginKey of scope mcp) lasts.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="turn-minutes" type="xs:string" default="30"><xs:annotation><xs:documentation>
+                    How long a remote chat member's turn lasts from the message that woke it: it replies (chat_reply) and
+                    asks for approvals in its room until then (docs/ai/Assist.md "Remote members"). Read on each
+                    call.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="turn-replies" type="xs:string" default="3"><xs:annotation><xs:documentation>
+                    The replies a remote chat member may post in one turn; the last closes it.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="oauth-refresh-days" type="xs:string" default="30"><xs:annotation><xs:documentation>
+                    How long a grant's refresh tokens last from the code's exchange: the grant's hard end, not moved by a
+                    refresh.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="oauth-code-seconds" type="xs:string" default="60"><xs:annotation><xs:documentation>
+                    How long an authorization code may wait for its exchange (at most 600).</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="oauth-registration" default="open"><xs:annotation><xs:documentation>
+                    Which clients are taken: open, dynamic registration (RFC 7591) and Client ID Metadata Documents;
+                    cimd-only, metadata documents alone; off, neither (the clients registered before stay).</xs:documentation></xs:annotation>
+                    <xs:simpleType><xs:restriction base="xs:token"><xs:enumeration value="open"/><xs:enumeration value="cimd-only"/>
+                        <xs:enumeration value="off"/></xs:restriction></xs:simpleType></xs:attribute>
+                <xs:attribute name="oauth-redirect-hosts" type="xs:string" default="claude.ai"><xs:annotation><xs:documentation>
+                    The hosts, comma separated, a client's https redirect URI may name; empty for none. A redirect URI to
+                    loopback (127.0.0.1, [::1], localhost; Claude Code and other clients on the user's computer) is always
+                    taken.</xs:documentation></xs:annotation></xs:attribute>
             </xs:complexType></xs:element>
             <xs:element name="gateway" minOccurs="0"><xs:complexType>
                 <xs:annotation><xs:documentation>The OpenAI-compatible gateway at /llm/v1 (docs/ai/Gateway.md), off by
@@ -2637,7 +2670,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="edit-window-minutes" type="non-neg-int-expandable" default="1440"/>
             <xs:attribute name="link-previews" type="boolean-expandable" default="true"/>
             <xs:attribute name="link-preview-service" type="xs:string"/>
-            <xs:attribute name="agent-entry-services" type="xs:string" default="org.moqui.agent.AgentServices.handle#ChatMessage"/>
+            <xs:attribute name="agent-entry-services" type="xs:string" default="org.moqui.agent.AgentServices.handle#ChatMessage,org.moqui.agent.RemoteAgentServices.deliver#ChatTurn"/>
             <xs:attribute name="held-overdue-days" type="non-neg-int-expandable" default="7"/>
             <xs:attribute name="schedule-user-per-run" type="non-neg-int-expandable" default="20"/>
             <xs:attribute name="groupme-node-max" type="non-neg-int-expandable" default="50"/>
@@ -2946,6 +2979,7 @@ along with this software (see the LICENSE.md file). If not, see
                     <xs:attribute name="failure-limit" type="xs:string" default="3"><xs:annotation><xs:documentation>Failed requests in a row that pause a presenter.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="external-allow" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of the only domains reachable; empty allows every public one.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="external-block" type="xs:string" default=""><xs:annotation><xs:documentation>With external sites on, a comma list of domains refused.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="mcp-hold-minutes" type="xs:string" default="5"><xs:annotation><xs:documentation>An MCP client's hold on a presenter (the present tool) is let go after this long with no call of it.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
                 <xs:element minOccurs="0" name="captions"><xs:complexType>
                     <xs:attribute name="enabled" type="xs:string" default="false"/>

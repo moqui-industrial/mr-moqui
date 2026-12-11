@@ -354,9 +354,20 @@ complete_task() {
         android) filter_prefix "$cur" emulator init dev build --release --phone --no-speech --window ;;
         test-all | test-apps | test-framework) filter_prefix "$cur" --lite --debug --release --enterprise --nobuild ;;
         test-clients) filter_prefix "$cur" client tauri mobile desktop --nobuild ;;
+        test-baseline) filter_prefix "$cur" --record ;;
         accept) filter_prefix "$cur" $(spec_components test/acceptance "${COMPONENT_SETS[@]}") --spec --junit \
             --lite --debug --release --enterprise --nobuild ;;
         accept-all) filter_prefix "$cur" --junit --lite --debug --release --enterprise --nobuild ;;
+        release-audit) filter_prefix "$cur" --version ;;
+        release-test)
+            case $prev in
+                --dir) echo @dirs; return ;;
+                --skip) filter_prefix "$cur" $RELEASE_TEST_STEPS; return ;;
+            esac
+            filter_prefix "$cur" --version --skip --dir --lite --debug --release --enterprise --nobuild
+            ;;
+        release-version) filter_prefix "$cur" --check $(component_names_local) ;;
+        release-tag) filter_prefix "$cur" --version --push --sign ;;
         autodoc)
             case $prev in
                 --out | --templates | --project | --java) echo @dirs; return ;;

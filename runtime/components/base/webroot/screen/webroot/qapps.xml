@@ -172,11 +172,11 @@ along with this software (see the LICENSE.md file). If not, see
         <default-response type="none"/>
     </transition>
     <transition name="revokeClientDevice" method="post">
-        <parameter name="loginKey" required="true"/>
+        <parameter name="loginKey" required="true"/><parameter name="grantId"/>
         <actions><script><![CDATA[
             if (!ec.user.userId) ec.web.sendJsonError(401, ec.l10n.localize('Authentication required'))
             else {
-                ec.service.sync().name('org.moqui.impl.UserServices.revoke#UserDeviceKey').parameters({loginKey: loginKey}).disableAuthz().call()
+                ec.service.sync().name('org.moqui.impl.UserServices.revoke#UserDeviceKey').parameters({loginKey: loginKey, grantId: grantId}).disableAuthz().call()
                 if (ec.message.hasError()) ec.web.sendJsonError(400, ec.message.errorsString)
                 else ec.web.sendJsonResponse({revoked: true})
             }
@@ -611,6 +611,8 @@ along with this software (see the LICENSE.md file). If not, see
         // plans/archive/Terminal-Fancy.md §10), before the client, which registers its components, and before Assist,
         // which floats
         footer_scripts.add('/js/WebrootFloats.js')
+        // speech in the page (moqui.speech): Assist's dictation is sent to the server as a 16 kHz WAV made here
+        footer_scripts.add('/js/WebrootSpeech.js')
         // Assist: the drawer, its store, transport and follow (moqui.assist), before the client, which registers its components
         footer_scripts.add('/js/WebrootAssist.js')
         // the Constitution's reading view, reference dialog and the drawer's Rules pane (moqui.constitution)

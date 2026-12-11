@@ -407,12 +407,21 @@ impl DeviceSpeech {
         let Response::Transcript(transcript) = response else {
             return Err(format!("The model {} did not answer a transcript", entry.id));
         };
+        let millis = elapsed_ms(started);
+        let text = transcript.full_text().trim().to_string();
+        // the time of each, for how a device keeps up (the first after a load includes loading the model)
+        tracing::info!(
+            "Speech on this device: {} transcribed {audio_ms} ms of audio in {millis} ms (RTF {:.2}), {} characters",
+            entry.id,
+            ratio(millis, audio_ms),
+            text.chars().count()
+        );
         Ok(Transcribed {
             model: entry.id.clone(),
-            text: transcript.full_text().trim().to_string(),
+            text,
             language: transcript.language,
             audio_ms,
-            millis: elapsed_ms(started),
+            millis,
         })
     }
 
@@ -422,6 +431,28 @@ impl DeviceSpeech {
     ///
     /// No model is downloaded, the text is empty or too long, the voice is not the model's, or the model failed.
     pub fn speak(&self, text: &str, voice: Option<&str>) -> Result<Spoken, String> {
+        let mut pcm = Vec::new();
+        let mut spoken = self.speak_frames(text, voice, &mut |frame| {
+            pcm.extend_from_slice(frame);
+            true
+        })?;
+        spoken.pcm = pcm;
+        Ok(spoken)
+    }
+
+    /// `text` spoken as [`Self::speak`] speaks it, each frame of 24 kHz samples given to `on_frame` as the model makes
+    /// it (the first within a fraction of a second, so a reading plays as it is made); `on_frame` returning false stops
+    /// the model, the reading ending with what was made. The answer's `pcm` is empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::speak`].
+    pub fn speak_frames(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        on_frame: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<Spoken, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("There is no text to read".to_string());
@@ -439,7 +470,7 @@ impl DeviceSpeech {
             }
         }
         let started = Instant::now();
-        let mut pcm = Vec::new();
+        let mut samples = 0_u64;
         let mut first_millis = None;
         let response = self.call(
             entry,
@@ -451,7 +482,8 @@ impl DeviceSpeech {
             &mut |chunk| {
                 if let Chunk::Frame { pcm: frame, .. } = chunk {
                     first_millis.get_or_insert_with(|| elapsed_ms(started));
-                    pcm.extend_from_slice(&frame);
+                    samples += frame.len() as u64;
+                    return on_frame(&frame);
                 }
                 true
             },
@@ -459,10 +491,19 @@ impl DeviceSpeech {
         if !matches!(response, Response::Spoken { .. }) {
             return Err(format!("The model {} did not answer speech", entry.id));
         }
+        let millis = elapsed_ms(started);
+        let audio_ms = (samples * 1000) / u64::from(SPEAK_RATE);
+        tracing::info!(
+            "Speech on this device: {} read {} characters as {audio_ms} ms of audio in {millis} ms (RTF {:.2}), the first audio at {} ms",
+            entry.id,
+            text.chars().count(),
+            ratio(millis, audio_ms),
+            first_millis.map_or_else(|| "none".to_string(), |first| first.to_string())
+        );
         Ok(Spoken {
             model: entry.id.clone(),
-            pcm,
-            millis: elapsed_ms(started),
+            pcm: Vec::new(),
+            millis,
             first_millis,
         })
     }
@@ -537,6 +578,11 @@ impl DeviceSpeech {
         let on = held_on(engine.config().engine, engine.config().device);
         let mut spec = ModelSpec::from_catalog(entry, &self.store, script, on).map_err(|error| error.to_string())?;
         spec.lib_roots = vec![self.scripts.clone()];
+        // a model that keeps up only on some devices (the catalog's keeps_up_on: Qwen3-TTS on the CPU on a Mac, at q8_0)
+        // runs on the CPU where `auto` would pick a GPU it does not keep up on, as a family binding on a server does
+        if engine.config().device == DeviceKind::Auto && !entry.keeps_up_on(auto_class(engine.config().engine)) {
+            spec.device = Some(DeviceKind::Cpu);
+        }
         Ok(spec)
     }
 
@@ -993,6 +1039,31 @@ fn said(error: &SessionError) -> String {
     error.to_string()
 }
 
+/// The device class (as the catalog's `keeps_up_on` names them) of what `auto` opens on `engine`, `None` when it opens
+/// nothing.
+fn auto_class(engine: moqui_ml::device::Engine) -> Option<&'static str> {
+    let device = moqui_ml::device::device(engine, DeviceKind::Auto).ok()?;
+    let kind = if device.is_cuda() {
+        DeviceKind::Cuda(0)
+    } else if device.is_metal() {
+        DeviceKind::Metal(0)
+    } else {
+        DeviceKind::Cpu
+    };
+    let name = if engine == moqui_ml::device::Engine::Burn {
+        "burn"
+    } else {
+        "candle"
+    };
+    moqui_ml::store::need::device_class(name, kind)
+}
+
+/// `millis` of work per millisecond of audio: the real-time factor, under 1 when it keeps up.
+#[allow(clippy::cast_precision_loss)]
+fn ratio(millis: u64, audio_ms: u64) -> f64 {
+    millis as f64 / audio_ms.max(1) as f64
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -1014,6 +1085,22 @@ pub fn pcm16_base64(text: &str) -> Result<Vec<f32>, String> {
 pub fn wav16_base64(pcm: &[f32], rate: u32) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(wav16(pcm, rate))
+}
+
+/// Speech for the page as it is made: `pcm` as 16-bit little-endian samples (clipped), in base64.
+pub fn pcm16_le_base64(pcm: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = pcm
+        .iter()
+        .flat_map(|sample| sample_i16(*sample).to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A sample in [-1, 1] as 16 bits, clipped.
+#[allow(clippy::cast_possible_truncation)]
+fn sample_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
 /// 16-bit little-endian samples as samples in [-1, 1]; an odd last byte is dropped.

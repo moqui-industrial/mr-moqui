@@ -310,8 +310,13 @@ the app's executable and the sidecar ([Built-In-Models, The helper process](../a
 - **Commands** (the shell's alone, with its nonce, `moquiDesktop.speech`; `moqui_client_tauri::speech`):
   `speech_models` (`list`, `download`, `cancel`, `remove`: `{built, models}`, each model's id, mode, name, size,
   state, licence, attribution and voices, never a path), `speech_transcribe` (16-bit 16 kHz mono samples in base64, at
-  most 5 minutes, and a language: `{text, language, model, audioMs, millis}`) and `speech_speak` (a text of at most 2,000
-  characters and a voice of the model's: a 24 kHz WAV in base64). A build without the feature answers `built: false`.
+  most 5 minutes, and a language: `{text, language, model, audioMs, millis}`), `speech_speak` (a text of at most 2,000
+  characters and a voice of the model's: a 24 kHz WAV in base64) and `speech_speak_stream` (the same, each piece of
+  audio, 16-bit 24 kHz samples in base64, sent on a Tauri channel as the model makes it, so the first words play in
+  about 0.2 s; `moquiDesktop.speech.speakStream`, stopped by `speech_speak_stop` with the page's id). A build without
+  the feature answers `built: false`. A model the catalog says keeps up only on some devices (`keeps_up_on`: Qwen3-TTS
+  on the CPU on a Mac, at `q8_0`) runs on the CPU where `auto` would pick a GPU it does not keep up on, as a family
+  binding on a server does.
 - **`moqui.speech`** (`js/WebrootSpeech.js`, loaded by the shell) picks for each call, in order: this computer's model
   when one of the kind is downloaded; the server's speech, through its gateway's `/llm/v1/audio/transcriptions` and
   `/llm/v1/audio/speech` with the aliases `transcribe` and `speak`, when the client config says the gateway is on
@@ -320,13 +325,31 @@ the app's executable and the sidecar ([Built-In-Models, The helper process](../a
   and it has not refused this session (the host adds the account's key as the
   bearer for those two paths only, `moqui_client::proxy::GATEWAY_SPEECH`); and the browser's speech API only where the
   server's `llm-facade/assist@browser-dictation` allows it (`server.features.speech.browserDictation`, off by default:
-  the audio may go to the vendor). A recording is decoded and resampled in the page to 16 kHz (a WAV for the server), and a
+  the audio may go to the vendor). A recording is decoded and resampled in the page to 16 kHz (a WAV for the server); one
+  with no sound (every sample 0: a microphone not allowed or muted) or nothing over -40 dBFS is not sent, and says so,
+  since a model given silence makes words up. A
   dictation stops at `moqui.speech.maxDictationMs` (just under the device's 5 minutes; a voice note keeps its 10); a
   long text is read a sentence or so at a time, the next made while one plays.
 - **Where it is used:** Chat's composer has Dictate (its text goes into the composer, never sent by itself) and a
   message's menu Read aloud, where the page has `moqui.speech`; the Assist drawer's dictation takes this device's model
   first where the page has one (asked again as the drawer opens and at each Dictate, so a model downloaded meanwhile
-  serves it), and each of Assist's answers has Read aloud (its Markdown read as sentences, without code).
+  serves it), and each of Assist's answers has Read aloud (its Markdown read as sentences, without code). In a
+  browser, with none of these, Assist's answers are read through the drawer's `speak` call, streamed
+  ([Assist](../ai/Assist.md), `POST speak`): `moqui.speech`'s `assist` way, after the gateway and before the browser's
+  own.
+- **Assist in the shell:** the main window has the Assist drawer as the web's shell has it (its button, Mod+J, its
+  canvas over the page), its calls through the account's proxy; the app scheme carries no event stream, so a run's
+  events come by its catch-up, each second. There it dictates and reads aloud with this computer's models, and
+  **listens for its name**: the composer's ear (shown where this computer transcribes) listens on the microphone, its
+  turns cut by level as a call's (`moqui.speech.hear`: -50 dB, a second's pause, at least 300 ms of speech, 300 ms
+  before it, 15 s at most), each transcribed here and dropped unless it begins with the user's name for Assist
+  (`moqui.speech.addressed`, the server's `name::addressed` rules). The request after the name is sent as a turn and
+  its answer read aloud; the name alone opens the drawer for the next words; after a reading a follow-up needs no name
+  for 8 s. The name shows as heard before the turn ends: the turn so far is transcribed at 1 s and 2 s (once it has
+  300 ms of speech), and one that begins with the name says "Heard “Pip”: go on"; the request is still taken from the
+  whole turn. Nothing is heard while something is read aloud and for 0.4 s after (with the browser's echo cancellation),
+  and while it listens the composer says so and the header's button has an ear. Off by default, and off again at a
+  reload. Not in a browser: there every turn would go to the server to be heard.
 
 ## The server's sync contracts
 
@@ -890,7 +913,7 @@ All of these are framework tests in the regression suite, run while working on t
   `-- --ignored --nocapture` and the real models in `runtime/models`, one dictation and one read-aloud timed. `./moq test-clients tauri` runs the commands'
   tests with and without the feature. `moqui test-client webroot --spec WebrootSpeech`: `moqui.speech`'s order of
   choice, a server refusal passed by, the recording sent to the device and to the gateway, and a long text read in
-  pieces.
+  pieces, and a silent recording kept from the model.
 - `moqui test-client webroot --offline`: MoquiLib's drafts and connection, WebrootChat's host outbox and import, its
   notification rules and missed rooms; m-map's package mode (`WebrootMap`) and the offline Maps screen with the shell's
   Maps entry (`ShellMapsOffline`).

@@ -253,14 +253,14 @@ pub(crate) enum Login {
 /// Log the request's user in from its headers, as the A2A and MCP servers take them: `Authorization: Bearer <login
 /// key>` (when `bearer`), HTTP Basic with an app password or a login key as the password (never the account
 /// password), or the `api_key`/`login_key` header (when `api_key`); only over TLS, a believed proxy's https or
-/// loopback. `key_scope` is the server's own key scope (`mcp` for the MCP server): a key made for that server alone
-/// ([`moqui_core::user::get_scoped_key`]) logs in there too, as a `gateway` key does at the gateway.
+/// loopback. A key made for one service alone signs in when it is of `scope` (the MCP server's `mcp` or its OAuth
+/// access token `MCP_KEY_SCOPE`), or when `scope` is None only the account's keys.
 pub(crate) fn log_in(
     factory: &ExecutionContextFactory,
     request: &HttpRequest,
     bearer: bool,
     api_key: bool,
-    key_scope: Option<&str>,
+    scope: Option<&str>,
 ) -> Login {
     use crate::gateway::Credential;
     let authorization = request
@@ -279,9 +279,19 @@ pub(crate) fn log_in(
         return Login::Insecure;
     }
     let by_key = |key: &str| -> Option<Credential> {
-        let account = moqui_core::user::login_user_key(key).is_ok();
-        if !account {
-            moqui_core::user::login_user_key_for(key, key_scope?).ok()?;
+        match scope {
+            Some(s) => {
+                if moqui_core::user::login_user_key_for(key, s).is_err() {
+                    if s == moqui_core::user::MCP_KEY_SCOPE {
+                        if moqui_core::user::login_user_key(key).is_err() {
+                            moqui_core::user::login_user_key_for(key, "mcp").ok()?;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            None => moqui_core::user::login_user_key(key).ok()?,
         }
         moqui_core::user::hash_login_key(key).ok().map(Credential::LoginKey)
     };

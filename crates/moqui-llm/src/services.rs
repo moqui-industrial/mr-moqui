@@ -65,6 +65,7 @@ pub(crate) fn register(map: &mut BTreeMap<&'static str, RustServiceFn>) -> Resul
     super::gateway::register(map)?;
     super::ai_task::register(map)?;
     super::remote::register(map)?;
+    super::remote_member::register(map)?;
     super::constitution::services::register(map)?;
     super::approval::steps::register(map)?;
     super::local::readiness::register(map)?;
@@ -1249,9 +1250,12 @@ fn get_prompt_preview(parameters: &Parameters, facade: &EntityFacade) -> Out {
         .as_ref()
         .map(|target| Estimator::for_model(&target.model))
         .unwrap_or_default();
+    let assumed = super::int_of(&agent, "minContextWindow")
+        .filter(|tokens| *tokens > 0)
+        .and_then(|tokens| u64::try_from(tokens).ok());
     let window = match &target {
-        Some(target) => Window::for_model(&target.model, None, target.reasoning != ReasoningLevel::None),
-        None => Window::for_model(&super::conf::ModelConf::new("default", "", ""), None, false),
+        Some(target) => Window::for_agent(&target.model, None, target.reasoning != ReasoningLevel::None, assumed),
+        None => Window::for_agent(&super::conf::ModelConf::new("default", "", ""), None, false, assumed),
     };
     let preview = prompt::preview(&prefix, &tail, &estimator, &window);
     let size = |part: &prompt::PartSize| {
