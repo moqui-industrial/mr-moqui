@@ -125,6 +125,17 @@ impl Meta {
             .is_some_and(|url| !url.is_null())
     }
 
+    /// Whether the client renders MCP Apps: `extensions["io.modelcontextprotocol/ui"].mimeTypes` names
+    /// `text/html;profile=mcp-app` in its capabilities.
+    pub fn mcp_apps(&self) -> bool {
+        self.client_caps
+            .get("extensions")
+            .and_then(|extensions| extensions.get(super::apps::EXTENSION))
+            .and_then(|ui| ui.get("mimeTypes"))
+            .and_then(Json::as_array)
+            .is_some_and(|types| types.iter().any(|mime| mime.as_str() == Some(super::apps::MIME)))
+    }
+
     /// The client's name, for the conversation a write is shown in.
     pub fn client_name(&self) -> String {
         self.client_info
@@ -556,7 +567,16 @@ pub fn serve(factory: &Arc<ExecutionContextFactory>, request: &HttpRequest) -> A
     if rpc.method == "server/discover" {
         return Answer::Reply(result_reply(&rpc.id, discover(factory)));
     }
-    if !matches!(rpc.method.as_str(), "tools/list" | "tools/call") {
+    if !matches!(
+        rpc.method.as_str(),
+        "tools/list"
+            | "tools/call"
+            | "prompts/list"
+            | "prompts/get"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+    ) {
         return Answer::Reply(
             McpError::new(404, code::METHOD_NOT_FOUND, format!("Method not found: {}", rpc.method))
                 .reply(Some(&rpc.id)),
@@ -566,11 +586,19 @@ pub fn serve(factory: &Arc<ExecutionContextFactory>, request: &HttpRequest) -> A
         Ok(caller) => caller,
         Err(error) => return Answer::Reply(error.reply(Some(&rpc.id))),
     };
-    match rpc.method.as_str() {
-        "tools/list" => Answer::Reply(match super::tools::list(factory, &caller, &rpc.params) {
+    let now = |answered: Result<Json, McpError>| {
+        Answer::Reply(match answered {
             Ok(result) => result_reply(&rpc.id, result),
             Err(error) => error.reply(Some(&rpc.id)),
-        }),
+        })
+    };
+    match rpc.method.as_str() {
+        "tools/list" => now(super::tools::list(factory, &caller, &rpc.params, &rpc.meta)),
+        "prompts/list" => now(super::prompts::list(factory, &caller, &rpc.params)),
+        "prompts/get" => now(super::prompts::get(factory, &caller, &rpc.params)),
+        "resources/list" => now(super::resources::list(factory, &caller, &rpc.params)),
+        "resources/templates/list" => now(super::resources::templates(factory, &rpc.params)),
+        "resources/read" => now(super::resources::read(factory, &caller, &rpc.params)),
         _ => {
             let id = rpc.id.clone();
             match super::tools::call(factory, &caller, &rpc.params, &rpc.meta) {
@@ -597,7 +625,7 @@ pub fn instructions(factory: &ExecutionContextFactory) -> String {
     }
 }
 
-/// `server/discover`: the versions, the capabilities (tools only) and the instructions, the same for every caller.
+/// `server/discover`: the versions, the capabilities (tools, prompts and resources) and the instructions, the same for every caller.
 pub fn discover(factory: &ExecutionContextFactory) -> Json {
     let mut result = Map::new();
     result.insert("resultType".to_string(), json!("complete"));
@@ -605,7 +633,10 @@ pub fn discover(factory: &ExecutionContextFactory) -> Json {
         "supportedVersions".to_string(),
         json!(super::supported_versions(factory)),
     );
-    result.insert("capabilities".to_string(), json!({"tools": {}}));
+    result.insert(
+        "capabilities".to_string(),
+        json!({"tools": {}, "prompts": {}, "resources": {}}),
+    );
     let instructions = instructions(factory);
     if !instructions.is_empty() {
         result.insert("instructions".to_string(), json!(instructions));

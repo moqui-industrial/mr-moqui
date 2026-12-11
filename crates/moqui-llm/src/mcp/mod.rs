@@ -47,8 +47,12 @@
 //! tokens are keys of the `mcp` scope, which only this login takes, and a 401 names the protected resource metadata
 //! ([`www_authenticate`]).
 
+pub mod apps;
 pub mod client;
+pub(crate) mod lists;
 pub mod oauth;
+pub mod prompts;
+pub mod resources;
 pub mod server;
 pub mod state;
 pub mod tools;

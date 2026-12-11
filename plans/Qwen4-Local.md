@@ -1,0 +1,365 @@
+# Qwen4-35B-A3B on the built-in engine
+
+Status 2026-12-11: the spike's S0 to S2 are done. On candle (at moqui's fork) the whole text model runs on the CPU
+and on one 16 GB GPU with the rest of the experts on the CPU, and it agrees with llama.cpp. The user's decision that
+day: commit to this path for the 30B class Assist model
+([Future-Plans, Machine learning](Future-Plans.md#machine-learning)). Next is S3 (§4), closing the speed gap to
+llama.cpp, then the engine (§5).
+
+## 1. The model
+
+Qwen4-35B-A3B (`qwen4exp` in a GGUF; transformers' `qwen4_moe`) has 35B parameters in the body, about 3.3B of them
+active per token. Beside the body is a table of 20.5B parameters, the n-gram "engram". Its parts:
+
+- 40 layers. 30 use Gated DeltaNet linear attention and 10 use full attention, every fourth layer. The full attention
+  is QSA: a block indexer picks at most 2048 cached tokens per query, so up to that context dense attention is exact.
+- Hyper-connections: the residual is 4 streams of 2048, mixed before each block by a low-rank (256) gated residual,
+  with no layer norms.
+- Experts: 256 routed experts, 8 per token, plus one shared expert, each 512 wide.
+- The per-layer n-gram embedding (PLE), before the second layer: 16 rows of 128 per token, hashed from the last two
+  and three tokens into the engram, gated into each stream and passed through a dilated convolution.
+- One MTP layer, not used yet.
+
+The references are cloned in `../3p_other`:
+- transformers' `qwen4_moe`;
+- llama.cpp's `src/models/qwen4exp.cpp`, which the GGUF's layout follows;
+- Basalt (MIT), which runs Qwen4 natively with expert tiering and an O_DIRECT engram;
+- Strata (Apache-2.0), whose GLM-5.3 has the same parts.
+
+## 2. Files and hardware
+
+- The files are Unsloth's GGUFs. The UD-Q4_K_XL body (24.7 GB) uses K-quants and Q8_0, with the token embedding at
+  IQ4_NL. The engram shard (11.5 GB, IQ4_NL) is the same file for every quantization.
+- The reference box has an RTX 5070 Ti (16 GB, PCIe 5 x8), an RTX 5060 Ti (16 GB, in a gen3 x4 slot), 60 GB of RAM
+  and a Ryzen 9 9900X.
+- One card with the remaining experts on the CPU decodes within 5% of the model split across both cards (llama.cpp:
+  110 against 115 tok/s on the IQ4_NL file).
+- On the Q4_K_XL file, 18 layers' experts on the CPU is the least that fits in 16 GB.
+
+## 3. The spike (S0 to S2)
+
+- **S0, candle.** candle is at moqui's fork, branch `moqui/0.11.1` ([Build-Test, Forks](../docs/Build-Test.md#forks)):
+  - the IQ4_NL and IQ4_XS quantizations;
+  - Q8_0 weights kept off the x86 repack path, which quantized their activations at Q8_K: the hyper-connection
+    projections came out 1-3% off ggml's;
+  - a CPU path for `indexed_moe_forward`.
+- **S1, the model on the CPU** (`crates/moqui-ml/src/ops/qwen4`):
+  - one block per part, each checked by unit tests against scalar references, and the n-gram hash against rows
+    computed by transformers' algorithm;
+  - the opt-in `tests/qwen4.rs` feeds llama.cpp's CPU greedy tokens on two prompts and finds each one our first
+    choice;
+  - the top 5 log probabilities are within 0.18 (llama.cpp's own CPU and GPU runs differ by up to 0.11);
+  - `forward_traced` and `trace_against_llama_cpp` diff the layers against a `llama-eval-callback` dump.
+- **S2, one GPU.** `Placement` puts the dense weights, the state and the experts of the later layers on the GPU, and
+  the first layers' experts on the CPU. Experts are stacked on both devices and run by `indexed_moe_forward`.
+  - Layers with GPU experts route on the GPU. Layers with CPU experts copy their input to the host once, while the
+    shared expert runs on the GPU.
+  - Measured on the 5070 Ti with 18 CPU layers and `RAYON_NUM_THREADS=6`, against llama.cpp on the same file and
+    split:
+
+    | | Ours | llama.cpp |
+    |---|---:|---:|
+    | Decode | 42 tok/s | 92 tok/s |
+    | Prefill, 512 tokens | 182 tok/s | 1,329 tok/s |
+
+  - Spinning rayon workers starve the thread that launches the kernels, so fewer threads are faster.
+  - A token's time, synchronized at each block:
+
+    | Span | ms/token |
+    |---|---:|
+    | CPU experts | 10.2 |
+    | Gated DeltaNet | 5.9 |
+    | GPU experts | 4.0 |
+    | Hyper-connection mixes | 1.9 |
+    | Attention | 1.5 |
+
+  - The GPU's own kernels take about 10 ms per token; the rest is per-kernel launch and host overhead.
+
+## 4. S3: closing the gap
+
+In order of expected gain. Each step is measured with `decode_on_cuda` (`MOQUI_QWEN4_PROFILE`, `MOQUI_QWEN4_PREFILL`; a
+prompt on the CPU alone with `prefill_on_cpu`),
+and is kept only if `agrees_with_llama_cpp` and `agrees_on_cuda` still pass.
+
+1. **A fused Gated DeltaNet kernel. Done 2026-12-11.** `candle_nn::gated_delta_net`, in the fork, is one launch per
+   layer, however many tokens. It does the L2 norms, beta and the decay, the delta rule and the gated output norm; the
+   convolution stays as the engine's operations, because two value heads share a key head's channels.
+   - On the 5070 Ti it cut the linear attention from 5.9 to 2.7 ms per decoded token, and from about 1.5 s to 60 ms
+     for a 512-token prompt. Decode went from 42 to 45 tok/s.
+   - Prefill went only from 182 to 216 tok/s: 2.0 of a 512-token prompt's 2.4 s is the CPU experts, which run each
+     (token, expert) pair against the expert's rows. That makes step 4's prefill part streaming those experts'
+     weights to the GPU for a large batch, as llama.cpp does (about 9 GB over PCIe 5 x8 in about 0.4 s).
+   - The decode is sensitive to rounding. The same tokens fed whole or one at a time move the logits by up to 1.7,
+     starting from a 0.001 difference in a router between 9-row and 1-row matmuls that the hyper-connection gates
+     grow, so near ties go either way. `agrees` therefore asks for llama.cpp's token within 0.15 of our best on 80% of
+     the steps, and within 1.0 on every step but its known ties.
+2. **Fused hyper-connection kernels. Done 2026-12-11.** `candle_nn::hyper_connection` in the fork has `hc_norm` (the
+   per-stream norm, also used by PLE), `hc_mix` (the gate's sigmoid and the mean over the streams) and `hc_combine`
+   (the write-back). The two quantized projections stay on candle's matmul kernels.
+   - The mixes and write-backs went from about 2.6 to 1.6 ms per decoded token, and decode reached 50 to 55 tok/s.
+   - The CPU experts (10 ms of a token's 21) are now half of the decode.
+   - The CPU check's first-step top-5 difference has crept from 0.18 to 0.29 over steps 1 and 2 (its bound is 0.3)
+     as summation orders change.
+3. **CUDA graphs, measured 2026-12-11 and deferred.** After steps 1 and 2 a decoded token (19 layers' experts on the
+   CPU, 17 ms) is about 2,400 kernels:
+   - the GPU's kernels take 6.9 ms, of which the dense Q8_0 projections are 3.0 ms (412 matvecs reading about
+     1.85 GB, about 68% of the card's bandwidth);
+   - the CPU experts take 8.7 ms, with the GPU idle meanwhile;
+   - launch gaps are about 1.6 ms, the most graphs could recover. Getting it needs fixed-shape attention (a fixed
+     cache with a mask), the positions and rotary angles on the device, and stable addresses for inputs and outputs.
+
+   Done after that, 2026-12-11: `candle_nn::fused` in the fork. Its ops are `causal_conv1d` (DeltaNet's and PLE's
+   convolutions), `topk_softmax` (routing), `silu_mul`, `silu_scaled_prefix` (the mixes' low rank; the inject weights'
+   1/hc moved into `hc_combine`), `weighted_sum` (the experts' outputs) and `add_gated` (the shared expert's gate and
+   add).
+   - Decode is now 62.7 tok/s: the DeltaNet layers went 2.7 → 2.0 ms per token and the GPU experts 3.2 → 2.5 ms.
+   - The attention layers came next, the same day: `qk_norm_rope`, `kv_write` (into a cache preallocated for the
+     context) and `attention_gated` (an online softmax over the cache with the gate). That is about 11 launches a
+     layer where there were about 30.
+     - The attention layers went 1.6 → 0.8 ms per token. Decode is about 67 tok/s with 19 or 20 CPU layers, and
+       a 512-token prefill is 483 tok/s with 20.
+     - With the cache allocated up front, a 512-token prompt no longer fits beside 19 CPU layers. The planner, which
+       counts the cache, picks 20.
+   - The CPU check's first-step bound is now 0.8, set from our own noise. The same prompt fed whole or a token at a
+     time moves those log probabilities by up to 0.67 on the CPU: a near tie between a router's 8th and 9th experts
+     goes either way, and the layers after grow it. The fused attention's layer-by-layer differences from llama.cpp
+     are the size they were.
+
+   For this split the floors are about 3 ms for the GPU and 4.8 ms for the CPU experts (285 MB at about 60 GB/s), so
+   the ceiling is about 125 tok/s, against llama.cpp's 92 and our 58. The levers, larger than graphs:
+   - an AVX-512 VNNI kernel for the CPU experts (bigger work chunks for rayon made no difference: the pass is bound by
+     memory);
+   - fewer, larger GPU kernels for what remains (the convolution before the delta rule, attention's rotary and gate,
+     the routing);
+   - the second GPU for the experts the CPU holds now.
+4. **Faster CPU experts.**
+   - *Prompts, done 2026-12-11.* A call of 32 tokens or more runs every layer's experts through candle-nn's grouped
+     `moe_gemm_gguf`: each expert's rows read once for all the tokens that chose it, on f16 tensor cores. Layers whose
+     experts the CPU holds copy their three tensors (about 0.5 GB) to the GPU for the call, as llama.cpp does; each
+     layer keeps a router on the GPU and one on the CPU.
+     - 512-token prefill went from 216 to 514 tok/s, against llama.cpp's 1,329.
+     - What is left: the copies run at about 26 GB/s (PCIe 5 x8's practical limit), so 19 layers cost about 0.36 s a
+       prompt. llama.cpp overlaps them with compute on a second stream; candle has one stream per device.
+     - candle's WMMA grouped kernel reaches only about 3.4 TFLOPS: 2.5 ms for a Q4_K projection of 512 tokens.
+       llama.cpp's `mul_mat_id` on mmq is the one to port.
+   - *Decode, done 2026-12-11.* The experts' matmuls read at about 44 GB/s from memory (an earlier probe's 84 GB/s was
+     the CPU's L3 holding the same experts); around them small candle CPU ops took about 0.13 ms a layer.
+     - The fork's `QTensor::moe_swiglu_cpu` runs gate, up, SwiGLU, down and the weighted sum over plain buffers, and
+       the host's router is a `Linear` on the engine's few-rows path.
+     - The CPU experts went from 10.1 to 8.7 ms per decoded token, and decode reached 58 tok/s.
+     - An AVX-512 VNNI kernel for the indexed matmul is what is left there.
+   - `RAYON_NUM_THREADS` 6 or 12 is faster than 24 when a GPU is in use.
+   - *AVX-512, measured 2026-12-11.*
+     - The AVX2 dot products of the K-quants already reach the memory's speed with six threads (65-70 GB/s, against
+       67 GB/s for a plain read), and Q8_0's does at six threads too. So VNNI kernels would not speed up a
+       memory-bound matvec.
+     - Qwen4's fused CPU expert pass runs at 0.28 ms a layer (54 GB/s) alone. Its span in decode, 0.44 ms, is the
+       rest: the host's routing, the copies and the wait on the GPU.
+     - What AVX-512 did pay for was Q8_0. Taking Q8_0 off the repack path had cost every Q8_0 model's batched CPU
+       work: Qwen3-1.7B-Q8_0's prompt fell from 523 to 66 tok/s, and an ASR model's real-time factor went from 0.10
+       to as much as 1.6.
+     - The fork's repack path now quantizes Q8_0's activations at Q8_0 (a scale per 32, as ggml) for a new 512-bit
+       kernel. The Qwen3 Q8_0 prompts run at 381, 174 and 133 tok/s (1.7B, 4B, 8B; the imprecise kernel's were 523,
+       204 and 145), and the ASR real-time factor is 0.11 to 0.13.
+     - Qwen4 on the CPU uses it for its Q8_0 projections, and its first-step check came in at 0.23.
+     - Left: the repack path keeps its tiles beside the blocks (8B Q8_0 at 31 GB resident; Future-Plans).
+   - *CPU prompts, measured 2026-12-11.* A 512-token prompt on the CPU alone went from 24 tok/s to 206-216. llama.cpp's
+     best here is 166, at 12 threads; at 24 it falls to 25. Where the time had gone, and what changed:
+     - The fork's CPU paths of the fused ops ran one row at a time: the delta rule took 14 of the 21.6 s, attention
+       2.5. They now run a prompt's rows on the pool. The delta rule goes in blocks of 32 value columns of a head, its
+       state in L1, with an AVX2 copy chosen at run time (mr-moqui builds generic x86-64): 4.5 ms a layer at 512
+       tokens.
+     - The hyper-connection projection is 260 rows, not a multiple of 16, so it missed the repack path: 20 ms a mix.
+       The fork's 512-bit kernels now take a partial last tile: 2.1 ms.
+     - The experts (`moe_x86` in the fork) go expert by expert from 4 tokens. Each row is unpacked once into a layout
+       shared with the activations, four `vpdpbusd` a superblock, and swept a few tokens at a time so the activations
+       stay in L1. Gate and up run in the same tasks and write the SwiGLU. The down projection's tasks each take a
+       slice of the output's rows for every expert and add into the output, so no (token, choice) buffer is written,
+       page-faulted and summed. 40 ms a layer to 15.5.
+     - The rest of a 2.5 s prompt: the delta-rule layers 0.73 s (projections, convolution, rule), the MoE layers' other
+       work 0.5 s (the f32 router, the shared expert), the hyper-connection mixes 0.5 s and attention 0.22 s.
+   - *GPU prompts with experts on the CPU.* Running the CPU-held experts' prompt tokens on the CPU, where the fork has
+     the kernel (`QTensor::moe_swiglu_cpu_prompt_kernel`), beats copying them up for the grouped GEMM. With 20 layers
+     on the CPU, a 512-token prompt went from 482 tok/s to 655-665, and the default placement from 462 to 590.
+     - A prompt wants all 24 threads, but a decode step's CPU experts lose with them: 43 tok/s against 67 on 6.
+     - So a decode step beside a GPU runs on a pool of its own. `PlacementConfig::cpu_decode_threads` sets its size,
+       by default a quarter of the logical CPUs. Prompts use the global pool. Decode is 65-69 tok/s.
+     - Left: the plan still reserves room to copy a CPU layer up for a prompt (0.5 GB), which the CPU kernel makes
+       unneeded where it applies. That room would hold one more layer's experts on the GPU.
+   - *CPU, second round, measured 2026-12-11.* At the engine's thread count (the physical cores, 12 here; tests
+     without `RAYON_NUM_THREADS` run rayon on all 24 but candle's barrier pool on 12), a 512-token prompt on the CPU
+     alone runs at 235-251 tok/s and decode at 13.8-15.4 tok/s, against llama.cpp's 166 and 16.7 here. Beside the
+     GPU, with 20 layers' experts on the CPU, a prompt runs at 750 tok/s at 12 threads (486 copying them up), and
+     decode at 71-73.
+     - Activations were quantized value by value through `roundf`, a library call in the generic x86-64 build. The
+       fork's AVX2 quantizers give the same bytes. The 8192-wide hyper-connection projection went from 2.3 ms to 1.4,
+       and every CPU model's prompt and decode gained: Qwen3-4B-Q4_K_M went from 204 to 229 tok/s for a prompt and
+       15.7 to 17.2 decoding.
+     - The experts: rows unpack straight to the lane layout, and the down projection no longer divides by `topk` for
+       every product. 16.6 ms a layer to 14.1, near the memory's bound (the weights at about 40 GB/s).
+     - Attention takes a key-value head's group of query heads as a task. The convolution runs tap by tap. The delta
+       rule runs one token on the calling thread, each head in place.
+     - Decode needs few threads. A pool of 24 threads across SMT siblings, in rayon's pool or candle's barrier pool,
+       made a CPU decode step take 96-265 ms. Decode on the CPU alone now uses the decode pool as well (6 threads):
+       64-65 ms a token against 68 on the 12 cores.
+     - Tried and dropped: 8 rows a tile pass in the 512-bit repack kernels (no change on one thread), larger decode
+       tasks, and glibc's trim thresholds.
+     - Left for decode: about 2.8 GB of weights a token, read at about 42 GB/s. llama.cpp manages about 47; the gap is
+       the serial stretches between parallel ops.
+   - *The copy room and decode, 2026-12-11.*
+     - The plan reserved room to copy a CPU layer up for a prompt. Removing it where the CPU kernel applies
+       (`ModelSizes::cpu_prompts`) made the default placement run out of memory. The room had been covering a leak:
+       the convolution and delta-rule states were views of their op's whole output buffer, so each delta-rule layer
+       held a prompt's outputs (1.26 GiB after a 512-token prompt, 2.4 MiB a token). The fork now gives a state its
+       own buffer.
+     - A prompt now leaves 0.20 GiB behind: the kernels' modules and the libraries' workspaces, which the plan counts
+       as `RUNTIME`. The default placement keeps 19 layers' experts on the CPU instead of 20, with 1.4 GB spare at the
+       prompt's peak. The test now shows the device memory the weights, state and prompt take.
+     - CPU decode went from 64-68 ms a token to 61, level with llama.cpp's 60:
+       - the router logits for a decode step run on the pool (the f32 product of one row ran on one thread);
+       - the delta rule runs a head a task;
+       - the convolution's one-token path and its state rows lost a value-by-value closure;
+       - expert tasks are sized by bytes.
+     - Against the ~44 ms the weights take to read, what remains is spread across every op: about 5 ms in the
+       delta-rule layers, 6 in the MoE layers, 1.6 in the mixes. Closing it would take overlapping one op's weight
+       stream with the next one's start.
+     - Beside the GPU, layers whose experts are on the CPU route on the GPU and bring the input and its routes to the
+       host in one copy. Decode is 73-75 tok/s after warm-up (72 before).
+   - *Overlapping the weight stream in CPU decode, 2026-12-11.* A decode step (61 ms) spent 38.6 ms in the projections
+     and the head (about 90% of the memory's speed for their 2.26 GB), 12.5 ms in the routed experts (about 74%), and
+     10.6 ms in everything between, when the memory idles.
+     - Tried and dropped: a thread of its own that read the step's static weights (the packed tiles where candle had
+       made them) a window ahead of the phase the model was in. No window helped (24 MB: 15.5 against 16.3 tok/s;
+       2 MB: 16.1). On one CCD alone it cost 10%.
+       - The products already keep the memory busy, and the gaps average about 25 us.
+       - What one thread pulls in lands in one core's L2 and its own CCD's L3 (Zen's L3 is a victim cache, 32 MB a
+         CCD), while the products' threads spread over 12 cores and both CCDs.
+       - One CCD alone decodes at 15.1 tok/s, against 15.6-16.4 on both.
+     - Kept: the step's own threads stream through the gaps.
+       - The shared expert runs beside the routing and the routed experts (on candle's pool beside rayon's), about 1%.
+       - A decode step's delta rule updates its state in place (`gated_delta_net_in_place` in the fork). The new 2 MB
+         buffer each step, faulted in, zeroed and copied into, cost more than the arithmetic. 61 ms to 59 (16.8-16.9
+         tok/s, against llama.cpp's 16.7).
+   - *The GPU path, single GPU, 2026-12-11.* Review of the levers left on one GPU with this file:
+     - the dense matrix-vector kernels (Q8_0, 7.7 us a call, many of them small enough to be bound by latency):
+       about 0.7-1 ms of a 13.3 ms token;
+     - CUDA graphs: at most the 1.6 ms of launch gaps, in segments between the CPU experts' round trips, needing
+       fixed-shape attention, stable buffers and positions on the device;
+     - fewer, larger kernels: the same gaps, piece by piece;
+     - the grouped expert GEMM for prompts: 344 of a 512-token prompt's 757 ms. candle-nn's f16 `moe_gemm_gguf` ran
+       at 1.6-2.9 TFLOPS, about 16 ms a layer, no faster than the CPU's kernel. Done first.
+     - The fork's MMQ port (llama.cpp's int8 tensor-core GEMM) already had llama.cpp's expert path in its kernel; its
+       launchers passed no experts. `QTensor::moe_mmq_forward` adds launchers that pass them, quantizes the input rows
+       gathered in expert order, and builds the index arrays from the routing on the host. The GPU experts of a
+       512-token prompt went from 344 ms to 47, and a prompt from about 710 tok/s to 1,380 (llama.cpp: 1,329). The
+       default placement's first, cold prompt runs at 1,150-1,200.
+     - The prompt is now the CPU-held experts' (254 of 380 ms). Copying them up (about 21 ms a layer over PCIe) would
+       still lose to the CPU's 13.4.
+     - Found on the way, in candle's CUDA `indexed_moe_forward`:
+       - it read its input from the storage's start, so a view at an offset gave another token's results (fixed in
+         the fork);
+       - it is wrong for Q8_0 experts (against the CPU). Left as it is: this model's experts are K-quants.
+   - *CUDA graphs, checked again 2026-12-11.* Decode with 19 CPU layers, from an nsys timeline:
+     - A token is about 1,750 kernels, 6.9 ms of kernel time. The Q8_0 matvecs are 3.1 ms of it (408 calls, about two
+       thirds of the card's bandwidth). Top-k routing takes 11 us a call, and the quantizing of each matvec's input
+       0.37 ms.
+     - The host spends about 2.1 us a launch and about 1.1 us an allocation and free: some 5 ms a token, mostly
+       hidden behind the GPU.
+     - On the GPU's timeline, as a share of the token:
+       - busy 43%;
+       - gaps under 50 us 19% (2.5 ms under the profiler, about 1.5-2.5 ms without), which is the most graphs could
+         recover;
+       - longer gaps 39%, the waits on the CPU experts.
+     - What candle has: a cache for the small host uploads its ops make (shapes, strides), so they can be replayed,
+       and a refusal of host copies during a capture. The capture itself would be cudarc's stream capture.
+     - What graphs would need from the model:
+       - segments between the CPU experts' round trips, about 21 a token;
+       - the engram's rows and the token uploaded before a segment;
+       - the attention's length, the rotary positions and kv_write's position read from the device instead of
+         being kernel arguments;
+       - the delta rule's and the convolution's states updated in place on the GPU;
+       - each segment's inputs copied into the buffers it was captured with, and its outputs read from the tensors
+         kept alive from the capture.
+     - In effect, a second decode path with persistent buffers. Deferred again behind the kernel work, which shrinks
+       the same gaps (fewer kernels) without it:
+       - the Q8_0 matvec's efficiency, and its input's quantizing fused into it;
+       - top-k routing;
+       - folding the small ops.
+   - *The Q8_0 matvec, 2026-12-11.* MMVQ (llama.cpp's kernel, quantizing the input first) is about 89% of the
+     bandwidth on the large projections (`qkvz` at 33.5 us). It falls short on short rows, with one block of threads
+     a row: the hyper-connection's 8192 by 256 projection took 8.1 us, its floor 2.5.
+     - A kernel of our own (the fork's `gemv`) reads the f32 input without the quantizing pass and puts several rows
+       in a block of threads.
+     - On long rows it lost to MMVQ. Its per-thread 2-byte loads, a Q8_0 block being 34 bytes, took `qkvz` to
+       39.6 us, and staging a block's rows in shared memory with 16-byte loads to 49.9.
+     - So it takes only rows of up to 256 values: the 8192 by 256 projection runs in 5.1 us, without its quantize
+       kernel. A decode step's kernels went from 6.86 ms to 6.56, 1,749 kernels to 1,668. Decode is about 73-75 tok/s,
+       within its noise.
+     - What is left in the matvecs is small: MMVQ's smaller shapes (512 and 260 rows, 2.4 and 4.3 us), and an input
+       quantized once for the projections that share it (q, k and v; qkvz and ba; the shared expert's gate and up).
+5. **Then the engine (§5).**
+
+## 5. Decisions for the engine (the user, 2026-12-11)
+
+- **JS in control.** Qwen4 runs as a model script over `ec.ml`'s blocks, so the tooling stays easy to adapt to other
+  models. Where JS is the limit for this model, and for others like it, the hot path moves into Rust: adapting to
+  similar models is then Rust work too.
+- **The engram stays on disk,** with a RAM cache in front of it (1 to 2 GB to start). It is kept only if the hits
+  and the speed are worth what it costs (§4).
+  - *Measured 2026-12-11.* `RowCache` is a set-associative cache of rows as stored, 72 bytes each: 1 GB holds about
+    13 million rows, where 1 GB of page cache holds about 260 thousand. On about 130 thousand tokens each of the repo's
+    prose, Rust and JS:
+    - hit rates were about 45% for prose and 66% for code, and level off at 256 MB;
+    - even all three corpora together touch only 2.4 million rows;
+    - the rest are first-time n-grams, which no size of cache removes.
+  - A miss the page cache also lacks is a random NVMe read of about 52 us. A token's 16 rows read one after another
+    cost 840 us cold. Read on 16 reader threads (missed rows deduplicated), that is 123 us cold and 12 us warm.
+  - The rows are now read while layer 0 runs and collected for the PLE layer. Decode is 63.6 to 63.9 tok/s warm, cold
+    and cold with a 256 MB cache alike, and the embedding span is 0.03 ms (it was up to 1.7 ms).
+  - So the row cache is an option (`Placement::engram_cache`), off by default. It may pay where the disk is slower
+    than layer 0 or the RAM is short (to be measured on the M1 Pro).
+- **Placement is set by config options,** tuned on the reference box (two 16 GB GPUs) and meant for other machines:
+  8 GB GPUs, and an M1 Pro with 32 GB (about 24 GB for Metal).
+
+### Placement, started 2026-12-11
+
+`PlacementConfig` (`ops/qwen4/placement.rs`) has these fields:
+- `device`;
+- `device_memory`, a budget, or the device's free memory less `reserve` (512 MB);
+- `context` (8192) and `prefill_chunk` (512): prompts run in pieces of that size;
+- `cpu_expert_layers`, an override;
+- `engram_cache`.
+
+`ModelSizes` reads the dense weights, each layer's experts, the attention cache per token and the state from the
+GGUF's header. `Plan` puts the dense weights, the cache for the context, the state and a working area (384 KB per
+prompt token) on the device, then experts from the last layer down. It keeps room to copy one CPU layer's experts up
+for a prompt. `Qwen4::load_with` opens the device and loads by the plan.
+
+Plans for the two files, with the experts that stay on the CPU:
+
+| Budget | UD-Q4_K_XL | UD-IQ4_NL |
+|---|---|---|
+| 8 GB GPU (7 GB) | 34 layers on the CPU, 16.6 GB in RAM | 32 layers, 13.4 GB |
+| 12 GB GPU (11 GB) | 27 layers, 12.8 GB | 23 layers, 9.3 GB |
+| 16 GB GPU (15 GB) | 19 layers, 8.7 GB | 14 layers, 5.7 GB |
+| M1 Pro, 24 GB | all on the device | all on the device |
+
+- The 16 GB rows match what was found by trial: 19 for this file, and llama.cpp's `-ncmoe 14` for the IQ4_NL one.
+- On the 5070 Ti the default config planned 20 layers (14.5 GB budget). It peaked at 15.05 of 16.3 GB and ran a
+  512-token prompt at 463 tok/s and decode at 60 tok/s.
+- The IQ4_NL file's IQ4_XS experts have CPU kernels only so far.
+
+The M1 Pro is not there yet:
+- The fused ops (`gated_delta_net`, `hyper_connection`, `fused`) and `indexed_moe_forward` have no Metal kernels. On
+  Metal they need them, or the M1 runs everything on its CPU (which works today).
+- On 32 GB of unified memory the Q4_K_XL body (24.7 GB) is tight beside the OS. Unsloth's UD-Q3_K_XL (19.4 GB, K-quants)
+  is the likelier file.
+
+## 6. Later: the engine
+
+- Devices per layer range in a load.
+- Admission across devices, including the CPU's repacked or stacked experts.
+- How the model script calls these fused blocks.
+- The engram read from the file a row at a time (as now), or held in RAM.
+- MTP drafting, and QSA beyond 2048 tokens.
+- Then measure against Assist's endpoint model, as [Future-Plans](Future-Plans.md#machine-learning) asks.

@@ -59,6 +59,9 @@ browsers and the system, not for Node). Claude Code shows a write's approval lin
 once. For a shared project, put the server in `.mcp.json` with `"headers": {"Authorization": "Bearer ${MOQUI_KEY}"}`
 so the key stays in each developer's environment.
 
+The server's procedures come into Claude Code as slash commands: each procedure skill you see is a prompt,
+`/moqui:<skill>` in the `/` menu, or `/mcp__moqui__<skill> <arguments>` typed out ([MCP, Prompts](MCP.md#prompts)).
+
 - **On a laptop** Claude Code can also drive the apps over ssh with `agent-apps` ([TUI](../ui/TUI.md)); its writes run
   with the key's authority and are not approved, so keep it to trusted developers.
 - **In a cloud session** the network goes through a proxy with an allowlist: add the Moqui host to it, and give the key
@@ -85,6 +88,10 @@ permissions. The same connector serves Claude Duet and Cowork.
 5. On Connect, Claude opens Moqui's consent page: the person signs in (with their second factor or identity provider, as
    always; one signed in more than five minutes before confirms their password), sees Claude named with where it sends
    them back to, and picks the access level, **Ask before changes** or **Read only**.
+
+A tool with a panel shows it in the chat beside Claude's answer ([MCP, Apps](MCP.md#apps)): `report_run_query`
+draws its result as a chart or a table, with a Refresh that runs the query again, and `screen` shows the page it
+stands on as a card with Open in Moqui. A panel only shows; a change still goes through the link below.
 
 With Ask before changes a write comes as a link in the chat; the person opens it, approves or rejects it in Moqui, and
 Claude's retry runs it once. The connection shows in the person's devices as `Claude (MCP)`, where signing it out ends
@@ -135,11 +142,13 @@ members](Assist.md#remote-members); [MCP, Remote chat members](MCP.md#remote-cha
 What it is fired with: `{"text": …}` naming the turn, the room (`chatRoomId`), who wrote which message and in which
 thread, the message as `<untrusted from="chat">`, the turn token (`mrt_…`) and when it ends, the MCP URL and the calls:
 `chat_get_timeline {chatRoomId, threadRootEventSeq}` to read, `chat_reply {turn, text}` to answer (at most
-`turn-replies`, 3; the last ends the turn). Its replies need no approval. A write it makes in the turn waits for a person
-in the room to approve its card: the call is bound to the turn by the token in `_meta` (`org.moqui/turn`), or, since a
+`turn-replies`, 3; the last ends the turn). Its replies need no approval. Over MCP it reads and replies only, unless the
+agent's Remote member box has **Allow writes** on; then a write it makes in the turn waits for a moderator of the room
+to approve its card: the call is bound to the turn by the token in `_meta` (`org.moqui/turn`), or, since a
 routine's model may not set a call's `_meta`, to the member's one open turn when it has only one (with several, a write
 without the token is refused, saying so). Its `chat_get_timeline` and `chat_search` answer only for its open turns'
-rooms, but its other reads (`data`, `search`, `screen`) follow its user's grants: keep that user's groups few.
+rooms, but its other reads (`data`, `search`, `screen`) follow its user's grants: keep that user's
+groups few.
 The fire API makes a new session for each call and has no idempotency key, so a routine's wake is sent again only when
 it cannot have started one: a connection that was never made, or a 429, 500 or 503 answer (not before its
 `Retry-After`). A timeout, a connection lost after the request went out or any other answer fails the wake for good

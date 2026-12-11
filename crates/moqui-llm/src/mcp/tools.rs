@@ -88,6 +88,11 @@ pub struct Ctx<'a> {
     pub caps: ClientCaps,
     /// The remote member's turn a call is made in (`_meta` `org.moqui/turn`).
     pub turn: Option<crate::remote_member::Turn>,
+    /// The caller is a remote chat member's user (an outside agent's), or was: its reads keep to its turns' rooms.
+    pub remote_member: bool,
+    /// For a remote member, whether its agent allows writes ([`crate::remote_member::member_writes`]); `true` for any
+    /// other caller.
+    pub writes_allowed: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -139,6 +144,15 @@ impl<'a> Ctx<'a> {
         if crate::presenter::controls(factory) {
             caps = caps.with([caps::PRESENT]);
         }
+        // a remote member's user, and whether its agent allows writes: one that cannot be told refuses the request, as
+        // a policy that cannot be read does
+        let member = quietly(|| crate::remote_member::member_writes(&facade, &caller.user_id)).map_err(|error| {
+            tracing::error!(
+                "whether MCP caller {} is a remote chat member could not be read: {error}",
+                caller.user_id
+            );
+            McpError::internal("whether the caller is a remote chat member could not be read")
+        })?;
         Ok(Self {
             factory,
             facade,
@@ -151,7 +165,14 @@ impl<'a> Ctx<'a> {
             policy,
             caps,
             turn: None,
+            remote_member: member.is_some(),
+            writes_allowed: member.unwrap_or(true),
         })
+    }
+
+    /// Whether the caller reads only: a read-only OAuth grant, or a remote member whose agent does not allow writes.
+    fn reads_only(&self) -> bool {
+        self.caller.read_only || !self.writes_allowed
     }
 
     fn result_cap(&self) -> usize {
@@ -181,6 +202,8 @@ pub struct Listed {
     pub classification: Classification,
     pub runs: Runs,
     pub lock_version: Option<i64>,
+    /// The MCP Apps panel of its results (`AgentToolExposure.uiResourceUri`), for a client that renders apps.
+    pub ui_resource: Option<String>,
 }
 
 impl Listed {
@@ -226,7 +249,8 @@ impl Listed {
         }
     }
 
-    pub fn to_json(&self) -> Json {
+    /// The tool as `tools/list` names it; with `apps` (a client that renders MCP Apps), its panel in `_meta.ui`.
+    pub fn to_json(&self, apps: bool) -> Json {
         let read = self.classification.is_read() && !self.may_write();
         let mut annotations =
             json!({"readOnlyHint": read, "openWorldHint": self.classification == Classification::External});
@@ -237,6 +261,9 @@ impl Listed {
         let mut meta = json!({"org.moqui/classification": self.classification.as_str()});
         if let Some(version) = self.lock_version {
             meta["org.moqui/lockVersion"] = json!(version);
+        }
+        if let Some(uri) = self.ui_resource.as_ref().filter(|_| apps) {
+            meta["ui"] = json!({"resourceUri": uri, "visibility": ["model", "app"]});
         }
         let mut tool = Map::new();
         tool.insert("name".to_string(), json!(self.name));
@@ -317,6 +344,8 @@ pub fn listed(ctx: &Ctx<'_>) -> Vec<Listed> {
             },
             description: spec.description.clone(),
             classification: spec.classification,
+            // the record card beside a screen's page, for a client that renders apps
+            ui_resource: (spec.name == SCREEN).then(|| super::apps::RECORD_CARD.to_string()),
             runs: Runs::Tool(tool),
             lock_version: None,
         }
@@ -382,7 +411,7 @@ pub fn listed(ctx: &Ctx<'_>) -> Vec<Listed> {
             if description.is_empty() {
                 description = format!("Runs {} as the user.", entry.service_name().unwrap_or(&entry.name));
             }
-            if waits(entry) {
+            if waits(entry, ctx.remote_member) {
                 description.push_str(" It waits for the user's approval in Moqui before it changes anything.");
             } else if !entry.classification.is_read() {
                 description.push_str(" It runs at once, and Moqui audits it.");
@@ -394,6 +423,11 @@ pub fn listed(ctx: &Ctx<'_>) -> Vec<Listed> {
                 schema: input_schema(&schema),
                 classification: entry.classification,
                 lock_version: entry.exposure().map(|exposure| exposure.lock_version),
+                // a panel goes with a read: its Refresh calls the tool again
+                ui_resource: entry
+                    .exposure()
+                    .and_then(|exposure| exposure.ui_resource_uri.clone())
+                    .filter(|_| entry.classification.is_read()),
                 runs: Runs::Service(Box::new(entry.clone())),
             });
         }
@@ -419,6 +453,7 @@ fn reply_listed() -> Listed {
         classification: Classification::Write,
         runs: Runs::Reply,
         lock_version: None,
+        ui_resource: None,
     }
 }
 
@@ -427,7 +462,12 @@ fn reply_listed() -> Listed {
 /// # Errors
 ///
 /// A cursor this server did not make, or no MCP agent.
-pub fn list(factory: &Arc<ExecutionContextFactory>, caller: &Caller, params: &Json) -> Result<Json, McpError> {
+pub fn list(
+    factory: &Arc<ExecutionContextFactory>,
+    caller: &Caller,
+    params: &Json,
+    meta: &Meta,
+) -> Result<Json, McpError> {
     if params
         .get("cursor")
         .is_some_and(|cursor| !cursor.is_null() && cursor.as_str() != Some(""))
@@ -438,53 +478,24 @@ pub fn list(factory: &Arc<ExecutionContextFactory>, caller: &Caller, params: &Js
     }
     count_hit("tools/list")?;
     let ctx = Ctx::new(factory, caller)?;
-    // a read-only OAuth grant sees no tool that may change data
+    // a read-only OAuth grant sees no tool that may change data, nor does a remote member whose agent does not allow
+    // writes, but for its own chat_reply and screen to read with
     let tools: Vec<Json> = cached(&ctx)
         .iter()
-        .filter(|listed| !caller.read_only || read_only_may_list(listed))
-        .map(Listed::to_json)
+        .filter(|listed| !ctx.reads_only() || read_only_may_list(listed) || member_reads_with(&ctx, listed))
+        .map(|listed| listed.to_json(meta.mcp_apps()))
         .collect();
     Ok(json!({"resultType": "complete", "tools": tools,
         "ttlMs": crate::facade(factory).conf().mcp.tools_ttl_ms, "cacheScope": "private"}))
 }
 
-/// The tool lists built for the factory, by agent and caller, each kept for the conf's `tools-ttl-ms` (what the caller may cache
-/// too): a call and a list do not build it again. What a call runs is checked again as it runs. They are a factory
-/// extension, never a process static keyed by the factory's address: a factory made after another was dropped may
-/// have its address, and would get its tools.
-#[derive(Default)]
-struct Lists(std::sync::Mutex<std::collections::HashMap<String, Built>>);
-
-/// A list and when it was built.
-type Built = (Instant, Arc<[Listed]>);
-
-/// The most lists kept; past it the lapsed ones are dropped, then all.
-const LISTS_MAX: usize = 1024;
-
-/// [`listed`] for the caller, from the cache while it is fresh.
+/// [`listed`] for the caller, from the factory's cache while it is fresh ([`super::lists::cached`]): by the agent and
+/// user, a read-only grant's filter run after it. What a call runs is checked again as it runs.
 fn cached(ctx: &Ctx<'_>) -> Arc<[Listed]> {
     let ttl = Duration::from_millis(crate::facade(ctx.factory).conf().mcp.tools_ttl_ms);
-    let cache = ctx.factory.extension(|_| Lists::default());
     // by agent too: one user's clients may be served by agents of different policies
-    let key = &format!("{}\n{}", ctx.agent.agent_id, ctx.user.user_id);
-    let now = Instant::now();
-    if let Some((built, list)) = moqui_lib::sync::lock(&cache.0).get(key) {
-        if now.duration_since(*built) < ttl {
-            return Arc::clone(list);
-        }
-    }
-    let list: Arc<[Listed]> = Arc::from(listed(ctx));
-    if !ttl.is_zero() {
-        let mut lists = moqui_lib::sync::lock(&cache.0);
-        if lists.len() >= LISTS_MAX {
-            lists.retain(|_, (built, _)| now.duration_since(*built) < ttl);
-            if lists.len() >= LISTS_MAX {
-                lists.clear();
-            }
-        }
-        lists.insert(key.clone(), (now, Arc::clone(&list)));
-    }
-    list
+    let key = format!("{}\n{}", ctx.agent.agent_id, ctx.user.user_id);
+    super::lists::cached(ctx.factory, &key, ttl, || listed(ctx))
 }
 
 /// What a call answers.
@@ -494,6 +505,55 @@ pub enum Called {
     Wait(Box<dyn FnOnce() -> Json + Send>),
 }
 
+/// What a panel's tool answered, as JSON for its panel (`structuredContent`): the text when it is a JSON object within
+/// the result cap (a service tool's `{ok, tool, result}`), else none and the panel reads the text.
+///
+/// `screen`'s is its page for the record card: the title, the path and parameters, the page's URL on this server and
+/// the screen as text (`fitted`, as the model read it, cut to the result cap).
+fn structured(ctx: &Ctx<'_>, name: &str, result: &tools::ToolResult, fitted: &str) -> Option<Json> {
+    if name == SCREEN {
+        let data = result.data.as_ref()?;
+        let path = data.get("path").and_then(Json::as_str).unwrap_or_default();
+        // a page of this server: a path from its root (never `//host` or a relative one), each segment encoded
+        let mut url = format!(
+            "{}/{}",
+            ctx.caller.base_url.trim_end_matches('/'),
+            super::resources::encode_path(path)
+        );
+        if let Some(parameters) = data
+            .get("parameters")
+            .and_then(Json::as_object)
+            .filter(|map| !map.is_empty())
+        {
+            let query: Vec<String> = parameters
+                .iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}={}",
+                        super::resources::encode(key),
+                        super::resources::encode(value.as_str().unwrap_or_default())
+                    )
+                })
+                .collect();
+            url.push('?');
+            url.push_str(&query.join("&"));
+        }
+        let from_root = path.starts_with('/') && !path.starts_with("//") && !path.split('/').any(|part| part == "..");
+        let url = from_root.then_some(url);
+        return Some(json!({"ok": data.get("ok"), "title": data.get("title"), "path": path,
+            "parameters": data.get("parameters"), "url": url, "text": fitted}));
+    }
+    if result.text.len() > ctx.result_cap() {
+        return None;
+    }
+    let mut answer = serde_json::from_str::<Json>(&result.text)
+        .ok()
+        .filter(Json::is_object)?;
+    // the name the panel calls it again by: the MCP name, not the catalog's
+    answer["tool"] = json!(name);
+    Some(answer)
+}
+
 /// A `CallToolResult` of text.
 pub fn tool_result(text: &str, is_error: bool) -> Json {
     json!({"resultType": "complete", "content": [{"type": "text", "text": text}], "isError": is_error})
@@ -501,7 +561,7 @@ pub fn tool_result(text: &str, is_error: bool) -> Json {
 
 /// Count a request against the caller's AT_LLM tarpit (`mcp:tools/call`, `mcp:tools/list`): by the method, never by a
 /// tool name the caller chose, so a caller who changes the name has no fresh count each time (SEC-AI-99).
-fn count_hit(name: &str) -> Result<(), McpError> {
+pub(crate) fn count_hit(name: &str) -> Result<(), McpError> {
     let artifact = format!("mcp:{name}");
     let counted = ExecutionContext::with_current(|ec| {
         let pushed = ec.push_checked("AT_LLM", &artifact, "view", Authz::NotRequired, Tarpit::Count, None);
@@ -560,6 +620,12 @@ pub fn call(
         return Err(McpError::invalid_params(format!(
             "{name} may change data, and this connection was granted read-only access; connect again with \"Ask \
              before changes\" to use it"
+        )));
+    }
+    if !ctx.writes_allowed && !member_reads_with(&ctx, &listed) && !read_only_may_call(&ctx, &listed, &arguments) {
+        return Err(McpError::invalid_params(format!(
+            "{name} may change data, and this agent's writes are not turned on; an administrator turns them on in \
+             the agent's Remote member settings (Allow writes)"
         )));
     }
     // a present press runs the screen tool: never for a caller the policy, role group or host does not offer it
@@ -627,6 +693,8 @@ pub fn call(
         before
     })
     .flatten();
+    // put back as it was however the call ends, a panic too
+    let restore = super::resources::RestoreOrigin(Some(origin));
     let called = match params.get("requestState") {
         _ if matches!(listed.runs, Runs::Reply) => Ok(Called::Now(
             match crate::remote_member::reply(ctx.factory, &ctx.facade, &ctx.user.user_id, &arguments) {
@@ -648,7 +716,7 @@ pub fn call(
             "requestState must be the string the server gave",
         )),
     };
-    ExecutionContext::with_current(|ec| ec.set_agent_origin(origin));
+    drop(restore);
     called
 }
 
@@ -658,7 +726,13 @@ fn fresh(ctx: &Ctx<'_>, listed: &Listed, arguments: &Json, digest: &str, meta: &
         .tool()
         .ok_or_else(|| McpError::internal("the tool is not registered on this server"))?;
     if !listed.may_write_with(arguments) {
-        return Ok(Called::Now(direct(ctx, tool.as_ref(), &listed.tool_args(arguments))));
+        let structure = (meta.mcp_apps() && listed.ui_resource.is_some()).then_some(listed.name.as_str());
+        return Ok(Called::Now(direct(
+            ctx,
+            tool.as_ref(),
+            &listed.tool_args(arguments),
+            structure,
+        )));
     }
     // a write is approved by its owner through a link: a client that cannot show one cannot make it (one in a remote
     // member's turn is approved by a card in the room instead)
@@ -721,23 +795,32 @@ pub(super) fn entry_reads(entry: &Entry) -> bool {
 /// one, whose exposure's MCP approval mode is not policy (a `screen` press is known only once the screen holds it).
 fn writes(ctx: &Ctx<'_>, listed: &Listed, arguments: &Json) -> bool {
     match &listed.runs {
-        Runs::Service(entry) => waits(entry),
+        Runs::Service(entry) => waits(entry, ctx.remote_member),
         Runs::Tool(tool) if tool.spec().name == RUN_TOOL => {
             let name = arguments.get("name").and_then(Json::as_str).unwrap_or_default();
             Catalog::for_mcp(&ctx.facade, &ctx.caps, &ctx.policy, &ctx.agent.role_groups())
                 .get(name)
-                .is_some_and(waits)
+                .is_some_and(|entry| waits(entry, ctx.remote_member))
         }
         Runs::Tool(_) | Runs::Reply => false,
     }
 }
 
-/// Whether a call of the catalog entry is a write that waits for its approval.
-fn waits(entry: &Entry) -> bool {
+/// The tools a remote member whose agent does not allow writes has beside a read-only grant's: its own `chat_reply`,
+/// and `screen` to read with (its presses that would save are refused, [`approvals`]). Never for a read-only OAuth
+/// grant, which has neither.
+fn member_reads_with(ctx: &Ctx<'_>, listed: &Listed) -> bool {
+    ctx.remote_member && !ctx.caller.read_only && (matches!(listed.runs, Runs::Reply) || listed.name == SCREEN)
+}
+
+/// Whether a call of the catalog entry is a write that waits for its approval: every write of a remote member's
+/// (`remote_member`), whose writes never run at once.
+fn waits(entry: &Entry, remote_member: bool) -> bool {
     !entry.classification.is_read()
-        && entry
-            .exposure()
-            .is_none_or(|exposure| exposure.mcp_approval != tools::ApprovalMode::Policy)
+        && (remote_member
+            || entry
+                .exposure()
+                .is_none_or(|exposure| exposure.mcp_approval != tools::ApprovalMode::Policy))
 }
 
 /// The error of a write for a client that does not take URL elicitations.
@@ -752,7 +835,7 @@ fn missing_url_elicitation() -> McpError {
 }
 
 /// A read with no run: fenced as a READ, as the caller.
-fn direct(ctx: &Ctx<'_>, tool: &dyn AgentTool, args: &Json) -> Json {
+fn direct(ctx: &Ctx<'_>, tool: &dyn AgentTool, args: &Json, structure: Option<&str>) -> Json {
     let tool_call_id = format!("mcp-{}", state::nonce().unwrap_or_default());
     let mut sink = EventSink::new(ctx.factory, &ctx.facade, "", &ctx.user.user_id).detached();
     let mut budget = Budget::default();
@@ -794,7 +877,13 @@ fn direct(ctx: &Ctx<'_>, tool: &dyn AgentTool, args: &Json) -> Json {
         .fit(text)
     };
     match outcome {
-        ToolOutcome::Done(result) => tool_result(&fit(&result.text), false),
+        ToolOutcome::Done(result) => {
+            let mut answer = tool_result(&fit(&result.text), false);
+            if let Some(structured) = structure.and_then(|name| structured(ctx, name, &result, &fit(&result.text))) {
+                answer["structuredContent"] = structured;
+            }
+            answer
+        }
         ToolOutcome::Failed(text) => tool_result(&fit(&text), true),
         ToolOutcome::Pause(_) => tool_result(
             "This call needs an answer the MCP server cannot ask for, so it did not run.",
@@ -807,11 +896,16 @@ fn direct(ctx: &Ctx<'_>, tool: &dyn AgentTool, args: &Json) -> Json {
 /// tool's held writes are judged as a WRITE), the conf's time to live.
 fn approvals(ctx: &Ctx<'_>, tool: &dyn AgentTool, can_ask: bool) -> Approvals<'static> {
     let spec = tool.spec();
-    let rule = if spec.classification.is_read() {
+    let mut rule = if spec.classification.is_read() {
         ctx.policy.rule_as(&spec.name, Classification::Write)
     } else {
         ctx.policy.rule_for(spec)
     };
+    // a remote member whose agent does not allow writes asks for none: a screen press that would save is refused
+    // before any approval or card is made, as is any other tool's write that got past the list
+    if !ctx.writes_allowed {
+        rule.offered = false;
+    }
     Approvals::new(rule.mode, can_ask)
         .with_write_rule(rule)
         .with_ttl_minutes(crate::facade(ctx.factory).conf().limits.approval_ttl_minutes)
@@ -1114,6 +1208,11 @@ impl CallRun {
             ToolOutcome::Done(result) => {
                 let text = session_note(fit(&result.text));
                 let mut answer = tool_result(&text, false);
+                if meta.mcp_apps() && listed.ui_resource.is_some() {
+                    if let Some(structured) = structured(ctx, &listed.name, &result, &fit(&result.text)) {
+                        answer["structuredContent"] = structured;
+                    }
+                }
                 if listed.name == SCREEN {
                     answer["_meta"] = json!({"org.moqui/session": self.run.conversation_id});
                 }

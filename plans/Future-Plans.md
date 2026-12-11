@@ -410,7 +410,8 @@ From [Machine-Learning](archive/Machine-Learning.md), built through M11 on 2026-
 speech worker, Assist in calls, transcripts, speech on the desktop and Android, small chat models and the gateway's
 chat for them. The Burn engine's own plan, [ML-Burn-Engine](ML-Burn-Engine.md), stays open (Burn's main on the
 branch `burn-update-0-23`, BE10; `ring`; admission's estimate on a GPU). Moved here on 2026-12-09:
-- **A 30B class model for Assist** (D26, [§2.11](archive/Machine-Learning.md#211-chat-models)). Assist's main model
+- **A 30B class model for Assist** (D26, [§2.11](archive/Machine-Learning.md#211-chat-models); since 2026-12-11
+  Qwen4-35B-A3B on one GPU and the CPU, [Qwen4-Local](Qwen4-Local.md)). Assist's main model
   stays on an endpoint until one is measured against llama.cpp as §2.11's small models were. It needs a
   mixture-of-experts architecture in `weights/hf.rs` and `ml/lib/transformer.js` (Qwen3-30B-A3B is `qwen3moe`), and
   either a GPU of 24 GB or more (this machine's RTX 5070 Ti has 16) or a model split across devices (below).
@@ -481,8 +482,9 @@ the interrupt of a blocked upstream call, and the `a2a` and `mcp` scopes of `Llm
 - **A2A server**: OIDC JWT authentication, and with it `openIdConnect` on the card (large: `a2a/mod.rs`,
   `a2a/card.rs`, the JWKS code of `moqui-host/src/sso.rs`); tenants in the HTTP+JSON paths (medium, `a2a/`).
 - **MCP server**: OAuth 2.1 with Moqui as the authorization server, protected resource metadata and JWT validation
-  (large: `mcp/mod.rs`, new host routes); `subscriptions/listen` and `listChanged`, resources and prompts, progress
-  notifications, SSE answers (medium each, `mcp/server.rs`); the legacy `initialize` protocol (2025-11-25 and earlier)
+  (large: `mcp/mod.rs`, new host routes); `subscriptions/listen` and `listChanged`, progress notifications, SSE answers
+  (medium each, `mcp/server.rs`; resources, prompts and MCP Apps are built,
+  [MCP-Resources-Prompts-Apps](archive/MCP-Resources-Prompts-Apps.md)); the legacy `initialize` protocol (2025-11-25 and earlier)
   for older clients (medium); an approval path for a client that cannot show a URL elicitation, which today cannot have
   a write approved (needs a design, `mcp/tools.rs`).
 - **Remote clients**: a long remote A2A task as a `RemoteTask` pause resumed by the remote's push, where a delegation

@@ -132,6 +132,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="previewMode" type="text-short"/>
         <field name="lockVersion" type="number-integer"/>
         <field name="disabled" type="text-indicator"/>
+        <field name="uiResourceUri" type="text-medium"><description>The MCP Apps panel a client that renders apps shows
+            beside the tool's answer: ui://moqui/report-chart (docs/ai/MCP.md, Apps); empty for none</description></field>
         <relationship type="one" title="AgentClassification" related="moqui.basic.Enumeration" short-alias="classification">
             <key-map field-name="classificationEnumId"/></relationship>
     </entity>
@@ -852,6 +854,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="token" type="text-medium" encrypt="true"/>
         <field name="description" type="text-long"/>
         <field name="disabled" type="text-indicator"/>
+        <field name="allowWrites" type="text-indicator"><description>Y: the remote member may ask for writes over MCP
+            (chat_post, screen saves, exposed writes), each a card in the turn's room that a moderator decides; empty or
+            N: over MCP it reads and replies only (docs/ai/MCP.md "Remote chat members")</description></field>
         <relationship type="one" title="AgentRemoteEndpointKind" related="moqui.basic.Enumeration" short-alias="kind">
             <key-map field-name="kindEnumId"/></relationship>
     </entity>

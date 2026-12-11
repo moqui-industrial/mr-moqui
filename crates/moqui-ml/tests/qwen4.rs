@@ -1,0 +1,731 @@
+/*
+ * This software is in the public domain under CC0 1.0 Universal plus a
+ * Grant of Patent License.
+ *
+ * To the extent possible under law, the author(s) have dedicated all
+ * copyright and related and neighboring rights to this software to the
+ * public domain worldwide. This software is distributed without any
+ * warranty.
+ *
+ * You should have received a copy of the CC0 Public Domain Dedication
+ * along with this software (see the LICENSE.md file). If not, see
+ * <http://creativecommons.org/publicdomain/zero/1.0/>.
+ */
+
+//! Qwen4's checks on the real files (plans/Qwen4-Local.md), opt-in since the files are 36 GB:
+//! `MOQUI_QWEN4_GGUF=<dir> cargo test -p moqui-ml --release --test qwen4 -- --ignored --nocapture`, with `<dir>` holding
+//! Unsloth's `Qwen4-35B-A3B-UD-*-0000{1,2}-of-00002.gguf` (the second shard is the engram).
+
+use std::path::PathBuf;
+
+use candle_core::quantized::gguf_file::Content;
+#[cfg(feature = "cuda")]
+use moqui_ml::ops::qwen4::Placement;
+use moqui_ml::ops::qwen4::{EngramTable, NgramHash, NgramHistory, Qwen4};
+use moqui_ml::tensor::Device;
+
+fn dir() -> PathBuf {
+    PathBuf::from(std::env::var("MOQUI_QWEN4_GGUF").unwrap_or("/mnt/bigdisk/models/unsloth/Qwen4-35B-A3B-GGUF".into()))
+}
+
+fn shard(quant: &str, n: u32) -> PathBuf {
+    dir().join(format!("Qwen4-35B-A3B-{quant}-0000{n}-of-00002.gguf"))
+}
+
+/// The hash's constants from the body's metadata.
+fn hash(content: &Content) -> NgramHash {
+    let get = |k: &str| {
+        content
+            .metadata
+            .get(&format!("qwen4exp.ple.{k}"))
+            .unwrap_or_else(|| panic!("no {k}"))
+    };
+    let u64s = |k: &str| -> Vec<u64> {
+        get(k)
+            .to_vec()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_u64().or_else(|_| v.to_u32().map(u64::from)).unwrap())
+            .collect()
+    };
+    NgramHash {
+        ngram_size: get("ngram_size").to_u32().unwrap() as usize,
+        heads_per_ngram: get("heads_per_ngram").to_u32().unwrap() as usize,
+        multipliers: u64s("layer_multipliers"),
+        head_offsets: u64s("head_offsets"),
+        head_sizes: u64s("head_vocab_sizes"),
+        eos: get("eos_token_id").to_u32().unwrap(),
+    }
+}
+
+/// Both bodies read (the IQ4_NL one has IQ4_XS experts), and the engram's rows for a few tokens are finite and differ
+/// by token; prints rows for a cross-check against gguf-py's dequantization.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB)"]
+fn reads_the_files_and_the_engram() {
+    let mut hashes = Vec::new();
+    for quant in ["UD-Q4_K_XL", "UD-IQ4_NL"] {
+        let path = shard(quant, 1);
+        let content = Content::read(&mut std::fs::File::open(&path).unwrap()).unwrap();
+        let mut types = std::collections::BTreeMap::new();
+        for info in content.tensor_infos.values() {
+            *types.entry(format!("{:?}", info.ggml_dtype)).or_insert(0) += 1;
+        }
+        println!("{quant}: {} tensors {types:?}", content.tensor_infos.len());
+        hashes.push(hash(&content));
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    let hash = &hashes[0];
+    hash.validate().unwrap();
+
+    let table = EngramTable::open(&shard("UD-Q4_K_XL", 2)).unwrap();
+    println!(
+        "engram: {} rows of {} at {:?}",
+        table.rows(),
+        table.row_elems(),
+        table.dtype()
+    );
+    let tokens = [9707u32, 11, 1879];
+    let ids = NgramHistory::new().rows(hash, &tokens);
+    let rows = table.gather(&ids, &Device::Cpu).unwrap().to_vec2::<f32>().unwrap();
+    assert_eq!(rows.len(), tokens.len() * hash.heads());
+    assert!(rows.iter().flatten().all(|v| v.is_finite()));
+    assert_ne!(rows[0], rows[16]);
+    for (id, row) in ids.iter().zip(&rows).take(3) {
+        println!("row {id}: {:?}", &row[..6]);
+    }
+}
+
+/// One prompt's reference from llama.cpp.
+struct Reference {
+    name: &'static str,
+    prompt: &'static [u32],
+    /// The greedy tokens it generated.
+    generated: &'static [u32],
+    /// Its top 5 (token, log probability) at the first step.
+    top: [(u32, f32); 5],
+    /// Steps where llama.cpp's own CPU and GPU runs chose differently: near ties that rounding decides, reported but
+    /// not checked.
+    ties: &'static [usize],
+}
+
+/// llama.cpp's greedy continuations of two prompts on the same file, on its CPU (llama-server at e43fe3b, `-ngl 0`):
+/// the prompt's tokens, the 12 tokens it generated, and its top 5 (token, log probability) at the first step.
+const REFERENCE: [Reference; 2] = [
+    Reference {
+        name: "The capital of France is",
+        prompt: &[760, 6511, 314, 9338, 369],
+        generated: &[11751, 13, 561, 6511, 314, 9338, 369, 524, 6924, 13, 14833, 11],
+        top: [
+            (11751, -0.9903),
+            (3750, -2.4957),
+            (31586, -2.7462),
+            (1259, -2.8315),
+            (7172, -3.1819),
+        ],
+        // "France" (9338) on its CPU, "Germany" (9564) on its GPUs.
+        ties: &[5],
+    },
+    Reference {
+        name: "def fibonacci(n): ...",
+        prompt: &[
+            727, 73111, 1393, 1590, 198, 262, 4071, 5423, 279, 307, 7324, 76938, 1324, 71483, 198,
+        ],
+        generated: &[262, 413, 307, 2564, 220, 16, 25, 198, 285, 460, 307, 198],
+        top: [
+            (262, -0.005),
+            (1031, -5.5148),
+            (695, -8.5706),
+            (5690, -9.0427),
+            (256, -9.1192),
+        ],
+        ties: &[],
+    },
+];
+
+/// How far below our best token llama.cpp's choice may be on most steps, in log probability.
+const TIE: f32 = 0.15;
+
+/// How far below it llama.cpp's choice may be on any step that is not a known tie. The decode is sensitive to rounding:
+/// the same tokens fed whole or one at a time move the logits by up to 1.7 here (a 0.001 difference in a router's
+/// rows, from a 9-row against a 1-row matmul, grows through the hyper-connection gates), so near ties go either way;
+/// a real fault (a position, a head, a scale) puts llama.cpp's tokens several nats down within a few steps.
+const FAR: f32 = 1.0;
+
+/// Feeds llama.cpp's tokens after the prompt and checks at each step how far below our best its next token is: at most
+/// [`FAR`] (but at its known ties), and at most `tie` on at least 80% of the steps.
+fn agrees(model: &Qwen4, r: &Reference, tie: f32) -> Vec<f32> {
+    let mut state = model.state(4096).unwrap();
+    let mut lp = log_softmax(&model.forward(r.prompt, &mut state).unwrap());
+    let first = lp.clone();
+    let mut close = 0;
+    for (step, &next) in r.generated.iter().enumerate() {
+        let best = lp.iter().cloned().fold(f32::MIN, f32::max);
+        let gap = best - lp[next as usize];
+        if gap > 0.0 {
+            println!("  {} step {step}: llama's {next} is {gap:.3} below our best", r.name);
+        }
+        assert!(
+            gap <= FAR || r.ties.contains(&step),
+            "{}, step {step}: llama.cpp's token {next} is {gap} below our best",
+            r.name
+        );
+        close += usize::from(gap <= tie);
+        lp = log_softmax(&model.forward(&[next], &mut state).unwrap());
+    }
+    assert!(
+        close * 5 >= r.generated.len() * 4,
+        "{}: only {close} of {} steps within {tie}",
+        r.name,
+        r.generated.len()
+    );
+    first
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().cloned().fold(f32::MIN, f32::max);
+    let sum: f32 = logits.iter().map(|l| (l - max).exp()).sum();
+    logits.iter().map(|l| l - max - sum.ln()).collect()
+}
+
+/// The whole model on the CPU agrees with llama.cpp on the same file ([`agrees`]), and its first step's top 5 log
+/// probabilities are near llama.cpp's.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and about 35 GB of memory"]
+fn agrees_with_llama_cpp() {
+    let started = std::time::Instant::now();
+    let model = Qwen4::load(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2)).unwrap();
+    println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    let mut worst = 0f32;
+    for r in &REFERENCE {
+        let started = std::time::Instant::now();
+        let lp = agrees(&model, r, TIE);
+        let per = started.elapsed().as_secs_f32() / (r.prompt.len() + r.generated.len()) as f32;
+        let mut order: Vec<u32> = (0..lp.len() as u32).collect();
+        order.sort_by(|&a, &b| lp[b as usize].total_cmp(&lp[a as usize]));
+        let top: Vec<(u32, f32)> = order[..5].iter().map(|&t| (t, lp[t as usize])).collect();
+        println!("{}: {per:.3} s/token\n  top 5  {top:?}\n  llama  {:?}", r.name, r.top);
+        for (t, lw) in r.top {
+            worst = worst.max((lp[t as usize] - lw).abs());
+        }
+    }
+    println!("largest top-5 log probability difference at the first step: {worst:.3}");
+    // Bound by the noise of our own CPU path: the same prompt fed whole or a token at a time (the same arithmetic in
+    // other orders) moves these values by up to 0.67, as a near tie between a router's 8th and 9th experts goes either
+    // way and the layers after grow the difference. llama.cpp's own CPU and GPU runs differ by up to 0.11 here.
+    assert!(
+        worst < 0.8,
+        "first-step log probabilities differ from llama.cpp's by {worst}"
+    );
+}
+
+/// Sums of the intermediate tensors for the first prompt, beside llama-eval-callback's (CPU) when its dump is given:
+/// `MOQUI_QWEN4_EVALCB=<dump> cargo test -p moqui-ml --release --test qwen4 trace -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and about 35 GB of memory"]
+fn trace_against_llama_cpp() {
+    let mut theirs = std::collections::HashMap::new();
+    if let Ok(dump) = std::env::var("MOQUI_QWEN4_EVALCB") {
+        let text = std::fs::read_to_string(dump).unwrap();
+        let mut name: Option<String> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("common_debug_cb_eval:") {
+                name = rest.split(" = ").next().map(|n| n.trim().to_string());
+            } else if let Some(sum) = line.trim().strip_prefix("sum = ") {
+                if let Some(n) = name.take() {
+                    theirs.entry(n).or_insert(sum.parse::<f64>().unwrap());
+                }
+            }
+        }
+    }
+    let model = Qwen4::load(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2)).unwrap();
+    let mut state = model.state(64).unwrap();
+    let mut trace = |name: &str, t: &moqui_ml::tensor::Tensor| {
+        let sum = t
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .iter()
+            .map(|&v| v as f64)
+            .sum::<f64>();
+        match theirs.get(name) {
+            Some(&want) => println!(
+                "{name:>22} {sum:>14.6} {want:>14.6} {:>10.2e}",
+                (sum - want) / want.abs().max(1.0)
+            ),
+            None => println!("{name:>22} {sum:>14.6}"),
+        }
+    };
+    model
+        .forward_traced(REFERENCE[0].prompt, &mut state, &mut trace)
+        .unwrap();
+}
+
+/// The model on a CUDA GPU, the routed experts of the first `MOQUI_QWEN4_CPU_EXPERT_LAYERS` layers (default 18) on the
+/// CPU: agrees with llama.cpp as on the CPU, and times a prompt and 64 greedy tokens. GPU `MOQUI_QWEN4_CUDA` (default
+/// 0, in PCI bus order when `CUDA_DEVICE_ORDER=PCI_BUS_ID`).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU of 16 GB and about 20 GB of memory"]
+fn agrees_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let ordinal = env("MOQUI_QWEN4_CUDA", 0);
+    let cpu_layers = env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 18);
+    let device = Device::from_candle(&candle_core::Device::new_cuda(ordinal).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: cpu_layers,
+        engram_cache: env("MOQUI_QWEN4_ENGRAM_CACHE_MB", 0) << 20,
+        decode_threads: env(
+            "MOQUI_QWEN4_DECODE_THREADS",
+            moqui_ml::ops::qwen4::model::default_decode_threads(),
+        ),
+    };
+    let started = std::time::Instant::now();
+    let model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    println!(
+        "loaded on cuda:{ordinal} with {cpu_layers} layers' experts on the CPU in {:.1}s",
+        started.elapsed().as_secs_f32()
+    );
+    for r in &REFERENCE {
+        // The GPU kernels quantize activations as llama.cpp's GPU kernels do (Q8_1), not as its CPU run did.
+        let lp = agrees(&model, r, 0.35);
+        let mut order: Vec<u32> = (0..lp.len() as u32).collect();
+        order.sort_by(|&a, &b| lp[b as usize].total_cmp(&lp[a as usize]));
+        let top: Vec<(u32, f32)> = order[..5].iter().map(|&t| (t, lp[t as usize])).collect();
+        println!("  top 5  {top:?}\n  llama  {:?}", r.top);
+        println!("{}: agrees", r.name);
+    }
+    // Timing: the code prompt, then 64 tokens chosen greedily.
+    let mut state = model.state(4096).unwrap();
+    let started = std::time::Instant::now();
+    let mut logits = model.forward(REFERENCE[1].prompt, &mut state).unwrap();
+    device.synchronize().unwrap();
+    let prefill = started.elapsed().as_secs_f32();
+    let started = std::time::Instant::now();
+    for _ in 0..64 {
+        let next = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        logits = model.forward(&[next], &mut state).unwrap();
+    }
+    let decode = started.elapsed().as_secs_f32();
+    println!(
+        "prefill {} tokens {:.3}s ({:.0} tok/s); decode 64 tokens {:.2}s ({:.1} tok/s)",
+        REFERENCE[1].prompt.len(),
+        prefill,
+        REFERENCE[1].prompt.len() as f32 / prefill,
+        decode,
+        64.0 / decode
+    );
+}
+
+/// Decoding alone on a CUDA GPU, for a profiler (`nsys profile`): the code prompt, then `MOQUI_QWEN4_TOKENS` (32) greedy
+/// tokens, with the placement of [`agrees_on_cuda`].
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU of 16 GB and about 20 GB of memory"]
+fn decode_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 18),
+        engram_cache: env("MOQUI_QWEN4_ENGRAM_CACHE_MB", 0) << 20,
+        decode_threads: env(
+            "MOQUI_QWEN4_DECODE_THREADS",
+            moqui_ml::ops::qwen4::model::default_decode_threads(),
+        ),
+    };
+    let model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    if std::env::var_os("MOQUI_QWEN4_COLD_ENGRAM").is_some() {
+        // The engram out of the page cache, as on a machine whose RAM went to other things.
+        let code = format!(
+            "import os; fd = os.open({:?}, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)",
+            shard("UD-Q4_K_XL", 2).display().to_string()
+        );
+        assert!(std::process::Command::new("python3")
+            .args(["-I", "-c", &code])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let n = env("MOQUI_QWEN4_TOKENS", 32);
+    let prefill = env("MOQUI_QWEN4_PREFILL", 0);
+    if prefill > 0 {
+        // A long prompt: the two references' tokens over and over.
+        let prompt: Vec<u32> = REFERENCE
+            .iter()
+            .flat_map(|r| r.prompt.iter().copied())
+            .cycle()
+            .take(prefill)
+            .collect();
+        let mut state = model.state(4096).unwrap();
+        model.forward(&prompt[..16], &mut state).unwrap();
+        let mut state = model.state(4096).unwrap();
+        let started = std::time::Instant::now();
+        model.forward(&prompt, &mut state).unwrap();
+        let took = started.elapsed().as_secs_f32();
+        println!(
+            "prefill {prefill} tokens {took:.2}s ({:.0} tok/s)",
+            prefill as f32 / took
+        );
+    }
+    let mut state = model.state(4096).unwrap();
+    let mut logits = model.forward(REFERENCE[1].prompt, &mut state).unwrap();
+    let argmax = |l: &[f32]| {
+        l.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+    // Warm up: candle repacks a CPU expert's weights at its first use, and loads kernels at theirs.
+    for _ in 0..32 {
+        logits = model.forward(&[argmax(&logits)], &mut state).unwrap();
+    }
+    let started = std::time::Instant::now();
+    for _ in 0..n {
+        logits = model.forward(&[argmax(&logits)], &mut state).unwrap();
+    }
+    let decode = started.elapsed().as_secs_f32();
+    println!("decode {n} tokens {decode:.2}s ({:.1} tok/s)", n as f32 / decode);
+    if let Some(stats) = model.engram.cache_stats() {
+        println!("engram cache: hit rate {:.1}%", stats.hit_rate() * 100.0);
+    }
+
+    // Where the time goes: synchronized at each traced point, summed by the kind of span it ends; for a prompt when
+    // MOQUI_QWEN4_PREFILL is set, and for each decoded token.
+    if std::env::var_os("MOQUI_QWEN4_PROFILE").is_some() {
+        let spans = |tokens: &[u32], state: &mut moqui_ml::ops::qwen4::Qwen4State| {
+            let mut spans: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+            let mut last = std::time::Instant::now();
+            let mut trace = |name: &str, _t: &moqui_ml::tensor::Tensor| {
+                device.synchronize().unwrap();
+                let now = std::time::Instant::now();
+                let kind = name.split('-').next().unwrap_or(name).to_string();
+                let layer: usize = name.rsplit('-').next().and_then(|l| l.parse().ok()).unwrap_or(99);
+                let kind = match kind.as_str() {
+                    "ffn_out" if layer < placement.cpu_expert_layers => "ffn_out (cpu experts)".to_string(),
+                    "ffn_out" => "ffn_out (gpu experts)".to_string(),
+                    _ => kind,
+                };
+                *spans.entry(kind).or_default() += (now - last).as_secs_f64();
+                last = now;
+            };
+            let logits = model.forward_traced(tokens, state, &mut trace).unwrap();
+            *spans.entry("(after the head)".into()).or_default() += last.elapsed().as_secs_f64();
+            (logits, spans)
+        };
+        let show = |what: &str, spans: &std::collections::BTreeMap<String, f64>, per: f64| {
+            let total: f64 = spans.values().sum();
+            println!(
+                "{what}: {:.1} ms{}, synchronized at each point:",
+                total * 1000.0 / per,
+                if per > 1.0 { "/token" } else { "" }
+            );
+            for (k, v) in spans {
+                println!("  {k:>24} {:8.2} ms", v * 1000.0 / per);
+            }
+        };
+        if prefill > 0 {
+            let prompt: Vec<u32> = REFERENCE
+                .iter()
+                .flat_map(|r| r.prompt.iter().copied())
+                .cycle()
+                .take(prefill)
+                .collect();
+            let mut state = model.state(4096).unwrap();
+            let (_, sp) = spans(&prompt, &mut state);
+            show(&format!("prefill of {prefill}"), &sp, 1.0);
+        }
+        let mut total: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let next = argmax(&logits);
+            let (l, sp) = spans(&[next], &mut state);
+            logits = l;
+            for (k, v) in sp {
+                *total.entry(k).or_default() += v;
+            }
+        }
+        show("decode", &total, n as f64);
+    }
+}
+
+/// The engram cache's hit rates on real text (plans/Qwen4-Local.md §5): `MOQUI_QWEN4_CORPORA` names a JSON object of
+/// token id lists (llama.cpp's tokens of prose, code, ...); each list's rows go through caches of several sizes, and
+/// the rates are printed for the whole list and for its second half (a warm cache).
+#[test]
+#[ignore = "needs the Qwen4 GGUF's metadata and a corpus of token ids"]
+fn engram_cache_hit_rates() {
+    use moqui_ml::ops::qwen4::RowCache;
+    let Ok(path) = std::env::var("MOQUI_QWEN4_CORPORA") else {
+        panic!("set MOQUI_QWEN4_CORPORA");
+    };
+    let corpora: std::collections::BTreeMap<String, Vec<u32>> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let content = Content::read(&mut std::fs::File::open(shard("UD-Q4_K_XL", 1)).unwrap()).unwrap();
+    let hash = hash(&content);
+    let row_bytes = 72;
+    let mut all: Vec<u32> = Vec::new();
+    for tokens in corpora.values() {
+        all.extend(tokens);
+    }
+    let mut streams: Vec<(String, Vec<u32>)> = corpora.into_iter().collect();
+    streams.push(("all, one after another".to_string(), all));
+    for (name, tokens) in &streams {
+        let rows = NgramHistory::new().rows(&hash, tokens);
+        let distinct: std::collections::HashSet<u64> = rows.iter().copied().collect();
+        println!(
+            "{name}: {} tokens, {} row reads, {} distinct rows",
+            tokens.len(),
+            rows.len(),
+            distinct.len()
+        );
+        for mb in [64usize, 256, 1024, 2048] {
+            let cache = RowCache::new(mb << 20, row_bytes).unwrap();
+            let half = rows.len() / 2;
+            let mut buf = vec![0u8; 16 * row_bytes];
+            for chunk in rows[..half].chunks(16) {
+                cache
+                    .fetch(chunk, &mut buf[..chunk.len() * row_bytes], |_, _| Ok::<(), ()>(()))
+                    .unwrap();
+            }
+            let first = cache.stats();
+            for chunk in rows[half..].chunks(16) {
+                cache
+                    .fetch(chunk, &mut buf[..chunk.len() * row_bytes], |_, _| Ok::<(), ()>(()))
+                    .unwrap();
+            }
+            let end = cache.stats();
+            let warm = (end.hits - first.hits) as f64 / ((end.hits + end.misses) - (first.hits + first.misses)) as f64;
+            println!(
+                "  {mb:>5} MB ({:>9} rows): hit rate {:.1}% overall, {:.1}% in the second half",
+                cache.capacity_rows(),
+                end.hit_rate() * 100.0,
+                warm * 100.0
+            );
+        }
+    }
+}
+
+/// What reading a token's engram rows costs (plans/Qwen4-Local.md §5): the first 4000 tokens of the prose corpus
+/// (`MOQUI_QWEN4_CORPORA`), each token's 16 rows gathered on the CPU, with the engram file dropped from the page cache
+/// first (Linux, `posix_fadvise`), without a row cache and with one of 256 MB; printed per token.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs and a corpus of token ids"]
+fn engram_read_times() {
+    let Ok(path) = std::env::var("MOQUI_QWEN4_CORPORA") else {
+        panic!("set MOQUI_QWEN4_CORPORA");
+    };
+    let corpora: std::collections::BTreeMap<String, Vec<u32>> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let tokens: Vec<u32> = corpora["prose"].iter().copied().take(4000).collect();
+    let content = Content::read(&mut std::fs::File::open(shard("UD-Q4_K_XL", 1)).unwrap()).unwrap();
+    let hash = hash(&content);
+    let engram = shard("UD-Q4_K_XL", 2);
+    let drop_page_cache = || {
+        let code = format!(
+            "import os; fd = os.open({:?}, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)",
+            engram.display().to_string()
+        );
+        assert!(std::process::Command::new("python3")
+            .args(["-I", "-c", &code])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let run = |table: &EngramTable, what: &str| {
+        let mut history = NgramHistory::new();
+        let started = std::time::Instant::now();
+        for &t in &tokens {
+            let rows = history.rows(&hash, &[t]);
+            table.gather(&rows, &Device::Cpu).unwrap();
+        }
+        let per = started.elapsed().as_secs_f64() * 1e6 / tokens.len() as f64;
+        let stats = table
+            .cache_stats()
+            .map(|s| format!(", hit rate {:.1}%", s.hit_rate() * 100.0))
+            .unwrap_or_default();
+        println!("{what}: {per:.1} us/token{stats}");
+    };
+    drop_page_cache();
+    let plain = EngramTable::open(&engram).unwrap();
+    run(&plain, "no row cache, page cache cold");
+    run(&plain, "no row cache, the same tokens again");
+    drop_page_cache();
+    let cached = EngramTable::open(&engram).unwrap().with_cache(256 << 20);
+    run(&cached, "256 MB row cache, page cache cold");
+    run(&cached, "256 MB row cache, the same tokens again");
+}
+
+/// The placement plans for several devices (plans/Qwen4-Local.md §5), from the body's header alone: an 8 GB GPU,
+/// this box's 16 GB ones (as much as is free on cuda:0 when built with CUDA), and an M1 Pro's Metal (about 24 GB).
+#[test]
+#[ignore = "needs the Qwen4 GGUF's header"]
+fn placement_plans() {
+    use moqui_ml::ops::qwen4::{ModelSizes, PlacementConfig, Plan};
+    let gib = 1u64 << 30;
+    for quant in ["UD-Q4_K_XL", "UD-IQ4_NL"] {
+        let sizes = ModelSizes::read(&shard(quant, 1)).unwrap();
+        println!(
+            "{quant}: dense {:.2} GB, experts {:.2} GB ({:.2} GB a layer at most), kv {} B a token, state {:.0} MB",
+            sizes.dense as f64 / gib as f64,
+            sizes.experts.iter().sum::<u64>() as f64 / gib as f64,
+            *sizes.experts.iter().max().unwrap() as f64 / gib as f64,
+            sizes.kv_per_token,
+            sizes.state as f64 / (1 << 20) as f64
+        );
+        for (what, budget) in [
+            ("8 GB GPU", 8 * gib - gib),
+            ("12 GB GPU", 12 * gib - gib),
+            ("16 GB GPU", 16 * gib - gib),
+            ("M1 Pro Metal, 24 GB", 24 * gib),
+        ] {
+            let config = PlacementConfig {
+                device_memory: Some(budget),
+                ..PlacementConfig::default()
+            };
+            match Plan::new(&config, &sizes, None) {
+                Ok(plan) => println!("  {what}: {}", plan.describe()),
+                Err(e) => println!("  {what}: {e}"),
+            }
+        }
+    }
+}
+
+/// A prompt on the CPU alone, as on a machine without a GPU: `MOQUI_QWEN4_PREFILL` (512) tokens, timed once whole and
+/// once with the time between traced points summed by their kind; then `MOQUI_QWEN4_TOKENS` (32) greedy tokens.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and about 24 GB of memory"]
+fn prefill_on_cpu() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let model = Qwen4::load(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2)).unwrap();
+    let prefill = env("MOQUI_QWEN4_PREFILL", 512);
+    let prompt: Vec<u32> = REFERENCE
+        .iter()
+        .flat_map(|r| r.prompt.iter().copied())
+        .cycle()
+        .take(prefill)
+        .collect();
+    // Warm up: candle repacks weights at their first use.
+    model.forward(&prompt[..64], &mut model.state(4096).unwrap()).unwrap();
+    let mut state = model.state(4096).unwrap();
+    let started = std::time::Instant::now();
+    model.forward(&prompt, &mut state).unwrap();
+    let took = started.elapsed().as_secs_f32();
+    println!(
+        "prefill {prefill} tokens on the CPU {took:.2}s ({:.0} tok/s)",
+        prefill as f32 / took
+    );
+    // Then greedy decoding, after a warm-up.
+    let argmax = |l: &[f32]| {
+        l.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+    let mut logits = model.forward(&prompt[..1], &mut state).unwrap();
+    for _ in 0..8 {
+        logits = model.forward(&[argmax(&logits)], &mut state).unwrap();
+    }
+    let n = env("MOQUI_QWEN4_TOKENS", 32);
+    let started = std::time::Instant::now();
+    for _ in 0..n {
+        logits = model.forward(&[argmax(&logits)], &mut state).unwrap();
+    }
+    let took = started.elapsed().as_secs_f32();
+    println!("decode {n} tokens on the CPU {took:.2}s ({:.1} tok/s)", n as f32 / took);
+
+    let mut spans: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut last = std::time::Instant::now();
+    let mut trace = |name: &str, _t: &moqui_ml::tensor::Tensor| {
+        let now = std::time::Instant::now();
+        let kind = name.split('-').next().unwrap_or(name).to_string();
+        *spans.entry(kind).or_default() += (now - last).as_secs_f64();
+        last = now;
+    };
+    model
+        .forward_traced(&prompt, &mut model.state(4096).unwrap(), &mut trace)
+        .unwrap();
+    for (k, v) in &spans {
+        println!("  {k:>24} {:8.1} ms", v * 1000.0);
+    }
+}
+
+/// Loads with the default placement on cuda:0 (`MOQUI_QWEN4_CUDA`) and runs a 512-token prompt and 64 tokens: the plan
+/// fits what the device has, and the device memory the weights, the state and the prompt took is shown.
+/// `MOQUI_QWEN4_CPU_EXPERT_LAYERS` overrides the plan's count of layers on the CPU, `MOQUI_QWEN4_PREFILL_CHUNK` the prompt's
+/// chunk (512).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU and about 20 GB of memory"]
+fn default_placement_on_cuda() {
+    use moqui_ml::ops::qwen4::PlacementConfig;
+    let ordinal = std::env::var("MOQUI_QWEN4_CUDA").unwrap_or("0".into());
+    let config = PlacementConfig {
+        device: format!("cuda:{ordinal}"),
+        cpu_expert_layers: std::env::var("MOQUI_QWEN4_CPU_EXPERT_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        prefill_chunk: std::env::var("MOQUI_QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512),
+        ..PlacementConfig::default()
+    };
+    let free = || {
+        let dev = candle_core::Device::new_cuda(ordinal.parse().unwrap()).unwrap();
+        dev.synchronize().unwrap();
+        let (free, _) = dev
+            .as_cuda_device()
+            .unwrap()
+            .cuda_stream()
+            .context()
+            .mem_get_info()
+            .unwrap();
+        free as f64 / (1u64 << 30) as f64
+    };
+    let before = free();
+    let (model, plan) = Qwen4::load_with(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &config).unwrap();
+    println!("plan: {}", plan.describe());
+    let loaded = free();
+    let prompt: Vec<u32> = REFERENCE
+        .iter()
+        .flat_map(|r| r.prompt.iter().copied())
+        .cycle()
+        .take(512)
+        .collect();
+    let mut state = model.state(config.context).unwrap();
+    let with_state = free();
+    let started = std::time::Instant::now();
+    let mut logits = model.forward(&prompt, &mut state).unwrap();
+    let prefill = started.elapsed().as_secs_f32();
+    println!(
+        "device memory: {before:.2} GiB free before the load; the weights took {:.2}, the state {:.2}, the prompt {:.2}",
+        before - loaded,
+        loaded - with_state,
+        with_state - free()
+    );
+    let started = std::time::Instant::now();
+    for _ in 0..64 {
+        let next = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        logits = model.forward(&[next], &mut state).unwrap();
+    }
+    let decode = started.elapsed().as_secs_f32();
+    println!(
+        "prefill 512 tokens {prefill:.2}s ({:.0} tok/s); decode 64 tokens {decode:.2}s ({:.1} tok/s)",
+        512.0 / prefill,
+        64.0 / decode
+    );
+}

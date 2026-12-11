@@ -260,6 +260,48 @@ pub(crate) fn agent_of_member(facade: &EntityFacade, user_id: &str) -> Result<Op
     Ok(member_of(facade, user_id)?.and_then(|(agent, _)| text_of(&agent, "agentId")))
 }
 
+/// What a remote member's user may do over MCP beyond reading: `None` for a user who is no remote member, else whether
+/// its agents' live endpoints allow writes (`AgentRemoteEndpoint.allowWrites`, off unless set): every one of them, when
+/// more than one live agent has the user as its chat user; a member whose endpoint is disabled or removed asks for none.
+/// Its writes then go through a card that a moderator of the room decides.
+///
+/// # Errors
+///
+/// The rows cannot be read.
+pub fn member_writes(facade: &EntityFacade, user_id: &str) -> Result<Option<bool>, Error> {
+    if !was_member(facade, user_id)? {
+        return Ok(None);
+    }
+    let agents = facade
+        .find(AGENT)?
+        .eq("chatUserId", Value::string(user_id))
+        .disable_authz()
+        .list()?;
+    let mut live = 0;
+    for agent in agents.values() {
+        let Some(endpoint_id) = text_of(agent, "remoteEndpointId") else {
+            continue;
+        };
+        if crate::flag_of(agent, "disabled") == Some(true) {
+            continue;
+        }
+        let endpoint = facade
+            .find(ENDPOINT)?
+            .eq("endpointId", Value::string(endpoint_id))
+            .disable_authz()
+            .one()?
+            .filter(|row| crate::flag_of(row, "disabled") != Some(true));
+        let Some(endpoint) = endpoint else {
+            continue;
+        };
+        if crate::flag_of(&endpoint, "allowWrites") != Some(true) {
+            return Ok(Some(false));
+        }
+        live += 1;
+    }
+    Ok(Some(live > 0))
+}
+
 /// A turn row as [`Turn`].
 fn turn_of_row(row: &EntityValue) -> Turn {
     Turn {
@@ -1178,7 +1220,7 @@ fn store_remote_endpoint(parameters: &Parameters, facade: &EntityFacade) -> Out 
             row
         }
     };
-    for field in ["kindEnumId", "url", "description", "disabled"] {
+    for field in ["kindEnumId", "url", "description", "disabled", "allowWrites"] {
         if parameters.contains_key(field) {
             row.set(field, param(parameters, field).map_or(Value::Null, Value::string));
         }
@@ -1193,6 +1235,10 @@ fn store_remote_endpoint(parameters: &Parameters, facade: &EntityFacade) -> Out 
     };
     if let Err(error) = crate::a2a::push::check_url(&factory, &url) {
         add_error(format!("url: {}", error.message));
+        return Ok(BTreeMap::new());
+    }
+    if text_of(&row, "allowWrites").is_some_and(|allow| allow != "Y" && allow != "N") {
+        add_error("allowWrites is Y or N");
         return Ok(BTreeMap::new());
     }
     if let Some(disabled) = text_of(&row, "disabled") {
