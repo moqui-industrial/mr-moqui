@@ -265,6 +265,25 @@ fn trace_against_llama_cpp() {
 /// The model on a CUDA GPU, the routed experts of the first `MOQUI_QWEN4_CPU_EXPERT_LAYERS` layers (default 18) on the
 /// CPU: agrees with llama.cpp as on the CPU, and times a prompt and 64 greedy tokens. GPU `MOQUI_QWEN4_CUDA` (default
 /// 0, in PCI bus order when `CUDA_DEVICE_ORDER=PCI_BUS_ID`).
+/// `MOQUI_QWEN4_KV`: the attention cache's type on the GPU, `f16` (the default), `f32` or `fp8`.
+#[cfg(feature = "cuda")]
+fn kv_cache_from_env() -> moqui_ml::tensor::DType {
+    let name = std::env::var("MOQUI_QWEN4_KV").unwrap_or_else(|_| "f16".to_string());
+    moqui_ml::ops::qwen4::KvCache::parse(&name)
+        .unwrap()
+        .dtype(true)
+        .unwrap()
+}
+
+/// `MOQUI_QWEN4_SPLIT=<ordinal>:<layers>`: a second GPU holding the first layers whole.
+#[cfg(feature = "cuda")]
+fn split_from_env() -> Option<(Device, usize)> {
+    let v = std::env::var("MOQUI_QWEN4_SPLIT").ok()?;
+    let (o, n) = v.split_once(':')?;
+    let device = Device::from_candle(&candle_core::Device::new_cuda(o.parse().ok()?).unwrap());
+    Some((device, n.parse().ok()?))
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU of 16 GB and about 20 GB of memory"]
@@ -281,6 +300,10 @@ fn agrees_on_cuda() {
             "MOQUI_QWEN4_DECODE_THREADS",
             moqui_ml::ops::qwen4::model::default_decode_threads(),
         ),
+        split: split_from_env(),
+        mtp: std::env::var_os("MOQUI_QWEN4_MTP").is_some(),
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
     };
     let started = std::time::Instant::now();
     let model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
@@ -340,6 +363,10 @@ fn decode_on_cuda() {
             "MOQUI_QWEN4_DECODE_THREADS",
             moqui_ml::ops::qwen4::model::default_decode_threads(),
         ),
+        split: split_from_env(),
+        mtp: std::env::var_os("MOQUI_QWEN4_MTP").is_some(),
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
     };
     let model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
     if std::env::var_os("MOQUI_QWEN4_COLD_ENGRAM").is_some() {
@@ -661,7 +688,7 @@ fn prefill_on_cpu() {
 /// Loads with the default placement on cuda:0 (`MOQUI_QWEN4_CUDA`) and runs a 512-token prompt and 64 tokens: the plan
 /// fits what the device has, and the device memory the weights, the state and the prompt took is shown.
 /// `MOQUI_QWEN4_CPU_EXPERT_LAYERS` overrides the plan's count of layers on the CPU, `MOQUI_QWEN4_PREFILL_CHUNK` the prompt's
-/// chunk (512).
+/// chunk (512); `MOQUI_QWEN4_SECOND_CUDA` names a second GPU for the first layers.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU and about 20 GB of memory"]
@@ -677,6 +704,9 @@ fn default_placement_on_cuda() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512),
+        second_device: std::env::var("MOQUI_QWEN4_SECOND_CUDA")
+            .ok()
+            .map(|o| format!("cuda:{o}")),
         ..PlacementConfig::default()
     };
     let free = || {
@@ -728,4 +758,951 @@ fn default_placement_on_cuda() {
         512.0 / prefill,
         64.0 / decode
     );
+}
+
+/// A checked call stepped back to after its first tokens: the next token's logits do not depend on the token thrown
+/// away (to the bit), and are what a call of only the kept tokens gives (to the batched kernels' rounding).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn rollback_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: false,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    let prompt = REFERENCE[1].prompt;
+    let (x, y, w) = (
+        REFERENCE[1].generated[0],
+        REFERENCE[1].generated[1],
+        REFERENCE[1].generated[2],
+    );
+    let after = |checked: &[u32], keep: usize| {
+        let mut state = model.state(4096).unwrap();
+        model.forward(prompt, &mut state).unwrap();
+        model.forward_checked(checked, &mut state).unwrap();
+        model.rollback(&mut state, keep).unwrap();
+        model.forward(&[w], &mut state).unwrap()
+    };
+    let a = after(&[x, y, 1000], 2);
+    let b = after(&[x, y, 7], 2);
+    assert_eq!(a, b, "the thrown-away token changed what follows");
+    let c = after(&[x, y], 2);
+    let diff = a.iter().zip(&c).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+    println!("stepped back against checked alone: logits differ by at most {diff:.4}");
+    assert!(diff < 0.1, "stepped back {diff} from a call of the kept tokens alone");
+    // And to after the first token only: the same whatever was thrown away, and against a call of it alone (a single
+    // token's kernels, which round otherwise) the same choice.
+    let d = after(&[x, y, 1000], 1);
+    assert_eq!(d, after(&[x, 5, 6], 1), "the thrown-away tokens changed what follows");
+    let e = after(&[x], 1);
+    let top = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b });
+    let diff = d.iter().zip(&e).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+    println!(
+        "stepped back to one token against it alone: top {} ({:.3}) and {} ({:.3}), logits differ by at most {diff:.4}",
+        top(&d),
+        d[top(&d)],
+        top(&e),
+        e[top(&e)]
+    );
+    assert_eq!(top(&d), top(&e));
+}
+
+/// Greedy decoding with the MTP block drafting (`MOQUI_QWEN4_SPLIT` and `MOQUI_QWEN4_CPU_EXPERT_LAYERS` place the
+/// model as for `decode_on_cuda`; `MOQUI_QWEN4_MTP` loads the block there too): for each reference prompt, `MOQUI_QWEN4_TOKENS`
+/// (128) tokens decoded a token at a time and with 1, 2 and 3 drafts a step. The drafted runs give the same tokens, up to
+/// a near-tie the check's batched kernels round otherwise (where the run's tokens may part): shown with the drafts'
+/// acceptance and each run's speed.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn mtp_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: true,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let mut model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    model.prefill_chunk = 512;
+    let n = env("MOQUI_QWEN4_TOKENS", 128);
+    let argmax = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+    for r in &REFERENCE {
+        // Warm, then the plain run, timed after its prompt.
+        model.generate_mtp(r.prompt, 4, 1, 4096).unwrap();
+        let mut state = model.state(4096).unwrap();
+        let mut logits = model.forward(r.prompt, &mut state).unwrap();
+        let started = std::time::Instant::now();
+        let mut plain = Vec::with_capacity(n);
+        let mut margins = Vec::new();
+        while plain.len() < n {
+            let next = argmax(&logits);
+            let second = (0..logits.len())
+                .filter(|&i| i as u32 != next)
+                .fold(f32::MIN, |m, i| m.max(logits[i]));
+            margins.push(logits[next as usize] - second);
+            plain.push(next);
+            if plain.len() < n {
+                logits = model.forward(&[next], &mut state).unwrap();
+            }
+        }
+        let plain_rate = (n - 1) as f32 / started.elapsed().as_secs_f32();
+        println!("{}: plain {plain_rate:.1} tok/s", r.name);
+        for drafts in 1..=3 {
+            let started = std::time::Instant::now();
+            let (got, stats) = model.generate_mtp(r.prompt, n, drafts, 4096).unwrap();
+            let took = started.elapsed().as_secs_f32();
+            let same = got.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            println!(
+                "  {drafts} drafts: {:.1} tok/s with the prompt, {} steps, {}/{} drafts accepted ({:.0}%), the first {same} of {n} tokens as the plain run's",
+                n as f32 / took,
+                stats.steps,
+                stats.accepted,
+                stats.drafted,
+                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32
+            );
+            // The drafts are the block's work: most of them right.
+            assert!(
+                stats.accepted * 2 > stats.drafted,
+                "{drafts} drafts: {} of {} accepted",
+                stats.accepted,
+                stats.drafted
+            );
+            // Where the runs part, the plain run's two best were close (the check's batched kernels round otherwise; an fp8
+            // cache rounds a key or value they differ in by a whole step, a sixteenth of it, so further).
+            let near = if model.kv_cache == moqui_ml::tensor::DType::F8E4M3 {
+                1.0
+            } else {
+                0.5
+            };
+            if same < n {
+                println!(
+                    "    parted at {same}: the plain run's {} by {:.3} over the next, the drafted run's {}",
+                    plain[same], margins[same], got[same]
+                );
+                assert!(
+                    margins[same] < near,
+                    "parted at {same} where the plain run's choice led by {}",
+                    margins[same]
+                );
+            }
+        }
+    }
+    // Sampling (the model card's thinking settings, MOQUI_QWEN4_TEMP for another temperature): plain, then drafting;
+    // a seed gives the same tokens again.
+    let sample = moqui_ml::ops::SampleOptions {
+        temperature: std::env::var("MOQUI_QWEN4_TEMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0),
+        top_k: Some(20),
+        top_p: Some(0.95),
+        ..Default::default()
+    };
+    for r in &REFERENCE {
+        for drafts in 0..=3 {
+            let opts = moqui_ml::ops::qwen4::GenerateOptions {
+                sample,
+                mtp_drafts: drafts,
+                seed: 42,
+            };
+            let started = std::time::Instant::now();
+            let (got, stats) = model.generate(r.prompt, n, &opts, 4096).unwrap();
+            let took = started.elapsed().as_secs_f32();
+            println!(
+                "{} sampled at {}, {drafts} drafts: {:.1} tok/s with the prompt, {}/{} drafts accepted ({:.0}%)",
+                r.name,
+                sample.temperature,
+                n as f32 / took,
+                stats.accepted,
+                stats.drafted,
+                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32
+            );
+            if drafts == 2 {
+                let (again, _) = model.generate(r.prompt, n, &opts, 4096).unwrap();
+                assert_eq!(again, got, "a seed's tokens again");
+            }
+        }
+    }
+}
+
+/// Parking (`Context::park`, `Parked::resume`): a conversation past QSA's 2048 positions (`testdata/qwen4/long_3000.json`,
+/// `MOQUI_QWEN4_LONG=12000` for 12000) is parked with its snapshot where its messages end, another conversation runs in the same caches, and the first is
+/// resumed: it goes on sampling, drafts and all, as a run never parked does (to the token), and so does its snapshot.
+/// The placement as `mtp_on_cuda`'s (`MOQUI_QWEN4_SPLIT`, `MOQUI_QWEN4_KV`).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn parks_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!(
+            "{}/testdata/qwen4/long_{}.json",
+            env!("CARGO_MANIFEST_DIR"),
+            env("MOQUI_QWEN4_LONG", 3000)
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let long: Vec<u32> = reference["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: true,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let mut model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    model.prefill_chunk = 512;
+    let opts = moqui_ml::ops::SampleOptions {
+        temperature: 1.0,
+        top_k: Some(20),
+        top_p: Some(0.95),
+        ..Default::default()
+    };
+    let (cut, n) = (long.len() - 500, 48);
+    let max_len = long.len() + 2 * n + 64;
+    let decode = |c: &mut moqui_ml::ops::qwen4::Context, until: usize, out: &mut Vec<u32>| {
+        while out.len() < until {
+            out.extend(c.step(&model, &opts, 2).unwrap());
+        }
+    };
+    // Never parked: the messages to `cut`, the rest, then 2n tokens; and from the snapshot at `cut` the rest again.
+    let (want, want_again) = {
+        let root = model.context(max_len, 7).unwrap();
+        let mut whole = root.snapshot().unwrap();
+        whole.prefill(&model, &long[..cut]).unwrap();
+        let mut at_cut = whole.snapshot().unwrap();
+        whole.prefill(&model, &long[cut..]).unwrap();
+        let mut want = Vec::new();
+        decode(&mut whole, 2 * n, &mut want);
+        at_cut.prefill(&model, &long[cut..]).unwrap();
+        let mut want_again = Vec::new();
+        decode(&mut at_cut, n, &mut want_again);
+        (want, want_again)
+    };
+
+    // Parked after n tokens, with its snapshot; another conversation in the same caches; resumed.
+    let root = model.context(max_len, 7).unwrap();
+    let mut a = root.snapshot().unwrap();
+    a.prefill(&model, &long[..cut]).unwrap();
+    let base = a.snapshot().unwrap();
+    a.prefill(&model, &long[cut..]).unwrap();
+    let mut got = Vec::new();
+    decode(&mut a, n, &mut got);
+    let started = std::time::Instant::now();
+    let parked = a.park(&model, None).unwrap();
+    let parked_base = base.park(&model, Some(&parked)).unwrap();
+    let park_s = started.elapsed().as_secs_f32();
+    assert!(
+        parked_base.shares_caches(&parked),
+        "the snapshot takes the conversation's copy of the caches"
+    );
+    println!(
+        "parked {} and {} tokens in {park_s:.3}s: caches {:.1} MB, states {:.1} and {:.1} MB",
+        parked.len(),
+        parked_base.len(),
+        parked.cache_bytes() as f64 / 1e6,
+        parked.bytes() as f64 / 1e6,
+        parked_base.bytes() as f64 / 1e6
+    );
+    drop((a, base));
+    let mut other = root.snapshot().unwrap();
+    other.prefill(&model, REFERENCE[0].prompt).unwrap();
+    let mut out = Vec::new();
+    decode(&mut other, n, &mut out);
+    drop(other);
+    let started = std::time::Instant::now();
+    let mut a = parked.resume(&model, &root).unwrap();
+    println!("resumed in {:.3}s", started.elapsed().as_secs_f32());
+    decode(&mut a, 2 * n, &mut got);
+    got.truncate(2 * n);
+    assert_eq!(
+        got,
+        want[..2 * n],
+        "the resumed conversation goes on as one never parked"
+    );
+    // Its snapshot, resumed after the conversation went on in the caches past it.
+    let mut b = parked_base.resume(&model, &root).unwrap();
+    b.prefill(&model, &long[cut..]).unwrap();
+    let mut again = Vec::new();
+    decode(&mut b, n, &mut again);
+    again.truncate(n);
+    assert_eq!(
+        again,
+        want_again[..n],
+        "the resumed snapshot goes on as one never parked"
+    );
+}
+
+/// Batched decoding (`Context::step_many`): several contexts, each with its own caches, stepped together, the model run
+/// once a step over all of their tokens. Each context's tokens against the same context stepped alone (the batched
+/// kernels round otherwise, so a run may part at a near tie), and the tokens a second over the batch against one
+/// context's. Greedy and sampled, two drafts a step; `MOQUI_QWEN4_BATCH` contexts (4) of the reference prompts and
+/// `testdata/qwen4/long_3000.json`. The placement as `mtp_on_cuda`'s.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn batches_on_cuda() {
+    use moqui_ml::ops::qwen4::Context;
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{}/testdata/qwen4/long_3000.json", env!("CARGO_MANIFEST_DIR"))).unwrap(),
+    )
+    .unwrap();
+    let long: Vec<u32> = reference["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: true,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let mut model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    model.prefill_chunk = 512;
+    let b = env("MOQUI_QWEN4_BATCH", 4);
+    let n = env("MOQUI_QWEN4_TOKENS", 128);
+    let prompts: Vec<&[u32]> = (0..b)
+        .map(|i| match i % 3 {
+            0 => REFERENCE[0].prompt,
+            1 => REFERENCE[1].prompt,
+            _ => &long[..],
+        })
+        .collect();
+    let max_len = long.len() + n + 64;
+    let contexts: Vec<Context> = (0..b).map(|i| model.context(max_len, 7 + i as u64).unwrap()).collect();
+    for (name, temperature) in [("greedy", 0.0), ("sampled", 1.0)] {
+        let opts = moqui_ml::ops::SampleOptions {
+            temperature,
+            top_k: Some(20),
+            top_p: Some(0.95),
+            ..Default::default()
+        };
+        let fresh = |i: usize| {
+            let mut c = contexts[i].snapshot().unwrap();
+            c.prefill(&model, prompts[i]).unwrap();
+            c
+        };
+        // Each alone.
+        let mut alone = Vec::new();
+        let mut alone_s = 0f32;
+        for i in 0..b {
+            let mut c = fresh(i);
+            let started = std::time::Instant::now();
+            let mut out = Vec::new();
+            while out.len() < n {
+                out.extend(c.step(&model, &opts, 2).unwrap());
+            }
+            alone_s += started.elapsed().as_secs_f32();
+            out.truncate(n);
+            alone.push(out);
+        }
+        // Together.
+        let mut cs: Vec<Context> = (0..b).map(fresh).collect();
+        let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b];
+        let started = std::time::Instant::now();
+        let mut steps = 0;
+        while outs.iter().any(|o| o.len() < n) {
+            let mut batch: Vec<(&mut Context, &moqui_ml::ops::SampleOptions, usize)> = cs
+                .iter_mut()
+                .zip(&outs)
+                .filter(|(_, o)| o.len() < n)
+                .map(|(c, _)| (c, &opts, 2))
+                .collect();
+            let got = Context::step_many(&model, &mut batch).unwrap();
+            drop(batch);
+            let mut g = got.into_iter();
+            for o in outs.iter_mut().filter(|o| o.len() < n) {
+                o.extend(g.next().unwrap());
+            }
+            steps += 1;
+        }
+        let together_s = started.elapsed().as_secs_f32();
+        let same: Vec<usize> = outs
+            .iter_mut()
+            .zip(&alone)
+            .map(|(o, a)| {
+                o.truncate(n);
+                o.iter().zip(a).take_while(|(x, y)| x == y).count()
+            })
+            .collect();
+        println!(
+            "{name}, {b} contexts: alone {:.1} tok/s in all, together {:.1} ({steps} steps); each the same as alone for {same:?} of {n}",
+            (b * n) as f32 / alone_s,
+            (b * n) as f32 / together_s
+        );
+        if temperature == 0.0 {
+            // up to the France prompt's near tie at its fifth token
+            assert!(same.iter().all(|&k| k >= 4), "{same:?}");
+        }
+    }
+}
+
+/// Past QSA's 2048 positions: 3000 tokens of text (`testdata/qwen4/long_3000.json`; `MOQUI_QWEN4_LONG=12000` for
+/// 12000), then llama.cpp's 32 greedy tokens after them fed in, our log probabilities against llama.cpp's (QSA too).
+/// `MOQUI_QWEN4_DENSE` runs every position's attention instead, to compare; the placement as `decode_on_cuda`'s
+/// (`MOQUI_QWEN4_SPLIT`, `MOQUI_QWEN4_KV`).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn long_context_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!(
+            "{}/testdata/qwen4/long_{}.json",
+            env!("CARGO_MANIFEST_DIR"),
+            env("MOQUI_QWEN4_LONG", 3000)
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let prompt: Vec<u32> = reference["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let top: Vec<(u32, f32)> = reference["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_u64().unwrap() as u32, p[1].as_f64().unwrap() as f32))
+        .collect();
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: false,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let mut model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    model.prefill_chunk = 512;
+    let mut state = model.state(prompt.len() + 64).unwrap();
+    let started = std::time::Instant::now();
+    let mut lp = log_softmax(&model.forward(&prompt, &mut state).unwrap());
+    let took = started.elapsed().as_secs_f32();
+    println!(
+        "{} tokens in {took:.2}s ({:.0} tok/s), {}",
+        prompt.len(),
+        prompt.len() as f32 / took,
+        if placement.qsa { "QSA" } else { "dense" }
+    );
+    let mut order: Vec<u32> = (0..lp.len() as u32).collect();
+    order.sort_by(|&a, &b| lp[b as usize].total_cmp(&lp[a as usize]));
+    let ours: Vec<(u32, f32)> = order[..5].iter().map(|&i| (i, lp[i as usize])).collect();
+    println!("  top 5  {ours:?}");
+    println!("  llama  {top:?}");
+    // llama.cpp's 32 greedy tokens fed in: at each step its token's log probability against ours, and how far it is
+    // below our best.
+    let generated: Vec<u32> = reference["generated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let steps = reference["steps"].as_array().unwrap();
+    let (mut sum, mut worst, mut top1, mut close) = (0f32, 0f32, 0, 0);
+    let decode_started = std::time::Instant::now();
+    for (step, &next) in generated.iter().enumerate() {
+        let theirs = steps[step]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p[0].as_u64().unwrap() as u32 == next)
+            .map(|p| p[1].as_f64().unwrap() as f32)
+            .unwrap();
+        let diff = (lp[next as usize] - theirs).abs();
+        let best = lp.iter().cloned().fold(f32::MIN, f32::max);
+        let gap = best - lp[next as usize];
+        sum += diff;
+        worst = worst.max(diff);
+        top1 += usize::from(gap == 0.0);
+        close += usize::from(gap <= 0.35);
+        lp = log_softmax(&model.forward(&[next], &mut state).unwrap());
+    }
+    let n = generated.len();
+    println!(
+        "  {n} decode steps after it: {:.1} tok/s (each step's logits read on the host)",
+        n as f32 / decode_started.elapsed().as_secs_f32()
+    );
+    println!(
+        "  llama.cpp's {n} tokens: log probabilities within {:.3} of ours on average, {worst:.3} at most; our top {top1} times, within 0.35 of it {close} times",
+        sum / n as f32
+    );
+    assert!(
+        close * 10 >= n * 9,
+        "llama.cpp's tokens within 0.35 of our best only {close} of {n} times"
+    );
+    assert!(
+        sum / (n as f32) < 0.15,
+        "llama.cpp's log probabilities differ from ours by {} on average",
+        sum / n as f32
+    );
+}
+
+/// A needle in a long context: `MOQUI_QWEN4_NEEDLE` names a JSON of a prompt's tokens (a sentence with a code word near
+/// its start, about 255k tokens of text after it, then the question) and the answer's tokens. Greedy decoding after it
+/// must give the answer: QSA picks the needle's blocks from the whole context. Shows the prompt's and decode's speed and
+/// the GPUs' free memory; the placement as `decode_on_cuda`'s (`MOQUI_QWEN4_SPLIT`, `MOQUI_QWEN4_KV`, fp8 for 256k on
+/// two cards of 16 GB).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB), two CUDA GPUs of 16 GB and a prompt file (MOQUI_QWEN4_NEEDLE)"]
+fn needle_on_cuda() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let path = std::env::var("MOQUI_QWEN4_NEEDLE").expect("MOQUI_QWEN4_NEEDLE: the prompt's JSON");
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let tokens = |k: &str| -> Vec<u32> {
+        file[k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let (prompt, answer) = (tokens("prompt"), tokens("answer"));
+    let device = Device::from_candle(&candle_core::Device::new_cuda(env("MOQUI_QWEN4_CUDA", 0)).unwrap());
+    let placement = Placement {
+        device: device.clone(),
+        cpu_expert_layers: env("MOQUI_QWEN4_CPU_EXPERT_LAYERS", 0),
+        engram_cache: 0,
+        decode_threads: moqui_ml::ops::qwen4::model::default_decode_threads(),
+        split: split_from_env(),
+        mtp: false,
+        kv_cache: kv_cache_from_env(),
+        qsa: std::env::var_os("MOQUI_QWEN4_DENSE").is_none(),
+    };
+    let mut model = Qwen4::load_on(&shard("UD-Q4_K_XL", 1), &shard("UD-Q4_K_XL", 2), &placement).unwrap();
+    model.prefill_chunk = 512;
+    let free = |what: &str| {
+        let mem = |o: usize| {
+            let d = Device::from_candle(&candle_core::Device::new_cuda(o).unwrap());
+            moqui_ml::device::gpu_memory(&d)
+                .and_then(|m| m.available_bytes)
+                .map_or(0.0, |b| b as f64 / (1u64 << 30) as f64)
+        };
+        println!("  free {what}: {:.2} and {:.2} GiB", mem(0), mem(1));
+    };
+    free("after the load");
+    let mut state = model.state(prompt.len() + 64).unwrap();
+    free("with the state");
+    let started = std::time::Instant::now();
+    let mut logits = model.forward(&prompt, &mut state).unwrap();
+    let took = started.elapsed().as_secs_f32();
+    println!(
+        "{} tokens in {took:.1}s ({:.0} tok/s), {:?} cache",
+        prompt.len(),
+        prompt.len() as f32 / took,
+        model.kv_cache
+    );
+    free("after the prompt");
+    let argmax = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+    let n = env("MOQUI_QWEN4_TOKENS", 32).max(answer.len());
+    let mut out = Vec::with_capacity(n);
+    let started = std::time::Instant::now();
+    while out.len() < n {
+        let next = argmax(&logits);
+        out.push(next);
+        if out.len() < n {
+            logits = model.forward(&[next], &mut state).unwrap();
+        }
+    }
+    let took = started.elapsed().as_secs_f32();
+    println!("decode {n} tokens {took:.2}s ({:.1} tok/s)", (n - 1) as f32 / took);
+    println!("  answered {:?}, the needle's {answer:?}", &out[..answer.len()]);
+    assert_eq!(out[..answer.len()], answer[..], "the needle's code word not found");
+}
+
+/// The chat contract through the session engine (plans/Qwen4-Local.md §5): `ml/qwen4.js` over `ec.ml.Qwen4`, admitted
+/// as a model that places itself, on `cuda:0` with a second GPU where there is one. Greedy turns of one conversation
+/// (the second going on from the first's kept context), a tool call held to its grammar (another conversation, which
+/// parks the first), the first's third turn (resumed), a sampled reply with the block drafting, a thinking reply. `MOQUI_QWEN4_CONTEXT` (32768) and `MOQUI_QWEN4_KV` (`auto`) set the context.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB), a CUDA GPU of 16 GB and about 20 GB of memory"]
+fn chat_on_cuda() {
+    use moqui_ml::device::DeviceKind;
+    use moqui_ml::session::{Chunk, Engine, EngineConfig, EngineHooks, Event, Mode, ModelSpec, Request, Response};
+    use moqui_ml::store::need::Need;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    let ml_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/components/base/framework/ml");
+    let files: Vec<String> = [1, 2]
+        .iter()
+        .map(|&n| {
+            shard("UD-Q4_K_XL", n)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let weights: u64 = files
+        .iter()
+        .map(|f| std::fs::metadata(dir().join(f)).unwrap().len())
+        .sum();
+    let context: u64 = std::env::var("MOQUI_QWEN4_CONTEXT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32768);
+    let kv = std::env::var("MOQUI_QWEN4_KV").unwrap_or_else(|_| "auto".to_string());
+    let spec = ModelSpec {
+        id: "qwen4-35b-a3b".to_string(),
+        mode: Mode::Chat,
+        script: ml_dir.join("qwen4.js"),
+        script_sha256: None,
+        settings: json!({"places_itself": true, "max_tokens": context, "kv_cache": kv, "mtp_drafts": 2}),
+        dir: dir(),
+        files: files.clone(),
+        file_sha256: Vec::new(),
+        file_loads: Vec::new(),
+        need: Need {
+            weights_bytes: weights,
+            working_bytes: 8 << 30,
+            exact: true,
+        },
+        dtype: None,
+        device: None,
+        engine: None,
+        lib_roots: vec![ml_dir],
+    };
+    let engine = Engine::new(
+        EngineConfig {
+            max_concurrent: 1,
+            device: DeviceKind::parse("cuda:0").unwrap(),
+            call_timeout: Duration::from_secs(600),
+            ..EngineConfig::default()
+        },
+        EngineHooks::default(),
+    );
+    let started = Instant::now();
+    let session = engine.open(&spec, "test", json!({})).expect("open");
+    let Ok(Response::Info(info)) = session.call(Request::Info) else {
+        panic!("info")
+    };
+    println!("loaded in {:?}: {info}", started.elapsed());
+    assert_eq!(info["context"], context);
+    assert_eq!(info["tool_format"], "hermes");
+
+    let generate = |messages: Value, options: Value| -> (String, Value) {
+        let started = Instant::now();
+        let mut pieces = String::new();
+        for event in session.send(Request::Generate { messages, options }) {
+            match event {
+                Event::Chunk(Chunk::Token { token }) => pieces.push_str(token.as_str().expect("a text piece")),
+                Event::Chunk(other) => panic!("a chunk {other:?}"),
+                Event::Done(Ok(Response::Generated { result, .. })) => {
+                    assert_eq!(
+                        pieces,
+                        result["text"].as_str().unwrap(),
+                        "the streamed pieces are the text"
+                    );
+                    let output = result["usage"]["output"].as_f64().unwrap();
+                    let decode = result["timings"]["decode_ms"].as_f64().unwrap().max(1.0);
+                    println!(
+                        "{:?}: {} tok/s decoding; usage {}, timings {}, mtp {}\n  {:?}",
+                        started.elapsed(),
+                        (output * 1000.0 / decode).round(),
+                        result["usage"],
+                        result["timings"],
+                        result["mtp"],
+                        result["text"].as_str().unwrap()
+                    );
+                    return (pieces, result);
+                }
+                Event::Done(other) => panic!("generate: {other:?}"),
+            }
+        }
+        panic!("no response")
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+
+    // Two greedy turns of one conversation, the second going on from the first's context.
+    let mut messages = vec![user("What is the capital of France? Answer in one word.")];
+    let greedy = json!({"temperature": 0, "max_tokens": 32, "cache": "capitals"});
+    let (text, first) = generate(Value::Array(messages.clone()), greedy.clone());
+    assert!(text.contains("Paris"), "{first}");
+    assert_eq!(first["finish"], "stop", "{first}");
+    messages.push(json!({"role": "assistant", "content": text}));
+    messages.push(user("And of Italy? One word."));
+    let (rome, second) = generate(Value::Array(messages.clone()), greedy.clone());
+    assert!(rome.contains("Rome"), "{second}");
+    let cached = second["usage"]["cached"].as_u64().unwrap();
+    assert!(cached >= first["usage"]["input"].as_u64().unwrap(), "{second}");
+
+    // A tool call: the arguments held to the tool's parameters.
+    let tools = json!([{"type": "function", "function": {"name": "get_weather", "description": "The weather now",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"]}}}]);
+    let (text, call) = generate(
+        json!([user("What is the weather in Paris, in celsius? Use the tool.")]),
+        json!({"temperature": 0, "max_tokens": 200, "tools": tools, "cache": "tools"}),
+    );
+    let inner = text
+        .split("<tool_call>")
+        .nth(1)
+        .and_then(|rest| rest.split("</tool_call>").next())
+        .unwrap_or_else(|| panic!("no tool call: {call}"));
+    let parsed: Value = serde_json::from_str(inner.trim()).unwrap_or_else(|e| panic!("{e}: {inner:?}"));
+    assert_eq!(parsed["name"], "get_weather", "{parsed}");
+    assert_eq!(parsed["arguments"]["unit"], "celsius", "{parsed}");
+
+    // The first conversation again: the tool call's parked it, and its next turn resumes it.
+    assert!(call["timings"]["park_ms"].is_number(), "{call}");
+    messages.push(json!({"role": "assistant", "content": rome}));
+    messages.push(user("And of Spain? One word."));
+    let (text, third) = generate(Value::Array(messages.clone()), greedy);
+    assert!(text.contains("Madrid"), "{third}");
+    assert!(third["timings"]["resume_ms"].is_number(), "{third}");
+    assert!(
+        third["usage"]["cached"].as_u64().unwrap() >= second["usage"]["input"].as_u64().unwrap(),
+        "{third}"
+    );
+    let Ok(Response::Info(info)) = session.call(Request::Info) else {
+        panic!("info")
+    };
+    println!("caches {}", info["caches"]);
+    assert_eq!(info["caches"]["conversations"], 2, "{info}");
+    assert_eq!(info["caches"]["parked"], 1, "{info}");
+
+    // Sampled at the model card's settings, the block drafting.
+    let (_, sampled) = generate(
+        json!([user("Write a short paragraph about the sea.")]),
+        json!({"seed": 7, "max_tokens": 200}),
+    );
+    assert!(sampled["mtp"]["accepted"].as_u64().unwrap() > 0, "{sampled}");
+    // The presence penalty's part in the drafts' acceptance (the card's 1.5 without thinking).
+    let (_, unpenalized) = generate(
+        json!([user("Write a short paragraph about the sea.")]),
+        json!({"seed": 7, "max_tokens": 200, "presence_penalty": 0}),
+    );
+    assert!(unpenalized["mtp"]["accepted"].as_u64().unwrap() > 0, "{unpenalized}");
+
+    // Thinking.
+    let (_, thought) = generate(
+        json!([user("Is 221 a prime number?")]),
+        json!({"enable_thinking": true, "max_tokens": 600, "seed": 1}),
+    );
+    assert!(thought["usage"]["reasoning"].as_u64().unwrap() > 0, "{thought}");
+}
+
+/// `model.step(contexts, options)` from a model script: two contexts stepped together, greedy with drafts, their first
+/// tokens llama.cpp's; one options object for both, or one each; a context given twice refused.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB) and a CUDA GPU of 16 GB"]
+fn steps_from_a_script_on_cuda() {
+    use moqui_ml::device::DeviceKind;
+    use moqui_ml::session::{Engine, EngineConfig, EngineHooks, Event, Mode, ModelSpec, Request, Response};
+    use moqui_ml::store::need::Need;
+    use serde_json::{json, Value};
+
+    let scratch = std::env::temp_dir().join(format!("qwen4-steps-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let script = scratch.join("steps.js");
+    let prompts = json!([REFERENCE[0].prompt, REFERENCE[1].prompt]);
+    std::fs::write(
+        &script,
+        format!(
+            r#";(() => {{
+function load(weights, conf) {{
+    const names = Object.keys(weights.files)
+    const file = re => weights.files[names.find(n => re.test(n))]
+    return {{q: new ec.ml.Qwen4(file(/-00001-of-00002\.gguf$/), file(/-00002-of-00002\.gguf$/), {{context: 4096, contexts: 2}})}}
+}}
+function info(model) {{
+    return {{context: 4096, contexts: model.q.contexts}}
+}}
+function generate(model, messages, opts, onToken) {{
+    const q = model.q
+    const prompts = {prompts}
+    const run = each => {{
+        const cs = prompts.map((p, i) => {{
+            const c = q.context({{seed: i}})
+            c.prefill(p)
+            return c
+        }})
+        const outs = cs.map(() => [])
+        while (outs.some(o => o.length < 16)) {{
+            const got = q.step(cs, each ? [{{temperature: 0, drafts: 2}}, {{temperature: 0, drafts: 1}}] : {{temperature: 0, drafts: 2}})
+            got.forEach((ids, i) => outs[i].push(...ids))
+        }}
+        return {{outs, stats: cs.map(c => c.stats)}}
+    }}
+    const one = run(false)
+    const each = run(true)
+    let twice = null
+    const c = q.context()
+    c.prefill(prompts[0])
+    try {{
+        q.step([c, c], {{temperature: 0}})
+    }} catch (e) {{
+        twice = String(e)
+    }}
+    const text = JSON.stringify({{one, each, twice}})
+    return {{text, finish: "stop", usage: {{input: 0, cached: 0, output: 0, reasoning: 0}}, timings: {{}}}}
+}}
+function reset(model) {{
+    return model
+}}
+return {{load, info, generate, reset}}
+}})()
+"#
+        ),
+    )
+    .unwrap();
+    let files: Vec<String> = [1, 2]
+        .iter()
+        .map(|&n| {
+            shard("UD-Q4_K_XL", n)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let spec = ModelSpec {
+        id: "qwen4-steps".to_string(),
+        mode: Mode::Chat,
+        script,
+        script_sha256: None,
+        settings: json!({"places_itself": true}),
+        dir: dir(),
+        files,
+        file_sha256: Vec::new(),
+        file_loads: Vec::new(),
+        need: Need {
+            weights_bytes: 0,
+            working_bytes: 8 << 30,
+            exact: true,
+        },
+        dtype: None,
+        device: None,
+        engine: None,
+        lib_roots: Vec::new(),
+    };
+    let engine = Engine::new(
+        EngineConfig {
+            max_concurrent: 1,
+            device: DeviceKind::parse("cuda:0").unwrap(),
+            call_timeout: std::time::Duration::from_secs(600),
+            ..EngineConfig::default()
+        },
+        EngineHooks::default(),
+    );
+    let session = engine.open(&spec, "test", json!({})).expect("open");
+    let Ok(Response::Info(info)) = session.call(Request::Info) else {
+        panic!("info")
+    };
+    assert_eq!(info["contexts"], 2, "{info}");
+    let mut text = None;
+    for event in session.send(Request::Generate {
+        messages: json!([]),
+        options: json!({}),
+    }) {
+        match event {
+            Event::Done(Ok(Response::Generated { result, .. })) => text = result["text"].as_str().map(String::from),
+            Event::Done(other) => panic!("generate: {other:?}"),
+            Event::Chunk(_) => {}
+        }
+    }
+    let got: Value = serde_json::from_str(&text.expect("a result")).unwrap();
+    println!("{got}");
+    for run in ["one", "each"] {
+        for (i, r) in REFERENCE.iter().enumerate() {
+            let ids: Vec<u32> = got[run]["outs"][i]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            // up to France's near tie at its fifth token
+            assert_eq!(ids[..4], r.generated[..4], "{run}: {}", r.name);
+        }
+    }
+    assert!(
+        got["each"]["stats"][1]["drafted"].as_u64().unwrap() < got["each"]["stats"][0]["drafted"].as_u64().unwrap()
+    );
+    assert!(got["twice"].as_str().unwrap_or("").contains("twice"), "{got}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The body's tokenizer (pre-tokenizer `qwen4`) encodes as llama.cpp does (`testdata/qwen4/tokens.json`): punctuation,
+/// numbers, accents, scripts with combining marks, CJK, code's whitespace, emoji, the chat tokens; a decomposed accent
+/// as Qwen's NFC normalization makes it, which llama.cpp skips.
+#[test]
+#[ignore = "needs the Qwen4 GGUFs (36 GB)"]
+fn tokenizes_as_llama_cpp() {
+    let mut file = std::fs::File::open(shard("UD-Q4_K_XL", 1)).unwrap();
+    let content = Content::read(&mut file).unwrap();
+    let meta: std::collections::BTreeMap<_, _> = content.metadata.into_iter().collect();
+    let tokenizer = moqui_ml::tokenizer::Tokenizer::from_gguf(&meta).unwrap();
+    let data: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/qwen4/tokens.json")).unwrap(),
+    )
+    .unwrap();
+    for case in data["cases"].as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let mut expected: Vec<u32> = case["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let mut decoded = text.to_string();
+        if text.contains("e\u{301}") {
+            // The Qwen tokenizers normalize to NFC first (Qwen3.5's tokenizer.json); llama.cpp does not, so its " e"
+            // and U+0301 are one " é" here.
+            let at = expected
+                .windows(2)
+                .position(|w| w == [378, 52033])
+                .expect("llama.cpp's ' e' and U+0301");
+            expected.splice(at..at + 2, [3825]);
+            decoded = text.replace("e\u{301}", "\u{e9}");
+        }
+        let ids = tokenizer.encode_with(text, false, false).unwrap();
+        assert_eq!(ids, expected, "{text:?}");
+        assert_eq!(
+            tokenizer.decode(&ids, false).unwrap(),
+            decoded,
+            "the decoding of {text:?}"
+        );
+    }
 }

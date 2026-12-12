@@ -18,7 +18,7 @@ active per token. Beside the body is a table of 20.5B parameters, the n-gram "en
 - Experts: 256 routed experts, 8 per token, plus one shared expert, each 512 wide.
 - The per-layer n-gram embedding (PLE), before the second layer: 16 rows of 128 per token, hashed from the last two
   and three tokens into the engram, gated into each stream and passed through a dilated convolution.
-- One MTP layer, not used yet.
+- One MTP layer: drafting for greedy decoding (§4, S3), not yet in the engine.
 
 The references are cloned in `../3p_other`:
 - transformers' `qwen4_moe`;
@@ -297,7 +297,273 @@ and is kept only if `agrees_with_llama_cpp` and `agrees_on_cuda` still pass.
        within its noise.
      - What is left in the matvecs is small: MMVQ's smaller shapes (512 and 260 rows, 2.4 and 4.3 us), and an input
        quantized once for the projections that share it (q, k and v; qkvz and ba; the shared expert's gate and up).
-5. **Then the engine (§5).**
+   - *Top-k routing, 2026-12-11.* The CUDA kernel read a row's 256 logits again for each of its 8 choices, and kept
+     the choices in arrays that spilled to local memory; its ids then went through a cast and two copies, and were cast
+     back. The fork's `topk_softmax_reg_f32` keeps a lane's logits in registers and writes the ids and weights in one
+     buffer. 10.8 us a call to 2.8, 40 fewer kernels a step, a step's kernels 6.56 ms to 6.18. Decode 73-75 tok/s to
+     77-78 (llama.cpp's with 18 CPU layers: 92).
+   - *Two GPUs, 2026-12-11.* `PlacementConfig::second_device` (`cuda:1`, the 5060 Ti in its x4 gen3 slot) holds the
+     first layers whole (their weights, experts, cache and state); the 5070 Ti holds the rest and the head.
+     - `Plan::split` puts as many layers on the main device as fit, from the last down, since fewer on the slower card
+       is faster both ways (16 layers there: 2,450 / 106; 20: 2,340 / 101.5). It sizes each layer's cache and state
+       with it, and errors when the two cards do not hold the model together. With the default 8,192 context it puts
+       17 layers on the 5060 Ti.
+     - The residual crosses once a forward pass, at the boundary (through the host, see below).
+     - 17 layers there: a 512-token prompt 2,415-2,437 tok/s warm (1,890 cold), decode 106 tok/s warm (97.5 on the
+       first tokens). llama.cpp splits this file across the two cards (`-ngl 99`) at 3,361 and 112.7.
+     - Tried first and dropped: the second GPU holding only the experts the first has no room for, with the input and
+       routes copied over and back each such layer. Prompt 2,160, decode 105-107. The split replaced it.
+     - The prompt gap is not the copies: the two cards run one after the other, 6.1 ms a layer on the 5060 Ti and 4.1
+       on the 5070 Ti, against llama.cpp's 3.4 and 2.0. On the 5070 Ti per call, from nsys:
+       - the delta-rule kernel: 0.53 ms against llama.cpp's `gdn_single` 0.14 (about 17 of our 90 ms); done below;
+       - prompt attention: 0.6 ms against its flash attention's 0.08;
+       - MMQ: 23.5 calls a layer against 12, 2.1 ms a layer against 1.3.
+       These are the single-GPU prompt items.
+     - *The delta-rule kernel, 2026-12-11.* It ran a block per value head (32 blocks) with three block-wide sums a
+       token: 847 us for 512 tokens alone on the 5070 Ti.
+       - Each state column evolves on its own, so it now runs a block per 32 columns (128 blocks), 8 threads a column
+         holding 16 rows each, with q and k read four at a time from padded shared memory.
+       - The tokens are staged 16 at a time in two buffers in turn, the next chunk's loads in flight while the
+         current one runs. The output norm and gate run after, in a small kernel: 181 + 9 us. Tried on the way: 4
+         threads a column 238, 16 threads 303, unbuffered staging 206.
+       - A decode step keeps the one-launch kernel (4.3 us against 3.7 + 1.9); with the new pair, decode lost 1%.
+       - A 512-token prompt: split 2,430 to 2,705-2,750 tok/s, one GPU 1,380 to 1,450-1,545; decode unchanged.
+       - Still 1.3x llama.cpp's MMA version. The rest is about 4 FP32 ops a state element a token; the chunked
+         tensor-core form would remove most of them.
+     - *Prompt attention and the experts' MMQ tile, 2026-12-11.*
+       - Attention ran a block per (token, head), each reading every key it sees: about 4 GB from L2 for a 512-token
+         prompt, 600 us. Prompts of 16 tokens or more now run it as flash attention on the tensor cores: 64 query rows
+         a block (8 tokens of a key/value head's 8 query heads), f16 products with f32 sums, the keys and transposed
+         values copied to f16 once and staged by cp.async in two buffers. 82 + 7 us (llama.cpp, with its f16 cache:
+         80); 170 us before fixing bank conflicts and block order, 100 before the f16 pre-pass.
+       - The experts' MMQ took the column tile that gives the busiest expert fewest tiles (112-128 columns where the
+         mean expert has 16 rows). It is now capped at four times the mean: 64 here. 16 and 32 were slower in our
+         MMQ's version, where each tile loads its weights.
+       - A 512-token prompt over two GPUs 2,720 to 3,075-3,080 tok/s; on one GPU about 1,500 (unchanged within the
+         noise). Decode unchanged.
+     - *Where the prompt's gap is now (nsys, 512 tokens over two GPUs, against llama.cpp's same split).*
+       - The experts' MMQ: about 27 ms of ours against llama.cpp's. Its MMQ is a later version, which runs only the
+         (expert, column range) tiles that exist, with 16-column tiles, and fuses the gate and up products into one
+         call (2 expert calls a layer to our 3). Ours spends 2.2 ms a layer on the 5070 Ti against its 1.4, and 2.9
+         against 2.4 on the 5060 Ti. Done below.
+       - The residual crossing between the GPUs, through the host: about 6 ms of copies a 512-token prompt (16 MB,
+         mostly the 5060 Ti's x4 gen3 link to the host). Now in f16, see below.
+       - The delta rule: 190 against 140 us a call on the 5070 Ti, 390 against 260 on the 5060 Ti, about 3 ms a prompt
+         (2%). llama.cpp's chunked tensor-core form (`gdn_single`, bf16 with a high and residual split of the state
+         to keep it accurate) would recover at most that. Looked into and left for after the MMQ.
+     - *The experts' MMQ scheduled by tiles, 2026-12-11.* Rather than port llama.cpp's later MMQ whole (about 6,000
+       lines with ggml's common headers), its scheduling of mul_mat_id went into ours.
+       - `moe_fwd` lists the column tiles that hold rows, each expert's together, on the host, where the experts'
+         bounds already are.
+       - `mul_mat_q_moe` runs a block per (listed tile, row tile) through the same per-tile code, with no stream-k
+         and no fixup.
+       - The tile width is twice the mean rows an expert: 32 here. 16 gave 3,500 and 48-64 3,600-3,620.
+       - Our expert products now take 210-320 us a call on the 5070 Ti, 2.07 ms a layer all told against llama.cpp's
+         1.96. Fusing gate and up would gain little now: its fused call takes 487 us against our two of 248.
+       - A 512-token prompt over two GPUs 3,080 to 3,650-3,660 tok/s, past llama.cpp's 3,361. On one GPU 1,460-1,720
+         (from about 1,500; that run's CPU experts make it noisy). Decode unchanged.
+       - What is left on the 5060 Ti side is mostly its own speed: about 4.3 ms a layer against llama.cpp's 3.4 there.
+     - *The residual crosses in f16, 2026-12-11.* At the boundary its values stay small: |x| at most 19, in the first
+       token, and about 1.3 in decode. f16 has the range, and a finer step than bf16.
+       - Half the copy: a 512-token prompt over two GPUs 3,650 to 3,700-3,715 tok/s; decode unchanged.
+       - The log-probabilities move 0.02-0.07, within what the other GPU kernels already differ from llama.cpp (its
+         K/V cache is f16 too).
+     - Found on the way, in candle: moving a tensor between the two GPUs used a peer copy, which these cards (no peer
+       access) have the driver stage through the host. At a few megabytes it was not ordered on the destination's
+       stream, so a kernel there read the previous layer's buffer. The fork now moves tensors between GPUs through the
+       host; a test reproduces the failure without the fix.
+   - *MTP drafting, 2026-12-11 (steps 1-4 of its plan).*
+     - **The block.** `Placement::mtp` / `PlacementConfig::mtp` load it (`blk.40`) on the main device, and the plan
+       counts it with its cache (about 0.6 GB). `Qwen4::mtp_forward` reads pairs: the main model's residual at `q - 1`
+       (zeros before the first token) and the token at `q`, at the main model's positions. Its residual chains
+       further drafts.
+     - **The check.** `Qwen4::forward_checked` gives every token's residual and logits, recording a checkpoint;
+       `Qwen4::rollback` steps the state back to after any of its tokens. The pieces:
+       - the n-gram history: replayed;
+       - the PLE and convolution rows: the rows before plus the call's;
+       - the delta rule: run a token at a time in a check, each token's state kept, about 0.4 ms for four tokens;
+       - attention: its length.
+       `rollback_on_cuda`: the next token's logits are the same to the bit whatever was thrown away.
+     - **Greedy drafting.** `Qwen4::generate_mtp`: the block drafts, the main model checks, the kept drafts and its
+       choice follow, both states step back. The block's cache drops its chained rows; the confirmed pairs go
+       through it at the next step.
+     - **Results** (`mtp_on_cuda`, 128 tokens, two prompts):
+
+       | | plain | 1 draft | 2 drafts | 3 drafts |
+       |---|---|---|---|---|
+       | two GPUs | 97-100 tok/s | 141-143 (84-86% accepted) | 147-160 (76-78%) | 153-159 (64-72%) |
+       | one GPU, 20 CPU layers | 70-71 | 93-99 (88-97%) | 99-107 (82-90%) | 89-96 (70-73%) |
+
+       llama.cpp with its MTP over two GPUs: 129-148 at one draft, 127-175 at two.
+     - The drafted runs give the plain run's tokens up to a near-tie: they part where its top two were 0.01-0.21
+       apart, since the check's batched kernels round otherwise than a single token's (by about 0.3 on the top logit).
+     - Found on the way, in candle: `CudaDevice::new` used the per-thread default stream, so work queued from two
+       threads had no order between them. Decode steps on the CPU experts' thread pool read each other's tensors half
+       written once a step's outputs stayed on the GPU. The fork gives a device a stream of its own, with cudarc's
+       event tracking off (on, it cost 8% of decode).
+5. **S4: long context, settings and several contexts (the user, 2026-12-11).** For Assist: at least 128k tokens of
+   context on the two cards with MTP, preferably 256k.
+   - *Memory.* About 5.7 GB of the two cards is left past the weights (22.75 GB with MTP) and the working areas. A
+     token of context is about 45 KB at f32 in the 11 attention layers' caches (MTP's too), 22.5 KB at f16, 11.3 KB at
+     fp8. QSA's indexer cache adds about 5.6 KB at f16 (two rows of 128 a layer). So f32 holds about 100k, f16 about
+     200k, fp8 with an f16 indexer cache 256k with about 1.3 GB to spare. llama.cpp's even layer split loads 128k with
+     MTP and fails at 256k, even with a q8_0 cache.
+   - *QSA* (the model's sparse attention: per query its indexer picks 2048 of the cached positions, scored in blocks
+     of 4) is needed past 2048 tokens: for what the model was trained to do, and for speed. Dense, a 128k prompt's
+     attention would take about a minute and each decode step would read the whole cache. With it, dense attention is
+     needed only for a context's first 2048 positions.
+   - *Decode's attention* runs a block per head over every position: 68 us for one token over 2048 positions, bound
+     by latency (16 blocks). QSA's decode kernel splits the positions over blocks (as flash decoding does).
+   - Steps:
+     1. *The f16 cache, done (2026-12-11).* Our candle fork's `kv_write` and `attention_gated` read and write an f16
+        cache on CUDA; the prompt kernel reads it in place. `PlacementConfig::kv_cache` (`KvCache`: `auto`, `f32`,
+        `f16`; `auto` is f16 on a GPU, f32 on the CPU), and the plan sizes the cache by it. Same speed; the
+        log-probabilities within 0.03 of f32's.
+     2. *An fp8 (e4m3) cache, done (2026-12-11).* Over a 512-token prompt the cached keys reach 16.5 and the values 87
+        (the 99.9th percentile 5.7 and 4.7, the medians 0.3 to 1.1): within e4m3's 448 with no scale. The fork's
+        `kv_write` saturates to it, the per-token kernel reads it, and the prompt kernel takes its first positions
+        copied to f16. `kv_cache` `fp8`. Agreement passes (log-probabilities within about 0.13 of llama.cpp's). Decode
+        104.7 tok/s against 106.4 at f16. MTP drafts 95% and 84% accepted at one and two (152 and 167 tok/s). A
+        drafted run parts from the plain one at margins up to 0.63, where f16's were 0.21: a key or value the batched
+        and single kernels differ in can round a whole step apart. On the way: the fork's CUDA casts to and from e4m3
+        named the wrong kernels.
+     3. *QSA.* First version done (2026-12-11), right and slow; the fast one next.
+        - `qsa::Indexer` beside each attention layer, the MTP block's too. Raw keys come from `k_proj`. A block of 4's
+          key is their mean, normalized and rotated to its first position, kept in a buffer of the context's blocks
+          (f32, 1.4 KB a token over the 11 layers; the plan counts it). The incomplete block's raw keys are the only
+          other state, so a step back keeps those rows (as the convolutions do) and cuts the blocks by length.
+        - Queries: 4 heads, normalized and rotated. A block's score is the sum of the heads' `relu(q . k) / sqrt(128)`.
+          The best 512 of the blocks a token sees, and its own incomplete block, are what it attends to: our fork's
+          `attention_gated_selected` (the per-token kernel reading a list of positions).
+        - The blocks are scored on the GPU and picked on the host, which is the slow part: a 12,000-token prompt 2,070
+          tok/s, against 3,430 dense and llama.cpp's 4,830. Decode at short context 103.7 tok/s against 105.5 without
+          it (the indexer's few small operations a layer).
+        - `long_context_on_cuda` (llama.cpp's 32 greedy tokens after 3,000 and 12,000 tokens of this plan, fed in):
+          at 3,000 the log probabilities within 0.030 of llama.cpp's on average with QSA and 0.033 dense. At 12,000,
+          where QSA keeps a sixth of the positions, 0.111 against 0.172 dense, our top token llama.cpp's 29 and 27
+          times of 32. The rest is likely ties among blocks scored a little differently (ours f32).
+        - *On the GPU (2026-12-11, the fork's `qsa_*`).*
+          - The choice: `qsa_select`, a radix select a token (four passes of 8 bits).
+          - A prompt: `qsa_group` gathers each group of 8 tokens' picked blocks (their union, with a byte mask a
+            block of the tokens that picked it), and `attention_gated_mma_sel` runs the group's 64 query rows over them
+            on the tensor cores, from an f16, f32 or e4m3 cache.
+          - Decode: the per-token kernel splits a token's positions over blocks and `attention_combine` merges them
+            (one token over 2048 positions 68 to 16 us; dense decode gains as much).
+          - The indexer fused: `qsa_pool`, `qsa_query` and `qsa_scores` (a few tokens), about 8 launches a layer in
+            place of 35.
+          - A 12,000-token prompt 2,070 to 3,320-3,350 tok/s (f16; fp8 3,170), against dense's 3,430 and llama.cpp's
+            4,830. The 32 decode steps after it 85.6 tok/s (the test reads each step's whole log softmax on the host).
+            QSA's own decode work at 12k is about 0.6 ms a step: the selected attention 313 us (scattered rows), the
+            scores 144 us, the choice 102 us.
+          - Still to come: the block keys at f16 or fp8, the scores of a long context's prompt fused (cuBLAS now).
+        - *A 256k run (2026-12-11, `needle_on_cuda`).* A sentence with a code word at about token 1,500, then this
+          repository's docs and plans to 256,464 tokens, then the question. With an fp8 cache over the two cards (21
+          layers on the 5060 Ti, as the plan puts them): the prompt in 126 s (2,033 tok/s), decode 75 tok/s after it,
+          1.6 and 2.6 GiB still free. Greedy decoding answers the code word exactly. Decode's QSA work at 256k was 2 ms a
+          step (the scores 1.37, uncoalesced; the choice 0.58); a warp a block key and three radix passes took decode
+          to 81 tok/s and the prompt to 2,085. The prompt's file is built
+          from llama.cpp's tokenizer (not committed: 1.4 MB).
+     4. *Several contexts, parked in RAM: first version done (2026-12-12).* See below.
+   - *The settings*, a model's (the catalog entry's `settings` with its `LlmLocalModel.settingsJson` merged over them,
+     which the System app edits), named as `chat.js`' are:
+
+     | setting | default | |
+     |---|---|---|
+     | `max_tokens` | 131072 | the context (the row's `contextLength`) |
+     | `kv_cache` | `auto` | f16 on a GPU; `fp8` after step 2 |
+     | `mtp_drafts` | 2 | 0 for none; vLLM's recipe drafts 3 |
+     | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | 1.0, 0.95, 20, 0, 0 | the model card's thinking mode; without thinking 0.7, 0.8, 20, 0, 1.5 |
+     | `repetition_penalty` | 1.0 | |
+
+     The model card (Qwen/Qwen4-35B-A3B, "Best Practices") gives no values of its own for coding or tool use: top-k 20
+     in both modes. The GGUF carries the thinking ones (`general.sampling.*`). Our sampler (`ops::sample`) has them all
+     since 2026-12-11 (min-p and vLLM's presence penalty added, `ec.ml.sample` too).
+   - *Sampling with MTP (2026-12-11).* `Qwen4::generate` (`GenerateOptions`: the sample options, `mtp_drafts`, a seed)
+     samples on the host from `sparse_probabilities` (top-k by a linear selection, the steps after it over the
+     candidates). With drafts it is speculative sampling (`ops::sample::speculate`): a draft drawn from the block's
+     distribution is kept with the chance `min(1, p / q)`, else replaced by a draw from `max(0, p - q)`, so the tokens
+     follow the main model's distribution (a unit test draws 200,000 through it). At the thinking settings
+     (temperature 1.0, top-k 20, top-p 0.95) over two GPUs: 100 tok/s plain, 122-124 at one draft (83-84% kept),
+     109-149 at two and three (52-91% kept, by the prompt). Below greedy drafting's 140-163: each draft's and check
+     row's logits crossed to the host, and the selection there took about 0.7 ms a row.
+     - *The top-k on the GPU (2026-12-12).* Our fork's `top_k` gives each row's `k + n + 1` highest logits (`n` the
+       tokens the penalties count) and the penalized tokens' logits in one small copy, in two stages (a chunk of 4,096's
+       best, then the row's): about 35 us a call. Those decide the distribution exactly
+       (`ops::sample::sparse_probabilities_of`); a tie at the k-th with the one past it reads the row as before. The
+       same tokens and drafts kept as before: plain 105 tok/s (99), two drafts 143 and 171 (120 and 143), three 135
+       and 185 (108 and 146). A step's sampling went from 0.8-3 ms to 0.06. Through the engine (`chat_on_cuda`): a
+       paragraph of prose 104-107 tok/s (94), a reasoning reply 154 (130).
+   - *Several contexts.* A context is its states: the 30 delta-rule layers' state and convolution rows (about 64 MB),
+     the PLE rows and n-gram history (small), and the attention caches (and QSA's) to its length. Needed:
+     - a context pool: the running context's states on the GPU, the others parked in RAM (60 GB here), copied up
+       before a step and down after (64 MB plus the cache's used length: about 0.1 s for a context of 100k at fp8
+       over the 5060 Ti's x4 gen3 link, less over the 5070 Ti's x8 gen5), least recently used parked first;
+     - on more memory, several contexts resident, and then a step over several contexts at once (batched decoding:
+       each context's rows to its own states and cache, the weights read once for all), which is what makes several
+       users cost less than one each;
+     - the plan's sizing per context, and the engine's admission over contexts (how many resident, how many parked).
+   - *Parking, done (2026-12-12).*
+     - `Context::park` copies a context to the host: the delta rule's states and convolution rows, the PLE rows, the
+       pending pairs and logits, and the attention caches (the block's too) with the indexers' block keys to its
+       length. A conversation's snapshot where its messages end takes the conversation's copy of the caches (they
+       share them and it lies within them). `Parked::resume` writes the copy into a context's caches and the states
+       up, giving a context that shares those caches as a snapshot does.
+     - `parks_on_cuda`: a conversation and its snapshot parked, another conversation run in the same caches, both
+       resumed: each goes on sampling, drafts and all, to the token as a run never parked. At 12,000 tokens they park
+       in 0.08 s and resume in 0.03 at fp8 (153 MB of caches), 0.11 and 0.05 at f16 (288 MB); at 3,000, 0.06 and 0.02,
+       most of it the recurrent state (66 MB a context). The copies go through pageable memory (about 4.5 GB/s down,
+       7 up): a conversation of 100k tokens at fp8 should take about 0.3 s to park and 0.2 to resume.
+     - Found on the way, in the fork: `qsa_select` wrote its picks in the order its atomics landed and took any of the
+       blocks tied with the last pick (scores of 0 tie often), so past 2048 positions two sampled runs of one seed
+       parted within a few tokens. It now writes them in block order, ties to the first, at the same speed: a seed
+       repeats at any length. And candle's strided copy of an fp8 tensor on CUDA named its kernel wrongly.
+     - `PlacementConfig::contexts` (the `contexts` setting, 1): the plan leaves room for that many contexts' caches.
+     - `ml/qwen4.js` keeps conversations by key: `contexts` on the device, a call for another parking the one used
+       longest ago and resuming its own; `parked_mb` (8192) bounds the RAM, the oldest parked dropped past it. The
+       engine charges the host `parked_mb` beside the working memory. Its timings show `park_ms` and `resume_ms`.
+     - Still to come: pinned host memory for the copies.
+   - *A step over several contexts, done in the model (2026-12-12).*
+     - `Qwen4::forward_many` runs several contexts' tokens through the layers together: the embeddings, the dense
+       projections, the MoE and the head over all of their rows, each context's rows through its own PLE convolution,
+       delta-rule state and caches. `mtp_forward_many` does the same for the block. `Context::step_many` drafts for
+       all the contexts a round at a time and checks all their drafts in one call; `Context::step` is it for one (the
+       same tokens to the bit as before). `ec.ml.Qwen4`'s `step(contexts, options)`.
+     - Greedy argmax comes from the fork's `top_k` (the four highest; the full argmax only where all four tie): a
+       quarter of `argmax`'s time over the vocabulary, a drafted step a few percent faster for one context too.
+     - `batches_on_cuda` (two drafts a step, the reference prompts and 3,000 tokens of text, 128 tokens each), the
+       tokens a second over all the contexts, one at a time against together: 2 contexts 170 and 175 greedy, 140 and
+       164 sampled; 4 contexts 156 and 216, 138 and 198; 6 contexts 152 and 211, 142 and 209. A step's model call cost
+       14.2 ms for one context (3 rows), then about 10 ms more for each context before the shared drafting: the dense
+       projections are read once for the rows (2.7 to 3.1 ms for two), but the routed experts cost by row (a product
+       for each token and expert; two contexts choose few experts in common) and past 8 rows the projections leave
+       the few-rows kernel. Each context's greedy tokens are its own run's up to the first near tie (the batched
+       kernels round otherwise).
+     - Still to come: the engine giving one loaded model several callers' calls at once (each session now loads its
+       own model, which the GPUs cannot hold twice), so `ml/qwen4.js` can step their conversations together; a few-rows
+       kernel for the experts that reads each expert once for its rows.
+6. **The engine (§5), first version done (2026-12-11).** Qwen4 is a catalog model (`qwen4-35b-a3b-ud-q4_k_xl`,
+   Unsloth's UD-Q4_K_XL at its pinned revision) run by `ml/qwen4.js` over `ec.ml.Qwen4`, as §5 decided: the script in
+   control of the prompt, the conversation and the streaming; the forward pass, sampling and drafting in Rust.
+   - *A context* (`ops::qwen4::Context`) is a sequence's states and its pending token: `prefill`, `step` (one token, or
+     the block's drafts the main model keeps and the token after them), `logits` and `accept` (a grammar's own
+     choice), `snapshot`. `Qwen4::generate` is now a loop over it. A snapshot shares the caches (only one of a context
+     and its snapshots goes on), so the script makes one context at load, sized for the whole context, and a
+     snapshot of it for each conversation: the caches are allocated once.
+   - *The script* has `chat.js`'s contract; their text side is `lib/chat_text.js` (the template, untrusted text, tool
+     calls held to a grammar, stops), moved out of `chat.js`. It keeps one conversation, the whole of it and a
+     snapshot where its messages end (Qwen's template drops earlier turns' reasoning, so a turn starts again from
+     there); the recurrent layers cannot be cut back to a common prefix. A grammar's tokens go a step at a time without
+     drafts.
+   - *Admission.* The catalog settings' `places_itself`: the engine charges the host the working memory alone and
+     leaves the GPUs to the model's own plan (which reads their free memory and refuses a load that does not fit).
+   - *On the way:* the tokenizer's `qwen4` pre-tokenizer (Qwen3.5's split, merges ignored for whole words, NFC as
+     Qwen's tokenizer.json has it, which llama.cpp skips); transformers' `{% generation %}` template tag.
+   - *Measured* (`chat_on_cuda`, through the session engine): greedy turns 110 to 160 tok/s, a sampled reasoning
+     reply 130 (79% of drafts kept), a paragraph of prose 94 (36% kept, the presence penalty no part of it); a tool
+     call held to its grammar 75. Through the server's built-in engine (`qwen4_answers_through_its_binding`), the
+     first open 54 s with the files' SHA-256 checks, a title in 0.35 s.
+   - *Next:* several callers' calls on one loaded model, stepped together (above); a grammar's mask on the GPU with
+     drafting.
 
 ## 5. Decisions for the engine (the user, 2026-12-11)
 
@@ -361,5 +627,5 @@ The M1 Pro is not there yet:
 - Admission across devices, including the CPU's repacked or stacked experts.
 - How the model script calls these fused blocks.
 - The engram read from the file a row at a time (as now), or held in RAM.
-- MTP drafting, and QSA beyond 2048 tokens.
+- MTP drafting in the engine's decode loop (settings, sampling with a temperature), and QSA beyond 2048 tokens.
 - Then measure against Assist's endpoint model, as [Future-Plans](Future-Plans.md#machine-learning) asks.

@@ -15,7 +15,8 @@
 //! Where a Qwen4 load puts its weights (plans/Qwen4-Local.md §5): a [`PlacementConfig`] (the device, its memory budget,
 //! the context and prompt chunk to leave room for, overrides) and the model's sizes read from its GGUF's header
 //! ([`ModelSizes`]) give a [`Plan`]: the dense weights, the state and a working area on the device, then as many
-//! layers' routed experts as fit, from the last layer down; the rest stay on the CPU.
+//! layers' routed experts as fit, from the last layer down; the rest stay on the CPU. With a second GPU the first
+//! layers go there whole instead ([`Plan::split`]).
 //!
 //! The working area per prompt token and the fixed reserve are calibrated on the reference box (an RTX 5070 Ti of 16
 //! GB); an 8 GB GPU and an M1 Pro's Metal (about 24 of its 32 GB) are the other configurations it is meant for.
@@ -37,6 +38,57 @@ pub const WORK_PER_TOKEN: u64 = 384 << 10;
 /// libraries' workspaces, loaded at first use (0.20-0.23 GiB measured on the reference box after a prompt).
 pub const RUNTIME: u64 = GIB / 4;
 
+/// The attention cache's element type (the `kv_cache` setting): `auto` is f16 on a GPU and f32 on the CPU, whose
+/// attention reads f32 alone; `fp8` (e4m3, a GPU's) holds a value in a byte, with a sixteenth of its size as its step
+/// (Qwen4's keys and values stay well within its range, 448).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCache {
+    #[default]
+    Auto,
+    F32,
+    F16,
+    Fp8,
+}
+
+impl KvCache {
+    /// `auto`, `f32`, `f16` or `fp8`.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "auto" => Ok(KvCache::Auto),
+            "f32" => Ok(KvCache::F32),
+            "f16" => Ok(KvCache::F16),
+            "fp8" => Ok(KvCache::Fp8),
+            other => Err(Error::Invalid {
+                op: "qwen4.placement".to_string(),
+                message: format!("kv_cache {other:?}: auto, f32, f16 or fp8"),
+            }),
+        }
+    }
+
+    /// The element type on a device, CUDA's (`gpu`) or the CPU's; f16 or fp8 on the CPU is an error.
+    pub fn dtype(self, gpu: bool) -> Result<crate::tensor::DType> {
+        use crate::tensor::DType;
+        match (self, gpu) {
+            (KvCache::Auto, true) | (KvCache::F16, true) => Ok(DType::F16),
+            (KvCache::Fp8, true) => Ok(DType::F8E4M3),
+            (KvCache::Auto, false) | (KvCache::F32, _) => Ok(DType::F32),
+            (KvCache::F16, false) | (KvCache::Fp8, false) => Err(Error::Invalid {
+                op: "qwen4.placement".to_string(),
+                message: format!("kv_cache {self:?}: the CPU's attention reads an f32 cache"),
+            }),
+        }
+    }
+
+    /// Bytes a value on a GPU.
+    pub fn bytes(self) -> u64 {
+        match self {
+            KvCache::F32 => 4,
+            KvCache::Auto | KvCache::F16 => 2,
+            KvCache::Fp8 => 1,
+        }
+    }
+}
+
 /// How a load is placed. Every field has a default meant for one GPU of 16 GB.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacementConfig {
@@ -48,6 +100,8 @@ pub struct PlacementConfig {
     pub reserve: u64,
     /// Tokens the attention cache is sized for.
     pub context: usize,
+    /// The contexts on the device at once, each with its caches for [`Self::context`] (others are parked in RAM).
+    pub contexts: usize,
     /// The longest piece a prompt is run in; it bounds the working area.
     pub prefill_chunk: usize,
     /// The layers, from the first, whose experts stay on the CPU; `None` to fit as many on the device as the budget
@@ -58,6 +112,14 @@ pub struct PlacementConfig {
     /// The threads a decode step's CPU work (the experts held there beside a GPU, or the whole step on a CPU alone)
     /// runs on; `None` for a quarter of the logical CPUs ([`super::model::default_decode_threads`]), 0 for all.
     pub cpu_decode_threads: Option<usize>,
+    /// A second GPU (`cuda:N`) that holds the first layers whole (their weights, experts and state), as many as the
+    /// device has no room for; `None` to hold those layers' experts on the CPU.
+    pub second_device: Option<String>,
+    /// Whether to load the multi-token prediction block, to draft tokens: on the device, with its cache for the
+    /// context ([`ModelSizes::mtp`]).
+    pub mtp: bool,
+    /// The attention cache's element type ([`KvCache`]).
+    pub kv_cache: KvCache,
 }
 
 impl Default for PlacementConfig {
@@ -67,10 +129,14 @@ impl Default for PlacementConfig {
             device_memory: None,
             reserve: GIB / 2,
             context: 8192,
+            contexts: 1,
             prefill_chunk: 512,
             cpu_expert_layers: None,
             engram_cache: 0,
             cpu_decode_threads: None,
+            second_device: None,
+            mtp: false,
+            kv_cache: KvCache::Auto,
         }
     }
 }
@@ -83,10 +149,22 @@ pub struct ModelSizes {
     pub dense: u64,
     /// Each layer's three expert tensors, as stored.
     pub experts: Vec<u64>,
-    /// The attention cache per token (f32 keys and values of the full attention layers).
+    /// The attention cache per token, at f32 (keys and values of the full attention layers; [`cache_bytes`] gives it
+    /// at the cache's type).
     pub kv_per_token: u64,
     /// The recurrent and convolution states of one sequence.
     pub state: u64,
+    /// By layer: its weights other than the experts (included in `dense`), its attention cache per token and its
+    /// recurrent state (included in `kv_per_token` and `state`).
+    pub layer_dense: Vec<u64>,
+    pub layer_kv_per_token: Vec<u64>,
+    pub layer_state: Vec<u64>,
+    /// By layer, QSA's block keys per token (f32, a key of `indexer.key_length` a block; 0 for a layer without
+    /// an indexer). Counted with the layer's cache wherever it is.
+    pub layer_index_per_token: Vec<u64>,
+    /// The MTP block's weights (its layer and the parts around it; not its indexer) and its cache per token.
+    pub mtp: u64,
+    pub mtp_kv_per_token: u64,
     /// Per layer, whether its experts, held on the CPU, run a prompt's tokens there rather than being copied up to the
     /// device: where our candle fork has the CPU kernel for their dtypes (and on a device with no grouped expert GEMM,
     /// always). Those layers need no room on the device to be copied into.
@@ -116,6 +194,12 @@ impl ModelSizes {
             experts: vec![0; layers],
             kv_per_token: 0,
             state: 0,
+            layer_dense: vec![0; layers],
+            layer_kv_per_token: vec![0; layers],
+            layer_state: vec![0; layers],
+            layer_index_per_token: vec![0; layers],
+            mtp: 0,
+            mtp_kv_per_token: 0,
             cpu_prompts: vec![false; layers],
         };
         let mut dtypes: Vec<[Option<GgmlDType>; 3]> = vec![[None; 3]; layers];
@@ -126,9 +210,17 @@ impl ModelSizes {
                 .strip_prefix("blk.")
                 .and_then(|r| r.split('.').next())
                 .and_then(|n| n.parse().ok());
-            // The MTP block, the sparse attention's indexer and the token table (read a row at a time on the host)
-            // are not on the device.
-            if layer.is_some_and(|l| l >= layers) || name.contains(".indexer.") || name == "token_embd.weight" {
+            // The MTP block (counted apart) and the token table (read a row at a time on the host) are not on the
+            // device with the layers; QSA's indexers are, in the layers' weights.
+            if layer.is_some_and(|l| l >= layers) && !name.contains(".indexer.") {
+                let dequantized = matches!(info.ggml_dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16);
+                sizes.mtp += if dequantized && !name.contains("_exps.") {
+                    elems * 4
+                } else {
+                    stored
+                };
+            }
+            if layer.is_some_and(|l| l >= layers) || name == "token_embd.weight" {
                 continue;
             }
             match (layer, name.contains("_exps.")) {
@@ -143,7 +235,11 @@ impl ModelSizes {
                 }
                 _ => {
                     let dequantized = matches!(info.ggml_dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16);
-                    sizes.dense += if dequantized { elems * 4 } else { stored };
+                    let size = if dequantized { elems * 4 } else { stored };
+                    sizes.dense += size;
+                    if let Some(l) = layer {
+                        sizes.layer_dense[l] += size;
+                    }
                 }
             }
         }
@@ -152,13 +248,42 @@ impl ModelSizes {
                 *cpu = candle_core::quantized::QTensor::moe_swiglu_cpu_prompt_kernel(g, u, dn);
             }
         }
-        let attention = layers as u64 / meta("full_attention_interval").unwrap_or(4);
+        // Which layers are recurrent: the header's list, else every one but each `full_attention_interval`th.
+        let interval = meta("full_attention_interval").unwrap_or(4) as usize;
+        let listed: Option<Vec<bool>> = content
+            .metadata
+            .get("qwen4exp.attention.recurrent_layers")
+            .and_then(|v| v.to_vec().ok())
+            .and_then(|v| v.iter().map(|b| b.to_bool().ok()).collect());
+        let recurrent = |l: usize| match &listed {
+            Some(r) => r.get(l).copied().unwrap_or(false),
+            None => !(l + 1).is_multiple_of(interval),
+        };
         let (kv_heads, head) = (meta("attention.head_count_kv")?, meta("attention.key_length")?);
-        sizes.kv_per_token = attention * 2 * kv_heads * head * 4;
-        let recurrent = layers as u64 - attention;
         let (v_heads, state) = (meta("ssm.time_step_rank")?, meta("ssm.state_size")?);
         let channels = 2 * meta("ssm.group_count")? * state + v_heads * state;
-        sizes.state = recurrent * (v_heads * state * state + 3 * channels) * 4;
+        let index_dim = meta("attention.indexer.key_length").unwrap_or(0);
+        let compress: Vec<u64> = content
+            .metadata
+            .get("qwen4exp.attention.compress_ratios")
+            .and_then(|v| v.to_vec().ok())
+            .map(|v| v.iter().map(|r| r.to_i32().map_or(0, |r| r.max(0) as u64)).collect())
+            .unwrap_or_default();
+        for l in 0..layers {
+            if recurrent(l) {
+                sizes.layer_state[l] = (v_heads * state * state + 3 * channels) * 4;
+            } else {
+                sizes.layer_kv_per_token[l] = 2 * kv_heads * head * 4;
+                if let Some(&block) = compress.get(l).filter(|&&b| b > 0) {
+                    sizes.layer_index_per_token[l] = index_dim * 4 / block;
+                }
+            }
+        }
+        sizes.kv_per_token = sizes.layer_kv_per_token.iter().sum();
+        if meta("nextn_predict_layers").unwrap_or(0) > 0 {
+            sizes.mtp_kv_per_token = 2 * kv_heads * head * 4;
+        }
+        sizes.state = sizes.layer_state.iter().sum();
         Ok(sizes)
     }
 }
@@ -180,6 +305,29 @@ pub struct Plan {
     /// Room for one CPU layer's experts copied up for a prompt (0 when none stay on the CPU, or all that may run
     /// prompts there).
     pub prompt_copy: u64,
+    /// The layers, from the first, held whole on [`PlacementConfig::second_device`] (0 without one).
+    pub second_layers: usize,
+    /// What they take there: their weights, cache and state, a working area and the run's own.
+    pub second_used: u64,
+}
+
+/// A cache's bytes at f32 (`ModelSizes`' `kv_per_token`) at the config's cache type.
+pub fn cache_bytes(config: &PlacementConfig, at_f32: u64) -> u64 {
+    at_f32 / 4 * config.kv_cache.bytes()
+}
+
+/// The positions the caches hold: the context's, for each context on the device.
+fn cached_tokens(config: &PlacementConfig) -> u64 {
+    config.context as u64 * config.contexts.max(1) as u64
+}
+
+/// The MTP block on the device, with its cache for the context, where the config loads it.
+fn mtp_bytes(config: &PlacementConfig, sizes: &ModelSizes) -> u64 {
+    if config.mtp {
+        sizes.mtp + cache_bytes(config, sizes.mtp_kv_per_token) * cached_tokens(config)
+    } else {
+        0
+    }
 }
 
 impl Plan {
@@ -197,10 +345,12 @@ impl Plan {
             }
         };
         let fixed = sizes.dense
-            + sizes.kv_per_token * config.context as u64
+            + (cache_bytes(config, sizes.kv_per_token) + sizes.layer_index_per_token.iter().sum::<u64>())
+                * cached_tokens(config)
             + sizes.state
             + WORK_PER_TOKEN * config.prefill_chunk as u64
-            + RUNTIME;
+            + RUNTIME
+            + mtp_bytes(config, sizes);
         if fixed > budget {
             return Err(Error::Device(format!(
                 "Qwen4's dense weights, cache and working area need {:.1} GB of the device, which has {:.1} GB for it",
@@ -243,12 +393,88 @@ impl Plan {
             device_experts,
             host_experts,
             prompt_copy: if cpu_layers > 0 { largest } else { 0 },
+            second_layers: 0,
+            second_used: 0,
+        })
+    }
+
+    /// Places `sizes` on two GPUs: on the device all the layers it has room for, from the last down, with the output
+    /// head and the weights outside the layers; the first layers whole on the second GPU (`second_free` its free
+    /// memory, less the reserve). The device takes as many as it can since it is meant to be the faster card; the
+    /// residual then crosses between them once a forward pass. An error when the two do not hold the model together.
+    pub fn split(
+        config: &PlacementConfig,
+        sizes: &ModelSizes,
+        free: Option<u64>,
+        second_free: Option<u64>,
+    ) -> Result<Self> {
+        let layers = sizes.experts.len();
+        let budget = match (config.device_memory, free) {
+            (Some(b), _) => b,
+            (None, Some(f)) => f.saturating_sub(config.reserve),
+            (None, None) => {
+                return Err(Error::Device(
+                    "the device's free memory is not known: give the placement a device_memory".to_string(),
+                ));
+            }
+        };
+        let second_budget = second_free.unwrap_or(0).saturating_sub(config.reserve);
+        let context = cached_tokens(config);
+        let layer = |l: usize| {
+            sizes.layer_dense[l]
+                + sizes.experts[l]
+                + (cache_bytes(config, sizes.layer_kv_per_token[l]) + sizes.layer_index_per_token[l]) * context
+                + sizes.layer_state[l]
+        };
+        let working = WORK_PER_TOKEN * config.prefill_chunk as u64 + RUNTIME;
+        let outside = sizes.dense - sizes.layer_dense.iter().sum::<u64>() + mtp_bytes(config, sizes);
+        // From the last layer down, while they fit on the device.
+        let mut used = outside + working;
+        let mut first = layers;
+        while first > 0 && used + layer(first - 1) <= budget {
+            used += layer(first - 1);
+            first -= 1;
+        }
+        let second_used = if first > 0 {
+            working + (0..first).map(layer).sum::<u64>()
+        } else {
+            0
+        };
+        if used > budget || second_used > second_budget {
+            return Err(Error::Device(format!(
+                "Qwen4 needs {:.1} GB of the device and {:.1} GB of {}, which have {:.1} and {:.1} GB for it",
+                used as f64 / GIB as f64,
+                second_used as f64 / GIB as f64,
+                config.second_device.as_deref().unwrap_or("the second GPU"),
+                budget as f64 / GIB as f64,
+                second_budget as f64 / GIB as f64
+            )));
+        }
+        Ok(Plan {
+            cpu_expert_layers: 0,
+            budget,
+            fixed: outside + working + (first..layers).map(|l| layer(l) - sizes.experts[l]).sum::<u64>(),
+            device_experts: sizes.experts[first..].iter().sum(),
+            host_experts: 0,
+            prompt_copy: 0,
+            second_layers: first,
+            second_used,
         })
     }
 
     /// The plan as one line of GB.
     pub fn describe(&self) -> String {
         let gb = |b: u64| b as f64 / GIB as f64;
+        if self.second_layers > 0 {
+            return format!(
+                "budget {:.1} GB: fixed {:.1} GB and experts {:.1} GB on the device, the first {} layers whole on the second GPU ({:.1} GB there)",
+                gb(self.budget),
+                gb(self.fixed),
+                gb(self.device_experts),
+                self.second_layers,
+                gb(self.second_used)
+            );
+        }
         format!(
             "budget {:.1} GB: fixed {:.1} GB, experts {:.1} GB on the device ({} layers on the CPU, {:.1} GB in RAM), {:.1} GB to copy a CPU layer up for a prompt",
             gb(self.budget),
