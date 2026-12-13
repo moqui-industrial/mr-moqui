@@ -9,8 +9,10 @@
         ec.factory.getConfValue('instance@purpose')); set it by moqui_conf__instance__purpose or the runtime conf, as a
         component's conf merges after the components are chosen for it. id: this server's id, else a cluster member
         keeps its own in runtime/db/instance_id. node-role: empty for a normal node, else front, front_edge, edge or
-        all-in-one (plans/archive/Edge-Node2.md §4.3). default-locale and default-time-zone: of a session with no user locale or
-        zone, and the server's own times (the entity facade's database-time-zone is the zone times are stored in). -->
+        all-in-one (plans/archive/Edge-Node2.md §4.3). default-locale and default-time-zone: the system's defaults, the only
+        ones (no instance preference holds them): the locale of a person who has chosen none and whose browser names none, the
+        zone of a person who has chosen none, and both of the server's own work with no person, ServiceJob crons included,
+        never the machine's zone (the entity facade's database-time-zone is the zone times are stored in). -->
     <instance purpose="production" id="" node-role="" default-locale="en_US" default-time-zone="UTC"/>
 
     <!-- The sealed start (plans/archive/Sealed-Secrets.md §3.3, docs/Run-Deploy.md "Sealed start"): the server opens its
@@ -1374,21 +1376,18 @@
         physical cores, so to leave cores free set both in the server's environment), max-concurrent the
         session threads (auto: on a GPU helper two for each live leg it serves, two per 16 GB, and two more, at least
         4), max-memory-mb what loaded models may hold in all (0: no cap beyond the free memory),
-        idle-unload-minutes how long a model with no caller stays loaded (0: unloaded at once). engine is the tensor
-        engine: auto by default, each session on the engine its device needs (plans/archive/ML-Helper.md H7: the CPU on
-        candle's, with its q8_0 loads, in any helper; Vulkan on Burn's; CUDA and Metal on the engine the helper runs
-        them on), or candle or burn for every session (plans/ML-Burn-Engine.md; burn needs a helper built with the burn
-        feature, and burn-cuda or burn-vulkan for its GPUs; its CPU is Flex). device is cpu, metal, cuda, vulkan or
-        auto: auto by default, the best GPU the helper has (CUDA, then Metal, then Vulkan's discrete GPU), else the CPU;
-        cpu keeps the models off a GPU; cuda:1 names nvidia-smi's second GPU. metal is either engine's, vulkan Burn's.
-        isolation is in-process (within the helper's process; worker, a child process of the helper, is later). helper
-        is the helper program: auto takes moqui-ml-helper-cuda, then moqui-ml-helper-vulkan (for a discrete GPU), when
-        one is installed (beside the server's binary, else on the PATH) and reports a working GPU of its kind (of
-        engine's engine when it is candle or burn), else moqui-ml-helper (the CPU, Metal on a Mac); any other value is
-        a program's name on the PATH or a path. helper-idle-exit-minutes is how long the helper runs with no session
-        open and no call before it is stopped, giving its memory back (0: never); it starts again at the next use. -->
+        idle-unload-minutes how long a model with no caller stays loaded (0: unloaded at once). device is cpu, metal,
+        cuda, vulkan or auto: auto by default, the best GPU the helper has (CUDA, then Metal, then a discrete Vulkan
+        GPU, then an integrated one that beat the CPU in a short probe, its result kept in the models location's
+        .kernels), else the CPU; cpu keeps the models off a GPU; cuda:1 names nvidia-smi's second GPU, vulkan:1 the
+        second Vulkan GPU (discrete ones first). isolation is in-process (within the helper's process; worker, a child
+        process of the helper, is later). helper is the helper program: auto takes moqui-ml-helper-cuda when it is
+        installed (beside the server's binary, else on the PATH) and reports a working CUDA GPU, else moqui-ml-helper
+        (the CPU, Metal on a Mac, candle's Vulkan where it was built with glslc); any other value is a program's name on
+        the PATH or a path. helper-idle-exit-minutes is how long the helper runs with no session open and no call before
+        it is stopped, giving its memory back (0: never); it starts again at the next use. -->
     <ml enabled="true" models-location="models" model-roots="" download="ask" threads="0" max-concurrent="4"
-            max-memory-mb="0" idle-unload-minutes="30" engine="auto" device="auto" isolation="in-process"
+            max-memory-mb="0" idle-unload-minutes="30" device="auto" isolation="in-process"
             helper="auto" helper-idle-exit-minutes="30"/>
 
     <!-- Media processing (plans/archive/Media.md §2.2, §2.3; docs/interfaces/Media-Helper.md): video and audio probed,

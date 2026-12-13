@@ -199,11 +199,11 @@ fn int(v: &Value) -> Option<u64> {
     }
 }
 
-/// A layer's token mixer.
+/// A layer's token mixer. Each is boxed: attention and the delta net differ in size, and both are large beside a box.
 #[derive(Debug, Clone)]
 pub enum Mixer {
-    Linear(GatedDeltaNet),
-    Full(Attention),
+    Linear(Box<GatedDeltaNet>),
+    Full(Box<Attention>),
 }
 
 /// One decoder layer.
@@ -400,7 +400,7 @@ impl Qwen4 {
                 None
             };
             let mixer = if recurrent.get(il).copied().unwrap_or(false) {
-                Mixer::Linear(GatedDeltaNet {
+                Mixer::Linear(Box::new(GatedDeltaNet {
                     qkvz: g.linear(&p("attn_qkv_gate.weight"))?,
                     beta_alpha: g.linear(&p("ssm_beta_alpha.weight"))?,
                     conv: g.dense(&p("ssm_conv1d.weight"), None)?,
@@ -412,9 +412,9 @@ impl Qwen4 {
                     v_heads,
                     head_dim: state,
                     eps,
-                })
+                }))
             } else {
-                Mixer::Full(Attention {
+                Mixer::Full(Box::new(Attention {
                     q: g.linear(&p("attn_q.weight"))?,
                     k: g.linear(&p("attn_k.weight"))?,
                     v: g.linear(&p("attn_v.weight"))?,
@@ -447,7 +447,7 @@ impl Qwen4 {
                         }
                         _ => None,
                     },
-                })
+                }))
             };
             // The layers the main device has no room for hold their experts on the expert device (a second GPU), or
             // on the CPU.
@@ -580,50 +580,17 @@ impl Qwen4 {
     /// Loads with the placement `config` plans for this device and model (plans/Qwen4-Local.md §5): the device by its
     /// name, its free memory, the model's sizes from the body's header. Gives the plan too, to show.
     pub fn load_with(body: &Path, engram: &Path, config: &PlacementConfig) -> Result<(Self, Plan)> {
-        use moqui_ml_meta::device::DeviceKind;
-        let kind = DeviceKind::parse(&config.device).map_err(|e| Error::Device(e.to_string()))?;
-        let device = crate::device::device(crate::tensor::Engine::Candle, kind)?;
-        let mut sizes = ModelSizes::read(body)?;
-        // A second GPU for the first layers, where the config names one.
-        let second = match &config.second_device {
-            Some(name) if !device.is_cpu() => {
-                let kind = DeviceKind::parse(name).map_err(|e| Error::Device(e.to_string()))?;
-                Some(crate::device::device(crate::tensor::Engine::Candle, kind)?)
-            }
-            _ => None,
-        };
-        if !device.is_cuda() {
-            // Only CUDA copies experts held on the CPU up for a prompt (the grouped GEMM); elsewhere they always run
-            // the prompt on the CPU.
-            sizes.cpu_prompts.fill(true);
-        }
-        let plan = if device.is_cpu() {
-            Plan {
-                cpu_expert_layers: sizes.experts.len(),
-                budget: 0,
-                fixed: 0,
-                device_experts: 0,
-                host_experts: sizes.experts.iter().sum(),
-                prompt_copy: 0,
-                second_layers: 0,
-                second_used: 0,
-            }
-        } else {
-            let free = crate::device::gpu_memory(&device).and_then(|m| m.available_bytes);
-            match &second {
-                Some(s) => {
-                    let second_free = crate::device::gpu_memory(s).and_then(|m| m.available_bytes);
-                    Plan::split(config, &sizes, free, second_free)?
-                }
-                None => Plan::new(config, &sizes, free)?,
-            }
-        };
+        let (device, second, plan) = Self::planned(body, config)?;
         let kv_cache = config.kv_cache.dtype(!device.is_cpu())?;
         let placement = Placement {
             device,
             cpu_expert_layers: plan.cpu_expert_layers,
             engram_cache: config.engram_cache as usize,
-            decode_threads: config.cpu_decode_threads.unwrap_or_else(default_decode_threads),
+            // held to this machine's CPUs (a setting from a larger one); 0 is all of them
+            decode_threads: config
+                .cpu_decode_threads
+                .map(|n| n.min(std::thread::available_parallelism().map_or(n, |cpus| cpus.get())))
+                .unwrap_or_else(default_decode_threads),
             split: second
                 .filter(|_| plan.second_layers > 0)
                 .map(|d| (d, plan.second_layers)),
@@ -634,6 +601,102 @@ impl Qwen4 {
         let mut model = Self::load_on(body, engram, &placement)?;
         model.prefill_chunk = config.prefill_chunk;
         Ok((model, plan))
+    }
+
+    /// The plan `config` gives the body `body` on this machine now, without loading it (the Built-in page's preview):
+    /// as [`Self::load_with`] plans, the devices opened and their free memory read.
+    pub fn plan_for(body: &Path, config: &PlacementConfig) -> Result<Plan> {
+        Self::plan_with(ModelSizes::read(body)?, config)
+    }
+
+    /// [`Self::plan_for`] of a body whose sizes were read already.
+    pub fn plan_with(sizes: ModelSizes, config: &PlacementConfig) -> Result<Plan> {
+        Self::placed(sizes, config).map(|(_, _, plan)| plan)
+    }
+
+    /// The device, the second GPU where the plan puts layers there, and the plan of `config` for the body `body`.
+    fn planned(body: &Path, config: &PlacementConfig) -> Result<(Device, Option<Device>, Plan)> {
+        Self::placed(ModelSizes::read(body)?, config)
+    }
+
+    /// [`Self::planned`] of a body's sizes.
+    fn placed(mut sizes: ModelSizes, config: &PlacementConfig) -> Result<(Device, Option<Device>, Plan)> {
+        use moqui_ml_meta::device::DeviceKind;
+        let kind = DeviceKind::parse(&config.device).map_err(|e| Error::Device(e.to_string()))?;
+        let device = crate::device::device(kind)?;
+        // A second GPU for the first layers, where the config names one.
+        let second = match &config.second_device {
+            Some(name) if !device.is_cpu() => {
+                let kind = DeviceKind::parse(name).map_err(|e| Error::Device(e.to_string()))?;
+                Some(crate::device::device(kind)?)
+            }
+            _ => None,
+        };
+        if !device.is_cuda() {
+            // Only CUDA copies experts held on the CPU up for a prompt (the grouped GEMM); elsewhere they always run
+            // the prompt on the CPU.
+            sizes.cpu_prompts.fill(true);
+        }
+        let plan = if device.is_cpu() {
+            // the caches in RAM, one context unless the config says more
+            let contexts = config.contexts.unwrap_or(1).max(1);
+            Plan {
+                layers: sizes.experts.len(),
+                cpu_expert_layers: sizes.experts.len(),
+                budget: 0,
+                fixed: 0,
+                device_experts: 0,
+                host_experts: sizes.experts.iter().sum(),
+                prompt_copy: 0,
+                second_layers: 0,
+                second_used: 0,
+                second_budget: 0,
+                contexts,
+                contexts_chosen: false,
+                cache: (sizes.kv_per_token + sizes.layer_index_per_token.iter().sum::<u64>())
+                    * config.context as u64
+                    * contexts as u64,
+                reserve_others: 0,
+                contexts_limit: None,
+            }
+        } else {
+            let free = crate::device::gpu_memory(&device).and_then(|m| m.available_bytes);
+            match &second {
+                Some(s) => {
+                    let second_free = crate::device::gpu_memory(s).and_then(|m| m.available_bytes);
+                    Plan::split(config, &sizes, free, second_free)?
+                }
+                // Metal's memory is the system's, as an integrated GPU's on Vulkan is where its heap is the system's RAM
+                // (not a carve-out of it); an override of the experts' placement is planned as on any GPU.
+                None if shares_system_memory(&device) && config.cpu_expert_layers.is_none() => {
+                    let available = crate::hardware::memory().available_bytes;
+                    let plan = match Plan::shared(config, &sizes, free, available) {
+                        Ok(plan) => plan,
+                        // On Vulkan, the experts that do not fit on the GPU go to the CPU as beside a discrete one.
+                        Err(e) if device.is_vulkan() => {
+                            tracing::info!(
+                                "Qwen4 does not fit whole on {}: {e}",
+                                crate::device::device_name(&device)
+                            );
+                            Plan::new(config, &sizes, free)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let need = plan.fixed + plan.device_experts;
+                    if available.is_some_and(|a| need > a) {
+                        tracing::warn!(
+                            "Qwen4 takes {:.1} GB of memory, more than the {:.1} GB the system has available: other \
+                             programs' memory is compressed or swapped for it",
+                            need as f64 / (1u64 << 30) as f64,
+                            available.unwrap_or(0) as f64 / (1u64 << 30) as f64
+                        );
+                    }
+                    plan
+                }
+                None => Plan::new(config, &sizes, free)?,
+            }
+        };
+        Ok((device, second, plan))
     }
 
     /// [`Self::forward`], showing `trace` the intermediate tensors under llama.cpp's names for them (`hc_mixed-0`,
@@ -934,4 +997,22 @@ fn inject(inject: &Option<Tensor>, il: usize) -> Result<&Tensor> {
     inject
         .as_ref()
         .ok_or_else(|| Error::op(OP, &[], format!("layer {il}'s mix has no injection weights")))
+}
+
+/// Whether a GPU's tensors live in the system's memory, so that experts left to the CPU would take the same RAM: Metal's,
+/// and an integrated GPU on Vulkan whose heap is the system's RAM (nearly all of it, not a carve-out set aside for the
+/// GPU, as an AMD APU's BIOS can make one: this box's 9900X has a heap of 16 GB of its 60).
+fn shares_system_memory(device: &Device) -> bool {
+    if device.is_metal() {
+        return true;
+    }
+    if !crate::device::is_integrated_gpu(device) {
+        return false;
+    }
+    #[cfg(feature = "vulkan")]
+    if let Some(candle_core::Device::Vulkan(vulkan)) = device.as_candle() {
+        let total = crate::hardware::memory().total_bytes;
+        return total.is_some_and(|total| vulkan.info().memory >= total / 10 * 9);
+    }
+    false
 }

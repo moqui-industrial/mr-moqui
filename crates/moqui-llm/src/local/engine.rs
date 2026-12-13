@@ -45,6 +45,12 @@
 //!   `settingsJson`, `contextLength` as the script's `max_tokens`, `device`, `dtype` (the memory need measured again at
 //!   it), and `idleUnloadMinutes`, which unloads an idle model sooner than `ml@idle-unload-minutes` ([`install`]'s
 //!   reaper looks every 30 s).
+//! - **A catalog model's own files location** (its row's `filesLocation`, [`BuiltIn::apply_files_location`]): its files
+//!   are read from that directory in place of its directory in the store, once [`files_location_for`] passes it. A
+//!   refused one (a disk not mounted yet) leaves the model with no files, answering why, never the store's, and is
+//!   checked again at each use. The engine takes every catalog model's at [`install`], and a row changed since at the
+//!   model's next use (or at once from the Built-in page). The helper reads only the directories it was configured
+//!   with, so a change of the set restarts it ([`super::remote::RemoteEngine::set_files_locations`]).
 //! - **A family** (plans/archive/ML-Helper.md §2.2, H-6): a model on the local endpoint may name a catalog family
 //!   (`qwen3-asr`) in place of a model's id. Each session resolves it from the helper's GPUs ([`family_order`]): with
 //!   a GPU, the variants meant for one (those for a GPU alone first) on it, each passed over when it does not fit the
@@ -78,12 +84,13 @@ use moqui_ml_meta::device::DeviceKind;
 use moqui_ml_meta::store::need::{device_class, need_of_files_with, HeldOn, Need};
 use moqui_ml_meta::store::{mib, Fetch, Progress, Status, Store, StoreError};
 use moqui_ml_proto::types::{
-    self as ml, Chunk, DownloadPolicy, ErrorKind, ModelSpec, Pcm, Request, Response, SessionError,
+    self as ml, quantizes, weight_files, Chunk, DownloadPolicy, ErrorKind, ModelSpec, Pcm, Request, Response,
+    SessionError,
 };
 
 use moqui_core::context::ExecutionContextFactory;
 
-use super::models::{HttpFetch, MlSettings, Sources};
+use super::models::{files_location_for, mount_point, HttpFetch, MlSettings, Sources};
 use super::remote::{Event, HelperConf, OpenBounds, RemoteEngine as Engine, RemoteSession as Session};
 use super::rows::LocalModelRow;
 use super::{
@@ -148,6 +155,7 @@ pub fn install(factory: &ExecutionContextFactory) {
         }));
         match started {
             Ok(engine) => {
+                engine.apply_files_locations();
                 tracing::info!(
                     models = engine.catalog.models.len(),
                     store = %settings.models_location.display(),
@@ -416,7 +424,28 @@ pub struct BuiltIn {
     auto: Mutex<Option<(AutoKey, usize)>>,
     /// The variants whose fallback has been logged (once per model).
     fell_back: Mutex<HashSet<String>>,
+    /// The runtime directory, which a model's files location is held out of ([`check_files_location`]).
+    runtime: PathBuf,
+    /// Each catalog model's `filesLocation` (and whether it was a mount point) as its row said it when last taken
+    /// ([`BuiltIn::apply_files_location`]).
+    files_taken: Mutex<HashMap<String, Option<FilesWanted>>>,
+    /// The files locations (model and resolved directory) found to be mount points in this run, for rows that record
+    /// none.
+    files_mounts: Mutex<HashSet<(String, PathBuf)>>,
+    /// Each model's last load that was refused or failed, when and why (with an admission refusal's numbers, or its
+    /// script's own, as Qwen4's plan says them), until it next opens ([`BuiltIn::refusal`]).
+    refusals: Mutex<HashMap<String, Refused>>,
 }
+
+/// A model's load that was refused or failed: when, and the engine's words with their numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub at: Instant,
+    pub message: String,
+}
+
+/// A catalog model's `filesLocation` and `filesMounted` as its row has them.
+type FilesWanted = (String, Option<bool>);
 
 /// What `auto` legs were worked out for: the GPU's name and memory, and the agent's chat model.
 type AutoKey = (String, Option<u64>, Option<String>);
@@ -432,17 +461,32 @@ pub struct Resolved {
     pub fallback: Option<String>,
 }
 
+/// Why a family's GPU variant `id` is passed over for not fitting `device` ([`BuiltIn::family_session`]): a variant
+/// that places itself, its own plan's refusal at its settings (with the plan's numbers: its need on the host is not its
+/// need on the GPU); any other, its need and the GPU's free memory.
+pub(crate) fn too_large(id: &str, device: DeviceKind, report: &ml::FitReport) -> String {
+    match report.plan.as_ref().and_then(|plan| plan.refused.as_ref()) {
+        Some(refused) => format!("{id} does not fit {} at its settings: {refused}", device.name()),
+        None => format!(
+            "{id} does not fit {}'s memory ({} needed, {} free)",
+            device.name(),
+            mib(report.need.total()),
+            report.free.map_or_else(|| "unknown".to_string(), mib)
+        ),
+    }
+}
+
 /// A family's variants in the order a session tries them, each with the device it opens on: with a GPU, the variants
-/// meant for a GPU, those for a GPU alone first, on it; then the variants meant for a CPU on the CPU (every variant when
-/// none is, so a family always has one there). A variant whose `keeps_up_on` leaves out a device's class (its engine
-/// there, `engine_of`, and its kind) is passed over on it (plans/archive/ML-Helper.md H3, H7: Qwen3-TTS does not keep
-/// up on Burn's Vulkan). When that leaves the family nothing (`ml@engine` `burn` on the Vulkan helper, whose CPU is
-/// Flex), the variants for a GPU alone are passed over and the rest kept in their order (the smaller on the GPU, then
-/// on the CPU, as before `keeps_up_on`), said once in the log.
+/// meant for a GPU, those for a GPU alone first, on it; then the variants meant for a CPU on the CPU (every variant
+/// when none is, so a family always has one there). A variant whose `keeps_up_on` leaves out a device's class is passed
+/// over on it (plans/archive/ML-Helper.md H3, H7). When that leaves the family nothing, the variants for a GPU alone
+/// are passed over and the rest kept in their order (the smaller on the GPU, then on the CPU, as before `keeps_up_on`),
+/// said once in the log. `integrated` says the GPU is an integrated one (its hello's `integrated`), whose class is
+/// `vulkan-integrated`.
 pub fn family_order<'a>(
     members: &[&'a CatalogEntry],
     gpu: Option<DeviceKind>,
-    engine_of: &dyn Fn(DeviceKind) -> ml::TensorEngine,
+    integrated: bool,
 ) -> Vec<(&'a CatalogEntry, DeviceKind)> {
     let mut order = Vec::new();
     if let Some(gpu) = gpu {
@@ -457,7 +501,7 @@ pub fn family_order<'a>(
         cpu
     };
     order.extend(cpu.into_iter().map(|m| (*m, DeviceKind::Cpu)));
-    let class = |device: DeviceKind| device_class(engine_of(device).name(), device);
+    let class = |device: DeviceKind| device_class(device, integrated && device != DeviceKind::Cpu);
     let kept: Vec<(&CatalogEntry, DeviceKind)> = order
         .iter()
         .filter(|(entry, device)| entry.keeps_up_on(class(*device)))
@@ -474,8 +518,7 @@ pub fn family_order<'a>(
     said_once(&format!("keeps-up {family} {}", classes.join(",")), || {
         tracing::warn!(
             "no variant of the model family {family} keeps up live on {} here; its variants for a GPU alone are passed \
-             over, and the rest tried (ml@engine auto runs a CPU session on candle's CPU at q8_0, which keeps up; said \
-             once)",
+             over, and the rest tried (said once)",
             classes.join(" or ")
         );
     });
@@ -502,17 +545,17 @@ fn said_once(key: &str, log: impl FnOnce()) {
 pub fn family_choice<'a>(
     members: &[&'a CatalogEntry],
     store: &Store,
-    engine_of: &dyn Fn(DeviceKind) -> ml::TensorEngine,
     gpu: Option<&moqui_ml_proto::message::DeviceInfo>,
 ) -> Option<(&'a CatalogEntry, DeviceKind)> {
     let kind = gpu.and_then(|gpu| gpu.kind.known());
-    family_order(members, kind, engine_of)
+    let integrated = gpu.is_some_and(|gpu| gpu.integrated == Some(true));
+    family_order(members, kind, integrated)
         .into_iter()
         .find(|(entry, device)| {
             store.status(entry) == Status::Present
                 && match gpu.filter(|_| *device != DeviceKind::Cpu) {
                     Some(gpu) => {
-                        let need = super::remote::gpu_need_of(store, entry, engine_of(*device), gpu);
+                        let need = super::remote::gpu_need_of(store, entry, gpu);
                         !gpu.total_bytes.is_some_and(|total| need.total() > total)
                     }
                     None => true,
@@ -548,6 +591,8 @@ impl BuiltIn {
             lib_roots: lib_roots.clone(),
             script_roots: script_roots(&sources, &catalog),
             spill: settings.spill.clone(),
+            files_locations: Vec::new(),
+            runtime: settings.runtime.clone(),
         };
         let engine = match spawn {
             Some(spawn) => Engine::with_spawn(config, conf, spawn),
@@ -572,7 +617,114 @@ impl BuiltIn {
             resolved: Mutex::new(HashMap::new()),
             auto: Mutex::new(None),
             fell_back: Mutex::new(HashSet::new()),
+            runtime: settings.runtime.clone(),
+            files_taken: Mutex::new(HashMap::new()),
+            files_mounts: Mutex::new(HashSet::new()),
+            refusals: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Model `id`'s last load that was refused (it did not fit: the admission's numbers) or failed (its script's
+    /// error, which for a model that places itself has its plan's numbers), when it has not opened since.
+    pub fn refusal(&self, id: &str) -> Option<Refused> {
+        lock(&self.refusals).get(id).cloned()
+    }
+
+    /// Takes every catalog model's files location from its row ([`BuiltIn::apply_files_location`]), as the engine
+    /// starts, so the helper's first configure has them.
+    pub fn apply_files_locations(&self) {
+        for entry in &self.catalog.models {
+            let row = self.row(&entry.id).filter(|row| !row.is_hand());
+            self.apply_files_location(&entry.id, row.as_ref());
+        }
+    }
+
+    /// Takes catalog model `id`'s files location as its row `row` has it (none: its directory in the store), when it is
+    /// not the one taken last, the last was refused, or it was a mount point and nothing is mounted on it now: checked
+    /// ([`files_location_for`]) and set on the store (a refused one leaves the model with no files, logged when its
+    /// reason changes, and is checked again at the next use), and on a change the helper given the store's set of
+    /// locations, which takes a running one off when the set changed (stopped once the lock is let go), and the
+    /// model's spec forgotten and its sessions unloaded. Whether the model's directory changed.
+    pub fn apply_files_location(&self, id: &str, row: Option<&LocalModelRow>) -> bool {
+        let Some(entry) = self.catalog.get(id) else {
+            return false;
+        };
+        let wanted = row.and_then(|row| row.files_location.clone().map(|text| (text, row.files_mounted)));
+        let (changed, restart) = {
+            // held until the helper has the set, so two changes reach it in the order they were taken; its stop waits
+            // until the lock is let go
+            let mut taken = lock(&self.files_taken);
+            let refused = self.store.files_refused(id);
+            // taken again when its disk went away, or (a row that records nothing) when it became a mount point
+            let unset = matches!(wanted, Some((_, None)));
+            let disk_changed = self.store.own_location(id).is_some_and(|own| {
+                let mount = mount_point(&own.dir);
+                (own.mount && !mount) || (unset && !own.mount && mount)
+            });
+            if refused.is_none() && !disk_changed && taken.get(id).is_some_and(|last| *last == wanted) {
+                return false;
+            }
+            let checked = wanted.as_ref().map(|(text, mounted)| {
+                let checked = files_location_for(id, text, *mounted, &self.runtime, &self.store, &self.catalog);
+                match checked {
+                    // a row that records nothing (a data load): a mount point found there is kept, by the directory
+                    // it resolves to, for the run
+                    Ok(own) if mounted.is_none() => {
+                        let key = (id.to_string(), own.dir.clone());
+                        let mut mounts = lock(&self.files_mounts);
+                        if own.mount {
+                            mounts.insert(key);
+                            Ok(own)
+                        } else if mounts.contains(&key) {
+                            Err(format!(
+                                "the files location {} was a mount point earlier in this run, and nothing is mounted \
+                                 on it now",
+                                own.dir.display()
+                            ))
+                        } else {
+                            Ok(own)
+                        }
+                    }
+                    other => other,
+                }
+            });
+            match &checked {
+                Some(Err(why)) => {
+                    taken.remove(id);
+                    if refused.as_ref() != Some(why) {
+                        tracing::error!(
+                            model = id,
+                            "built-in model {id} has no files to read until its files location is put right or \
+                             cleared: {why}"
+                        );
+                    }
+                }
+                _ => {
+                    taken.insert(id.to_string(), wanted.clone());
+                }
+            }
+            let changed = self.store.set_files_location(entry, checked.clone());
+            let mut restart = None;
+            if changed {
+                let reads = match &checked {
+                    None => Some(format!("the store ({})", self.store.location().join(id).display())),
+                    Some(Ok(own)) => Some(own.dir.display().to_string()),
+                    Some(Err(_)) => None,
+                };
+                if let Some(reads) = reads {
+                    tracing::info!(model = id, "built-in model {id} reads its files from {reads}");
+                }
+                restart = Some(self.engine.set_files_locations(self.store.files_locations()));
+            }
+            (changed, restart)
+        };
+        // a helper taken off stops here, the lock let go
+        drop(restart);
+        if changed {
+            self.forget(id);
+            self.unload(id);
+        }
+        changed
     }
 
     /// `calls/agent@local-legs` `auto` (plans/archive/ML-Helper.md §2.2, H-6): on the helper's GPU, two legs per 16 GB
@@ -606,7 +758,6 @@ impl BuiltIn {
             return 1;
         };
         let by_compute = moqui_ml_meta::hardware::legs_per_gpu(total);
-        let engine_of = |kind: DeviceKind| self.engine.engine_on(None, kind);
         let (mut weights, mut working) = (0u64, 0u64);
         for mode in [Mode::Stt, Mode::Tts] {
             let family = self
@@ -617,12 +768,13 @@ impl BuiltIn {
                 .find_map(|m| m.family.as_deref());
             let Some(family) = family else { continue };
             let members = self.catalog.family(family);
-            // the family's first choice here; one that keeps to the CPU (Qwen3-TTS on Burn's Vulkan,
-            // plans/archive/ML-Helper.md H7) serves one leg in real time, as a CPU helper does
-            match family_order(&members, gpu.kind.known(), &engine_of).into_iter().next() {
+            // the family's first choice here; one that keeps to the CPU (plans/archive/ML-Helper.md H7) serves one leg
+            // in real time, as a CPU helper does
+            let integrated = gpu.integrated == Some(true);
+            match family_order(&members, gpu.kind.known(), integrated).into_iter().next() {
                 Some((_, DeviceKind::Cpu)) => return 1,
-                Some((entry, device)) => {
-                    let need = super::remote::gpu_need_of(&self.store, entry, engine_of(device), gpu);
+                Some((entry, _)) => {
+                    let need = super::remote::gpu_need_of(&self.store, entry, gpu);
                     weights = weights.saturating_add(need.weights_bytes);
                     working = working.saturating_add(need.working_bytes);
                 }
@@ -636,10 +788,7 @@ impl BuiltIn {
                 .is_some_and(|on| on.kind.known() == gpu.kind.known())
         });
         if let Some(spec) = chat {
-            let engine = self
-                .engine
-                .engine_on(spec.engine, gpu.kind.known().unwrap_or(DeviceKind::Auto));
-            let need = super::remote::gpu_need(engine, &spec, gpu);
+            let need = super::remote::gpu_need(&spec, gpu);
             weights = weights.saturating_add(need.weights_bytes);
             working = working.saturating_add(need.working_bytes);
         }
@@ -730,10 +879,18 @@ impl BuiltIn {
         let entry = self.catalog.get(id).ok_or_else(|| {
             format!("{id} is in no model catalog (a component's ml/catalog.json), so there is nothing to download")
         })?;
+        // its row's files location taken (checked again when it was refused)
+        let row = self.row(id).filter(|row| !row.is_hand());
+        self.apply_files_location(id, row.as_ref());
+        if let Some(why) = self.store.files_refused(id) {
+            return Err(format!(
+                "{id} is not downloaded, since its files location is refused: {why}"
+            ));
+        }
         if self.download == DownloadPolicy::Never {
             return Err(format!(
                 "ml@download is never on this server: copy the files of {id} into {}",
-                self.store.location().join(id).display()
+                self.store.model_dir(id).map_err(|error| error.to_string())?.display()
             ));
         }
         if self.store.status(entry) == Status::Present {
@@ -754,13 +911,9 @@ impl BuiltIn {
     /// What model `name` needs in memory here: a catalog model's files as they are in the store (their catalog sizes
     /// for those not fetched), a model added by hand's files, each at the dtype and on the device its row names.
     pub fn need_of(&self, name: &str) -> Option<Need> {
-        need_for(
-            &self.store,
-            &self.catalog,
-            name,
-            self.row(name).as_ref(),
-            &|device, asked| self.engine.held_on(device, asked),
-        )
+        need_for(&self.store, &self.catalog, name, self.row(name).as_ref(), &|device| {
+            self.engine.held_on(device)
+        })
     }
 
     /// The fit mark of model `name` on this machine now (§2.1.4's admission check), when its need is known.
@@ -857,7 +1010,9 @@ impl BuiltIn {
     /// added by hand.
     fn named(&self, name: &str) -> Option<Named<'_>> {
         if let Some(entry) = self.catalog.get(name).or_else(|| self.variant_of(name)) {
-            return Some(Named::Catalog(entry, self.row(&entry.id).filter(|row| !row.is_hand())));
+            let row = self.row(&entry.id).filter(|row| !row.is_hand());
+            self.apply_files_location(&entry.id, row.as_ref());
+            return Some(Named::Catalog(entry, row));
         }
         self.row(name).filter(LocalModelRow::is_hand).map(Named::Hand)
     }
@@ -871,10 +1026,9 @@ impl BuiltIn {
         ))
     }
 
-    /// Where the weights are held on `device` (`None`: the engine's own), its row asking for the engine `asked`, as the
-    /// helper's devices are.
-    fn held_on_for(&self, device: Option<DeviceKind>, asked: Option<ml::TensorEngine>) -> HeldOn {
-        self.engine.held_on(device, asked)
+    /// Where the weights are held on `device` (`None`: the engine's own), as the helper's devices are.
+    fn held_on_for(&self, device: Option<DeviceKind>) -> HeldOn {
+        self.engine.held_on(device)
     }
 
     /// What a session of `model` in `mode` runs: its catalog entry checked for the mode and its files, with its row's
@@ -889,6 +1043,13 @@ impl BuiltIn {
             return Err(LocalError::Invalid(format!(
                 "model {} ({}) is a {} model, not {mode}",
                 model.id, entry.id, entry.mode
+            )));
+        }
+        if let Some(why) = self.store.files_refused(&entry.id) {
+            // never the store's in its place, nor a download there
+            return Err(LocalError::NotDownloaded(format!(
+                "model {} ({}) has no files to read: {why}",
+                model.id, entry.id
             )));
         }
         match self.store.status(entry) {
@@ -913,30 +1074,16 @@ impl BuiltIn {
     /// need then estimated from their catalog sizes).
     fn catalog_spec(&self, entry: &CatalogEntry, row: Option<&LocalModelRow>) -> Result<ModelSpec, String> {
         let script = self.sources.script(&entry.script)?;
-        let mut spec = ModelSpec::from_catalog(entry, &self.store, script, self.held_on_for(None, None))
-            .map_err(|error| error.to_string())?;
-        spec.lib_roots.clone_from(&self.lib_roots);
-        if let Some(row) = row {
-            spec.settings = merged_settings(&spec.settings, row);
-            (spec.device, spec.engine) = row_device(row)?;
-            if row.dtype.is_some() {
-                spec.dtype.clone_from(&row.dtype);
-            }
-            if row.dtype.is_some() || row.device.is_some() {
-                // measured as the store measures the entry's own (Store::need): each file as it loads, with the
-                // settings' `quantize` where the device quantizes
-                let weights = weight_files(&self.store, entry, false);
-                spec.need = need_of_files_with(
-                    &weights,
-                    spec.dtype.as_deref(),
-                    self.held_on_for(spec.device, spec.engine),
-                    quantizes(&spec.settings),
-                    spec.need.working_bytes,
-                )
-                .map_err(|error| error.to_string())?;
-            }
-        }
-        Ok(spec)
+        let own = row.map(LocalModelRow::own_settings);
+        // the standalone helper builds its specs from its settings file the same way (moqui-ml-proto)
+        ModelSpec::from_catalog_own(
+            entry,
+            &self.store,
+            script,
+            self.lib_roots.clone(),
+            own.as_ref(),
+            &|device| self.held_on_for(device),
+        )
     }
 
     /// [`BuiltIn::hand_spec`], kept while the row and the file metadata of its location, directory and script are
@@ -979,12 +1126,12 @@ impl BuiltIn {
             .inspect_hand_model(Path::new(location))
             .map_err(|error| LocalError::NotDownloaded(format!("{what}: {error}")))?;
         let (script, script_sha256) = self.hand_script(&what, row, &found.dir)?;
-        let (device, engine) = row_device(row).map_err(|why| LocalError::Failed(format!("{what}: {why}")))?;
+        let device = device_of(row).map_err(|why| LocalError::Failed(format!("{what}: {why}")))?;
         let settings = merged_settings(&Json::Object(serde_json::Map::new()), row);
         let need = need_of_files_with(
             &dense_loads(&found.weights),
             row.dtype.as_deref(),
-            self.held_on_for(device, engine),
+            self.held_on_for(device),
             quantizes(&settings),
             working_bytes(row, &found.weights),
         )
@@ -1003,7 +1150,6 @@ impl BuiltIn {
             need,
             dtype: row.dtype.clone(),
             device,
-            engine,
             lib_roots: self.lib_roots.clone(),
         })
     }
@@ -1055,16 +1201,30 @@ impl BuiltIn {
         };
         let what = format!("model {} ({}) is not downloaded{here}", model.id, entry.id);
         LocalError::NotDownloaded(match self.download {
-            DownloadPolicy::Ask => format!(
-                "{what}: an administrator downloads it ({}, its licence {} / {}) with `moqui models fetch {}`",
-                mib(entry.download_bytes()),
-                entry.licence.code,
-                entry.licence.weights,
-                entry.id
-            ),
+            // `moqui models fetch` reads no database, so it writes the store, not a files location of the model's own
+            DownloadPolicy::Ask => match self.store.files_location(&entry.id) {
+                Some(dir) => format!(
+                    "{what}: an administrator downloads it ({}, its licence {} / {}) into its files location {} with \
+                     Download on System's Built-in page",
+                    mib(entry.download_bytes()),
+                    entry.licence.code,
+                    entry.licence.weights,
+                    dir.display()
+                ),
+                None => format!(
+                    "{what}: an administrator downloads it ({}, its licence {} / {}) with `moqui models fetch {}`",
+                    mib(entry.download_bytes()),
+                    entry.licence.code,
+                    entry.licence.weights,
+                    entry.id
+                ),
+            },
             DownloadPolicy::Never => format!(
                 "{what}, and ml@download is never: copy its files into {}",
-                self.store.location().join(&entry.id).display()
+                self.store
+                    .model_dir(&entry.id)
+                    .unwrap_or_else(|_| self.store.location().join(&entry.id))
+                    .display()
             ),
             DownloadPolicy::Auto => format!("{what}: {}", self.fetch_in_background(entry)),
         })
@@ -1225,8 +1385,8 @@ impl BuiltIn {
             )
             .and_then(|_| self.engine.gpu(None));
         let gpu = gpu_info.as_ref().and_then(|info| info.kind.known());
-        let engine_of = |kind: DeviceKind| self.engine.engine_on(None, kind);
-        let plan = family_plan(&family_order(&members, gpu, &engine_of), |entry| {
+        let integrated = gpu_info.as_ref().is_some_and(|info| info.integrated == Some(true));
+        let plan = family_plan(&family_order(&members, gpu, integrated), |entry| {
             self.row(&entry.id).and_then(|row| device_of(&row).ok().flatten())
         });
         let stopping = || self.stopping.load(Ordering::SeqCst);
@@ -1256,13 +1416,7 @@ impl BuiltIn {
             if on_gpu && more {
                 let report = self.engine.fit_report(&spec);
                 if report.fit == ml::Fit::TooLarge {
-                    let why = format!(
-                        "{} does not fit {}'s memory ({} needed, {} free)",
-                        entry.id,
-                        device.name(),
-                        mib(report.need.total()),
-                        report.free.map_or_else(|| "unknown".to_string(), mib)
-                    );
+                    let why = too_large(&entry.id, *device, &report);
                     self.said_fallback(family, &entry.id, &why);
                     fallback.get_or_insert(why);
                     continue;
@@ -1347,7 +1501,26 @@ impl BuiltIn {
             affinity,
         };
         let who = caller_key.map_or_else(caller, str::to_string);
-        let session = self.engine.open_bounded(spec, &who, Json::Object(options), bounds)?;
+        let opened = self.engine.open_bounded(spec, &who, Json::Object(options), bounds);
+        match &opened {
+            Ok(_) => {
+                lock(&self.refusals).remove(&spec.id);
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ErrorKind::Admission(_) | ErrorKind::Load(_) | ErrorKind::Script(_)
+                ) =>
+            {
+                let refused = Refused {
+                    at: Instant::now(),
+                    message: error.to_string(),
+                };
+                lock(&self.refusals).insert(spec.id.clone(), refused);
+            }
+            Err(_) => {}
+        }
+        let session = opened?;
         call.note_opened(&spec.id);
         Ok(session)
     }
@@ -1826,21 +1999,9 @@ impl TranscribeStream for Stream {
 }
 
 /// `base` (a catalog entry's settings) with a row's over it: its `settingsJson`, `contextLength` as `max_tokens` and
-/// `dtype`.
+/// `dtype` ([`ml::OwnSettings::merged`]).
 fn merged_settings(base: &Json, row: &LocalModelRow) -> Json {
-    let mut settings = base.as_object().cloned().unwrap_or_default();
-    if let Some(Json::Object(own)) = &row.settings {
-        for (key, value) in own {
-            settings.insert(key.clone(), value.clone());
-        }
-    }
-    if let Some(tokens) = row.context_length {
-        settings.insert("max_tokens".to_string(), Json::from(tokens));
-    }
-    if let Some(dtype) = &row.dtype {
-        settings.insert("dtype".to_string(), Json::from(dtype.clone()));
-    }
-    Json::Object(settings)
+    row.own_settings().merged(base)
 }
 
 /// What model `name` needs in memory with `store` and `catalog`: a catalog model's files as they are in the store
@@ -1852,14 +2013,11 @@ pub fn need_for(
     catalog: &Catalog,
     name: &str,
     row: Option<&LocalModelRow>,
-    held_on: &dyn Fn(Option<DeviceKind>, Option<ml::TensorEngine>) -> HeldOn,
+    held_on: &dyn Fn(Option<DeviceKind>) -> HeldOn,
 ) -> Option<Need> {
-    let held_on_row = |row: &LocalModelRow| {
-        let (device, engine) = row_device(row).unwrap_or_default();
-        held_on(device, engine)
-    };
+    let held_on_row = |row: &LocalModelRow| held_on(device_of(row).unwrap_or_default());
     if let Some(entry) = catalog.get(name) {
-        let mut need = store.need(entry, held_on(None, None));
+        let mut need = store.need(entry, held_on(None));
         if let Some(row) = row.filter(|row| !row.is_hand() && (row.dtype.is_some() || row.device.is_some())) {
             let present = weight_files(store, entry, true);
             let dtype = row.dtype.as_deref().or(entry.dtype.as_deref());
@@ -1885,22 +2043,6 @@ pub fn need_for(
         working_bytes(row, &found.weights),
     )
     .ok()
-}
-
-/// Whether a model's settings ask its script to quantize (`quantize: "q8_0"`), as the store's need reads them.
-fn quantizes(settings: &Json) -> bool {
-    settings.get("quantize").is_some_and(Json::is_string)
-}
-
-/// A catalog model's weight files in `store` (only those there when `present`), each with how its script loads it.
-fn weight_files(store: &Store, entry: &CatalogEntry, present: bool) -> Vec<(PathBuf, FileLoad)> {
-    entry
-        .weight_files()
-        .filter_map(|file| {
-            let path = store.file_path(&entry.id, &file.path).ok()?;
-            (!present || path.is_file()).then(|| (path, file.load.clone()))
-        })
-        .collect()
 }
 
 /// The weight files of a model added by hand, each loaded whole and quantized as its settings say (no catalog entry
@@ -1946,18 +2088,7 @@ fn hand_key(row: &LocalModelRow) -> String {
 
 /// The device a row names, `None` for the engine's.
 pub(crate) fn device_of(row: &LocalModelRow) -> Result<Option<DeviceKind>, String> {
-    row_device(row).map(|(device, _)| device)
-}
-
-/// A row's device and the engine it asks for (`burn-cpu`: Burn's Flex; plans/archive/ML-Helper.md H7), as
-/// `moqui_ml_proto::types::parse_device` reads them.
-pub(crate) fn row_device(row: &LocalModelRow) -> Result<(Option<DeviceKind>, Option<ml::TensorEngine>), String> {
-    let Some(text) = row.device.as_deref() else {
-        return Ok((None, None));
-    };
-    ml::parse_device(text)
-        .map(|(device, engine)| (Some(device), engine))
-        .map_err(|error| format!("its device {text:?}: {error}"))
+    row.own_settings().device()
 }
 
 /// The working memory of a model added by hand: its settings' `working_memory_mb`; else for a chat model's GGUF its

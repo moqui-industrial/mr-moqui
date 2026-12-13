@@ -20,6 +20,9 @@
 // - `prompt_of(model, messages, tools, thinking, all, base)`: `{text, ids}`, the prompt rendered and encoded, untrusted
 //   text made ordinary (chat.js's header, "Untrusted text"); with `base`, `base` too: the tokens the messages alone
 //   (no generation prompt) share with it, the part of the prompt a later turn starts with.
+// - `opening(model, ids, messages, tools, thinking, all, extra)`: the tokens of the prompt `ids` that its leading system
+//   messages take, with the tools and what else the template writes before them: the part another conversation with the
+//   same ones starts with. 0 where the template renders no such part.
 // - `reply(model, opts, tools, ids, started, onToken)`: a reply decoded a token at a time. `take(id)` takes the next
 //   token: the think count, an end token, a tool call's grammar opened or kept, the text decoded, a stop string,
 //   whole characters streamed to `onToken`; it answers false when the reply is done (`finish` then says why). While
@@ -45,9 +48,11 @@ function ids_of(value) {
     return typeof value === "number" ? [value] : []
 }
 
-// The template family's tool call format, from the template's text.
+// The template family's tool call format, from the template's text: Qwen's XML inside the tool call tags
+// (`<function=name><parameter=p>value</parameter></function>`, Qwen3-Coder's and Qwen4's) before Hermes' JSON in them.
 function tool_format(template) {
     if (!template) return null
+    if (template.includes("<tool_call>") && template.includes("<function=")) return "qwen_xml"
     if (template.includes("<tool_call>")) return "hermes"
     if (template.includes("<|python_tag|>") || (template.includes("ipython") && template.includes("parameters")))
         return "llama3"
@@ -108,9 +113,10 @@ function neutral_message(model, m, all) {
     return Object.assign({}, m, {tool_calls: neutral(model, m.tool_calls)})
 }
 
-function prompt_of(model, messages, tools, thinking, all, base) {
+function prompt_of(model, messages, tools, thinking, all, base, extra) {
     const safe = messages.map(m => neutral_message(model, m, all))
-    const opts = {add_generation_prompt: true, enable_thinking: thinking, bos_token: model.bos_token}
+    // `extra`: other arguments the template takes (Qwen4's `reasoning_effort`)
+    const opts = Object.assign({}, extra || {}, {add_generation_prompt: true, enable_thinking: thinking, bos_token: model.bos_token})
     if (tools && tools.length) opts.tools = neutral(model, tools)
     const text = ec.ml.chat_template(model.template, safe, opts)
     const ids = model.tok.encode(text, {add_special_tokens: false})
@@ -119,6 +125,28 @@ function prompt_of(model, messages, tools, thinking, all, base) {
     const messages_only = ec.ml.chat_template(model.template, safe, Object.assign({}, opts, {add_generation_prompt: false}))
     const head = model.tok.encode(messages_only, {add_special_tokens: false})
     return {text, ids, base: common_prefix(head, ids)}
+}
+
+function opening(model, ids, messages, tools, thinking, all, extra) {
+    const leading = []
+    for (const m of messages) {
+        if (!m || (m.role !== "system" && m.role !== "developer")) break
+        leading.push(neutral_message(model, m, all))
+    }
+    const opts = Object.assign({}, extra || {}, {
+        add_generation_prompt: false,
+        enable_thinking: thinking,
+        bos_token: model.bos_token
+    })
+    if (tools && tools.length) opts.tools = neutral(model, tools)
+    let text
+    try {
+        text = ec.ml.chat_template(model.template, leading, opts)
+    } catch (e) {
+        // a template that takes no prompt without a user's message
+        return 0
+    }
+    return common_prefix(model.tok.encode(text, {add_special_tokens: false}), ids)
 }
 
 function common_prefix(a, b) {
@@ -161,6 +189,9 @@ function reply(model, o, tools, ids, started, onToken) {
     let stopped = false
     // a reply that starts inside a think block (a template whose generation prompt opens one)
     let thinking_now = model.think_open !== null && ids.lastIndexOf(model.think_open) > ids.lastIndexOf(model.think_close)
+    // such a reply's text starts with the tag the prompt opened, so a reader sees a whole thought (Qwen4's template
+    // opens <think> itself)
+    const opened = thinking_now ? model.tok.decode([model.think_open]) : ""
     const emit = at => {
         // never between the halves of a surrogate pair (a stop string's hold may end there)
         const upto = at < r.text.length && at > 0 && is_high_surrogate(r.text.charCodeAt(at - 1)) ? at - 1 : at
@@ -194,7 +225,7 @@ function reply(model, o, tools, ids, started, onToken) {
             }
         }
         r.generated.push(id)
-        r.text = model.tok.decode(r.generated)
+        r.text = opened + model.tok.decode(r.generated)
         const stop_at = stops.length ? first_stop(r.text, stops) : -1
         if (stop_at >= 0) {
             r.text = r.text.slice(0, stop_at)
@@ -226,5 +257,5 @@ function reply(model, o, tools, ids, started, onToken) {
     return r
 }
 
-return {END_TOKENS, given, pick, ids_of, tool_format, chat_model, prompt_of, common_prefix, reply}
+return {END_TOKENS, given, pick, ids_of, tool_format, chat_model, prompt_of, opening, common_prefix, reply}
 })()

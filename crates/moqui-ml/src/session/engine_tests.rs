@@ -52,7 +52,7 @@ fn engine_on(host_available: u64, gpu_free: &Arc<AtomicU64>) -> Engine {
 
 /// The device admission reads a GPU's memory of: the test's hook answers for any.
 fn any_device() -> Device {
-    device::device(crate::tensor::Engine::Candle, DeviceKind::Cpu).expect("the CPU opens")
+    device::device(DeviceKind::Cpu).expect("the CPU opens")
 }
 
 fn on_gpu(gpu: &str, weights: u64, working: u64) -> Placement {
@@ -98,6 +98,8 @@ fn slot(id: u64, model: &str, gpu: Option<&str>, need: Need, loading: bool) -> S
         control: Arc::new(Control::new(Duration::from_millis(10))),
         tx: None,
         affinities: VecDeque::new(),
+        capacity: 0,
+        holders: 0,
     }
 }
 
@@ -378,7 +380,6 @@ fn a_gpu_fit_is_measured_against_its_memory() {
         need: need(GIB, GIB),
         dtype: None,
         device: None,
-        engine: None,
         lib_roots: Vec::new(),
     });
     assert_eq!(report.device, None);
@@ -406,7 +407,6 @@ fn a_model_that_places_itself_is_charged_its_working_memory_and_parking() {
         need: need(36 * GIB, 8 * GIB),
         dtype: None,
         device: None,
-        engine: None,
         lib_roots: Vec::new(),
     };
     let place = engine.inner.placement(&spec, &any_device());
@@ -415,6 +415,9 @@ fn a_model_that_places_itself_is_charged_its_working_memory_and_parking() {
     // and the RAM it parks conversations in
     spec.settings = serde_json::json!({"places_itself": true, "parked_mb": 2048});
     assert_eq!(engine.inner.placement(&spec, &any_device()).need, need(0, 10 * GIB));
+    // and its engram's row cache in RAM
+    spec.settings = serde_json::json!({"places_itself": true, "parked_mb": 2048, "engram_cache_mb": 1024});
+    assert_eq!(engine.inner.placement(&spec, &any_device()).need, need(0, 11 * GIB));
     spec.settings = serde_json::json!({});
     assert_eq!(
         engine.inner.placement(&spec, &any_device()).need,
@@ -481,7 +484,6 @@ fn cuda_refuses_a_load_past_the_free_memory() {
         need: need(GIB, 256 << 20),
         dtype: None,
         device: None,
-        engine: None,
         lib_roots: Vec::new(),
     };
     let report = engine.fit_spec(&spec);
@@ -563,7 +565,6 @@ fn metal_refuses_a_load_past_its_working_set() {
         need: need(GIB, 256 << 20),
         dtype: None,
         device: None,
-        engine: None,
         lib_roots: Vec::new(),
     };
     let report = engine.fit_spec(&spec);

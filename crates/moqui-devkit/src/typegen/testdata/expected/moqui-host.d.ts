@@ -987,6 +987,10 @@ interface MoquiUserFacade {
     getLocale(): string;
     readonly timeZone: string;
     getTimeZone(): string;
+    /** The system's default locale, `instance@default-locale` as read at start: for a person who has chosen none and whose browser names none, and for work with no person. */
+    readonly defaultLocale: string;
+    /** The system's default time zone, `instance@default-time-zone` as read at start: for a person who has chosen none, and the server's own (a job's cron). */
+    readonly defaultTimeZone: string;
     /** The signed-in `UserAccount` without its credential columns. */
     readonly userAccount: MoquiMap | null;
     /** The effective time when one is set, else now. */
@@ -1538,7 +1542,8 @@ interface MoquiServerEc {
         /** An HTTP client: `ec.service.rest().method("POST").uri(url).jsonObject(body).call()`. */
         rest(): MoquiRestClient;
         /** Epoch millis of the next time a Quartz cron expression (seconds first) is due after the moment, or null when never. */
-        nextCronExecution(cron: string, after?: TimestampInput | null): number | null;
+        /** The next time the cron is due after `after` (now for null), read in `timeZone` (an IANA name), else the server's (`instance@default-time-zone`). */
+        nextCronExecution(cron: string, after?: TimestampInput | null, timeZone?: string | null): number | null;
         /** English text; the locale and short format are not used. */
         getCronDescription(cron: string, locale?: unknown, shortFormat?: boolean): string;
         isLastRunBeforeLastSchedule(cron: string, lastRun?: TimestampInput | null, description?: string | null, now?: TimestampInput | null): boolean;
@@ -2369,7 +2374,10 @@ interface MoquiMlQwen4 {
     tokenizer(): MoquiMlTokenizer;
     /** A context for the context length, its caches allocated now. */
     context(options?: { seed?: number }): MoquiMlQwen4Context;
-    /** A step of each of several contexts (their own caches), the model run once over all: each one's tokens. */
+    /**
+     * A step of each of several contexts (their own caches), the model run once over all: each one's tokens. A context
+     * with a prompt queued runs a piece of it and gives none.
+     */
     step(
         contexts: MoquiMlQwen4Context[],
         options?: (MoquiMlSampleOptions & { drafts?: number }) | (MoquiMlSampleOptions & { drafts?: number })[],
@@ -2386,8 +2394,14 @@ interface MoquiMlQwen4Context {
     readonly max_len: number;
     /** The block's drafting so far. */
     readonly stats: { steps: number; drafted: number; accepted: number };
-    /** Runs tokens after the context's. */
+    /** The queued prompt's tokens not run yet. */
+    readonly queued: number;
+    /** Runs tokens after the context's (what is queued first). */
     prefill(ids: ArrayLike<number>): void;
+    /** Queues tokens after the context's: a prompt its steps run a piece at a time. */
+    queue(ids: ArrayLike<number>): void;
+    /** Drops the queued tokens (a call stopped in its prompt). */
+    drop_queued(): void;
     /** Decides the next tokens: one, or the kept drafts and the token after them. */
     step(options?: MoquiMlSampleOptions & { drafts?: number }): number[];
     /** The next token's logits `(vocab,)`, for a caller choosing it. */
@@ -2606,11 +2620,8 @@ interface MoquiMl {
     einsum(equation: string, operands: MoquiTensor[]): MoquiTensor;
     hann_window(n: number, options?: MoquiMlPlace & { periodic?: boolean }): MoquiTensor;
     manual_seed(seed: number): void;
-    /**
-     * The devices this binary can compute on, the session's marked `default`; `compiles` when the device compiles its
-     * kernels at run time (Burn's GPUs), so a model warms its common shapes at load.
-     */
-    devices(): { name: string; kind: string; default: boolean; compiles: boolean; [key: string]: unknown }[];
+    /** The devices this binary can compute on, the session's marked `default`, each of its `engine` (`candle`). */
+    devices(): { name: string; kind: string; engine: string; default: boolean; [key: string]: unknown }[];
     // weights
     /** Safetensors (one, several, or `model.safetensors.index.json`) or one GGUF, under the model's directory; loaded once per process. */
     load(files: string | string[], options?: MoquiMlPlace & { verify?: boolean; quantize?: "q8_0"; only?: string }): MoquiMlStateDict;
@@ -2648,6 +2659,7 @@ interface MoquiMl {
                 cpu_expert_layers?: number;
                 engram_cache_mb?: number;
                 reserve_mb?: number;
+                reserve_others_mb?: number;
                 decode_threads?: number;
             },
         ): MoquiMlQwen4;
@@ -2669,6 +2681,8 @@ interface MoquiMl {
     dispose(value: unknown): void;
     /** The live tensor objects, the bytes they declare (a loaded weight and its views declare 0), the open scopes; with the engine's count of calls on (a measurement's, `moqui_ml::js::count_calls`), the `ec.ml` calls made and the milliseconds spent in them, else 0. */
     memory(): { tensors: number; bytes: number; scopes: number; calls: number; native_ms: number };
+    /** Waits until the devices of the tensors in `value` (the session's device without any) have run the work queued on them, so that a time taken after it includes that work; nothing on the CPU. */
+    synchronize(value?: unknown): void;
 }
 
 // ---- from the Rust constants ----

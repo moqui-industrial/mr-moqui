@@ -48,7 +48,7 @@ use serde_json::Value;
 use crate::frame::{read_frame, write_frame, Frame, MAX_PAYLOAD};
 use crate::types::{
     Chunk, DeviceName, EngineConfig, EngineName, Fit, FitReport, LoadedModel, Memory, Mode, ModelSpec, Need,
-    OpenBounds, Pcm, Request, Response, SessionError, TensorEngine,
+    OpenBounds, Pcm, Request, Response, SessionError,
 };
 use crate::{ProtoError, PROTOCOL};
 
@@ -139,10 +139,15 @@ pub struct Configure {
     pub lib_roots: Vec<PathBuf>,
     /// The directories of the components' model scripts: read.
     pub script_roots: Vec<PathBuf>,
-    /// Where Burn's GPU kernels are compiled to (the models location's `.kernels`): read and written.
+    /// Where the GPU backends keep what they compile (the models location's `.kernels`: Vulkan's pipeline cache, an
+    /// integrated GPU's probe): read and written.
     pub kernel_cache: Option<PathBuf>,
     /// The directory samples past the payload's limit cross through, both ways, and the helper's tmp: read and written.
     pub spill: Option<PathBuf>,
+    /// The catalog models' own files locations (`LlmLocalModel.filesLocation`), resolved: read. Read by a helper of
+    /// [`crate::FILES_LOCATIONS`] or later; absent from a server before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_locations: Vec<PathBuf>,
 }
 
 impl Configure {
@@ -154,6 +159,7 @@ impl Configure {
             script_roots: Vec::new(),
             kernel_cache: None,
             spill: None,
+            files_locations: Vec::new(),
         }
     }
 }
@@ -182,12 +188,12 @@ pub struct Hello {
 
 impl Hello {
     /// A hello of this side's [`PROTOCOL`].
-    pub fn new(version: &str, engine: TensorEngine) -> Hello {
+    pub fn new(version: &str) -> Hello {
         Hello {
             protocol: PROTOCOL,
             version: version.to_string(),
             revision: None,
-            engine: engine.into(),
+            engine: EngineName::Candle,
             built_with: Vec::new(),
             devices: Vec::new(),
             memory: Memory::default(),
@@ -208,10 +214,15 @@ pub struct DeviceInfo {
     /// a helper before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bf16: Option<bool>,
-    /// Whether it is an integrated GPU (Burn's Vulkan tells; `ml@helper` `auto` takes the Vulkan helper only for a
-    /// discrete one); absent is unknown, and from a helper before it.
+    /// Whether it is an integrated GPU (Vulkan tells); absent is unknown, and from a helper before
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated: Option<bool>,
+    /// An integrated GPU's probe against the CPU (plans/Candle-Vulkan.md VK4): whether it won, so `ml@device` `auto`
+    /// takes it. Said in the status once the engine is ready ([`crate::READY_STATUS`]); absent where it was not
+    /// weighed (a discrete GPU, an integrated one beside a better GPU or with `ml@device` named), and in the hello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beats_cpu: Option<bool>,
 }
 
 /// What a helper holds and waits on.
@@ -254,11 +265,16 @@ pub fn agree(hello: &Hello) -> Result<u32, ProtoError> {
     agree_range(hello.protocol)
 }
 
-/// Whether the helper of `hello` runs each session on its device's engine when the configure asks it (`per_device`,
-/// `ml@engine` `auto`): at the version agreed, [`crate::PER_DEVICE`] or later. One before it runs every session on the
-/// configure's engine, and the server takes it so.
-pub fn runs_per_device(hello: &Hello) -> bool {
-    agree(hello).is_ok_and(|version| version >= crate::PER_DEVICE)
+/// Whether a helper that said `hello` reads the configure's `files_locations`: at the version agreed,
+/// [`crate::FILES_LOCATIONS`] or later. One before it ignores them, so it cannot read a model kept in one.
+pub fn reads_files_locations(hello: &Hello) -> bool {
+    agree(hello).is_ok_and(|version| version >= crate::FILES_LOCATIONS)
+}
+
+/// Whether a helper welcomed to `protocol` says its status, unasked, once its engine is ready after the configure
+/// ([`crate::READY_STATUS`]); one before it does not, and the server takes it as ready once the configure is sent.
+pub fn says_ready_status(protocol: u32) -> bool {
+    protocol >= crate::READY_STATUS
 }
 
 fn agree_range(theirs: (u32, u32)) -> Result<u32, ProtoError> {

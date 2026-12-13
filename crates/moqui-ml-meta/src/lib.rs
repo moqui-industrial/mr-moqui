@@ -15,7 +15,7 @@
 //! What the built-in machine learning engine knows of its models and the machine, without the engine itself
 //! (plans/archive/ML-Helper.md §2.1, H-3): the server reads these when the engine runs in a helper process, and
 //! `moqui-ml` re-exports them at their old paths (`moqui_ml::catalog`, `moqui_ml::store`, `moqui_ml::hardware`, and
-//! `moqui_ml::device`'s [`device::DeviceKind`] and [`device::BuiltWith`]). No candle and no Burn: what needs a device
+//! `moqui_ml::device`'s [`device::DeviceKind`] and [`device::BuiltWith`]). No candle: what needs a device
 //! opened (where a model's weights are held on it, the Metal GPU's working set) stays in `moqui-ml`.
 //!
 //! - [`catalog`]: a component's `ml/catalog.json`, the models its scripts run and their files at pinned revisions
@@ -27,8 +27,11 @@
 //!   use (§2.4).
 //! - [`device`]: the device names `ml@device` and a row give ([`device::DeviceKind`]) and what a binary was built
 //!   with ([`device::BuiltWith`]).
+//! - [`device_probe`]: the record of an integrated GPU's probe against the CPU (plans/Candle-Vulkan.md VK4), which the
+//!   engine writes and the server reads.
 
 pub mod catalog;
 pub mod device;
+pub mod device_probe;
 pub mod hardware;
 pub mod store;
