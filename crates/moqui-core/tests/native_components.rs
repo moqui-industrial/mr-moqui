@@ -30,7 +30,22 @@ fn register(registry: &mut NativeRegistry) -> Result<(), Error> {
     registry.tool("probe::Fail", || Arc::new(Factory::new("Fail", true)))?;
     registry.tool("probe::Rich", || Arc::new(RichFactory))?;
     registry.resource("probe::Memory", |factory| Ok(factory.extension(|_| Memory::default())))?;
+    registry.script_runner("probe::Doubler", Arc::new(Doubler))?;
     registry.template("probe::Upper", Arc::new(Upper))
+}
+
+/// Runs `NAME`: doubles the number under that name into `doubled`.
+struct Doubler;
+impl moqui_core::native::ScriptRunner for Doubler {
+    fn run(&self, _ec: &ExecutionContext, location: &str) -> Result<Value, Error> {
+        let name = std::fs::read_to_string(location).map_err(|err| Error::new(err.to_string()))?;
+        let given = moqui_core::script::context_value(name.trim());
+        let Some(given) = given.and_then(|given| moqui_lib::object::to_plain_string(&given).parse::<i64>().ok()) else {
+            return Err(Error::new(format!("{} is not a number", name.trim())));
+        };
+        moqui_core::script::set_context_name("doubled", Value::I64(given * 2))?;
+        Ok(Value::string(format!("doubled {}", name.trim())))
+    }
 }
 fn duplicate(registry: &mut NativeRegistry) -> Result<(), Error> {
     registry.service_function("duplicate", echo)?;
@@ -579,6 +594,73 @@ fn resources_and_templates_need_neither_services_nor_tools() {
         .is_err());
     assert!(resource.delete("memory://bucket/renamed.upper").unwrap());
     assert!(resource.make_directory("memory://bucket/dir").is_err());
+}
+
+/// A native script runner runs the files of its extension wherever a script file runs, on the caller's names; a file of
+/// another extension is JavaScript, and a runner that is not linked is left out.
+#[test]
+fn a_script_runner_runs_the_files_of_its_extension() {
+    let runtime = Runtime::new(
+        "native-probe",
+        r#"<resource-facade>
+      <script-runner extension=".dbl" class="probe::Doubler"/>
+      <script-runner extension=".js" class="probe::Doubler"/>
+      <script-runner extension=".gone" class="probe::Missing"/>
+    </resource-facade>"#,
+    );
+    let dir = std::env::temp_dir().join(format!("moqui-script-runner-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (double, plain, gone) = (file("n.dbl", "n\n"), file("n.js", "n + 1"), file("n.gone", "n + 2"));
+    runtime.services(&format!(
+        r#"<services><service verb="double" type="script" location="{double}" authenticate="false" transaction="ignore">
+        <in-parameters><parameter name="n" type="Long"/></in-parameters>
+        <out-parameters><parameter name="doubled"/></out-parameters>
+      </service>
+      <service verb="act" authenticate="false" transaction="ignore">
+        <in-parameters><parameter name="n" type="Long"/></in-parameters>
+        <out-parameters><parameter name="after"/></out-parameters>
+        <actions>
+          <set field="n" from="n + 1"/>
+          <script location="{double}"/>
+          <set field="after" from="doubled"/>
+        </actions>
+      </service></services>"#
+    ));
+    let factory = runtime.boot().unwrap();
+    attach(&factory);
+    let ec = factory.new_context();
+    let _entered = ec.enter();
+    let number = |value: Value| moqui_lib::object::to_plain_string(&value);
+    let params = BTreeMap::from([("n".into(), Value::I64(21))]);
+    let out = moqui_core::service::sync("Probe.double", &params).unwrap();
+    assert_eq!(out["doubled"], Value::I64(42));
+    let out = moqui_core::service::sync("Probe.act", &params).unwrap();
+    assert_eq!(
+        number(out["after"].clone()),
+        "44",
+        "a name the actions just set is read"
+    );
+
+    moqui_core::script::clear_context_stack();
+    moqui_core::script::set_context_name("n", Value::I64(3)).unwrap();
+    let value = |text: &str| moqui_core::script::eval_value(text).unwrap();
+    assert_eq!(
+        value(&format!("ec.resource.script('{double}')")),
+        Value::string("doubled n")
+    );
+    assert_eq!(number(value(&format!("ec.resource.script('{plain}')"))), "4");
+    assert_eq!(number(value(&format!("ec.resource.script('{gone}')"))), "5");
+    moqui_core::script::set_context_name("n", Value::string("x")).unwrap();
+    let caught =
+        format!("(() => {{ try {{ ec.resource.script('{double}'); return '' }} catch (e) {{ return e.message }} }})()");
+    assert_eq!(value(&caught), Value::string("n is not a number"));
+    moqui_core::script::clear_context_stack();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

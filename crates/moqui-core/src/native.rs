@@ -126,6 +126,19 @@ pub trait Tool: Any + Send + Sync {
     }
 }
 
+/// Runs the files of an extension wherever a script file runs: `<script location="...">`, `ec.resource.script(...)` and
+/// a `type="script"` service. A `<script-runner extension=".x" class="...">` of the conf selects it.
+pub trait ScriptRunner: Send + Sync {
+    /// Run the file at `location`. Its names are the caller's: it reads them with
+    /// [`crate::script::context_value`] and leaves its own with [`crate::script::set_context_name`]. The value is
+    /// `ec.resource.script`'s. The runner checks what the user may do: no artifact authorization names the file.
+    ///
+    /// # Errors
+    ///
+    /// The caller's script catches an error as a thrown `Error`.
+    fn run(&self, ec: &ExecutionContext, location: &str) -> Result<Value, Error>;
+}
+
 /// A tool as a [`Value`], so a tool method can return another tool and a script keeps it on the context stack.
 pub fn tool_value(tool: Arc<dyn Tool>) -> Value {
     Value::Object(HostObject::new(ToolHandle(tool)))
@@ -298,6 +311,7 @@ pub struct NativeRegistry {
     tools: BTreeMap<String, ToolConstructor>,
     resources: BTreeMap<String, ResourceConstructor>,
     templates: BTreeMap<String, Arc<dyn TemplateRenderer>>,
+    script_runners: BTreeMap<String, Arc<dyn ScriptRunner>>,
     service_types: BTreeMap<String, NativeService>,
 }
 
@@ -334,6 +348,9 @@ impl NativeRegistry {
             return Err(Error::new(format!("duplicate native implementation {class}")));
         }
         insert(&mut self.templates, class, renderer)
+    }
+    pub fn script_runner(&mut self, class: &str, runner: Arc<dyn ScriptRunner>) -> Result<(), Error> {
+        insert(&mut self.script_runners, class, runner)
     }
 
     /// The native implementations of the linked crates and `components`, and the conf's service types. With
@@ -413,6 +430,9 @@ impl NativeRegistry {
             return Err(Error::new(format!("duplicate native implementation {location}")));
         }
         insert(&mut write(&self.registered), location, NativeServiceFn::new(run))
+    }
+    pub(crate) fn script_runner_for(&self, class: &str) -> Option<Arc<dyn ScriptRunner>> {
+        self.script_runners.get(class).cloned()
     }
     pub(crate) fn template_for(&self, class: &str) -> Option<Arc<dyn TemplateRenderer>> {
         self.templates.get(class).cloned()

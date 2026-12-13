@@ -130,12 +130,70 @@ pub(crate) fn read_module(location: &str) -> Result<(super::ScriptText, bool), E
     Ok((script, inert))
 }
 
-/// Run a script file as a service body does: in the current context frame, with bare names.
+/// The native runners ([`crate::native::ScriptRunner`]) the conf's `script-runner` elements select, by extension.
+struct ScriptRunners(Vec<(String, Arc<dyn crate::native::ScriptRunner>)>);
+
+impl ScriptRunners {
+    fn of(factory: &crate::context::ExecutionContextFactory) -> Self {
+        let mut runners = Vec::new();
+        if let Ok(root) = moqui_lib::node::MNode::parse_shared("moqui-conf", &factory.conf_text()) {
+            for facade in root.named_iter("resource-facade") {
+                for entry in facade.named_iter("script-runner") {
+                    // `.js` with an `engine`, and the XML actions of Java's conf, are the framework's own
+                    let (Some(extension), Some(class)) = (entry.attribute("extension"), entry.attribute("class"))
+                    else {
+                        continue;
+                    };
+                    let extension = format!(".{}", extension.trim_start_matches('.'));
+                    if extension == ".js" || class.is_empty() || class == XML_ACTIONS_RUNNER {
+                        continue;
+                    }
+                    match factory.native().script_runner_for(&class) {
+                        Some(runner) => runners.push((extension, runner)),
+                        None => tracing::error!(
+                            "Leaving out script-runner {extension}: {class} is not linked into this binary"
+                        ),
+                    }
+                }
+            }
+        }
+        Self(runners)
+    }
+}
+
+/// The class Java's conf names for `.xml`.
+const XML_ACTIONS_RUNNER: &str = "org.moqui.impl.context.runner.XmlActionsScriptRunner";
+
+/// The native runner for the longest extension `location` ends with; `None` for a JavaScript file.
+pub(crate) fn native_runner(location: &str) -> Option<Arc<dyn crate::native::ScriptRunner>> {
+    if location.ends_with(".js") {
+        return None;
+    }
+    crate::context::ExecutionContext::with_current(|ec| {
+        let runners = ec.factory().conf_derived(ScriptRunners::of);
+        let name = location.rsplit('/').next().unwrap_or(location);
+        runners
+            .0
+            .iter()
+            .filter(|(extension, _)| name.len() > extension.len() && name.ends_with(extension.as_str()))
+            .max_by_key(|(extension, _)| extension.len())
+            .map(|(_, runner)| Arc::clone(runner))
+    })
+    .flatten()
+}
+
+/// Run a script file as a service body does: in the current context frame, with bare names. A file with a native
+/// runner is run by it.
 ///
 /// # Errors
 ///
 /// Returns an error when the file cannot be read or the script throws.
 pub fn run_script_location(location: &str) -> Result<(), Error> {
+    if let Some(runner) = native_runner(location) {
+        return crate::context::ExecutionContext::with_current(|ec| runner.run(ec, location))
+            .unwrap_or_else(|| Err(Error::new("no execution context is entered")))
+            .map(drop);
+    }
     let (script, _) = read_module(location)?;
     eval_script_text(&script)
 }

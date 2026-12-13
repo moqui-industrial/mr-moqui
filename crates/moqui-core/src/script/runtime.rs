@@ -50,7 +50,7 @@ pub(crate) use convert::{
 pub(crate) use decimal::{arith, decimal_of, decimals_compare, decimals_equal, Arith};
 pub(crate) use encode::{code128_options, encode_html_js_safe, flatten_nested_map, js_safe_map, url_safe_chars};
 pub use facades::{forget_scripts, run_script_location};
-pub(crate) use facades::{module_cache_on, read_module};
+pub(crate) use facades::{module_cache_on, native_runner, read_module};
 pub(crate) use helpers::{java_type_of, now_timestamp, timestamp_of, HELPERS_JS};
 pub use localize::expand_localized;
 pub(crate) use localize::localized;

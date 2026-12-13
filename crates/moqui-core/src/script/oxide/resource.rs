@@ -208,6 +208,26 @@ fn script_value(scope: &mut Scope<'_>) -> Result<Value, Conv> {
         ))
     };
 
+    if let Some(runner) = crate::script::runtime::native_runner(&location) {
+        // what a native runner does is on no preview's allow-list (SEC-AI-102)
+        if crate::script::preview::restricted() || crate::script::preview::unit_restricted() {
+            return Err(Conv::Error(crate::script::preview::refusal("ec.resource.script")));
+        }
+        // the caller's names are on the context stack while it runs, and read from it again after
+        let mut ran = None;
+        super::bind::lend(scope, || {
+            ran = Some(crate::script::host::with_ec(|ec| runner.run(ec, &location)));
+            Ok(())
+        })?;
+        return match ran {
+            Some(Ok(Ok(value))) => {
+                let engine = engine()?;
+                super::convert::to_js(scope, &engine, &value)
+            }
+            Some(Ok(Err(err))) => Err(marked(scope, err)),
+            Some(Err(_)) | None => Err(Conv::Error("no execution context is entered".to_string())),
+        };
+    }
     let (text, inert) = match crate::script::runtime::read_module(&location) {
         Ok(read) => read,
         Err(err) => return Err(marked(scope, err)),

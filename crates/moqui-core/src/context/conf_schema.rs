@@ -312,7 +312,7 @@ pub static CATALOG: &[Unit] = &[
                 Class::Restart("resource providers are installed at boot"),
             ),
             keyed("template-renderer", &["extension"], DERIVED),
-            keyed("script-runner", &["extension"], Class::Live),
+            keyed("script-runner", &["extension"], DERIVED),
             // a drive's share link limits (FileServices download#PublicShare, upload#PublicShare; SEC-BOS-83)
             single("drive-share", Class::Live),
             // each user's rich-text image limits (ResourceServices upload#RichTextImage; SEC-CLI-92)

@@ -118,7 +118,7 @@ Each row shows the JavaScript an element generates, shortened, with attribute na
 | `<break/>`, `<continue/>` | `break;`, `continue;` |
 | `<return/>` | `return;`. With `message`, the message is added first, as an error with `error="true"` |
 | `<check-errors/>` | `if (ec.message.hasError()) return;` |
-| `<script>` | The text as written, between two comments. With `location`, `ec.resource.script("location");` runs that file first |
+| `<script>` | The text as written, between two comments. With `location`, `ec.resource.script("location");` runs that file first; a file whose extension a component's `script-runner` names is run by it ([Native-Components](Native-Components.md#other-implementation-bindings)) |
 | `<message>` | `ec.message.addMessage(text, type)`; with `public="true"` `addPublic(text, type)`; with `error="true"` `addError(text)`. `type` is `info` when not given |
 | `<log level message/>` | `ec.logger.log("level", text, null);` with `info` when no level is given |
 | `<assert title>` | For each condition child: `if (!(condition)) ec.message.addError("[title] Assert failed: condition");` |

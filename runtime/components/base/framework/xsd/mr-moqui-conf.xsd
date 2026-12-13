@@ -1394,8 +1394,9 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:complexType>
             <xs:attribute name="extension" type="xs:string" use="required"/>
             <xs:attribute name="class" type="xs:string" use="optional">
-                <xs:annotation><xs:documentation>If specified should point to a class that implements the
-                    ScriptRunner interface.</xs:documentation></xs:annotation>
+                <xs:annotation><xs:documentation>The identifier of a linked native ScriptRunner, which runs the files of
+                    the extension (docs/dev/Native-Components.md). One that is not linked is logged and left out. The .js
+                    extension is always the framework's own.</xs:documentation></xs:annotation>
             </xs:attribute>
             <xs:attribute name="engine" type="xs:string" use="optional">
                 <xs:annotation><xs:documentation>The JSR-223 engine name, i.e. the name passed to the
