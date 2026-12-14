@@ -40,7 +40,11 @@ function as(userId, name, parameters) {
     ec.message.clearErrors()
     return Object.assign({errors}, out)
 }
-const make = (entity, fields) => sys(() => ec.entity.makeValue(entity).setAll(fields).createOrUpdate())
+const make = (entity, fields) => sys(() => {
+    const row = ec.entity.makeValue(entity).setAll(fields)
+    if (fields.createdByUserId) row.set("createdByUserId", fields.createdByUserId)
+    row.createOrUpdate()
+})
 // a write in a transaction of its own, as the writer's own would be: its error as text, empty when it went through
 function tried(run) {
     let error = ""
@@ -66,7 +70,10 @@ spec({
             nameIsPattern: "Y", inheritAuthz: "Y"})
         make("moqui.security.ArtifactAuthz", {artifactAuthzId: GROUP, userGroupId: GROUP, artifactGroupId: GROUP, authzTypeEnumId: "AUTHZT_ALWAYS",
             authzActionEnumId: "AUTHZA_ALL"})
-        for (const userId of USERS) make("moqui.security.UserGroupMember", {userGroupId: GROUP, userId, fromDate: new Date(Date.now() - 60000)})
+        // Both room specs share this group and its grant periods on a single worker.
+        for (const userId of USERS) make("moqui.security.UserGroupMember", {
+            userGroupMemberId: GROUP + "_" + userId, userGroupId: GROUP, userId, fromDate: new Date(0)
+        })
         make("moqui.chat.ChatRoom", {chatRoomId: ROOM, roomTypeEnumId: "LRA_INVITE_ONLY", roomName: "Invite-only spec", visibilityEnumId: "CrvMembers",
             createdByUserId: SAM, createdDate: new Date(), lastEventSeq: 0})
     },

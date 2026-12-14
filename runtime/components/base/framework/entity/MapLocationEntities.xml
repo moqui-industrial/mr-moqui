@@ -150,30 +150,30 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="shareId" type="id" is-pk="true"/>
         <field name="audienceSeqId" type="id" is-pk="true"/>
         <field name="userId" type="id" is-pk="true"/>
-        <field name="memberFromDate" type="date-time"><description>The fromDate of the membership row that made the user
-            a member at the snapshot: the user reaches the share only while that row is current</description></field>
+        <field name="userGroupMemberId" type="id"><description>The exact membership period the owner included. A snapshot
+            without a period id grants nothing until the owner adds the group again.</description></field>
+        <field name="memberFromDate" type="date-time"><description>The membership start at the time of the snapshot,
+            retained for history.</description></field>
         <field name="reachedDate" type="date-time"><description>When this entry's snapshot first held the user, kept when
-            the group is added again only for the same membership row (memberFromDate): the user sees the latest position
+            the group is added again only for the same membership row (userGroupMemberId): the user sees the latest position
             and the trail the server received from then on only (plans/archive/Location-Sharing.md §3.4)</description></field>
         <relationship type="one" related="moqui.maps.LocationShareAudience"/>
         <relationship type="one" related="moqui.security.UserAccount"/>
+        <relationship type="one-nofk" related="moqui.security.UserGroupMember">
+            <description>Deleting this period clears the snapshot in MapLocation.eecas.xml.</description>
+            <key-map field-name="userGroupMemberId"/></relationship>
+        <index name="LOC_SHARE_AUD_PERIOD"><index-field name="userGroupMemberId"/></index>
         <index name="LOC_SHARE_AUD_MEMBER_USER"><index-field name="userId"/></index>
     </entity>
 
     <!-- An owner's lock row: create#Share locks it while it counts the owner's active shares against
         location@max-active-shares. No foreign key names it, so no audience insert's key check waits on it, whatever the
         database. Made on first use. -->
-    <entity entity-name="LocationShareOwner" package="moqui.maps" use="transactional" cache="never">
-        <field name="ownerUserId" type="id" is-pk="true"/>
-        <field name="createdDate" type="date-time"/>
-        <relationship type="one-nofk" title="Owner" related="moqui.security.UserAccount">
-            <key-map field-name="ownerUserId" related="userId"/></relationship>
-    </entity>
 
     <!-- A share's latest position, one row a share, replaced by each report and deleted when the share ends. accuracy
         is in metres as the device gives it (at least 1000 for an approximate share), heading in degrees from north,
         speed in metres a second; an approximate share has neither. Never cached, never audited, never in a log. -->
-    <entity entity-name="LocationLatest" package="moqui.maps" use="transactional" cache="never">
+    <entity entity-name="LocationLatest" package="moqui.maps" runtime="true" use="transactional" cache="never">
         <field name="shareId" type="id" is-pk="true"/>
         <field name="latitude" type="number-float" ai-opt-out="true"/>
         <field name="longitude" type="number-float" ai-opt-out="true"/>
@@ -196,7 +196,7 @@ along with this software (see the LICENSE.md file). If not, see
         age (never the position) shown to the owner. An exact share's row holds no coordinates (its times only), an
         approximate one's only the cell it holds. Deleted when the share ends or its owner turns takeXmppLocation off.
         Never cached, never audited, never in a log. -->
-    <entity entity-name="LocationXmppLatest" package="moqui.maps" use="transactional" cache="never">
+    <entity entity-name="LocationXmppLatest" package="moqui.maps" runtime="true" use="transactional" cache="never">
         <field name="shareId" type="id" is-pk="true"/>
         <field name="latitude" type="number-float" ai-opt-out="true"/>
         <field name="longitude" type="number-float" ai-opt-out="true"/>

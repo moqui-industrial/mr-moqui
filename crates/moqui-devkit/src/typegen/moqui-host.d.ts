@@ -604,6 +604,8 @@ interface EntityDataLoader {
 interface MoquiEntityFacade {
     find<N extends (keyof MoquiEntityMap & string) | (string & {})>(entityName: N): EntityFind<N>;
     makeValue<N extends (keyof MoquiEntityMap & string) | (string & {})>(entityName: N): EntityValue<N>;
+    /** Lock the periods of a group, phone number, presenter session or mail account and its user or permission before reading a grant for update. */
+    lockGrantPeriods(entityName: string, ownerId: string, subjectId: string): void;
     makeDataLoader(): EntityDataLoader;
     getDataDocuments(...args: unknown[]): MoquiMap[];
     /** Flatten a graph to unpersisted values, inheriting keys and skipping read-only relationships. */
@@ -623,6 +625,17 @@ interface MoquiEntityFacade {
     /** Each value created, in order. */
     createBulk(values: Iterable<EntityValue>): void;
     getEntityGroupName(entityName: string): string | null;
+    /** Names for discovery. Existing callers see deprecated entities unless they opt out. */
+    getAllEntityNames(filterRegexp?: string | null, excludeDeprecated?: boolean): string[];
+    getAllEntitiesInfo(orderByField?: string | null, filterRegexp?: string | null, masterEntitiesOnly?: boolean,
+        excludeViewEntities?: boolean): (MoquiMap & { fullEntityName: string; entityName: string; package: string;
+        tableName: string; isView: string; encryptedFields: string[]; deprecated: boolean; rebuilt: boolean; runtime: boolean })[];
+    getAllEntityRelatedFields(entityName: string, orderByField?: string | null, dbViewEntityName?: string | null):
+        (MoquiMap & { entityName: string; fieldName: string; type: string; inDbView: boolean; deprecated: boolean })[];
+    getEntityDefinition(entityName: string): (MoquiMap & {
+        entityInfo: MoquiMap & { deprecated: boolean; rebuilt: boolean; runtime: boolean };
+        getFieldInfo(fieldName: string): (MoquiMap & { name: string; type: string; isPk: boolean; deprecated: boolean }) | null;
+    }) | null;
     getConditionFactory(): MoquiEntityFacade["conditionFactory"];
     readonly conditionFactory: {
         /** A condition joined to another: `makeCondition(left, "or", right)`. */
@@ -726,6 +739,14 @@ interface MoquiThemeAdapter {
     sanitizeRichText(html: string): string;
 }
 
+interface MoquiProtectedUse {
+    recordEntityName: string;
+    recordId: string;
+    purpose: string;
+    audience: string;
+    retainUntilDate?: Timestamp | Date | null;
+}
+
 interface MoquiResourceFacade {
     /** Localizes text shorter than 256 characters, then expands `${}` against the context and `map`. */
     expand(text: string, location?: string | null, map?: MoquiMap | null): string;
@@ -796,6 +817,16 @@ interface MoquiResourceFacade {
     extractText(location: string, cacheKey: string, maxChars?: number | null, cacheOnly?: boolean | null): string | null;
     /** A zip of the files at the entries' locations, each under its path, deflated or with stored true as it is; an entry that cannot be read is in failures. */
     writeZip(target: string, entries: { path: string; location: string; stored?: boolean | null }[]): { count: number; size: number; failures: { path: string; error: string }[] };
+    /** The SHA-256 of the bytes, lower-case hex. */
+    digestBytes(bytes: Uint8Array): string;
+    /** Keep the exact bytes a business action relies on, as a use of that action; its id and SHA-256. */
+    protectContent(bytes: Uint8Array, use: MoquiProtectedUse): { contentUseId: string; contentHash: string };
+    /** The verified original bytes of this use; a missing, mismatched or unverified version throws. */
+    readProtectedContent(contentUseId: string, use: MoquiProtectedUse): Uint8Array;
+    /** The bytes observed for an imported use, verified or not, to show with its status; never for reuse. */
+    readObservedContent(contentUseId: string, use: MoquiProtectedUse): Uint8Array;
+    /** Release only this use after its retention date; shared bytes stay while another use holds them. */
+    releaseProtectedContent(contentUseId: string, use: MoquiProtectedUse): void;
     /** The digest of text's UTF-8 bytes, lower-case hex (sha256 by default). */
     digestText(text: string | null, algorithm?: "sha256" | "sha1" | null): string;
     /** HMAC-SHA256 of message with key (both UTF-8), lower-case hex or unpadded base64url; throws without a key. */
@@ -1535,6 +1566,10 @@ interface MoquiServerEc {
                 serviceName: string; path: string; method: string; pathParameters: string[];
             };
         };
+        lockInTransaction(scope: "CallLimit" | "LocationOwner", key: string): boolean;
+        cleanupExpiredLocks(): void;
+        claimShareZip(key: string): string | null;
+        releaseShareZip(key: string, token: string): boolean;
         sync(): ServiceCallSync;
         async(): ServiceCallAsync;
         /** A service run when the transaction in place commits or rolls back. */

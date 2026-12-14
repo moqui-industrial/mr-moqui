@@ -512,7 +512,7 @@ the server), for its cache seconds or, when empty, the answer's own `Cache-Contr
 (`RATE_LIMITED`, not queued), 1 for Nominatim and Photon when empty: a request claims its slot atomically, on each server
 by itself, so a cluster of n servers may send n times the rate. Its requests per day, when set, are the most searches it is
 sent in a calendar day (UTC), refused past that (`DAILY_LIMIT`): a search claims one by locking the provider's
-`moqui.maps.MapProviderDayCount` row in a transaction of its own before it is sent, so the servers of a cluster share the
+`MapProvider` row in `moqui.server.BucketCounter` in a transaction of its own before it is sent, so the servers of a cluster share the
 day's count (a cached answer and the connection test claim none). Browse's search asks the geocoder third, after saved places and records and the postal codes, only
 when one is enabled, and says which service was asked and its attribution. Opening a map or the local-map dialog never
 calls it: an address leaves the server only when the user searches.
@@ -1005,8 +1005,9 @@ The services are `org.moqui.maps.LocationServices` (`framework/service/org/moqui
 in `LocationShares.js`), every signed-in user's for their own shares (`LocationShareServices`, framework
 `data/MapsLocationData.xml`). The entities (`moqui.maps`, `framework/entity/MapLocationEntities.xml`) are
 `LocationShare`, `LocationShareAudience`, `LocationShareAudienceMember` (a group entry's snapshot),
-`LocationShareOwner` (the lock row of an owner's share count), `LocationLatest`, `LocationTrailPoint` and
-`LocationXmppLatest` (the owner's XMPP app's latest, for the share's XMPP contacts only). The hourly job
+`LocationLatest`, `LocationTrailPoint` and
+`LocationXmppLatest` (the owner's XMPP app's latest, for the share's XMPP contacts only).
+The share count is serialized by a `moqui.server.NamedLock` row with scope `LocationOwner` and the owner's user ID as key. The hourly job
 `clean_LocationShares_hourly` ends and removes them ([Retention and trails](#retention-and-trails)).
 
 ### Who sees what
@@ -1037,14 +1038,14 @@ in `LocationShares.js`), every signed-in user's for their own shares (`LocationS
 - **A group's snapshot** (`LocationShareAudienceMember`) is the group's members when the owner adds the group, each with
   the membership row that makes them one, less every one the chat directory refuses the owner at that act (its hooks,
   the external-caller rule, the people who blocked the owner; a block made later applies at the next re-add, as for a
-  direct user). Only `create#Share`, and `update#Share` when the owner adds the group again, write it. A person taken
+  direct user). Only `create#Share`, and `update#Share` when the owner adds the group again, add members to it. A person taken
   out of the group sees nothing of the share from then on and gets no more of its pushes. One put into it later, by
   anyone and with whatever dates (an administrator, an app or a household organizer; a backdated, reopened or new
   membership, a member removed and given a new row), sees nothing until the owner adds the group again (Add the group
   again in Who sees my location), which lets in and tells its new members, names them to the owner, and tells anyone
-  it leaves out. The one way back without the owner, which plans/archive/Location-Sharing.md §3.1 accepts: a snapshot member's
-  own row, ended and reopened, or deleted and made again with the same `fromDate` (an administrator can do either in
-  System › Access), lets that same person back, keeping their first reach, so they see what was received while out.
+  it leaves out. Each snapshot names the period by `userGroupMemberId`. Reopening the same period restores the original
+  reach, so that member can see positions received while out. Deleting the period removes its snapshots, even if the
+  replacement reuses the start or id. A legacy snapshot without a period id requires the owner to add the group again.
 - **What nobody else sees.** No grant of these services reads another person's shares: another person's share answers
   `SHARE_NOT_FOUND` to every call, an administrator's included, and a household's organizer, a group's owner or a
   manager has no reader of them either. The generic entity tools, entity REST, entity-auto services and the agents'

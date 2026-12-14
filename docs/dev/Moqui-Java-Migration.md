@@ -104,18 +104,39 @@ DROP TABLE IF EXISTS artifact_hit_bin;
 The old `clean_ArtifactData_daily` and `clean_ElasticSearch*Messages_daily` job registrations are paused at start;
 their past runs stay.
 
-**The steps here are for a Java database that MR Moqui starts on as it is.** That works for trials today. It will not
-be how a deployment moves: before 0.1.0 many more entities change key, which the startup table check cannot do to a
-table that is there. The plan is to import a snapshot of the Java database into a new one, with every row accounted
-for ([Data-Model-Review](../../plans/Data-Model-Review.md#7-framework-support), F5 and F10). The import is not built
-yet, and this section is rewritten when it is. It will read Postgres and MySQL. A site on another database will copy
-its snapshot to a Postgres staging database first.
+**Use a fresh target for changed keys.** The startup table check cannot replace a primary key. Freeze a Java
+snapshot, seed an isolated MR database and use the [offline import sets](../tools/Database.md#the-java-import-sets)
+for the tables they cover, in the order given there. Keep the original database and the private key map. A full
+deployment conversion still needs the remaining mappings (prices, the general audit history of converted entities,
+shipments, gateway responses and ledger postings outside settlements) and reconciliation. Stage other source dialects
+on PostgreSQL. An MR Moqui database made before 0.1.0 is not upgraded in place: it is cleaned and loaded again.
+
+For `UserGroupMember` and `UserGroupPermission`, the new keys are `userGroupMemberId` and
+`userGroupPermissionId`. The `java-grants` set maps each old group, subject and exact start to a period ID.
+Use that ID for corrections and removals. Preserve separate scheduled periods and returns after a gap.
+Look up each imported audit row by its original key through the journal. A historical subject with no
+matching grant retains its own identity without granting access.
 
 Some Java entities changed key or left the model (plans/Data-Model-Review.md, section 11):
 
 - `UserLoginHistory` is keyed by `userLoginHistoryId`, not `[userId, fromDate]`, on which two logins of a user in one
   millisecond met. Before the first start, rename the table, and after it copy the rows back with ids, as the upgrade
   steps of [Run-Deploy](../Run-Deploy.md) show.
+- `UserPasswordHistory`, `EntitySyncHistory` and `SystemMessageError` now use `userPasswordHistoryId`,
+  `entitySyncHistoryId` and `systemMessageErrorId`. The owner and date remain searchable, and several events can share
+  them. After loading the referenced syncs, statuses and messages, run `import-snapshot --set java-events` with its
+  own journal. Each Java owner and precise timestamp pair maps to a stable id within that table, including when
+  two timestamps round to the same millisecond. Protect both databases as credential stores. Password verifiers and
+  salts stay out of the journal. MR Moqui's `DeployedComponentHistory` uses `deployedComponentHistoryId` and has no
+  Java source table.
+- `ScreenPathAlias` uses `screenPathAliasId`. The `java-aliases` set keeps each path and its dates, including
+  gaps, returns and scheduled redirects. Edit dates by ID. When redirects overlap, the latest active start wins.
+  Check the target screen paths for any site-specific route changes before use.
+- `PhoneNumberUser`, `AgentPresenterDirector` and `EmailAccountUser` are specific to MR Moqui and have no Java
+  source tables. For earlier MR data, assign a stable `phoneNumberUserId`, `agentPresenterDirectorId` or
+  `emailAccountUserId` to each original number, session or account with its user and start date. Keep the end date,
+  permission and known grantor. Review overlapping grants before loading. Correct dates or permissions by ID
+  and give each regrant a new ID.
 - `GlAccountTypePartyDefault` is retired: Java's posting defaults screen wrote it and no posting read it. Its table is
   left as it is, unused.
 

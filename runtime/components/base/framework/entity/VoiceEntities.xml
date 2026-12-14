@@ -112,12 +112,18 @@ along with this software (see the LICENSE.md file). If not, see
     <entity entity-name="PhoneNumberUser" package="moqui.call" use="configuration" cache="never">
         <description>A caller-ID grant: the user may present this number on the calls they place, from fromDate until
             thruDate. Without a grant a user's call goes out with no number of theirs and is refused.</description>
-        <field name="phoneNumber" type="id" is-pk="true"/>
-        <field name="userId" type="id" is-pk="true"/>
-        <field name="fromDate" type="date-time" is-pk="true"/>
-        <field name="thruDate" type="date-time"/>
+        <field name="phoneNumberUserId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('moqui.call.PhoneNumberUser')"/>
+        <field name="phoneNumber" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="userId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="fromDate" type="date-time" not-null="true" default="ec.user.nowTimestamp" audit-identity="true" enable-audit-log="true"/>
+        <field name="thruDate" type="date-time" enable-audit-log="true"/>
+        <field name="grantedByUserId" type="id" create-only="true"/>
         <relationship type="one" related="moqui.call.PhoneNumber" short-alias="number"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user"/>
+        <index name="PHONENUMUSR_PERIOD">
+            <index-field name="phoneNumber"/><index-field name="userId"/><index-field name="fromDate"/>
+        </index>
         <index name="PHONENUMUSR_USER"><index-field name="userId"/></index>
     </entity>
 
@@ -197,19 +203,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="alertedDate" type="date-time"/>
     </entity>
 
-    <entity entity-name="CallLimitLock" package="moqui.call" use="transactional" cache="never">
-        <description>The row placing a phone call, a forward, a transfer to a number or an added number locks (lockKey
-            all) before it counts the calls at once and in a day against the VoicePolicy and VoiceUserSetting limits, held
-            until its transaction ends, so calls placed at once cannot pass a limit together. The count is the call rows
-            themselves: a refused call or one never placed rolls back or closes as CerRefused, which does not count.</description>
-        <field name="lockKey" type="id" is-pk="true"/>
-        <field name="lastLockedDate" type="date-time"/>
-        <seed-data>
-            <moqui.call.CallLimitLock lockKey="all"/>
-        </seed-data>
-    </entity>
 
-    <entity entity-name="SipNode" package="moqui.call" use="nontransactional" cache="never">
+    <entity entity-name="SipNode" package="moqui.call" runtime="true" use="nontransactional" cache="never">
         <description>A server whose SIP engine is up: its instance id (the cluster's), the SIP and SIP-over-TLS addresses
             it listens on, its RTP port range, and the last time it said it was up (every 20 seconds, as a CallMediaNode).
             A phone call goes to a node that is both a live SipNode and a live CallMediaNode.</description>
@@ -361,7 +356,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="moqui.call.SipDevice" short-alias="device"/>
     </entity>
 
-    <entity entity-name="SipRegistration" package="moqui.call" use="nontransactional" cache="never">
+    <entity entity-name="SipRegistration" package="moqui.call" runtime="true" use="nontransactional" cache="never">
         <description>A binding of a registered device (RFC 3261 §10, RFC 5626), as the SIP engine of instanceId holds it:
             the Contact URI, the flow it came over (transport, the source address and port as rport gives them; a call to
             the phone goes back over it), its Call-ID and CSeq, its Outbound instance (+sip.instance) and reg-id when it uses
@@ -822,18 +817,6 @@ along with this software (see the LICENSE.md file). If not, see
             START applied by its time: an older one is stale (SEC-COM-90). A HELP, or a STOP the provider refused a send
             for, does not set it.</description></field>
     </entity>
-    <entity entity-name="SmsSendCount" package="moqui.call" use="transactional" cache="never">
-        <description>Texts sent a day, for the limits (VoicePolicy smsMaxPerUserPerDay, smsMaxPerDay, smsSystemMaxPerDay):
-            counterKey is user:(userId), all (the users' texts in all), system (the sends with no user, counted apart, so
-            users' texts cannot use up the budget of sign-in codes) or promo:(phoneNumber) (the promotional texts of one of
-            our numbers, smsMaxPromotionalPerNumber) or room:(chatRoomId) (a room's texts to its text members); dayDate the
-            day in UTC (yyyy-MM-dd). counterKey is id-long: a prefix and a 40-character id do not fit an id
-            (plans/Data-Model-Review.md, fault B13).</description>
-        <field name="counterKey" type="id-long" is-pk="true"/>
-        <field name="dayDate" type="text-short" is-pk="true"/>
-        <field name="sentCount" type="number-integer"/>
-        <field name="lastSentDate" type="date-time"/>
-    </entity>
     <extend-entity entity-name="VoicePolicy" package="moqui.call">
         <field name="smsMaxPerUserPerDay" type="number-integer"><description>Texts a user may send a day (200 when empty)</description></field>
         <field name="smsMaxPerDay" type="number-integer"><description>Texts the users send a day in all (2000 when empty)</description></field>
@@ -854,11 +837,11 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="smsSpamLookupDays" type="number-integer"><description>How long a lookup's answer is kept for its
             number (30 days when empty)</description></field>
         <field name="smsSpamLookupMaxPerDay" type="number-integer"><description>Lookups a day at most (100 when empty),
-            counted in SmsSendCount as lookup</description></field>
+            counted in BucketCounter as lookup</description></field>
         <field name="smsRoomMaxMembers" type="number-integer"><description>Text members a room has at most (10 when empty;
             plans/archive/Comms-Messaging.md §18.3 phase 18)</description></field>
         <field name="smsRoomMaxPerDay" type="number-integer"><description>Texts a room sends its text members a day (500 when
-            empty), counted in SmsSendCount as room:chatRoomId and in all</description></field>
+            empty), counted in BucketCounter as room:chatRoomId and in all</description></field>
         <field name="smsRoomAddsPerDay" type="number-integer"><description>Text members one user adds a day (20 when empty),
             counted as roomAdds:userId</description></field>
     </extend-entity>

@@ -436,8 +436,8 @@ const OUTBOUND_CHECK: &str = r#"<services>
             allowed = repositoryId !== 'held'
             if (!allowed) message = 'held by its owner (' + kind + ')'
             // as if another member took the mirror's lease over while this one pushed
-            if (repositoryId === 'stolen') ec.entity.find('moqui.resource.GitLease').condition('leaseName', 'like', 'git-mirror:%')
-                .disableAuthz().updateAll({holderId: 'another-member'})
+            if (repositoryId === 'stolen') ec.entity.find('moqui.server.NamedLock').condition('lockScope','GitLease').condition('lockKey', 'like', 'git-mirror:%')
+                .disableAuthz().updateAll({leaseToken: 'another-member'})
         ]]></script></actions>
     </service>
 </services>"#;
@@ -809,7 +809,7 @@ fn mirrors_and_fetches_are_the_administrators() {
 
     let stored = ok(
         &fixture,
-        ADMIN,
+        WRITER,
         &git("store#GitRepositoryMirror"),
         &[
             ("repositoryId", s("src")),
@@ -818,7 +818,18 @@ fn mirrors_and_fetches_are_the_administrators() {
         ],
     );
     let mirror_id = get(&stored, "mirrorId").to_string();
-    assert_eq!(field(&mirror(&fixture, &mirror_id), "createdByUserId"), ADMIN);
+    ok(
+        &fixture,
+        ADMIN,
+        &git("store#GitRepositoryMirror"),
+        &[
+            ("repositoryId", s("src")),
+            ("mirrorId", s(&mirror_id)),
+            ("credential", s("rotated")),
+        ],
+    );
+    assert_eq!(field(&mirror(&fixture, &mirror_id), "createdByUserId"), WRITER);
+    assert_eq!(field(&mirror(&fixture, &mirror_id), "credentialUserId"), ADMIN);
     {
         let _entered = fixture.context.enter();
         let _authz = fixture.context.disable_authz();

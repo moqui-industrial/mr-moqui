@@ -1,0 +1,283 @@
+# Clean import rehearsal
+
+This is the limited [Step 3 proof](../../Data-Model-Review.md#9-next-steps). The [inventory](inventory.tsv) gives every
+physical table a disposition. The source is a disposable Java PostgreSQL database with synthetic data. The reader
+uses one read-only repeatable-read connection. The two independent MR targets run only the seed loader and
+the [offline import command](../../../docs/tools/Database.md). No web server, outbound connector or job runner
+participates in the import. Do not point this rehearsal at a live database.
+
+## Assignment restart test
+
+After freezing the Java schema, run the following command from the framework root with the local
+PostgreSQL tools installed and the current Mantle checkout present.
+
+```sh
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --people
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --business-roles
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --marketing
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --store-policies
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --owners
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --invoices
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --payments
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --orders
+python3 plans/data-model-review/import/AssignmentRestart.py target/release/moqui --content
+```
+
+The test loads [synthetic work and asset rows](assignments-v1.sql) into empty copies of Java
+tables. It exercises `java-work-links`, `java-work-assignments` and `java-asset-links`. Each set
+stops after its first committed page and resumes with the same journal. A second target reuses
+the keys without interruption. The test reloads seeds twice on each target and compares the full
+rows in all ten destination tables. The two work link projections report each other's rows as
+excluded. The second command uses [People rows](people-v1.sql) with the same restart and seed checks.
+It checks all eleven tables, including the undated class skill, the pay detail reference and
+four installed wage periods at Java decimal precision. The [business role fixture](business-roles-v1.sql)
+checks a return to a former case assignee and deal representative, simultaneous case roles,
+tax registrations, ledger percentages and requirement roles. The [marketing fixture](marketing-v1.sql)
+checks reentry, two visits in one millisecond, an undated segment member, campaign ownership
+and unsubscribe verification even without a template. A failed or blocked row fails the test. Keep the temporary directories private.
+
+### Transaction ownership
+
+Use `--set java-owners --owner-as-of UNIX_MILLIS` with the instant of the frozen source.
+The cutoff is part of the journal revision. Each restart rebuilds temporary indexes from
+that source. Active role evidence includes the start and excludes the end. Review
+`owner_unknown`, `owner_conflict` and `inventory_facility_conflict` before enabling any
+readers. Reconcile unresolved parents and their children together. Preserve personal
+tasks, events, unassigned intake and confidential cases without assigning a default
+organization. A return between two internal parties has two participants and no sole
+owner. Reconcile the dated assignment sets separately. Load referenced parties, external
+ids, periods, facilities, stores, assets and other keys before dependent documents.
+
+The [ownership rehearsal](owners-v1.sql) uses a bounded vendor assignment and a scheduled
+successor, two kinds of returns, a confidential request, a stock movement linked to a count
+line and a filing party different from its period owner. Empty mapping tables are checked
+for unexpected outcomes. Compare both sets of full rows and reconcile the source keys.
+
+### Invoice books
+
+Use `--set java-invoices` after loading the parties and other referenced master data.
+The source stays read-only. Check `invoice` once per original invoice. The journal
+projects it again as `invoice_receivable` and `invoice_payable`. Each side either
+identifies the book or has the explicit exclusion `no_book`. Reconcile the two
+projections separately. Never sum amounts over a join to both sides. Only count
+`invoice_item` and `invoice_party` once. A failed header blocks its dependents.
+
+Review unresolved directions, ledger conflicts, overrides and ambiguous status
+history. A credit needs posting evidence of its direction. A private state with
+no shared issue history falls back to finalized. Neither a missing approver nor
+a missing decision time is supplied. Retain the source ledger for the separate
+transaction import. The invoice mapper never posts, creates an application or
+delivers a document. The [invoice fixture](invoices-v1.sql) checks a sent invoice
+with buyer approval, a separate supplier bill and a preserved open balance.
+
+### Payment books
+
+Use `--set java-payments` after parties, accounts, methods, files, order references
+and invoices. The [payment fixture](payments-v1.sql) extends the invoice fixture. Check
+one header per payment and one application per source key, including zeroed applications
+with their original amounts. Reconcile `payment_out` and `payment_in` separately from
+`leg_out` and `leg_in`. The latter use deterministic IDs in the reserved `JAVA_PL_`
+namespace. A missing internal participant excludes only its own projection. Resolve
+ambiguous overrides, file ownership, posting direction and multi-account reconciliation
+before proceeding. A bank statement must match the owner's account and leg.
+
+The settlement projection includes invoice, payment and application ledger rows and
+their entries in original currencies. Other ledger rows are outside this set. Load
+unrelated ledger references separately. Reversals have reciprocal foreign keys. The
+operator needs update permission on `AcctgTrans` for a second pass that links the
+previously imported rows only after checking their other values and both references.
+Source stamps are preserved even when unknown. Reconcile both directions in
+`acctg_trans_links`, exclude rows with no reversals and resolve any missing counterpart.
+Check the two invoice books against the original and base amounts. The rehearsal
+expects USD 60 outstanding in the seller's books and EUR 54 in the buyer's books
+at the historical 0.9 rate. A restart must yield the same rows without reposting.
+
+### Seller orders
+
+The [order fixture](orders-v1.sql) runs `java-orders` before `java-payments`. Seller B
+keeps the original order number and the shared authorization. Seller A receives its own
+order and the payment for its part. A USD 10 discount reduces the two sellers' totals
+to USD 36 and USD 54 respectively. The shipment keeps both item sources. The test checks
+the keys, exclusions and destination rows after restart and on a separate clean import.
+
+For a populated source, run all three of `java-orders`, `java-owners` and `java-payments`
+against the same frozen snapshot. Rebuild the owner and payment journals for the seller
+mapping revision. Reconcile missing counterpart rows before enabling writers. The order
+set covers order-linked shipment lines. It reports transfer-only and return-only sources
+as `not_order_linked`, outside this projection. The sets leave ambiguous ownership,
+part or billing evidence for review. Multiple sellers need one customer and currency,
+and the collecting party must own an order. Without a shared payment the first part
+determines the lead. Unassigned charges use the eligible product value by seller, with
+ties in remainder order starting at the lead. A seller receiving an application
+through another seller gains a receivable book without a second movement.
+
+### Record files and evidence
+
+The [content fixture](content-v1.sql) uses the same source ID on four tables. It keeps the
+party logo in its typed slot and maps the other files by source table and full key.
+`java-content` reads the eight Java attachment tables and `party_content`. Load the referenced
+records and users first. The import operator needs view access to those records and party
+roles, plus create and view access to `RecordContent`, `ProtectedContentUse` and `PartyContent`.
+Review rows with unknown party types or specialized metadata before proceeding.
+
+Run `import-snapshot --set java-content` with the usual snapshot arguments and optionally
+`--content-index /private/frozen/files.json`. Keep that file private (mode 0600), in the same
+directory as copies of the observed files, named by the SHA-256 of their raw bytes. Keep that
+directory frozen through every restart. The index digest is bound to the journal. For example,
+this entry records the bytes of a file whose original digest was unavailable.
+
+```json
+{
+  "snapshot": "same-id-as-the-frozen-source",
+  "entries": [{
+    "table": "invoice_content",
+    "id": "100001",
+    "location": "dbresource://proof/document",
+    "observedAt": "2026-01-02T00:00:00Z",
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  }]
+}
+```
+
+Use the source table and first primary key value. For `asset_maintenance_content` include
+`contentDate` with the exact original instant. `location` must match the source. The importer
+never fetches that URL. Where an independently trusted original SHA-256 exists, include
+`originalHash`. Never copy a new observation into that field. An absent file has no `sha256`.
+Omitting the index imports all attachments as missing. With bytes present the importer
+checks the supplied observation, streams the copy into the content store and retains one
+use per row. A matching original hash verifies it. A different original is a mismatch.
+A new observation alone stays unverified. Reconcile every status before enabling reuse.
+Keep the original files and journal when resolving unverifiable records.
+
+The map for `invoice_content` supplies the new key for dependent receipt references. Java's
+base schema has no MR expense extension. When importing an extension, resolve the old receipt
+against that mapping, check both invoice IDs and bind its own use to the reviewed bytes.
+Do not infer historical approval from a file observed only at migration time.
+
+### Reconciling list templates
+
+`java-marketing` reads Java's `contact_list_email` twice, once for starts and once for ends.
+A period begins at each change where a template binding remains active. When several
+bindings change together, one owns the new ID. The remaining boundary projections are
+excluded. A gap produces no period. Check `contact_policy_source` in the journal for the
+complete mapping, including a binding that spans several policies. Join each contribution's
+`mapping` and `owner` to `etl_key_map.mapping` and `etl_key_map.source_key`, and verify
+the corresponding `outcome` is written on the intended target. Count distinct original
+keys separately from destination periods. The fixture has three keys, five policies and
+seven contributions. Resolve conflicting active categories, overlapping bindings of the
+same type and unsupported template types before enabling mail.
+
+
+## Retired Java tables with dated keys
+
+The [source inventory](inventory.tsv) records the former keys and counts. Run the inventory on the
+frozen source. For the following tables an empty table is excluded. A populated table needs a site
+decision before cutover. Preserve the source and its dependencies until every affected row is accounted
+for. The clean model has no destination for these rows.
+
+- Product and shipment tables include `product_work_effort`, `asset_standard_cost`, `party_carrier_account`,
+  `product_category_party`, `market_interest` and `subscription_delivery`. The product category master
+  no longer exports a parties detail. Check custom category exports and contact deletion rules.
+- Finance tables include `gl_budget_xref`, `gl_account_party`, `billing_account_party`,
+  `financial_account_party` and `tax_authority_assoc`. Check custom financial account parties links.
+  The tax authority association types are no longer seeded.
+- The position tables `empl_position_responsibility` and `empl_class_responsibility` leave with their
+  responsibility enumerations. Check local extensions that reference these codes.
+
+## Reproduce
+
+Run from the MR root, on Linux with Docker, PostgreSQL 18's image, Python 3, Java 21 and a release build with
+the embedded database and dev tools. Use the sibling Java checkout and component revisions in the
+[baseline](../baseline/revisions.txt), with its built `moqui.war` and PostgreSQL JDBC driver in the runtime.
+The Java source inventory reads the [original model export](../baseline/model/README.md) in
+`target/data-model/model/original/java.json`. Set `--out target/data-model/model/original` on the first export.
+The rehearsal creates a new private directory at `target/data-model/java`. Keep an earlier source in a separate
+directory before running `init` again.
+
+```sh
+src=plans/data-model-review/import/java.py
+python3 "$src" init
+python3 "$src" seed
+python3 "$src" fixtures
+python3 "$src" freeze
+python3 "$src" inventory
+diff -u plans/data-model-review/import/inventory.tsv target/data-model/java/inventory.tsv
+
+export MOQUI_IMPORT_REHEARSAL_BINARY="$PWD/target/release/moqui"
+cargo test -p moqui-host --test it clean_import_restart -- --ignored --nocapture
+python3 "$src" stop
+```
+
+The seed step loads seed, seed-initial and install data, then the Example component's shipped
+`ExampleZzzDemoData.xml`. The fixtures step loads seven rows through Java. The freeze step generates 200,016
+additional history rows and two historical audit subjects in PostgreSQL. On a new capture the framework's
+own telemetry counts (`artifact_hit` and `artifact_hit_bin`) can differ. Check the inventory diff and require
+matching source keys, dispositions and counts in the five tables being mapped.
+
+The Java commands copy component and runtime inputs into a new directory before loading anything. The source
+container listens on loopback only. Keep it running from `freeze` through the test. The SHA-256 of its private
+custom-format dump identifies that run. Different initializations generate new encryption keys, timestamps and
+dump identities. The scripts record the connection, encryption settings and test operator only in private files.
+Do not commit the settings, logs, dump, work databases or SQLite journal. The test starts fresh target directories
+under `target/data-model/restart-*` and saves aggregate checks in `result.json`. A failure keeps the journal and logs
+for inspection. The source has no external content in the five mapped projections. No application extensions
+contribute fields to these projections. The test entity with no SQL backing is absent from PostgreSQL.
+
+## Mapping version java-proof-1
+
+| Java table | In scope | Outside scope | Key and consumer |
+|---|---:|---:|---|
+| user_group_member | 2 | 2 | Map the two ProofExternal periods by group, account and exact start. Exclude the two Example demo accounts. Keep the gap and scheduled return. Audit history resolves a period by the entire former key. |
+| user_group_permission | 2 | 26 | One new grant and one matching ADMIN_PASSWORD seed override. Compare the installed identity, business fields and both endpoints. Conflicting ends fail. The installed seed retains its own stamp. |
+| entity_audit_log | 2 | 12 | Preserve both source audit IDs, original positional keys, business identities and stamps. A deleted subject has a distinct historical ID and no live grant. |
+| user_authc_factor | 1 | 1 | Decrypt the Java value, change the factor ID, seal on insert and reread with the new ID. The account is an external identity. |
+| user_login_history | 200017 | 0 | Map account and start to a reserved sequence ID. Preserve outcomes, end dates and last update stamps, including an explicit unknown. The reader has no access to password_used. There are no visit references in these rows. |
+
+The matched seed counts as a reconciled identity. The other 41 rows in these five tables are explicitly excluded.
+The other 569 tables are outside this conversion. A target seed provides the referenced group, installed permissions
+and factor type. Secured application data, other domains and content migration need their own reviewed projections.
+Each grant kind has a nonnumeric namespace for installed IDs. The rehearsal reserves through 900010 for the two
+period sequences and 2000000 for login history on each target. Normal sequence allocation must advance past them.
+
+The first target deliberately lacks ProofGroup. Its two membership writes and one permission write fail, so the
+dependent audit record waits. A different audit record, the encrypted row and the login history proceed. The
+test interrupts after the first 2048 login rows commit, before that cursor advances. It resumes, counts outcomes,
+supplies the missing group, and retries earlier errors before dependent rows. The second target shares the map
+and has its own outcome rows and checkpoints. It runs without interruption. Both targets must match the source
+projections and each other, including after two seed reloads. Catalog checks cover the primary keys, group
+foreign keys, validated constraints and removal of the password column. The command checks the model against
+the live catalog before writing.
+
+## Review the results
+
+Use the [verification record](verification.md) for the reconciled counts and performance comparison.
+After the grant changes, run `python3 plans/data-model-review/import/measure.py` from the repository root
+with all application components installed. The script reuses the [baseline workload runner](../baseline/workloads/README.md)
+and supplies an ID for each synthetic membership. A row count or result hash difference stops the comparison.
+
+### Record references
+
+Use [record-references.tsv](record-references.tsv) to find paired columns during a type or key migration. Match the
+full type name, then resolve the key through the source map. Apply each pair together, including both sources of
+a production cost. For a split record resolve the owner from the domain link first and report ambiguous rows for
+review. Keep the adjacent revision, line and part fields. Also rename the type keys in RecordLinkType,
+ConfidentialRecordType and ResourceDriveRecordFolder. A disabled reference-only type confers no read access.
+
+### Notes and event audience
+
+With jobs, readers and writers stopped, run the existing Mantle [audience backfill](audience-backfill.sql)
+in a transaction against the **pre-M2** PostgreSQL schema. Preserve the original work update flags and
+purpose links until the results are reconciled. Review every listed event and its links, especially shared
+case/project messages. Confirm zero empty audiences on events and updates before switching readers.
+Reapplying the script preserves explicit values. The offline conversion checks current project roles and
+contact relationships at cutover. The frozen Java importer uses the event timestamp and flags missing proof. Client membership, participant and record access still
+apply to external events.
+
+For a frozen Java source use `--set java-notes` after loading accounts, parties, requests, work, orders,
+facilities and campaigns. The mapper preserves original event IDs. The six dated note tables get deterministic
+event IDs and separate subject mappings. It rejects ambiguous seller references. The retired internal purpose
+has an excluded outcome because its meaning moved to the event. Review `audienceReviewCode` with each
+event's links. Unknown audiences stay internal. Do not promote a whole thread on one participant's evidence.
+Run `python3 plans/data-model-review/import/AssignmentRestart.py target/debug/moqui --notes` for a
+disposable rehearsal including the existing database backfill, interruption, resumption and seed reloads.

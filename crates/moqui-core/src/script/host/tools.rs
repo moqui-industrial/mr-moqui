@@ -262,7 +262,11 @@ macro_rules! tools_js {
     ec.entity.getEntityDefinition = function (entityName) {
         const info = host.entityDefinitionInfo(entityName);
         if (info == null) return null;
-        for (const field of info.fields) field.fieldNode = makeNode({ name: "field", attributes: { name: field.name, type: field.type } });
+        for (const field of info.fields) {
+            const attributes = { name: field.name, type: field.type };
+            if (field.deprecated) attributes.deprecated = "true";
+            field.fieldNode = makeNode({ name: "field", attributes });
+        }
         for (const rel of info.relationships) wrap("Relationship", rel);
         return wrap("EntityDefinition", {
             fullEntityName: info.fullEntityName, entityName: info.entityName, isViewEntity: info.isViewEntity,
@@ -274,6 +278,7 @@ macro_rules! tools_js {
             entityInfo: {
                 internalEntityName: info.entityName, shortAlias: info.shortAlias, fullTableName: info.tableName,
                 needsEncrypt: info.needsEncrypt, needsAuditLog: info.needsAuditLog, createOnly: info.createOnly,
+                deprecated: info.deprecated, rebuilt: info.rebuilt, runtime: info.runtime,
                 allFieldInfoArray: info.fields, allFieldInfoList: info.fields
             }
         });
@@ -290,6 +295,7 @@ macro_rules! tools_js {
         for (const field of ed.entityInfo.allFieldInfoArray) {
             const aliasVal = alias("MASTER", field.name);
             out.push({entityName: ed.fullEntityName, fieldName: field.name, type: field.type, cardinality: "one",
+                deprecated: ed.entityInfo.deprecated || (field.deprecated && !field.isPk),
                 inDbView: aliasVal != null, functionName: aliasVal?.functionName ?? null});
         }
         for (const rel of ed.getRelationshipsInfo(false)) {
@@ -300,6 +306,7 @@ macro_rules! tools_js {
             for (const field of red.entityInfo.allFieldInfoArray) {
                 const aliasVal = member ? alias(member.entityAlias, field.name) : null;
                 out.push({entityName: rel.relatedEntityName, fieldName: field.name, type: field.type, cardinality: rel.type,
+                    deprecated: red.entityInfo.deprecated || (field.deprecated && !field.isPk),
                     title: rel.title, inDbView: aliasVal != null, functionName: aliasVal?.functionName ?? null});
             }
         }
@@ -754,6 +761,10 @@ macro_rules! tools_js {
     // digests and archives read as streams (archive_host.rs): checksums of exports, operator-supplied import archives
     ec.resource.digest = (location, algorithm) => host.resourceDigest(String(location), String(algorithm || "sha256"));
     ec.resource.digestText = (text, algorithm) => host.textDigest(String(text ?? ""), String(algorithm || "sha256"));
+    ec.resource.digestBytes = bytes => host.digestBytes(bytes);
+    ec.resource.protectContent = (bytes, use) => host.protectContent(bytes, use);
+    ec.resource.readProtectedContent = (id, use) => host.readProtectedContent(String(id), use);
+    ec.resource.releaseProtectedContent = (id, use) => host.releaseProtectedContent(String(id), use);
     // HMAC-SHA256 of a message with a secret key, lower-case hex (or "base64url"): a keyed digest that is the same each time
     ec.resource.hmac = (key, message, encoding) => host.textHmac(String(key ?? ""), String(message ?? ""), String(encoding || "hex"));
     ec.resource.gunzip = (source, target, maxBytes) => host.resourceGunzip(String(source), String(target),
@@ -1184,6 +1195,7 @@ pub(super) static SHIM: Shim = Shim {
         METHODS,
         super::web::METHODS,
         super::archive::METHODS,
+        super::protected::METHODS,
         super::pass::METHODS,
         super::files::METHODS,
         super::sqlite::METHODS,
@@ -1204,7 +1216,7 @@ static METHODS: &[Method] = &[
         [OptValue],
         clear_entity_definition_from_cache
     ),
-    method!("tools", "getAllEntityNames", [OptValue], get_all_entity_names),
+    method!("tools", "getAllEntityNames", [OptValue, OptValue], get_all_entity_names),
     method!(
         "tools",
         "getAllEntitiesInfo",
@@ -1601,9 +1613,10 @@ fn clear_entity_definition_from_cache(_call: &mut Call<'_>) -> Result<Ret, HostE
 fn get_all_entity_names(call: &mut Call<'_>) -> Result<Ret, HostError> {
     let filter = call.value(0).cloned();
     let facade = entity_facade()?;
-    Ok(texts(crate::entity::info::all_entity_names(
+    Ok(texts(crate::entity::info::entity_names(
         &facade,
         &text_of(filter.as_ref()),
+        flag_of(call.value(1)),
     )))
 }
 

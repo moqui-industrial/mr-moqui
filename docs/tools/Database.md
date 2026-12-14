@@ -45,6 +45,10 @@ Data › Grid (`Data/Grid.xml`, `Grid.qvue`) is a Tabulator grid. Its `tui` rend
 a record form. The grid keeps no state on the server: each call (`get#DataGridColumns`, `get#DataGridRows`, …) takes
 the source spec and runs the source again.
 
+Entity selectors and new grid layouts omit deprecated entities and non-key fields by default. Saved entity
+layouts keep their named columns, filters and sort fields. The grid services still accept explicit column names.
+The same access controls and secret-field exclusions apply. Deprecation leaves stored values and full backups intact.
+
 **Sources:**
 
 | Source | Read | Saves |
@@ -494,7 +498,9 @@ both whatever calls them.
 ## Schema
 
 - **Entities and Entity** (`Schema/Entities.xml`, `Schema/Entity.xml`): the entity list with table sizes, and one
-  entity's fields with its table's differences.
+  entity's fields with its table's differences. Use **Include deprecated** to find retired entities and **Include
+  deprecated fields** on one entity to see its retired fields. The detail also identifies runtime state and tables
+  rebuilt from source.
 - **Check Tables** runs the framework's table check and shows the DDL it ran.
 - **Indexes and keys** (`Schema/IndexesKeys.xml`, `compare#Schema`): the model against the database. It shows:
   - missing tables;
@@ -653,6 +659,150 @@ Load into… call.
     (`moqui_core::service::current_job_run_id`), and its `DbaEtlRun` audit row's detail names the `jobName`.
 - **`load#SpreadsheetEntity`** keeps its parameters and runs as an inline mapping in the caller's transaction, stopping
   at the first error.
+
+## Offline snapshot import
+
+`moqui import-snapshot` reads each frozen source table in complete unique-key order. It uses reviewed mapping sets compiled
+into the binary. The command has no web endpoint or job. Ordinary Tools ETL mappings cannot select this writer.
+Use a build with embedded PostgreSQL and a **separate, disposable dev or test runtime**. Seed an empty target
+and stop its server and database. Keep all other writers off until the rehearsal ends. The importer starts
+the embedded cluster itself, refuses an active cluster or another importer, and holds scheduled work.
+
+The operator signs in normally and needs active `ADMIN` membership. The command runs outside a service stack.
+Give the operator direct entity permissions to create mapped records and read them for replay. The writer
+checks authorization and uses target encryption and database constraints. To preserve
+source history it turns off entity ECA rules, audit generation and data feeds during writes. A row with an
+explicitly unknown source stamp keeps it unknown.
+
+The [clean import rehearsal](../../plans/data-model-review/import/README.md) uses the `java-proof` set
+with a disposable Java PostgreSQL source, two independent targets and a shared ID map. The smaller
+`fixture` set below exercises the command with two related tables.
+
+### Import Java grant periods
+
+Use `--set java-grants` with a separate private journal and the same offline setup as the fixture. Load the
+target groups first. The reader needs the standard `public.user_group_member`, `public.user_group_permission`
+and `public.entity_audit_log` tables. Review extensions first. An extra grant column could change access and
+stops preflight. The importer excludes unrelated audit rows and never creates a user or group.
+
+Within one group and user or one group and permission, overlapping periods combine into the exact time
+they cover. Endpoints are exclusive. Touching periods, gaps and immediately cancelled periods stay separate.
+An exact match to an installed grant keeps its ID and stamp. A conflicting override fails its row and blocks
+dependent keys while other grants proceed. Correct the disposable target and resume with the same snapshot.
+
+The journal's `grant_source` table keeps all original end dates and stamps alongside the complete source
+keys and their surviving keys. Compare the source count with written outcomes and the number of distinct
+target keys with the surviving periods. The earliest start supplies the combined row's stamp. Each original
+audit key still refers to its own start. When several starts match Java's millisecond audit time, the audit
+row fails for review. A missing historical subject gets a stable historical ID and no live grant.
+
+### The Java import sets
+
+Each set below reads frozen Java tables and writes the converted rows with their period, record or book IDs. Run
+each with its own private journal, in the order of the table, after the target holds what the set's rows refer to.
+A row that fails, or is blocked by a failed row it depends on, keeps a reason in the journal (`outcome`); resolve
+those before enabling writers. The [import rehearsal](../../plans/data-model-review/import/README.md) runs most of
+them against synthetic Java rows, with an interruption and a second clean target.
+
+| Set | Java tables | Load first | Reasons to review |
+|---|---|---|---|
+| `java-grants` | `user_group_member`, `user_group_permission`, their `entity_audit_log` rows | groups, permissions | `conflicting-seed-override`, `missing-seed-override`, `seed-override-differs` |
+| `java-events` | `user_password_history`, `entity_sync_history`, `system_message_error` | accounts, syncs, messages | |
+| `java-aliases` | `screen_path_alias` | | overlapping redirects (the latest start wins) |
+| `java-party-facts` | `party_badge_scan`, `party_dimension` | parties, badges | |
+| `java-party-points` | `party_geo_point` | parties, geo points | |
+| `java-classifications` | `party_classification_appl` | parties, `party_classification` | `missing-classification`, `invalid-period`, `overlapping-classifications` |
+| `java-party-contacts` | `party_contact_mech` | parties, contact mechanisms | `review-contact-consent` (a solicitation grant not verified) |
+| `java-facility-links` | `facility_contact_mech`, `facility_group_member`, `facility_party` | facilities, groups, parties | overlapping schedules |
+| `java-catalog-links` | `product_category_member`, `product_category_rollup`, `product_feature_group_appl`, `product_category_feat_grp_appl` | categories, products, features | overlapping periods, ancestry cycles |
+| `java-store-links` | `product_store_party`, `product_store_facility`, `product_store_group_member`, `product_store_group_party`, `product_party`, `product_feature_appl`, `product_subscription_resource` | stores, store groups, products, parties | overlapping periods |
+| `java-merchandising` | `product_assoc`, `product_store_category`, `product_store_product` | stores, categories, products | overlapping periods |
+| `java-store-policies` | `product_store_setting`, `product_store_email` | stores, email templates | |
+| `java-work-links` | `work_effort_assoc` (recurrence exceptions to `WorkEffortRecurrenceInstance`) | work efforts | conflicting dependencies |
+| `java-work-assignments` | `work_effort_party`, `work_effort_asset_assign`, `work_effort_contact_mech`, `work_effort_product` | work efforts, parties, assets | overlapping periods |
+| `java-asset-links` | `asset_party_assignment`, `asset_pool_party`, `asset_pool_store`, `asset_meter` | assets, parties | |
+| `java-people` | People's dated tables, among them `employment_leave`, `employment_pay_history`, `employment_pay_detail`, `empl_position_class_skill`, `payroll_garnish_min_wage` | employments, geographies, payroll period types | `conflicting-wage-table`, `missing-wage-table` |
+| `java-business-roles` | `request_party`, `requirement_party`, `sales_opportunity_party`, `gl_account_category_member`, `tax_authority_party` | requests, requirements, deals, accounts, tax authorities | overlapping roles |
+| `java-marketing` | `contact_list_party`, `marketing_campaign_party`, `market_segment_party`, `contact_list_email`, `tracking_code_visit` | lists, campaigns, segments, templates, tracking codes | `invalid-template-period`, `overlapping-template-bindings`, `conflicting-template-categories` |
+| `java-orders` | the order header, parts, items and children, `order_item_billing`, `shipment_item_source`, `order_content` | parties, stores, products, facilities, invoices | `order_scope_conflict`, `order_amount_conflict`, `order_amount_overflow`, `item_reference_ambiguous`, `not_order_linked` |
+| `java-owners` (`--owner-as-of`) | requests, requirements, work efforts, returns, budgets, tax statements, counts, asset issuances, receipts and details, subscriptions, product reviews | everything they name, `java-orders` | `owner_unknown`, `owner_conflict`, `inventory_facility_conflict` |
+| `java-invoices` | `invoice`, `invoice_item`, `invoice_party` and each side's book | parties, master data | `no_book`, `invoice_history_conflict` |
+| `java-payments` | `payment`, `payment_application`, `payment_method_trans`, the settlement `acctg_trans` and entries | accounts, methods, invoices, `java-orders` | `seller_billing_unknown`, `seller_billing_conflict` |
+| `java-content` (`--content-index`) | `invoice_content`, `payment_content`, `payment_method_content`, `agreement_content`, `request_content`, `facility_content`, `communication_event_content`, `asset_maintenance_content`, `party_content` | the records and users | each file's evidence status (`missing`, `unverified`, `mismatch`) |
+| `java-notes` | `party_note`, `order_note`, `request_note`, `work_effort_note`, `facility_note`, `marketing_campaign_note`, and the audience of existing events | accounts, parties, requests, work, orders, facilities, campaigns | each event's `audienceReviewCode` |
+
+`--owner-as-of` is the frozen source's instant (UTC epoch milliseconds) and is part of the journal; keep it on
+resume. `--content-index` names the private index of the copied files; see the rehearsal's record files section.
+
+### Run the fixture
+
+1. On a separate PostgreSQL source, create the two fixture tables and rows below. Give a read-only account
+   access to them, freeze the source and keep it available for reads. The fixture maps `kind` to
+   `moqui.basic.EnumerationType` and `item` to `moqui.basic.Enumeration` by the recorded parent key.
+   Both IDs must start with `Fixture` and fit 40 bytes. Use distinct item IDs across all kinds.
+
+   ```sql
+   CREATE TABLE public.snapshot_fixture_kind (kind text PRIMARY KEY, description text);
+   CREATE TABLE public.snapshot_fixture_item (kind text, item text, description text, PRIMARY KEY (kind, item));
+   INSERT INTO public.snapshot_fixture_kind VALUES ('FixtureDemo', 'Example');
+   INSERT INTO public.snapshot_fixture_item VALUES ('FixtureDemo', 'Fixture1', 'One'), ('FixtureDemo', 'Fixture2', 'Two');
+   ```
+
+2. Set `MOQUI_RUNTIME` to the dedicated runtime and `MOQUI_SHARED_RUNTIME=off`. Run `moqui load` and provision
+   a temporary administrator. This example uses username `operator` and user ID `IMPORT_OPERATOR`. Save the
+   following as `fixture-access.xml` and load it with `moqui load location=/absolute/path/to/fixture-access.xml`.
+   These grants are only for this disposable runtime.
+
+   ```xml
+   <entity-facade-xml type="install">
+       <moqui.security.UserGroup userGroupId="ImportMapping" description="Offline mapping operator"/>
+       <moqui.security.UserGroupMember userGroupMemberId="ImportOperator01" userGroupId="ImportMapping" userId="IMPORT_OPERATOR" fromDate="1265184000000"/>
+       <moqui.security.ArtifactGroup artifactGroupId="SnapshotFixture" description="Offline fixture"/>
+       <moqui.security.ArtifactGroupMember artifactGroupId="SnapshotFixture" artifactTypeEnumId="AT_ENTITY"
+               nameIsPattern="N" inheritAuthz="N" artifactName="moqui.basic.Enumeration"/>
+       <moqui.security.ArtifactGroupMember artifactGroupId="SnapshotFixture" artifactTypeEnumId="AT_ENTITY"
+               nameIsPattern="N" inheritAuthz="N" artifactName="moqui.basic.EnumerationType"/>
+       <moqui.security.ArtifactAuthz artifactAuthzId="SnapshotCreate" userGroupId="ImportMapping"
+               artifactGroupId="SnapshotFixture" authzTypeEnumId="AUTHZT_ALLOW" authzActionEnumId="AUTHZA_CREATE"/>
+       <moqui.security.ArtifactAuthz artifactAuthzId="SnapshotView" userGroupId="ImportMapping"
+               artifactGroupId="SnapshotFixture" authzTypeEnumId="AUTHZT_ALLOW" authzActionEnumId="AUTHZA_VIEW"/>
+   </entity-facade-xml>
+   ```
+
+3. Save the source settings privately outside both databases, with mode `0600` on Unix. Replace the example
+   values with the frozen source's identity and credentials. The identity should bind to an independently
+   verified dump digest. The CLI checks it against the settings and journal. It reads the live frozen database
+   and does not calculate a dump digest itself. The optional TLS fields are `ssl_mode` and `ssl_root_cert`.
+
+   ```json
+   {"snapshot":"fixture-001","db_type":"postgres","host":"127.0.0.1","port":5432,
+    "database":"fixture","user":"snapshot_reader","password":"replace-with-source-password"}
+   ```
+
+4. Supply the **target operator** password through a private pipe. Keep the journal in a private directory.
+   Disable login history for the rehearsal so the operator's login does not add to imported history.
+   For example, in Bash, run this from that directory after setting the runtime variables.
+
+   ```bash
+   export moqui_conf__user_facade__login__history_store=false
+   read -rs -p 'Disposable operator password: ' operator_password
+   printf '%s\n' "$operator_password" | moqui import-snapshot --set fixture \
+       --source source.json --snapshot fixture-001 --operator operator --journal map.db --create
+   unset operator_password
+   ```
+
+The expected result is one written kind and two written items. `--page-size` accepts 1 through 4096 and
+defaults to 512. To exercise recovery, add `--interrupt-after-page 1` to the first run. This stops after
+the first page of writes and before its checkpoint. Rerun without the interruption flag and **without
+`--create`**. Already committed data must match for replay to succeed.
+
+### Resume and reconcile
+
+Keep the SQLite journal across retries. Its `etl_key_map` belongs to the snapshot and mapping revision.
+Each target has separate `checkpoint` and `outcome` records. A new seeded target can reuse the same journal
+to recover the assigned IDs. Each mapping's source count must match its outcomes. Only `written` and
+`excluded` are final. Review exclusions, correct target dependencies and resume any `failed`, `blocked`
+or interrupted rows. Do not edit the frozen source or skip over errors by creating a new journal.
 
 ## Database
 

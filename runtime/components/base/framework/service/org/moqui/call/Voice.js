@@ -31,7 +31,6 @@ const CALL_HANDLING = 'component://framework/service/org/moqui/call/CallHandling
 const IVR = 'component://framework/service/org/moqui/call/Ivr.js'
 const PARTICIPANT = 'moqui.call.CallParticipant'
 const SMS = 'component://framework/service/org/moqui/call/Sms.js'
-const LIMIT_LOCK = 'moqui.call.CallLimitLock'
 
 /** The key a phone presses to acknowledge the recording notice (docs/interfaces/Call-Recording.md). */
 const PHONE_ACK_KEY = '1'
@@ -330,18 +329,13 @@ function notifyEmergency(userId, location, callSessionId) {
 // ---------- placing and receiving calls ----------
 
 /**
- * The one reservation for the call limits: the CallLimitLock row, locked until the caller's transaction ends, before the
+ * The one reservation for the call limits: the CallLimit row, locked until the caller's transaction ends, before the
  * calls at once and in a day are counted. The counts are the call rows the caller then makes in that transaction, so two
  * calls placed at once are counted one after the other and cannot pass a limit together; a call refused or never placed
  * rolls back, or closes as CerRefused, and so no longer counts.
  */
 function lockLimits() {
-  const row = find(LIMIT_LOCK).condition('lockKey', 'all').forUpdate(true).one()
-  if (row) return
-  // the seed row is missing (data not loaded): made now, and locked as made
-  const made = ec.entity.makeValue(LIMIT_LOCK)
-  made.setFields({ lockKey: 'all', lastLockedDate: ec.user.nowTimestamp }, true, null, null)
-  made.create()
+  ec.service.lockInTransaction('CallLimit', 'all')
 }
 
 /** A condition leaving out the phone legs refused by the limits or the policy (CerRefused): they were never placed. */
@@ -1158,11 +1152,12 @@ function jingleSessionBridge(number) {
   return bridge && bridge.adapterName === 'sms-jmp-client' ? bridge.chatBridgeId : null
 }
 
-/** The instance that holds client bridge chatBridgeId's session (its lease, EdgeSenderLock jmp-client:<bridge>), or null. */
+/** The instance that holds client bridge chatBridgeId's session (its EdgeSender lease, jmp-client:<bridge>), or null. */
 function sessionHolder(chatBridgeId) {
-  const lock = one('moqui.edge.EdgeSenderLock', { lockName: 'jmp-client:' + chatBridgeId })
-  if (!lock || !lock.leaseExpireDate || new Date(lock.leaseExpireDate).getTime() < nowMs()) return null
-  return String(lock.instanceId || '').split('#')[0] || null
+  const lock = ec.entity.find('moqui.server.NamedLock').condition('lockScope', 'EdgeSender')
+      .condition('lockKey', 'jmp-client:' + chatBridgeId).selectField('leaseOwner,leaseExpireDate').disableAuthz().one()
+  if (!lock || !lock.leaseExpireDate || new Date(lock.leaseExpireDate).getTime() <= nowMs()) return null
+  return String(lock.leaseOwner || '').split('#')[0] || null
 }
 
 /**
@@ -1481,12 +1476,16 @@ function deleteNumber(p) {
 function findGrants() {
   const denied = notAdmin()
   if (denied) return denied
-  const now = nowMs()
   return {
-    grantList: Array.from(find(GRANT).orderBy('phoneNumber').orderBy('userId').list())
-      .filter((g) => !g.thruDate || ms(g.thruDate) > now)
-      .map((g) => ({ phoneNumber: g.phoneNumber, userId: g.userId, userName: userName(g.userId), fromDate: ms(g.fromDate) })),
+    grantList: Array.from(find(GRANT).conditionDate('fromDate', 'thruDate', null).orderBy('phoneNumber').orderBy('userId').list())
+      .map((g) => ({ phoneNumberUserId: g.phoneNumberUserId, phoneNumber: g.phoneNumber, userId: g.userId,
+        userName: userName(g.userId), fromDate: ms(g.fromDate), grantedByUserId: g.grantedByUserId })),
   }
+}
+
+function currentCallerId(phoneNumber, userId) {
+  ec.entity.lockGrantPeriods(GRANT, phoneNumber, userId)
+  return Array.from(find(GRANT).condition({ phoneNumber, userId }).conditionDate('fromDate', 'thruDate', null).list())
 }
 
 function grantCallerId(p) {
@@ -1496,26 +1495,30 @@ function grantCallerId(p) {
   const phoneNumber = toE164(p.phoneNumber, pol.homeCountryCode)
   if (!phoneNumber || !one(NUMBER, { phoneNumber })) return refuse('notFound', 'Number not found')
   if (!one('moqui.security.UserAccount', { userId: p.userId })) return refuse('notFound', 'User not found')
-  if (grantsOf(p.userId).includes(phoneNumber)) return { phoneNumber, repeated: true }
+  const current = currentCallerId(phoneNumber, p.userId)
+  if (current.length > 1) return refuse('ambiguousGrant', 'More than one current caller ID grant')
+  if (current.length) return { phoneNumber, phoneNumberUserId: current[0].phoneNumberUserId, repeated: true }
+  if (groupNumbersOf(p.userId).includes(phoneNumber)) return { phoneNumber, repeated: true }
   const row = ec.entity.makeValue(GRANT)
-  row.setFields({ phoneNumber, userId: p.userId, fromDate: ec.user.nowTimestamp }, true, null, null)
+  row.setSequencedIdPrimary()
+  row.setFields({ phoneNumber, userId: p.userId, fromDate: ec.user.nowTimestamp, grantedByUserId: ec.user.userId }, true, null, null)
   row.create()
-  return { phoneNumber }
+  return { phoneNumber, phoneNumberUserId: row.phoneNumberUserId }
 }
 
 function revokeCallerId(p) {
   const denied = notAdmin()
   if (denied) return denied
-  const now = ec.user.nowTimestamp
-  let revoked = 0
-  for (const g of rows(GRANT, { phoneNumber: p.phoneNumber, userId: p.userId })) {
-    if (g.thruDate && ms(g.thruDate) <= ms(now)) continue
-    g.set('thruDate', now)
-    g.update()
-    revoked++
-  }
-  if (revoked) syncPairRooms(p.phoneNumber)
-  return { revokedCount: revoked }
+  const current = currentCallerId(p.phoneNumber, p.userId)
+  if (current.length > 1) return refuse('ambiguousGrant', 'More than one current caller ID grant')
+  if (!current.length) return { revokedCount: 0 }
+  const grant = current[0]
+  if (p.phoneNumberUserId && p.phoneNumberUserId !== grant.phoneNumberUserId)
+    return refuse('staleGrant', 'The caller ID grant changed')
+  grant.set('thruDate', ec.user.nowTimestamp)
+  grant.update()
+  syncPairRooms(p.phoneNumber)
+  return { revokedCount: 1 }
 }
 
 function findLocations() {

@@ -18,10 +18,17 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- ========================================================= -->
 
     <entity entity-name="ScreenPathAlias" package="moqui.screen" use="configuration" cache="true">
-        <field name="aliasPath" type="text-medium" is-pk="true"/>
-        <field name="fromDate" type="date-time" is-pk="true"/>
-        <field name="thruDate" type="date-time"/>
+        <description>Each redirect has a stable ID. When periods overlap, the latest effective start wins.</description>
+        <field name="screenPathAliasId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('moqui.screen.ScreenPathAlias')"/>
+        <field name="aliasPath" type="text-medium" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="fromDate" type="date-time" not-null="true" default="ec.user.nowTimestamp"
+                audit-identity="true" enable-audit-log="true"/>
+        <field name="thruDate" type="date-time" enable-audit-log="true"/>
         <field name="screenPath" type="text-medium"/>
+        <index name="SCREEN_ALIAS_PERIOD" unique="true">
+            <index-field name="aliasPath"/><index-field name="fromDate"/>
+        </index>
     </entity>
     <entity entity-name="ScreenScheduled" package="moqui.screen" use="configuration">
         <description>For scheduled screen renders to send by email and/or write to a resource location. Primarily intended for use
@@ -63,11 +70,11 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="moqui.security.UserGroup" short-alias="userGroup"/>
     </entity>
     <entity entity-name="ScreenScheduledLock" package="moqui.screen" use="transactional" cache="never">
-        <description>Runtime data for a scheduled ServiceJob (with a cronExpression), managed automatically by the service job runner.</description>
+        <description>Last occurrence of a scheduled screen and the active report lease, timed by the database.</description>
         <field name="screenScheduledId" type="id" is-pk="true"/>
         <field name="lastRunTime" type="date-time"/>
-        <field name="reportRunningUntil" type="number-integer"/>
-        <field name="reportRunId" type="id-long"/>
+        <field name="leaseExpireDate" type="date-time"/>
+        <field name="leaseToken" type="text-medium"/>
         <relationship type="one" related="moqui.screen.ScreenScheduled"/>
     </entity>
     <view-entity entity-name="ScreenScheduledAndFind" package="moqui.screen">
@@ -125,7 +132,7 @@ along with this software (see the LICENSE.md file). If not, see
         the latest 50 per user; read only for the current user, each record's screen rendered again as the user when listed. -->
     <entity entity-name="UserRecentRecord" package="moqui.screen" use="transactional" cache="never">
         <field name="userId" type="id" is-pk="true"/>
-        <field name="recordEntity" type="text-medium" is-pk="true"><description>The record's entity name, as the screen's
+        <field name="recordEntityName" type="text-medium" is-pk="true"><description>The record's entity name, as the screen's
             context element gives it.</description></field>
         <field name="recordId" type="text-medium" is-pk="true"/>
         <field name="appName" type="text-short"><description>The first name of the screen's path under the apps root

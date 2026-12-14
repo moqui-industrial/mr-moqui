@@ -1102,12 +1102,13 @@ The account the form makes is in the `ADMIN` group. With **Also join Administrat
 deploy, load testing and hosted instances. These run code or reach data outside the apps, so leave it off unless the
 account needs them; a system may have no member at all. `ADMIN_ADV` is a privileged group: only a member can add a
 member. With no member, the operator adds one with a data load, with the server stopped on embedded Postgres (the
-`userId` is on System › Security › User Account):
+`userId` is on System › Security › User Account). Choose an unused literal `userGroupMemberId` for this period.
+Keep the same id when reloading the file. Give a later membership its own id and start date.
 
 ```sh
 cat > adv.xml <<'EOF'
 <entity-facade-xml type="install">
-    <moqui.security.UserGroupMember userGroupId="ADMIN_ADV" userId="100000" fromDate="2026-11-17 00:00:00"/>
+    <moqui.security.UserGroupMember userGroupMemberId="OpsAdvanced01" userGroupId="ADMIN_ADV" userId="100000" fromDate="2026-11-17 00:00:00"/>
 </entity-facade-xml>
 EOF
 moqui load location=$PWD/adv.xml
@@ -1990,6 +1991,13 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
 
+   For the record registry update, rename `user_recent_record.record_entity` to `record_entity_name`,
+   keeping its primary key position. The home screen protocol still calls the parameter `recordEntity`.
+   For a BOSS database, rename `resource_trash.attachment_record_entity` and
+   `attachment_record_id` to `record_entity_name` and `record_id` before starting the new framework.
+   Verify that each identifier fits 40 characters and resolves to its registered parent before narrowing it.
+   Keep the existing `attachment_row_json` for specialized restores.
+
    The check never changes a column's type or a table's key, so the changes of December 2026 are made by hand on a
    database made before them. On Postgres:
 
@@ -2696,7 +2704,7 @@ values are in the conf's comments.
 - **With an edge node** (plans/archive/Edge-Node2.md §4.4): each member's outbox is one queue for the pool (any linked member
   sends an item, the items of a key in order, each once) and an item from the edge node is applied once whichever
   member it reaches. One member sends replication and keeps the edge node's call media and SIP rows: the one holding
-  the lock row `EdgeSenderLock` (claimed while its link is up, taken over 30 seconds after it stops renewing, let go
+  the `EdgeSender` lease in `NamedLock` (claimed while its link is up, taken over 30 seconds after it stops renewing, let go
   when it stops). The others send it their change notes on the cluster topic `edge-replica-note`; a new sender sends
   each replicated set whole.
 

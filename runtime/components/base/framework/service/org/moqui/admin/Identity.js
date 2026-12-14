@@ -15,7 +15,7 @@
 // - is admitted by the ipAllowed of the account and of every date-valid group, ALL_USERS included, from the acting
 //   administrator's own address (no address, as for a job, checks nothing, as login does).
 //
-// The proposed change is a map: memberships (rows {userGroupId, userId, fromDate, thruDate} that replace the stored row of the
+// The proposed change is a map: memberships (rows {userGroupMemberId, userGroupId, userId, fromDate, thruDate} that replace the stored row of the
 // same key or are added), groups ({userGroupId: {requireAuthcFactor, ipAllowed}}), accounts ({userId: {disabled,
 // disabledDateTime, terminateDate, ipAllowed}}), endedFactorIds (factors a reset ends, P4) and disabledFlowIds (the sign-in
 // providers a change disables, P10: an administrator with no password signs in only through an enabled one).
@@ -45,7 +45,21 @@ const ms = value =>
             : Date.parse(String(value))
 const open = (row, at) => (ms(row.fromDate) ?? -Infinity) <= at && (ms(row.thruDate) ?? Infinity) > at
 const nowMs = () => ms(ec.user.nowTimestamp)
-const memberKey = row => row.userGroupId + "\u0000" + row.userId + "\u0000" + ms(row.fromDate)
+const memberKey = row => row.userGroupMemberId || row.userGroupId + "\u0000" + row.userId + "\u0000" + ms(row.fromDate)
+
+// For one group and one user or permission, return the interval a new grant may occupy.
+// A live period already covers the requested start. A later one keeps its own dates and id.
+function grantWindow(periods, fromDate, thruDate = null) {
+    for (const period of periods) {
+        const start = ms(period.fromDate)
+        const end = ms(period.thruDate)
+        if (start == null || (end != null && end <= start)) continue
+        if (start <= fromDate) {
+            if (end == null || end > fromDate) return null
+        } else if (thruDate == null || start < thruDate) thruDate = start
+    }
+    return {fromDate, thruDate}
+}
 
 // The membership rows of the users the paths need, with the proposed rows over the stored ones.
 function memberships(userIds, proposed) {
@@ -53,7 +67,20 @@ function memberships(userIds, proposed) {
     if (userIds.length)
         for (const row of Array.from(find(MEMBER).condition("userId", "in", userIds).list()).map(map))
             byKey.set(memberKey(row), row)
-    for (const row of proposed.memberships || []) if (userIds.includes(row.userId)) byKey.set(memberKey(row), row)
+    const stored = Array.from(byKey.values())
+    for (const row of proposed.memberships || []) {
+        if (!userIds.includes(row.userId)) continue
+        // A proposed row named by the old key (group, user and start, no id) is the stored period it names, so it
+        // replaces that period and is never counted beside it (K1: a service given the old tuple resolves one period).
+        const named = row.userGroupMemberId
+            ? null
+            : stored.find(
+                  other =>
+                      other.userGroupId === row.userGroupId && other.userId === row.userId && ms(other.fromDate) === ms(row.fromDate)
+              )
+        if (named) byKey.set(memberKey(named), {...row, userGroupMemberId: named.userGroupMemberId})
+        else byKey.set(memberKey(row), row)
+    }
     return Array.from(byKey.values())
 }
 // The accounts that may be a path: every user with a stored or proposed ADMIN membership.
@@ -852,6 +879,7 @@ const operations = {
 }
 ;({
     administrationPath,
+    grantWindow,
     heldBeyond,
     clientSummary,
     execute: (op, parameters) => {

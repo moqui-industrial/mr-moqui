@@ -228,7 +228,7 @@ along with this software (see the LICENSE.md file). If not, see
         <alias entity-alias="AGM" name="artifactTypeEnumId"/>
         <alias entity-alias="AGM" name="nameIsPattern"/>
     </view-entity>
-    <entity entity-name="ArtifactTarpitLock" package="moqui.security" use="transactional" cache="never">
+    <entity entity-name="ArtifactTarpitLock" package="moqui.security" runtime="true" use="transactional" cache="never">
         <description>Deny access to the artifact for the user until releaseDateTime is reached.</description>
         <field name="artifactTarpitLockId" type="id" is-pk="true"/>
         <field name="userId" type="id"/>
@@ -381,15 +381,24 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
     <entity entity-name="UserGroupMember" package="moqui.security" use="configuration" cache="true">
         <!-- the dates are audit-logged (Admin P3, impl-admin F23): a membership is a dated row, ended rather than deleted -->
-        <field name="userGroupId" type="id" is-pk="true"/>
-        <field name="userId" type="id" is-pk="true"/>
-        <field name="fromDate" type="date-time" is-pk="true" enable-audit-log="create"/>
+        <field name="userGroupMemberId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('moqui.security.UserGroupMember')"/>
+        <field name="userGroupId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="userId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="fromDate" type="date-time" not-null="true" audit-identity="true" enable-audit-log="true"/>
         <field name="thruDate" type="date-time" enable-audit-log="true"/>
         <relationship type="one" related="moqui.security.UserGroup" short-alias="group"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user">
             <description>No FK in order to allow externally authenticated users.</description></relationship>
         <relationship type="many" related="moqui.security.UserGroupPermission" short-alias="permissions">
             <key-map field-name="userGroupId"/></relationship>
+        <index name="UGM_PERIOD" unique="true">
+            <index-field name="userGroupId"/><index-field name="userId"/><index-field name="fromDate"/>
+        </index>
+        <index name="UGM_USER_PERIOD">
+            <index-field name="userId"/><index-field name="userGroupId"/>
+            <index-field name="fromDate"/><index-field name="thruDate"/>
+        </index>
     </entity>
     <view-entity entity-name="UserGroupMemberUser" package="moqui.security">
         <member-entity entity-alias="UGM" entity-name="moqui.security.UserGroupMember"/>
@@ -404,14 +413,19 @@ along with this software (see the LICENSE.md file). If not, see
         <alias-all entity-alias="UG"/>
     </view-entity>
     <entity entity-name="UserGroupPermission" package="moqui.security" use="configuration" cache="true" short-alias="userGroupPermissions">
-        <field name="userGroupId" type="id" is-pk="true"/>
-        <field name="userPermissionId" type="id-long" is-pk="true"/>
+        <field name="userGroupPermissionId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('moqui.security.UserGroupPermission')"/>
+        <field name="userGroupId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="userPermissionId" type="id-long" not-null="true" create-only="true" audit-identity="true"/>
         <!-- the dates are audit-logged (Admin P3, impl-admin F23): a grant is a dated row, ended rather than deleted -->
-        <field name="fromDate" type="date-time" is-pk="true" enable-audit-log="create"/>
+        <field name="fromDate" type="date-time" not-null="true" audit-identity="true" enable-audit-log="true"/>
         <field name="thruDate" type="date-time" enable-audit-log="true"/>
         <relationship type="one" related="moqui.security.UserGroup" short-alias="group"/>
         <relationship type="one-nofk" related="moqui.security.UserPermission" short-alias="permission">
             <description>No FK in order to allow arbitrary permissions (ie not pre-configured).</description></relationship>
+        <index name="UGP_PERIOD" unique="true">
+            <index-field name="userGroupId"/><index-field name="userPermissionId"/><index-field name="fromDate"/>
+        </index>
     </entity>
     <view-entity entity-name="UserPermissionCheck" package="moqui.security">
         <member-entity entity-alias="UGM" entity-name="moqui.security.UserGroupMember"/>
@@ -425,7 +439,7 @@ along with this software (see the LICENSE.md file). If not, see
         <alias name="permissionThruDate" entity-alias="UGP" field="thruDate"/>
     </view-entity>
 
-    <entity entity-name="SignatureReplay" package="moqui.security" use="transactional" cache="never">
+    <entity entity-name="SignatureReplay" package="moqui.security" runtime="true" use="transactional" cache="never">
         <description>The replay keys of signed requests (a system message's HMAC, a chat bridge webhook's signature),
             seen by every cluster member: a key is taken by the insert of its hash (service/replay_store.rs,
             SEC-DAT-90). Only that code writes the rows.</description>
@@ -466,7 +480,7 @@ along with this software (see the LICENSE.md file). If not, see
             tokens had a scope (a description and no deviceName), which is git's too.</description></field>
         <relationship type="one" related="moqui.security.UserAccount" short-alias="user"/>
     </entity>
-    <entity entity-name="UserAppCode" package="moqui.security" use="transactional" cache="never">
+    <entity entity-name="UserAppCode" package="moqui.security" runtime="true" use="transactional" cache="never">
         <description>The single-use code of an installed app's SSO sign-in (org.moqui.sso.AuthServices.issue#AppCode,
             RFC 8252): handed to the app by its redirect URI once the provider signed the browser in, and taken once,
             for a minute, with the PKCE verifier of codeChallenge, for a device key (exchange#AppCode).</description>
@@ -619,13 +633,16 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="USER_LOGIN_HIST_USER"><index-field name="userId"/><index-field name="fromDate"/></index>
     </entity>
     <entity entity-name="UserPasswordHistory" package="moqui.security" use="nontransactional" cache="never">
-        <field name="userId" type="id" is-pk="true"/>
-        <field name="fromDate" type="date-time" is-pk="true"/>
+        <field name="userPasswordHistoryId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('moqui.security.UserPasswordHistory')"/>
+        <field name="userId" type="id" not-null="true" create-only="true"/>
+        <field name="fromDate" type="date-time" not-null="true" create-only="true" default="ec.user.nowTimestamp"/>
         <field name="password" type="text-medium"/>
         <field name="passwordSalt" type="text-medium"/>
         <field name="passwordHashType" type="text-short"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user">
             <description>No FK in order to allow externally authenticated users.</description></relationship>
+        <index name="USER_PWD_HIST_USER"><index-field name="userId"/><index-field name="fromDate"/></index>
     </entity>
     <entity entity-name="UserPermission" package="moqui.security" use="configuration" short-alias="userPermissions">
         <field name="userPermissionId" type="id-long" is-pk="true"/>
@@ -1182,7 +1199,7 @@ along with this software (see the LICENSE.md file). If not, see
                 each server's counts every half minute or so; advisory, not part of the wrap), so the Keys screen warns
                 well before the nonce limit of a random 96-bit nonce (plans/archive/Sealed-Secrets.md §6).</description></field>
     </entity>
-    <entity entity-name="SecretKeyringAck" package="moqui.security" use="configuration" cache="never">
+    <entity entity-name="SecretKeyringAck" package="moqui.security" runtime="true" use="configuration" cache="never">
         <description>A member's load of a pending keyring version (plans/archive/Sealed-Secrets.md §3.4): written by the member's
             heartbeat once the version opens there, so a cluster's rotation makes it active only when every live member
             holds it, and dropped once it is active. A row of keyId keyring-protocol.2 is a member's mark, written at each

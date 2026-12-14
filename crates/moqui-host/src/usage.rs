@@ -33,13 +33,14 @@ Server
   browser-worker   --listen ADDR --token-file F [options]   Run the Assist presenter's browsers for the nodes that dial it
 
 Data
+  import-snapshot  --set NAME --source FILE ...             Import a frozen source offline into a seeded dev or test target
   load             [name=value ...]                         Load data files into the configured database
   save-db          <cluster-dir> <dump-file> [--recipient]  pg_dump --format=custom of an embedded cluster
   load-save        <cluster-dir> <dump-file> [--identity]   pg_restore --format=custom into an embedded cluster
   models           list|fetch|verify|remove|hardware        The built-in engine's models, and this machine's hardware
 
 Check
-  lint             [file | --screens | --groovy <dir> ...]  Lint services, screens, or leftover Groovy
+  lint             [file | --screens | --entities | --groovy ...]  Lint services, screens, entities or leftover Groovy
   convert          --groovy [--write] <dir> ...             Mechanical Groovy rewrites
   types            [--out dir]                              TypeScript declarations from the loaded definitions
   check-js-module  <file>                                    Initialize a component library in standalone QuickJS
@@ -110,6 +111,22 @@ Environment
                      postgres, mysql, or mysql8 for an external server; otherwise embedded (moqui help conf)
 
 Other conf properties are environment variables with underscore names.
+";
+
+const IMPORT_SNAPSHOT: &str = "\
+moqui import-snapshot --set fixture|java-proof|java-grants|java-classifications|java-events|java-aliases|java-party-points|java-party-facts|java-facility-links|java-party-contacts|java-store-policies|java-owners|java-invoices|java-payments|java-orders|java-content|java-notes|java-marketing|java-business-roles|java-people|java-asset-links|java-work-assignments|java-work-links|java-merchandising|java-store-links|java-catalog-links --source FILE --snapshot ID --journal FILE --operator USER
+    [--owner-as-of UNIX_MILLIS] [--content-index FILE] [--create] [--page-size N] [--interrupt-after-page N]
+
+The java-proof set accepts only the disposable source in plans/data-model-review/import.\nUse a dedicated, stopped embedded PostgreSQL target seeded with an ADMIN operator. Set
+moqui_conf__user_facade__login__history_store=false on this disposable dev or test runtime.
+Supply the operator password on stdin through a private pipe. Start no other writer.
+Grant direct create and view access to the mapped entities. See docs/tools/Database.md.
+
+The private source JSON file (mode 0600) names snapshot, db_type, host, port, database, user,
+password and optional ssl_mode and ssl_root_cert. Use the frozen dump's identity as ID.
+Create the journal outside both databases with --create once. Omit --create to resume or
+reuse that map on a new target. Pages hold 1 to 4096 rows (default 512). The interruption
+option stops a restart exercise after a target write, before its checkpoint.
 ";
 
 const SERVE: &str = "\
@@ -226,8 +243,8 @@ A physical or incremental archive is restored with the cluster stopped. See plan
 ";
 
 const LINT: &str = "\
-moqui lint [file | --screens [report-file] | --groovy [--all] <dir> ...]
-    Lint services, screens, or leftover Groovy.
+moqui lint [file | --screens [report-file] | --entities [options] | --groovy [--all] <dir> ...]
+    Lint services, screens, entities or leftover Groovy.
 
   moqui lint
   moqui lint service/org/moqui/impl/BasicServices.xml
@@ -249,6 +266,15 @@ Forms:
   moqui lint --screens --qvt-static [report-file]
       Compatibility report for server-static qvt. Writes the report to the file or to stdout.
       Does not fail the process.
+
+  moqui lint --entities [--write-baseline FILE | --baseline FILE | --snapshot FILE | --compare FILE]
+      Check merged definitions for the loaded component set without opening a database.
+      With no option every proven violation exits 1. Review suggestions never fail the command.
+      --write-baseline records known violations. Review and commit each set's file, remove resolved
+      entries and use --baseline to fail on new violations, including uses of deprecated names.
+      --snapshot records table definitions for postgres, mysql8 and mysql. Use --compare with the
+      previous release's snapshot to fail on storage incompatibilities. Check live catalogs and
+      older writers separately. Both write modes require a new path.
 
   moqui lint --groovy <dir> ...
       Report Groovy idioms and run-time hazards left under those directories. At least one directory.
@@ -1017,6 +1043,7 @@ pub fn overview() -> &'static str {
 pub fn command_help(name: &str) -> Option<&'static str> {
     match name {
         "load" => Some(LOAD),
+        "import-snapshot" => Some(IMPORT_SNAPSHOT),
         "serve" => Some(SERVE),
         "tui" => Some(TUI),
         "term" => Some(TERM),
@@ -1093,6 +1120,7 @@ fn is_known_command(name: &str) -> bool {
             | "version"
             | "--version"
             | "load"
+            | "import-snapshot"
             | "save-db"
             | "load-save"
             | "lint"
@@ -1323,9 +1351,12 @@ pub fn unknown_command(name: &str) -> Error {
 pub fn command_usage(command: &str) -> Error {
     let synopsis = match command {
         "load" => "moqui load [name=value ...]",
+        "import-snapshot" => {
+            "moqui import-snapshot --set NAME --source FILE --snapshot ID --journal FILE --operator USER [--owner-as-of UNIX_MILLIS] [--content-index FILE] [--create] [--page-size N] [--interrupt-after-page N]"
+        }
         "save-db" => "moqui save-db <cluster-dir> <dump-file>",
         "load-save" => "moqui load-save <cluster-dir> <dump-file>",
-        "lint" => "moqui lint [file | --screens | --groovy <dir> ...]",
+        "lint" => "moqui lint [file | --screens | --entities | --groovy <dir> ...]",
         "convert" => "moqui convert --groovy [--write] <dir> ...",
         "types" => "moqui types [--out dir]",
         "autodoc" => "moqui autodoc [--out DIR] [--kinds k,...] [--components c,...] [--packages p,...] [--include-source] [--templates DIR] [--clean]",
