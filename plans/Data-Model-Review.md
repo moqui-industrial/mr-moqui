@@ -47,7 +47,7 @@ Steps 4 to 6 were implemented in part and reviewed, and the review's defects wer
 
 - **Step 4, identity.** Every K1 entity has a period ID; the 13 unwritten tables are retired and the R16 splits are
   made. The framework's grant periods reach login, comms, voice, presenter and screen redirects. A party merge keeps
-  the duplicates' shared past and folds a period both still hold (PeriodGuard.mergePeriods). 26 Java import sets map
+  the duplicates' shared past and folds a period both still hold (PeriodGuard.mergePeriods). 24 Java import sets map
   the converted tables ([The Java import sets](../docs/tools/Database.md#the-java-import-sets)).
 - **Step 5, ownership.** Invoices and payments have a book per organization, seller orders a lead, and a shared payment
   settles across books with due-to and due-from. A seller's book of another's shared payment is listed through the
@@ -55,15 +55,25 @@ Steps 4 to 6 were implemented in part and reviewed, and the review's defects wer
   is released when every seller order closes.
 - **Step 6, evidence and notes.** M3 and M1 are built with the receipt, the issued invoice PDF and the issued quote PDF;
   imported files are shown with their evidence status. M2 notes are communication events with an audience.
+- **Framework support the steps needed.** A view member filtered through another member (`filter-through`), an alias
+  compared but not selected by default (`default-select="false"`, for a filter's alias on a summary view), a write
+  that entity rules match run in a transaction when none is in place (so a guard's lock holds), and the observed
+  bytes of an imported protected file (`readObservedContent`).
+- **The regression suites** were run whole after the fixes and their failures from Steps 4 to 6 corrected: specs whose
+  fixtures broke the new rules (a mixed-seller order, an issued unit with no owner, a raw receipt, a header in a book's
+  status) and code the rules left behind (summary views a filter closed or split, an order change with no organization).
 
 Left for the next work:
 
-- Step 4: the party merge of the eleven party-keyed periods whose `partyId` is create-only (ProductParty,
+- Step 4: the party merge of eleven party-keyed rows. Ten are periods whose `partyId` is create-only (ProductParty,
   ProductStoreParty, ProductStoreGroupParty, RequirementParty, AssetPartyAssignment, AssetPoolParty, EmplPositionParty,
-  EmplPositionClassParty, ReturnParty, TaxAuthorityParty, ProductPriceListParty), which needs a merge exception;
+  EmplPositionClassParty, ReturnParty, TaxAuthorityParty); their guard takes a merge exception, as RequestPartyPeriods
+  does. ProductPriceListParty has `partyId` in its key, so its row is deleted and made again. `WorkEffortParty` is moved
+  by the merge, but its guard does not tolerate the past two duplicates share;
   REST paths by period ID for party contacts, classifications and work and request parties; GL posting as of the
   invoice date; a price import set; translation of the Java audit history of the converted entities (F6); a grant
-  that starts or ends without a write taking effect in a live session; import overlap checks against installed rows.
+  that starts or ends without a write taking effect in a long-lived context, such as an agent run or a job (a web
+  request has a context of its own and reads the dates again); import overlap checks against installed rows.
 - Step 5: a bank leg per captured movement (a further capture is held while the first is reconciled); shipping label
   replacement; a due-to and due-from settlement service and report; a discount against the shared authorization;
   organization filters on the order, invoice and payment children, with an organization on `InvoiceHold`; the BOSS
@@ -74,7 +84,22 @@ Left for the next work:
   makes a file reusable; a test that a client sees the same messages before and after; importing typed party file
   bytes and Java's stored file bytes; resolving a file's owner from the frozen source rather than the target.
 - Throughout: one overlap guard (PeriodGuard) in place of the thirteen older ones; the importer's shared helpers and one
-  registry of its sets; one `[start, end)` predicate; the evidence lists of §9 as named acceptance tests.
+  registry of its sets; one `[start, end)` predicate; the evidence lists of §9 as named acceptance tests in place of the
+  manual `import/AssignmentRestart.py` rehearsal.
+- The review's smaller findings not yet fixed: the order importer counts declined or void payments as payees and
+  compares Java's rounded grand total with an unrounded sum; the content importer ignores index entries that match no
+  row and opens files by path after its link check; `audience-backfill.sql` and the notes importer use two review
+  vocabularies; a protected read checks no permission
+  of its own; tagging a record checks its organization, not edit rights on it.
+- Views with an invoice or payment member and no party alias (InvoiceItemSalesSummary, InvoiceItemIssuanceSummary,
+  InvoiceOrgItemSalesSummary, SettlementInvoiceItems, AcctgTransAndEntrySummary) are closed by the organization filters, as they were before;
+  other aggregate views given organization aliases by 58a55586 may need `default-select="false"` where an alias does not
+  follow the grouped record.
+- A data file loads in one transaction, so a row an entity rule refuses rolls the whole file back, as in Moqui Java, and
+  nothing of it is indexed. That is as designed. What is missing is the report: `LoadReport` counts no failed files, so a
+  test that loads data does not see it.
+- Budgets: mr-boss's client suite was raised to 105 s (104.0 measured) with the user's agreement and mr-mantle's
+  regression time is 727.9 s of its 745; a review of the regression suites against acceptance is due.
 
 ## 1. Where the model is
 
@@ -870,6 +895,12 @@ and the merge itself is in `DuplicateServices.xml`.
 | R35 | Work's approval forms | Decided December 13: each as [Work, 3](data-model-review/Work.md#approvals-and-decisions-m5-q4) lists. Waivers, work center rates and resource bookings stay outside the model. |
 | R36 | Small fields | Decided December 13: `AccountingCloseRun.closingAcctgTransIds` goes, `ProductFacility.lastCountDate` is read from the last posted count, and the `verifyCode*` fields of `PartyContactMech` stay. |
 | R37 | Java databases that are not Postgres or MySQL | Decided December 13: copied to a Postgres staging database, which the import reads. |
+| R38 | Retention of protected evidence | Decided December 14: each organization sets the years to keep per kind of evidence; none set means forever. A report lists the uses past their date and a permitted user releases them. Nothing is released on its own. |
+| R39 | Paying a received bill nobody approved | Decided December 14: refused where the organization requires invoice approval. Where it does not, the payer is recorded as the approver, marked self-approved. |
+| R40 | A production start override in the approval model (R35) | Decided December 14: one action by the supervisor, who names the person who asked. No request waits. An override of one's own start is refused unless `ProductionPolicy.allowSelfApproval` is Y. |
+| R41 | Settling due-to and due-from | Decided December 14: one net payment per pair of organizations and currency, up to a date, in full or a chosen amount. The user needs the payment permission in both organizations. A report gives the balance by counterparty. |
+| R42 | Where the port's switches on `PartyAcctgPreference` go | Decided December 14, in place of 3.4's split: the 13 accounting switches and `returnSettlementRequired` to the dated `AccountingPolicy` (`ReturnPolicy` has no organization-wide row); `orderConfirmationOnPlace`, `salesInvoiceFinalizedAtShip` and `salesCommercialRevisionOnly` to `SalesPolicy`; `kitCostFromComponents` to `WarehousePolicy`; the five document fields to a dated `DocumentPolicy`. They are read as of now. `invoiceApprovalRequired` and `allowAccountingSelfApproval` stay switches, which the approval kind reads. |
+| R43 | Smaller ones of Steps 5 and 6 | Decided December 14: a bank line may match a capture of a payment that is only partly captured; a gateway that takes one capture captures the discounted total; a project client reads no order header or line directly; a credit hold's release and a standard cost's approval are approval kinds (M5); verifying imported evidence needs its own permission, is refused to whoever imported it, and records its proof; a Java price the price rules refuse is reported, not changed. |
 | R24 | Smaller ones from batch 3, each with a proposal in its file: the git object id's width; the terminal entities keyed by `userId` (fault S1); key renames in the agent, LLM and maps entities; the running-state companions; Java's `moqui.a2a` and `moqui.llm` entities left behind; a rate type of `NUMERIC(28,12)`; `InstancePreference` widened; CI status as `StatusItem`s or codes; `Definition` renamed `ReportDefinition`; one push mirror mechanism; `EmailRule` conditions as rows; one call consent pair; a record registry for the framework | listed with the others in [section 12](#12-the-smaller-questions) |
 
 ## 11. Faults found on the way
