@@ -33,9 +33,10 @@ fn a_bad_device_name_is_a_device_error() {
 fn cpu_is_always_there_and_auto_finds_a_device() {
     assert!(built_with().cpu);
     assert_eq!(built_with().names()[0], "cpu");
-    assert!(device(Engine::Candle, DeviceKind::Cpu).unwrap().is_cpu());
-    let auto = device(Engine::Candle, DeviceKind::Auto).unwrap();
-    if !built_with().metal && !built_with().cuda {
+    assert!(device(DeviceKind::Cpu).unwrap().is_cpu());
+    let auto = device(DeviceKind::Auto).unwrap();
+    // a GPU only where the build has one: candle's Vulkan takes a discrete GPU, or one that beat the CPU, when there is
+    if !built_with().metal && !built_with().cuda && !built_with().vulkan {
         assert!(auto.is_cpu());
     }
     assert_eq!(device_name(&Device::Cpu), "cpu");
@@ -44,11 +45,11 @@ fn cpu_is_always_there_and_auto_finds_a_device() {
 #[test]
 fn a_gpu_not_built_in_is_refused() {
     if !built_with().cuda {
-        let err = device(Engine::Candle, DeviceKind::Cuda(0)).unwrap_err().to_string();
+        let err = device(DeviceKind::Cuda(0)).unwrap_err().to_string();
         assert!(err.contains("not built with cuda"), "{err}");
     }
     if !built_with().metal {
-        assert!(device(Engine::Candle, DeviceKind::Metal(0)).is_err());
+        assert!(device(DeviceKind::Metal(0)).is_err());
     }
 }
 
@@ -75,7 +76,7 @@ fn a_cuda_device_that_refuses_the_kernels_says_why() {
 #[test]
 #[ignore = "needs --features metal and a Metal GPU; candle compiles its kernels first, about 10 s"]
 fn fused_blocks_run_on_metal_when_built() {
-    if let Ok(gpu) = device(Engine::Candle, DeviceKind::Metal(0)) {
+    if let Ok(gpu) = device(DeviceKind::Metal(0)) {
         fused_blocks_give_the_cpus_answers_on(&gpu);
     }
 }
@@ -88,7 +89,7 @@ fn fused_blocks_run_on_cuda_when_built() {
     if !built_with().cuda {
         return;
     }
-    let gpu = device(Engine::Candle, DeviceKind::Cuda(0)).unwrap_or_else(|e| panic!("{e}"));
+    let gpu = device(DeviceKind::Cuda(0)).unwrap_or_else(|e| panic!("{e}"));
     fused_blocks_give_the_cpus_answers_on(&gpu);
 }
 
@@ -139,14 +140,34 @@ fn fused_blocks_give_the_cpus_answers_on(gpu: &Device) {
     );
 }
 
+/// What a dropped tensor held on Metal is the system's again once [`give_back`] is asked, as an unload does.
+#[test]
+#[ignore = "needs --features metal and a Metal GPU"]
+fn metal_gives_back_what_was_dropped() {
+    let Ok(gpu) = device(DeviceKind::Metal(0)) else {
+        return;
+    };
+    let free = || gpu_memory(&gpu).and_then(|memory| memory.available_bytes).unwrap();
+    // 1 GiB, and half of it for a margin: the figure is the device's, which the other tests use meanwhile
+    let held = Tensor::zeros((256 << 20,), DType::F32, &gpu).unwrap();
+    let while_held = free();
+    drop(held);
+    give_back(&gpu);
+    assert!(
+        free() > while_held + (512 << 20),
+        "{} free, {while_held} while held",
+        free()
+    );
+}
+
 /// Two sessions asking for Metal get one device, so weights the cache loaded for the first serve the second.
 #[test]
 #[ignore = "needs --features metal and a Metal GPU"]
 fn two_sessions_share_one_metal_device() {
-    let Ok(first) = device(Engine::Candle, DeviceKind::Metal(0)) else {
+    let Ok(first) = device(DeviceKind::Metal(0)) else {
         return;
     };
-    let second = device(Engine::Candle, DeviceKind::Metal(0)).unwrap();
+    let second = device(DeviceKind::Metal(0)).unwrap();
     assert!(first.same_device(&second));
     let file = crate::testdata::dir("weights").join("tiny.safetensors");
     let opts = |d: &Device| crate::weights::LoadOptions {
@@ -161,4 +182,70 @@ fn two_sessions_share_one_metal_device() {
     let w = two.get("model.layers.0.weight").unwrap();
     let y = x.matmul(&w.t().unwrap()).unwrap();
     assert_eq!(y.dims(), [1, 2]);
+}
+
+fn gpu(ordinal: usize, name: &str, kind: &str) -> VulkanGpu {
+    VulkanGpu {
+        ordinal,
+        name: name.to_string(),
+        vendor_id: if kind == "discrete" { 0x10de } else { 0x1002 },
+        device_id: 0,
+        discrete: kind == "discrete",
+        integrated: kind == "integrated",
+        memory: 16 << 30,
+        pci_address: None,
+        driver: String::new(),
+    }
+}
+
+/// `auto` on candle's Vulkan (plans/Candle-Vulkan.md V6, VK4): the first discrete GPU; one that is not discrete
+/// (integrated, virtual, other) only alone and only when it won its probe; else none (the CPU).
+#[test]
+fn auto_takes_a_discrete_vulkan_gpu_then_another_that_won_its_probe() {
+    let both = [
+        gpu(0, "NVIDIA GeForce RTX 5070 Ti", "discrete"),
+        gpu(1, "NVIDIA GeForce RTX 5060 Ti", "discrete"),
+        gpu(2, "AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", "integrated"),
+    ];
+    assert_eq!(auto_vulkan(&both, |_| true), Some(0));
+    assert_eq!(
+        auto_vulkan(&both, |_| false),
+        Some(0),
+        "the discrete GPU needs no probe"
+    );
+    for kind in ["integrated", "virtual", "other"] {
+        let alone = [gpu(0, "a GPU", kind)];
+        assert_eq!(auto_vulkan(&alone, |_| true), Some(0), "{kind}");
+        assert_eq!(auto_vulkan(&alone, |_| false), None, "{kind} lost its probe: the CPU");
+    }
+    assert_eq!(auto_vulkan(&[], |_| true), None);
+}
+
+/// The probe runs only where a GPU that is not discrete would be `auto`'s: not beside a CUDA or Metal GPU or a
+/// discrete Vulkan one; a virtual GPU is probed as an integrated one is.
+#[test]
+fn a_gpu_is_weighed_only_when_no_discrete_one_is_there() {
+    let igpu = gpu(0, "Intel(R) Graphics", "integrated");
+    assert_eq!(probed_alone(false, false, std::slice::from_ref(&igpu)), Some(0));
+    assert_eq!(
+        probed_alone(true, false, std::slice::from_ref(&igpu)),
+        None,
+        "CUDA first"
+    );
+    assert_eq!(
+        probed_alone(false, true, std::slice::from_ref(&igpu)),
+        None,
+        "Metal first"
+    );
+    let with_discrete = [
+        gpu(0, "Radeon RX 7900", "discrete"),
+        gpu(1, "Intel(R) Graphics", "integrated"),
+    ];
+    assert_eq!(probed_alone(false, false, &with_discrete), None);
+    assert_eq!(
+        probed_alone(false, false, &[gpu(0, "a virtio GPU", "virtual")]),
+        Some(0)
+    );
+    assert_eq!(probed_alone(false, false, &[]), None);
+    assert_eq!(probed_gpu_won(5), None, "not weighed");
 }

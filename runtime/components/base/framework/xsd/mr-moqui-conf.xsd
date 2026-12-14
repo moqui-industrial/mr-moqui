@@ -1804,6 +1804,10 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="side-calls" type="boolean-expandable" default="true"><xs:annotation><xs:documentation>
                     false: no calls besides a step's own (no intent hint, the deterministic compaction summary, no schema
                     repair call)</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="prompt-cache-key" type="boolean-expandable"><xs:annotation><xs:documentation>
+                    true: a call sends its conversation's id as prompt_cache_key, which a server keys its prompt cache
+                    by (a moqui-ml-helper serve, OpenAI); false: never. Unset is the protocol's own: responses sends
+                    it, chat-completions does not.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="chars-per-token" type="xs:string"/>
                 <xs:attribute name="disabled" type="boolean-expandable" default="false"/>
             </xs:complexType></xs:element>
@@ -2140,30 +2144,28 @@ along with this software (see the LICENSE.md file). If not, see
                 models may hold in all in the host's memory (a GPU's weights are the GPU's, not counted here); 0 is no cap beyond the free memory, against which every load is checked.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="idle-unload-minutes" type="xs:string" default="30"><xs:annotation><xs:documentation>How
                 long a model with no caller stays loaded; 0 unloads it at once.</xs:documentation></xs:annotation></xs:attribute>
-            <xs:attribute name="engine" type="xs:string" default="auto"><xs:annotation><xs:documentation>The tensor
-                engine model scripts run on: auto, each session on the engine its device needs
-                (plans/archive/ML-Helper.md H7: the CPU on candle's in any helper, Vulkan on Burn's, CUDA and Metal on
-                the engine the helper runs them on, candle's first); or candle or burn for every session
-                (plans/ML-Burn-Engine.md: burn in a helper built with the burn feature, its GPUs with burn-cuda,
-                burn-vulkan and burn-metal, its CPU Flex). A model's own device burn-cpu runs it on Flex whatever this
-                says.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="device" type="xs:string" default="auto"><xs:annotation><xs:documentation>cpu, metal, cuda,
-                vulkan (metal:1, cuda:1, vulkan:1 for another) or auto (the best GPU the helper has: CUDA, then Metal,
-                which every macOS build has, then Vulkan's discrete GPU; else the CPU, as in the Linux packages). vulkan
-                is Burn's alone, metal both engines' (Burn's in a burn-metal build); with engine burn cpu is Flex.
+                vulkan (metal:1, cuda:1, vulkan:1 for another; Vulkan's discrete GPUs are numbered first) or auto (the
+                best GPU the helper has: CUDA, then Metal, which every macOS build has, then a discrete Vulkan GPU, then
+                an integrated Vulkan GPU that beat the CPU in a short probe, measured once and kept in the models
+                location's .kernels; else the CPU). vulkan is the default helper's, built where glslc is.
                 cuda:N is nvidia-smi's GPU N (the helper numbers CUDA's GPUs in the PCI bus's order): this is how a GPU
                 is picked, the helper getting no CUDA_VISIBLE_DEVICES.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="isolation" type="xs:string" default="in-process"><xs:annotation><xs:documentation>in-process
                 (within the helper's process); worker (a child process of the helper) is later.</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="helper" type="xs:string" default="auto"><xs:annotation><xs:documentation>The helper
-                program the engine runs in: auto takes moqui-ml-helper-cuda, then moqui-ml-helper-vulkan (for a
-                discrete GPU), when one is installed (beside the server's binary, else on the PATH) and its hello
-                reports a working GPU of its kind (of engine's engine when it is candle or burn), else moqui-ml-helper
-                (the CPU; Metal on a Mac). Any other value is a program's name on the PATH or a path (a program alone,
-                no arguments).</xs:documentation></xs:annotation></xs:attribute>
+                program the engine runs in: auto takes moqui-ml-helper-cuda when it is installed (beside the server's
+                binary, else on the PATH) and its hello reports a working CUDA GPU, else moqui-ml-helper (the CPU; Metal
+                on a Mac; candle's Vulkan where it was built with glslc). Any other value is a program's name on the
+                PATH or a path (a program alone, no arguments).</xs:documentation></xs:annotation></xs:attribute>
             <xs:attribute name="helper-idle-exit-minutes" type="xs:string" default="30"><xs:annotation><xs:documentation>How
                 long the helper runs with no session open and no call before it is stopped, giving its memory back; it is
                 started again at the next use. 0 never stops it.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="map-weights" type="boolean-expandable" default="true"><xs:annotation><xs:documentation>Whether
+                a GGUF's tensors held on the CPU, or on a Mac's GPU, are mapped from their file (its pages in the page
+                cache, read at their first use) rather than copied into the helper's memory; Unix only. false for model
+                files on a network filesystem, where a mapped page may fault when the server goes away. A mapped file
+                must be replaced by writing beside it and renaming, never by copying over it.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
 
@@ -2874,6 +2876,14 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:attribute name="link-max-failed-tries" type="non-neg-int-expandable" default="10"><xs:annotation><xs:documentation>
                 The wrong secrets given with a guest link's selector after which the link is refused (plans/archive/Location-Sharing.md
                 §3.7); its owner adds a new link.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="allow-ongoing" type="boolean-expandable" default="false"><xs:annotation><xs:documentation>
+                true: create#Share takes ongoing=true, a share that runs until its owner stops it. It keeps a real end,
+                never more than max-share-hours ahead, which the server moves forward in the answer to a report when less
+                than half of the window is left, and in the hourly clean when no report came. Turned off, no end moves, so
+                each ongoing share ends at its current end.</xs:documentation></xs:annotation></xs:attribute>
+            <xs:attribute name="ongoing-reminder-days" type="non-neg-int-expandable" default="30"><xs:annotation><xs:documentation>
+                How often, in days, the owner of an ongoing share gets a notice that lists each of their ongoing shares and
+                its audience (the daily remind#OngoingShares); 0 sends none.</xs:documentation></xs:annotation></xs:attribute>
         </xs:complexType>
     </xs:element>
     <xs:element name="cluster-member">

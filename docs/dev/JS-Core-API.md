@@ -137,9 +137,9 @@ the user services call.
 | `loginKeyId` | The id of that `UserLoginKey`, with `loginKeyKind`: its stored hash, as `get#UserDeviceKeys` names a device (`loginKey`), never the key itself; null for any other login, and for this request only. A location share records the device it is sent from by it ([Maps, Live location](../tools/Maps.md#live-location)) |
 | `agentId` | The agent this execution context works for: the `AgentDefinition` of the run (an MCP or A2A call, a drawer, chat or job run) whose tool called the service or rendered the screen, and the run's async work; null for a person's own request. Chat leaves an agent's reads out of encrypted rooms and rooms with outside members by it (`find#AgentHiddenRooms`) |
 | `userAccount` | The signed-in `UserAccount` as a map, without its credential and lockout columns; null with nobody |
-| `locale`, `setLocale(locale)` | The session's locale (`en_US`); setting saves it on the signed-in user's account. Null or empty clears it |
-| `timeZone`, `setTimeZone(zone)` | The session's time zone (an IANA name), the user's own, else the server's; setting saves it on the account. An unknown zone is an error |
-| `machineTimeZone` | The machine's time zone, the zone a ServiceJob cron is read in |
+| `locale`, `setLocale(locale)` | The locale the user chose (the session's, from the account), else the request's `Accept-Language`, else the system's (`defaultLocale`, also for a job or any work with no browser); setting saves it on the signed-in user's account. Null or empty clears it |
+| `timeZone`, `setTimeZone(zone)` | The session's time zone (an IANA name), the user's own, else the system's (`defaultTimeZone`); setting saves it on the account. An unknown zone is an error |
+| `defaultLocale`, `defaultTimeZone` | The system's defaults, `instance@default-locale` and `instance@default-time-zone` as read at start: the locale of a person who has chosen none and whose browser names none, the zone of a person who has chosen none, and both of work with no person (a job, its cron, a feed). The machine's own zone is never used |
 | `currencyUomId`, `setCurrencyUomId(uomId)` | The currency of the signed-in user's account; the set does nothing with nobody signed in |
 | `nowTimestamp` | The effective time when one is set, else the clock |
 | `getNowCalendar()` | The effective time as a `Date` |
@@ -247,12 +247,13 @@ Localized text, and formatting and parsing in the session's locale and time zone
 | Member | |
 |---|---|
 | `localize(text, locale)` | The text in the locale given, else the session's; the text itself when there is no `LocalizedMessage` |
-| `format(value, pattern, locale, timeZone)` | A number, date, time or timestamp as text; a timestamp in the zone named (an IANA name), else the session's. `ec.entity.databaseTimeZone` as the zone is ignored |
+| `format(value, pattern, locale, timeZone)` | A number, date, time or timestamp as text; a timestamp in the zone named (an IANA name), else the session's. `ec.entity.databaseTimeZone` as the zone is ignored. A `zh` locale prints `1月` and `周一` and counts weeks from Monday |
 | `formatNumber(value, pattern)`, `formatValue(value, pattern)` | `format` |
 | `formatCurrency(amount, uomId, fractionDigits, locale, hideSymbol)` | An amount with the currency's symbol and digits |
 | `formatCurrencyNoSymbol(amount, uomId, fractionDigits)` | The same without the symbol |
 | `roundCurrency(amount, uomId, precise, roundingMode)` | The amount rounded to the currency's digits, a `Decimal`; the mode is a `RoundingMode` name or an old `ROUND_*` number |
 | `parseTimestamp(text, format, locale, timeZone)` | A timestamp, or null. Text that names no offset is read in `timeZone`, else the session's. The locale is not used |
+| `addPeriod(value, amount, uomId, timeZone)` | `value` moved by `amount` of a time unit (`TF_ms`, `TF_s`, `TF_min`, `TF_hr`, `TF_day`, `TF_wk`, `TF_mon`, `TF_yr`, or `millisecond` to `year`). Units below a day are exact lengths; days and weeks are calendar days in `timeZone` (else the session's), keeping the wall time across a DST change; months and years keep the day of the month, the last day of a shorter one (January 31 and a month is February 28). A fraction of a day or week is exact time after its whole days; months and years move by whole ones. A date (`yyyy-MM-dd` text, given back as text, or a `Date`) moves with no zone; null gives null. Use it for a period someone reads on a calendar (a due day, a month's renewal); add milliseconds for a length of time (a token's lifetime, a run's two hours) |
 | `parseDateTime(text, format)` | `parseTimestamp` |
 | `parseDate(text, format)`, `parseTime(text, format)` | A date or a time, or null |
 | `parseNumber(text, format)` | A `Decimal`, or null |
@@ -1029,7 +1030,7 @@ const page = ec.service.rest().uri().protocol("https").host("example.com").port(
 
 | Member | |
 |---|---|
-| `nextCronExecution(cron, after)` | Epoch millis of the next time a Quartz cron expression (seconds first) is due after the moment (now for null); null when never |
+| `nextCronExecution(cron, after, timeZone)` | Epoch millis of the next time a Quartz cron expression (seconds first) is due after the moment (now for null); null when never. The expression is read in `timeZone` (an IANA name: a person's or an event's schedule), else the server's, `instance@default-time-zone`, as a job's cron is; an unknown zone is an error |
 | `getCronDescription(cron)` | The expression in English words |
 | `isLastRunBeforeLastSchedule(cron, lastRun, description, now)` | Whether there is no last run, or it is before the latest time the expression came due |
 | `restApi.resolveService(path, method)` | The service of a Service REST API path (without `/rest/s1`): `{serviceName, path, method, pathParameters}`; not an authorization check |
@@ -1393,8 +1394,8 @@ Members Moqui Java does not have.
 |---|---|
 | `ec` | `search`, `llm` |
 | `ec.context` | Property reads and writes, `in`, `delete`, `Object.keys` |
-| `ec.user` | `machineTimeZone`, `passwordRules`, `loginRules`, `endVisit`, `hashPassword`, `passwordsMatch`, `checkOldPassword`, `checkCountedCode`, `takeFactorCode`, `countFailedLogin`, `accountMaySignIn`, `accountOpen`, `canonicalUsername`, `initialAdminLocal`, `initialAdminAllowed`, `singleUseCodeHash`, `randomCode`, `randomString`, `serverGrant`, `checkServerGrant`, `totpSecret`, `totpCodeValid`, `totpCodeStep`, `totpUri`, `timestampMillis` |
-| `ec.l10n` | `getAvailableTimeZones`, `getAvailableLocales`, the time zone argument of `format` |
+| `ec.user` | `defaultLocale`, `defaultTimeZone`, `machineTimeZone`, `passwordRules`, `loginRules`, `endVisit`, `hashPassword`, `passwordsMatch`, `checkOldPassword`, `checkCountedCode`, `takeFactorCode`, `countFailedLogin`, `accountMaySignIn`, `accountOpen`, `canonicalUsername`, `initialAdminLocal`, `initialAdminAllowed`, `singleUseCodeHash`, `randomCode`, `randomString`, `serverGrant`, `checkServerGrant`, `totpSecret`, `totpCodeValid`, `totpCodeStep`, `totpUri`, `timestampMillis` |
+| `ec.l10n` | `getAvailableTimeZones`, `getAvailableLocales`, the time zone argument of `format`, `addPeriod` |
 | `ec.resource` | `makeChangeSet`, `putContent`, `getLastChange`, `getChildChanges`, `getChangeLog`, `getTreeSize`, `getContentAddress`, `restoreVersion`, `getVersionBytes`, `textDiff`, `readLines`, `uploadOf`, `digest`, `digestText`, `hmac`, `gunzip`, `extractArchive`, `writeZip`, `writeTarGz`, `extractText`, `readSheetPreview`, `readSqlite`, `makeThumbnail`, `makeStickerThumbnail`, `makePdfPreview`, `imageAvailable`, `makeGrant`, `checkGrant`, `writePrivateFile`, `markdownHtml`, `code128Svg`, `barcodeSvg`, `parseGs1`, `isValidGs1CheckDigit`, `theme`; version notes on a reference's `putText`, `putBytes` and `putStream`, and `getVersionDiff` |
 | `ec.artifactExecution` | `runAsSystem`, `runAsUser`, `isPermitted`, `isPermittedOwn` |
 | `ec.entity` | `checkTables`, `runSqlStatement`, `testConfConnection`, `runSqlCountConf`, `runSqlUpdateConf`; EntityFind `forNoKeyUpdate`, `purge`; the `forNoKeyUpdate` argument of `findRelated` and `findRelatedOne`; EntityValue `getEntityNamePretty`, and fields and relationships as properties; EntityList as an array with the Array methods |

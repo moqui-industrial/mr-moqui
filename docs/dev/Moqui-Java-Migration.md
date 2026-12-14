@@ -104,6 +104,21 @@ DROP TABLE IF EXISTS artifact_hit_bin;
 The old `clean_ArtifactData_daily` and `clean_ElasticSearch*Messages_daily` job registrations are paused at start;
 their past runs stay.
 
+**The steps here are for a Java database that MR Moqui starts on as it is.** That works for trials today. It will not
+be how a deployment moves: before 0.1.0 many more entities change key, which the startup table check cannot do to a
+table that is there. The plan is to import a snapshot of the Java database into a new one, with every row accounted
+for ([Data-Model-Review](../../plans/Data-Model-Review.md#7-framework-support), F5 and F10). The import is not built
+yet, and this section is rewritten when it is. It will read Postgres and MySQL. A site on another database will copy
+its snapshot to a Postgres staging database first.
+
+Some Java entities changed key or left the model (plans/Data-Model-Review.md, section 11):
+
+- `UserLoginHistory` is keyed by `userLoginHistoryId`, not `[userId, fromDate]`, on which two logins of a user in one
+  millisecond met. Before the first start, rename the table, and after it copy the rows back with ids, as the upgrade
+  steps of [Run-Deploy](../Run-Deploy.md) show.
+- `GlAccountTypePartyDefault` is retired: Java's posting defaults screen wrote it and no posting read it. Its table is
+  left as it is, unused.
+
 Records also name the services moved to `mantle.ext.*`: `moqui.service.message.SystemMessageType.consumeServiceName`
 (the NACHA return, BAI and OFX message types) and `moqui.service.job.ServiceJob.serviceName` (the NACHA file and
 Positive Pay jobs). Reload the data that defines them, or update the names with SQL as for locations above, for

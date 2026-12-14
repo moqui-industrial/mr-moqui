@@ -26,7 +26,7 @@
 //! - What candle lacks is native, in [`crate::ops`] (rule 2); nothing loops over elements in the script.
 //!
 //! The modules: `tensor` (the Tensor class and its methods), `create` (making tensors), `functional` (`ec.ml.F`), `nn`
-//! (`ec.ml.nn`), `decoder` (`nn.DecoderLayer`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `audio`,
+//! (`ec.ml.nn`), `decoder` (`nn.DecoderLayer`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `qwen4` (`Qwen4`, a whole model in Rust), `audio`,
 //! `tokens` (`tokenizer`), `files` (`read_text`, `read_json`), `memory` (`scope`, `dispose`, `memory`), `library`
 //! (`require`), `convert` (arguments and typed arrays).
 //! docs/dev/JS-ML.md is the reference.
@@ -49,6 +49,7 @@ mod generate;
 mod library;
 mod memory;
 mod nn;
+mod qwen4;
 mod template;
 mod tensor;
 mod tokens;
@@ -70,6 +71,7 @@ use quickjs_oxide::engine::api::core::{
 
 use crate::ops::Sampler;
 
+pub use library::pin_libraries;
 pub use template::{chat_template, json_value};
 
 /// What a model script's `ec` may reach: the device it computes on, the directory its weight files must be in, and
@@ -84,6 +86,8 @@ pub struct MlEnv {
     /// Directories `ec.ml.require(name)` loads shared libraries from (a component's `ml/`), the first that has the
     /// file winning.
     pub lib_roots: Vec<PathBuf>,
+    /// Its engine's `ml@map-weights`: a GGUF's CPU tensors mapped from the file rather than copied.
+    pub map_weights: bool,
 }
 
 /// Where `ec.logger` writes.
@@ -97,6 +101,7 @@ impl MlEnv {
             device,
             logger: Arc::new(|_, _| {}),
             lib_roots: Vec::new(),
+            map_weights: true,
         }
     }
 }
@@ -117,29 +122,26 @@ pub type DeviceReport = Arc<dyn Fn(&Device) -> serde_json::Value + Send + Sync>;
 static DEVICE_REPORT: RwLock<Option<DeviceReport>> = RwLock::new(None);
 
 /// Replaces `ec.ml.devices()`'s answer for every runtime installed from now on, process-wide. Its entries keep the
-/// default's fields (`name`, `kind`, `default`, `compiles`: the framework's scripts warm a `compiles` device at load).
+/// default's fields (`name`, `kind`, `engine`, `default`).
 pub fn set_device_report(report: DeviceReport) {
     *DEVICE_REPORT.write().unwrap_or_else(PoisonError::into_inner) = Some(report);
 }
 
-/// The default device report: one entry per backend of the session's engine built in, the session's own marked
-/// `default`.
+/// The default device report: one entry per backend built in, the session's own marked `default`, each of the engine
+/// `candle`.
 fn device_report(device: &Device) -> serde_json::Value {
     if let Some(report) = DEVICE_REPORT.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
         return report(device);
     }
     let current = crate::device::device_name(device);
-    let engine = device.engine().to_string();
+    let engine = "candle";
     let built = crate::device::built_with();
-    let backends: &[(&str, bool)] = match device.engine() {
-        crate::tensor::Engine::Candle => &[("cpu", built.cpu), ("metal", built.metal), ("cuda", built.cuda)],
-        crate::tensor::Engine::Burn => &[
-            ("cpu", built.burn),
-            ("cuda", built.burn_cuda),
-            ("vulkan", built.burn_vulkan),
-            ("metal", built.burn_metal),
-        ],
-    };
+    let backends: &[(&str, bool)] = &[
+        ("cpu", built.cpu),
+        ("metal", built.metal),
+        ("cuda", built.cuda),
+        ("vulkan", built.vulkan),
+    ];
     let mut list = Vec::new();
     for &(name, on) in backends {
         if !on {
@@ -155,9 +157,7 @@ fn device_report(device: &Device) -> serde_json::Value {
             "kind": name,
             "engine": engine,
             "default": current == full,
-            "accelerate": name == "cpu" && built.accelerate && device.engine() == crate::tensor::Engine::Candle,
-            // Burn's GPUs compile their kernels at run time (a model warms its common shapes at load)
-            "compiles": name != "cpu" && device.engine() == crate::tensor::Engine::Burn,
+            "accelerate": name == "cpu" && built.accelerate,
         }));
     }
     // the session's own device when it is not the first of its kind (cuda:1): listed too, as the default
@@ -169,7 +169,6 @@ fn device_report(device: &Device) -> serde_json::Value {
             "engine": engine,
             "default": true,
             "accelerate": false,
-            "compiles": !device.is_cpu() && device.engine() == crate::tensor::Engine::Burn,
         }));
     }
     serde_json::Value::Array(list)
@@ -191,6 +190,9 @@ pub(crate) struct Protos {
     pub kv_cache: ObjectRef,
     pub sampler: ObjectRef,
     pub grammar: ObjectRef,
+    pub qwen4: ObjectRef,
+    pub qwen4_context: ObjectRef,
+    pub qwen4_parked: ObjectRef,
     /// `ec.ml.nn`'s classes by name, each inheriting `forward` from one base.
     pub modules: Vec<(&'static str, ObjectRef)>,
 }
@@ -443,6 +445,9 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
         kv_cache: new_proto(context)?,
         sampler: new_proto(context)?,
         grammar: new_proto(context)?,
+        qwen4: new_proto(context)?,
+        qwen4_context: new_proto(context)?,
+        qwen4_parked: new_proto(context)?,
         modules,
     };
     let global = context.global_object()?;
@@ -479,6 +484,7 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
     define(context, &ml_obj, "nn", Value::Object(nn_obj))?;
     weights::install(context, &ml, &ml_obj)?;
     generate::install(context, &ml, &ml_obj)?;
+    qwen4::install(context, &ml, &ml_obj)?;
     tokens::install(context, &ml, &ml_obj)?;
     files::install(context, &ml, &ml_obj)?;
     let audio_obj = context.new_object()?;

@@ -17,8 +17,8 @@ use moqui_lib::object::Value;
 use jiff::tz::TimeZone;
 
 use super::{
-    basic_convert, compare, convert_checked, format_currency, format_value, localize, localize_in, parse_timestamp,
-    server_time_zone, server_time_zone_name, time_zone,
+    add_period, basic_convert, compare, convert_checked, format_currency, format_value, localize, localize_in,
+    parse_timestamp, server_time_zone, server_time_zone_name, time_zone, PeriodUnit,
 };
 use crate::context::ExecutionContextFactory;
 
@@ -185,6 +185,26 @@ fn format_covers_numbers_dates_and_currency() {
 }
 
 #[test]
+fn a_chinese_session_prints_month_numbers_and_weeks_from_monday() {
+    let context = entity_context();
+    let _entered = context.enter();
+    crate::user::session::set_time_zone(Some("UTC"));
+    let march = Value::Timestamp("2024-03-05T14:07:09Z".parse().unwrap());
+    let sunday = Value::Timestamp("2023-12-31T12:00:00Z".parse().unwrap());
+    assert_eq!(format_value(&march, Some("EEE, d MMM")).unwrap(), "Tue, 5 Mar");
+    assert_eq!(format_value(&sunday, Some("Y-ww")).unwrap(), "2024-01");
+    crate::user::session::set_locale(Some("zh_CN"));
+    assert_eq!(format_value(&march, Some("EEE, d MMM")).unwrap(), "周二, 5 3月");
+    assert_eq!(format_value(&sunday, Some("Y-ww")).unwrap(), "2023-53");
+    crate::user::session::set_locale(None);
+    assert_eq!(
+        super::format_value_in(&march, Some("EEEE, MMMM d"), Some("zh-CN")).unwrap(),
+        "周二, 3月 5"
+    );
+    assert_eq!(format_value(&march, Some("EEE, d MMM")).unwrap(), "Tue, 5 Mar");
+}
+
+#[test]
 fn parse_by_pattern_number_by_locale_and_round_by_the_currency() {
     use std::str::FromStr;
     let context = ExecutionContextFactory::test_context();
@@ -239,6 +259,54 @@ fn the_request_locale_is_the_fallback_when_the_session_has_none() {
     crate::user::session::set_locale(Some("de"));
     assert_eq!(super::locale(), "de");
     crate::user::session::set_locale(None);
+}
+
+/// Account locale, else the request's `Accept-Language`, else the server locale `instance@default-locale` named at
+/// start, else `en_US`. The server locale is held on this thread.
+#[test]
+fn the_server_locale_is_the_fallback_when_the_session_and_the_request_have_none() {
+    let context = ExecutionContextFactory::test_context();
+    let _entered = context.enter();
+    let _web = crate::web::install(Default::default());
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            crate::user::session::set_locale(None);
+            crate::web::set_request_locale(None);
+        }
+    }
+    let _clear = Clear;
+    crate::user::session::set_locale(None);
+    crate::web::set_request_locale(None);
+
+    // `en_US` is the shipped default, so storing it does not change what another test reads. An empty name leaves it.
+    {
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *moqui_lib::sync::write(&super::SERVER_LOCALE) = self.0.take();
+            }
+        }
+        let _restore = Restore(moqui_lib::sync::read(&super::SERVER_LOCALE).clone());
+        super::init_server_locale("en-US");
+        assert_eq!(super::server_locale(), "en_US");
+        super::init_server_locale("");
+        assert_eq!(moqui_lib::sync::read(&super::SERVER_LOCALE).as_deref(), Some("en_US"));
+    }
+
+    super::with_server_locale("", || assert_eq!(super::locale(), "en_US"));
+    super::with_server_locale("zh-CN", || assert_eq!(super::locale(), "zh_CN"));
+    super::with_server_locale("zh", || {
+        assert_eq!(super::locale(), "zh");
+        crate::web::set_request_locale(Some("fr-CA,fr;q=0.8,en;q=0.5"));
+        assert_eq!(super::locale(), "fr_CA");
+        crate::user::session::set_locale(Some("de"));
+        assert_eq!(super::locale(), "de");
+        crate::web::set_request_locale(None);
+        assert_eq!(super::locale(), "de");
+    });
+    crate::user::session::set_locale(None);
+    assert_eq!(super::locale(), "en_US");
 }
 
 /// Timestamp text without an offset is read in the session time zone, Java's `ec.user.getTimeZone()`: the user's, else
@@ -534,8 +602,9 @@ fn brace_marks(text: &str) -> Vec<&str> {
     found
 }
 
-/// Simplified Chinese mirrors the Spanish keys: locale `zh` only, placeholders intact, and the
-/// mainland wording from the mr-l10n README.
+/// Simplified Chinese mirrors the Spanish keys (a place name spelled the same in Spanish is a key by its line in
+/// `data/es/unchanged-places.txt`): locale `zh` only, placeholders intact, and the mainland wording from the mr-l10n
+/// README.
 #[test]
 fn chinese_catalog_files_match_the_message_keys() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -681,6 +750,12 @@ fn chinese_catalog_files_match_the_message_keys() {
     assert_eq!(zh("Email"), Some("电子邮件"));
     assert_eq!(zh("Germany"), Some("德国"));
     assert_eq!(zh("United States"), Some("美国"));
+    assert_eq!(zh("China"), Some("中国"));
+    assert_eq!(zh("Hong Kong"), Some("中国香港"));
+    assert_eq!(zh("Macao"), Some("澳门特别行政区"));
+    assert_eq!(zh("HongKong"), Some("香港特别行政区"));
+    assert_eq!(zh("Anhui"), Some("安徽省"));
+    assert_eq!(zh("Georgia"), None);
     assert_eq!(zh("Mobile"), Some("手机"));
     let choice =
         "Value entered ({0}) could not be converted to a {1}{2,choice,0#|1# using format [}{3}{2,choice,0#|1#]}";
@@ -787,4 +862,106 @@ fn a_held_time_zone_answers_for_its_body_only() {
     // an unknown zone holds nothing
     let unknown = super::with_time_zone("Not/AZone", || super::time_zone().iana_name().map(str::to_string));
     assert_eq!(unknown, before);
+}
+
+// ===== add_period: exact units below a day, the calendar from a day up =====
+
+fn chicago() -> TimeZone {
+    TimeZone::get("America/Chicago").expect("zone")
+}
+fn stamp_at(text: &str, zone: &TimeZone) -> jiff::Timestamp {
+    let civil: jiff::civil::DateTime = text.parse().expect("civil");
+    civil.to_zoned_datetime(zone.clone()).expect("zoned").timestamp()
+}
+fn moved(stamp: jiff::Timestamp, amount: f64, unit: &str, zone: &TimeZone) -> jiff::Timestamp {
+    let unit = PeriodUnit::parse(unit).expect("unit");
+    match add_period(&Value::Timestamp(stamp), amount, unit, Some(zone)).expect("moved") {
+        Value::Timestamp(stamp) => stamp,
+        other => panic!("not a timestamp: {other:?}"),
+    }
+}
+fn wall(stamp: jiff::Timestamp, zone: &TimeZone) -> String {
+    stamp.to_zoned_datetime(zone.clone()).datetime().to_string()
+}
+
+#[test]
+fn a_day_keeps_the_wall_time_across_both_dst_changes() {
+    let zone = chicago();
+    // March 7, 2026 09:00 CST; the clocks go forward on March 8
+    let spring = stamp_at("2026-03-07T09:00", &zone);
+    let next = moved(spring, 1.0, "TF_day", &zone);
+    assert_eq!(wall(next, &zone), "2026-03-08T09:00:00");
+    assert_eq!(next.as_millisecond() - spring.as_millisecond(), 23 * 3_600_000);
+    // October 31, 2026 09:00 CDT; the clocks go back on November 1
+    let fall = stamp_at("2026-10-31T09:00", &zone);
+    let next = moved(fall, 1.0, "day", &zone);
+    assert_eq!(wall(next, &zone), "2026-11-01T09:00:00");
+    assert_eq!(next.as_millisecond() - fall.as_millisecond(), 25 * 3_600_000);
+    // a week back across the change keeps 09:00 too
+    assert_eq!(wall(moved(next, -1.0, "TF_wk", &zone), &zone), "2026-10-25T09:00:00");
+}
+
+#[test]
+fn exact_units_are_fixed_lengths_across_a_dst_change() {
+    let zone = chicago();
+    let before = stamp_at("2026-03-08T01:30", &zone);
+    let later = moved(before, 2.0, "TF_hr", &zone);
+    assert_eq!(later.as_millisecond() - before.as_millisecond(), 2 * 3_600_000);
+    // 01:30 CST and two hours is 04:30 CDT: the hour from 02:00 does not exist
+    assert_eq!(wall(later, &zone), "2026-03-08T04:30:00");
+    assert_eq!(moved(before, 90.0, "TF_min", &zone).as_millisecond() - before.as_millisecond(), 5_400_000);
+}
+
+#[test]
+fn months_and_years_keep_the_day_or_take_the_last_of_a_shorter_month() {
+    let zone = chicago();
+    let end_of_january = stamp_at("2026-01-31T10:00", &zone);
+    assert_eq!(wall(moved(end_of_january, 1.0, "TF_mon", &zone), &zone), "2026-02-28T10:00:00");
+    assert_eq!(wall(moved(end_of_january, 3.0, "month", &zone), &zone), "2026-04-30T10:00:00");
+    let leap_day = stamp_at("2028-02-29T10:00", &zone);
+    assert_eq!(wall(moved(leap_day, 1.0, "TF_yr", &zone), &zone), "2029-02-28T10:00:00");
+    // across the March change a month still keeps 10:00
+    let february = stamp_at("2026-02-15T10:00", &zone);
+    assert_eq!(wall(moved(february, 1.0, "TF_mon", &zone), &zone), "2026-03-15T10:00:00");
+}
+
+#[test]
+fn a_fraction_of_a_day_is_exact_after_its_whole_days() {
+    let zone = chicago();
+    let start = stamp_at("2026-03-07T09:00", &zone);
+    // two calendar days to March 9 09:00 CDT, then twelve hours
+    assert_eq!(wall(moved(start, 2.5, "TF_day", &zone), &zone), "2026-03-09T21:00:00");
+    assert_eq!(wall(moved(start, -0.5, "TF_day", &zone), &zone), "2026-03-06T21:00:00");
+}
+
+#[test]
+fn a_date_moves_as_a_date_with_no_zone() {
+    let unit = |name: &str| PeriodUnit::parse(name).expect("unit");
+    let text = |value: Value| match value {
+        Value::String(text) => text,
+        other => panic!("not text: {other:?}"),
+    };
+    assert_eq!(text(add_period(&Value::string("2026-12-13"), 12.0, unit("TF_day"), None).expect("date")), "2026-12-25");
+    assert_eq!(text(add_period(&Value::string("2026-01-31"), 1.0, unit("TF_mon"), None).expect("date")), "2026-02-28");
+    assert_eq!(text(add_period(&Value::string("2026-03-02"), -1.0, unit("TF_wk"), None).expect("date")), "2026-02-23");
+    let date: jiff::civil::Date = "2026-12-31".parse().expect("date");
+    match add_period(&Value::Date(date), 1.0, unit("TF_yr"), None).expect("date") {
+        Value::Date(date) => assert_eq!(date.to_string(), "2027-12-31"),
+        other => panic!("not a date: {other:?}"),
+    }
+    assert!(matches!(add_period(&Value::Null, 1.0, unit("TF_day"), None), Ok(Value::Null)));
+}
+
+#[test]
+fn a_period_refuses_what_it_cannot_count() {
+    let zone = chicago();
+    let start = Value::Timestamp(stamp_at("2026-01-31T10:00", &zone));
+    let month = PeriodUnit::parse("TF_mon").expect("unit");
+    assert!(add_period(&start, 1.5, month, Some(&zone)).is_err());
+    assert!(add_period(&start, f64::NAN, month, Some(&zone)).is_err());
+    assert!(PeriodUnit::parse("TF_fortnight").is_none());
+    let hour = PeriodUnit::parse("TF_hr").expect("unit");
+    assert!(add_period(&Value::string("2026-01-31"), 2.0, hour, None).is_err());
+    assert!(add_period(&Value::string("2026-01-31"), 1.5, PeriodUnit::Day, None).is_err());
+    assert!(add_period(&Value::string("not a time"), 1.0, PeriodUnit::Day, Some(&zone)).is_err());
 }

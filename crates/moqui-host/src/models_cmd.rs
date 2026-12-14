@@ -136,7 +136,7 @@ mod built_in {
     /// to (Metal's on a Mac) is started and asked here; `None` when it does not answer, said on standard error with
     /// `instead`.
     fn chosen_with_hello(settings: &MlSettings, instead: &str) -> remote::Chosen {
-        let mut chosen = remote::choose(&settings.helper, settings.engine_choice());
+        let mut chosen = remote::choose(&settings.helper);
         if chosen.hello.is_none() {
             match remote::probe(&chosen.program) {
                 Ok(hello) => chosen.hello = Some(hello),
@@ -145,6 +145,10 @@ mod built_in {
                     chosen.program
                 ),
             }
+        }
+        // a GPU that is not discrete as its probe against the CPU decided, which a hello does not say
+        if let Some(hello) = chosen.hello.as_mut() {
+            remote::take_recorded_probes(hello, &settings.models_location.join(".kernels"));
         }
         chosen
     }
@@ -225,10 +229,14 @@ mod built_in {
                 DeviceKind::Cpu => return None,
                 kind => kind,
             };
+            // auto passes over an integrated GPU unless it won its probe against the CPU (the record's, taken above),
+            // as the helper's own auto does
             hello.devices.iter().find(|d| {
-                d.kind
-                    .known()
-                    .is_some_and(|k| k != DeviceKind::Cpu && (kind == DeviceKind::Auto || k == kind))
+                d.kind.known().is_some_and(|k| {
+                    k != DeviceKind::Cpu
+                        && (k == kind
+                            || (kind == DeviceKind::Auto && (d.integrated != Some(true) || d.beats_cpu == Some(true))))
+                })
             })
         });
         let mut out =
@@ -259,10 +267,7 @@ mod built_in {
                     format!("{} ({devices})", m.id)
                 })
                 .collect();
-            let config = models.settings.engine_config();
-            let hello = chosen.hello.as_ref();
-            let engine_of = |kind| remote::engine_on(&config, None, kind, hello);
-            let here = match engine::family_choice(&members, &models.store, &engine_of, gpu) {
+            let here = match engine::family_choice(&members, &models.store, gpu) {
                 Some((entry, device)) => format!("{} on {}", entry.id, device.name()),
                 None => "none (no variant is downloaded)".to_string(),
             };
