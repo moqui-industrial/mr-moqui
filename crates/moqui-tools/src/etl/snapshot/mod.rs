@@ -15,23 +15,31 @@
 //! Offline ordered snapshot imports. Register no service or web endpoint for these capabilities.
 //! Persist IDs before touching the target. A target commit can be replayed before its checkpoint.
 
-pub mod classifications;
-pub mod content;
-pub mod events;
-pub mod grants;
-pub mod invoices;
+mod audit;
+mod classifications;
+mod content;
+mod events;
+mod files;
+mod grants;
+mod invoices;
 mod journal;
-pub mod marketing;
-pub mod notes;
-pub mod orders;
-pub mod owners;
-pub mod party_points;
-pub mod payments;
-pub mod people;
-pub mod periods;
-pub mod proof;
+mod marketing;
+mod notes;
+mod orders;
+mod overlap;
+mod owners;
+mod party_points;
+mod payments;
+mod people;
+mod periods;
+mod prices;
+mod proof;
+mod registry;
+mod sequences;
+mod shared;
 pub mod source;
 mod writer;
+mod zone;
 
 use moqui_lib::{
     error::Error,
@@ -41,8 +49,10 @@ use rusqlite::params;
 
 pub use journal::Journal;
 use journal::{db, decode, encode};
+pub use registry::{Inputs, Prepared, SetDef, SetOption, SETS};
 use source::{SnapshotSource, Table, MAX_PAGE_SIZE};
 pub use writer::{audit_secret, java_secret, EntityTarget};
+pub use zone::check_time_zone;
 
 #[derive(Clone, Debug)]
 pub struct Mapping {
@@ -76,7 +86,7 @@ pub enum Outcome {
 }
 
 /// A mapper is trusted product code. The set manifest binds each named mapping to its input key and output role.
-/// Bump the manifest revision for every transformation change.
+/// Bump the set's revision in the registry for every transformation change.
 pub trait Mapper {
     /// Inspect a frozen projection before the first write, including when resuming after a page.
     fn preflight(
@@ -87,6 +97,16 @@ pub trait Mapper {
         _limit: usize,
     ) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// How many of a mapping's rows to read at once, at most `limit`. Fewer where a row has no bound on its size.
+    fn page_limit(&self, _mapping: &Mapping, limit: usize) -> usize {
+        limit
+    }
+
+    /// What the operator is told of the whole source after a run, beside the counts of the outcomes.
+    fn remarks(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Reconcile many-to-one references only after their surviving rows have committed.
@@ -101,6 +121,40 @@ pub trait Mapper {
         assigned: Option<&[Value]>,
         journal: &Journal,
     ) -> Result<Outcome, Error>;
+}
+
+impl<M: Mapper + ?Sized> Mapper for Box<M> {
+    fn preflight(
+        &mut self,
+        mappings: &[Mapping],
+        source: &mut dyn SnapshotSource,
+        journal: &mut Journal,
+        limit: usize,
+    ) -> Result<(), Error> {
+        (**self).preflight(mappings, source, journal, limit)
+    }
+
+    fn remarks(&self) -> Vec<String> {
+        (**self).remarks()
+    }
+
+    fn page_limit(&self, mapping: &Mapping, limit: usize) -> usize {
+        (**self).page_limit(mapping, limit)
+    }
+
+    fn finish(&mut self, mapping: &Mapping, journal: &mut Journal) -> Result<(), Error> {
+        (**self).finish(mapping, journal)
+    }
+
+    fn project(
+        &mut self,
+        mapping: &Mapping,
+        source: &ValueMap,
+        assigned: Option<&[Value]>,
+        journal: &Journal,
+    ) -> Result<Outcome, Error> {
+        (**self).project(mapping, source, assigned, journal)
+    }
 }
 
 pub struct Write {
@@ -143,6 +197,7 @@ pub fn run(
     }
     mapper.preflight(&mappings, source, journal, limit)?;
     for m in &mappings {
+        let limit = mapper.page_limit(m, limit);
         let mut cursor = journal.position(m)?;
         // Walk earlier exceptions once in bounded pages, including failures behind a successful checkpoint.
         // Pending pages are replayed by the ordinary keyset scan, never skipped.

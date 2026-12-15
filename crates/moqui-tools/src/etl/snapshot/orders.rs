@@ -15,14 +15,16 @@
 //! Reconstruct orders from seller evidence and preserve the original part and line keys.
 //! The receiving seller retains the order ID. An order for one vendor is never combined
 //! with another order, even if every shipment and payment reference matches.
-use super::{owners::table, proof::project_columns, Journal, Mapper, Mapping, Outcome, Set, SnapshotSource, Table};
+use super::{
+    shared::{digest, project_columns, table, text, Pages},
+    Journal, Mapper, Mapping, Outcome, SnapshotSource, Table,
+};
+use moqui_core::l10n::iso_minor_digits;
 use moqui_lib::{
-    codec::hex_encode,
     error::Error,
     object::{Value, ValueMap},
 };
-use rust_decimal::Decimal;
-use sha2::{Digest, Sha256};
+use rust_decimal::{Decimal, RoundingStrategy};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HEADER: &str = "mantle.order.OrderHeader";
@@ -59,7 +61,7 @@ pub(super) fn evidence() -> Vec<Table> {
         table("party_role","party_id role_type_id",""),
         table("uom","uom_id","fraction_digits"),
         table("product_store","product_store_id","organization_party_id"),
-        table("payment","payment_id","order_id order_part_seq_id order_item_seq_id from_party_id to_party_id amount_uom_id refund_for_payment_id"),
+        table("payment","payment_id","order_id order_part_seq_id order_item_seq_id from_party_id to_party_id amount_uom_id refund_for_payment_id status_id amount"),
         table("invoice","invoice_id","from_party_id"),
         table("shipment","shipment_id","from_party_id to_party_id"),
         table("shipment_route_segment","shipment_id shipment_route_segment_seq_id","origin_facility_id destination_facility_id"),
@@ -69,13 +71,10 @@ pub(super) fn evidence() -> Vec<Table> {
         table("asset_receipt","asset_receipt_id","asset_id shipment_id shipment_item_source_id"),
         table("order_header","order_id","currency_uom_id product_store_id grand_total"),
         table("order_part","order_id order_part_seq_id","vendor_party_id customer_party_id parent_part_seq_id"),
-        table("order_item","order_id order_item_seq_id","order_part_seq_id parent_item_seq_id item_type_enum_id quantity quantity_cancelled selected_amount unit_amount amount_already_included"),
+        table("order_item","order_id order_item_seq_id","order_part_seq_id parent_item_seq_id item_type_enum_id quantity selected_amount unit_amount"),
     ]
 }
 
-fn text(v: &ValueMap, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned()
-}
 fn number(v: &ValueMap, k: &str) -> Option<Decimal> {
     v.get(k).and_then(Value::as_decimal)
 }
@@ -87,12 +86,7 @@ fn value(s: &str) -> Value {
     }
 }
 fn order_id(id: &str, seller: &str) -> String {
-    let hash = Sha256::new()
-        .chain_update(id.as_bytes())
-        .chain_update([0])
-        .chain_update(seller.as_bytes())
-        .finalize();
-    format!("JAVA_SO_{}", hex_encode(&hash[..16]))
+    format!("JAVA_SO_{:.32}", digest(&[id, "\0", seller]))
 }
 
 #[derive(Default)]
@@ -111,9 +105,15 @@ struct Line {
     amount: Decimal,
     eligible: bool,
     charge: bool,
-    basis: Decimal,
     // Original line key, once for each target order. A part-specific allocation always wins.
     shares: Vec<(usize, Decimal)>,
+}
+/// A payment for a whole order, as evidence of who collected for it.
+struct Collected {
+    id: String,
+    payee: (String, String, String),
+    refunded: bool,
+    amount: Option<Decimal>,
 }
 #[derive(Default)]
 struct Order {
@@ -122,6 +122,8 @@ struct Order {
     total: Option<Decimal>,
     parts: BTreeMap<String, (String, String, String)>,
     items: BTreeMap<String, Line>,
+    collected: Vec<Collected>,
+    /// Payee, payer and currency of the payments that say who collected ([`Order::settle_payees`]).
     payees: BTreeSet<(String, String, String)>,
     books: Vec<Book>,
     part_book: BTreeMap<String, usize>,
@@ -163,7 +165,33 @@ pub(super) fn shares(amount: Decimal, weights: &[Decimal], digits: u32) -> Check
     let divisor = if amount.is_sign_negative() { -scale } else { scale };
     Ok(whole.into_iter().map(|v| v / divisor).collect())
 }
+/// Java's `setScale` and `roundCurrency`: a half goes away from zero.
+fn half_up(amount: Decimal, digits: u32) -> Decimal {
+    amount.round_dp_with_strategy(digits, RoundingStrategy::MidpointAwayFromZero)
+}
+/// Java's `get#OrderItemTotal`: quantity by selected amount by unit amount, to 2 digits in any currency. A cancel takes
+/// its quantity off `quantity` too, and an amount already included in the price (VAT) is in the line as it stands, so
+/// neither is taken off again. `None` past the decimal's range.
+fn line_total(row: &ValueMap) -> Option<Decimal> {
+    let selected = number(row, "selected_amount")
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Decimal::ONE);
+    let quantity = number(row, "quantity").unwrap_or(Decimal::ONE);
+    let unit = number(row, "unit_amount").unwrap_or_default();
+    let total = quantity.checked_mul(selected)?.checked_mul(unit)?;
+    Some(half_up(total, 2))
+}
 impl Order {
+    /// Who collected: the payees of the live payments. One refunded in full says so only when nothing live does.
+    fn settle_payees(&mut self, refunds: &BTreeMap<String, Decimal>) {
+        let refunded = |p: &Collected| {
+            let back = refunds.get(&p.id).copied().unwrap_or_default();
+            p.refunded || p.amount.is_some_and(|amount| back > Decimal::ZERO && back >= amount)
+        };
+        let (refunded, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.collected).into_iter().partition(refunded);
+        let evidence = if live.is_empty() { refunded } else { live };
+        self.payees = evidence.into_iter().map(|p| p.payee).collect();
+    }
     fn assign(&mut self, id: &str, proof: &Evidence) -> Check<()> {
         let internal = |s: &str| proof.internal.contains(s);
         let mut customer = None;
@@ -251,6 +279,7 @@ impl Order {
             }
         }
         let mut weights = vec![Decimal::ZERO; self.books.len()];
+        let mut parts: BTreeMap<(usize, String), Decimal> = BTreeMap::new();
         for line in self.items.values_mut() {
             if line.part.is_empty() && self.books.len() > 1 {
                 continue;
@@ -266,21 +295,26 @@ impl Order {
             } else {
                 line.part.clone()
             };
-            let held = self.part_totals.entry(part).or_default();
+            let held = parts.entry((i, part)).or_default();
             *held = sum([*held, line.amount].into_iter())?;
             if line.eligible {
-                weights[i] = sum([weights[i], line.basis].into_iter())?;
+                weights[i] = sum([weights[i], line.amount].into_iter())?;
             }
-            self.books[i].total = sum([self.books[i].total, line.amount].into_iter())?;
             if !line.charge {
                 self.books[i].subtotal = sum([self.books[i].subtotal, line.amount].into_iter())?;
             }
+        }
+        // Java's update#OrderPartTotal rounds each part to the currency, and the order is the sum of its parts.
+        let digits = proof.currency_digits(&self.currency)?;
+        for ((i, part), total) in parts {
+            let total = half_up(total, digits);
+            self.books[i].total = sum([self.books[i].total, total].into_iter())?;
+            self.part_totals.insert(part, total);
         }
         for line in self.items.values_mut().filter(|r| r.shares.is_empty()) {
             if !line.charge || !line.parent.is_empty() {
                 return Err("order_line_ambiguous");
             }
-            let digits = *proof.digits.get(&self.currency).ok_or("currency_precision_unknown")?;
             for (i, amount) in shares(line.amount, &weights, digits)?.into_iter().enumerate() {
                 if !weights[i].is_zero() {
                     line.shares.push((i, amount));
@@ -370,6 +404,15 @@ struct Movement {
 }
 
 impl Evidence {
+    /// The digits of a currency as Java's `roundCurrency` has them: its `Uom`'s, which Java's own data leaves empty, else
+    /// the ISO currency's.
+    fn currency_digits(&self, currency: &str) -> Check<u32> {
+        match self.digits.get(currency) {
+            Some(digits) => Ok(*digits),
+            None => u32::try_from(iso_minor_digits(currency)).map_err(|_| "currency_precision_unknown"),
+        }
+    }
+
     fn facility<'a>(&'a self, mut id: &'a str) -> Check<Option<&'a String>> {
         let mut seen = BTreeSet::new();
         while !id.is_empty() {
@@ -428,18 +471,13 @@ impl Orders {
     pub(super) fn load(source: &mut dyn SnapshotSource, limit: usize) -> Result<Self, Error> {
         let mut plan = Self::default();
         let p = &mut plan.proof;
+        let mut refunds: BTreeMap<String, Decimal> = BTreeMap::new();
         for t in evidence() {
             let t = source.table("public", &t.name, &t.columns, &t.key)?;
-            let mut cursor = None;
-            loop {
-                let rows = source.page(&t, cursor.as_deref(), limit)?;
-                let Some(last) = rows.last() else { break };
-                let next = t.key(last)?;
-                if rows.len() > limit || cursor.as_ref() == Some(&next) {
-                    return Err(Error::new("Order projection did not advance"));
-                }
-                for row in rows {
-                    let f = |k| text(&row, k);
+            let mut pages = Pages::new(&t, limit);
+            while let Some(page) = pages.next(source)? {
+                for row in page {
+                    let f = |k| text(&row, k).to_owned();
                     match t.name.as_str() {
                         "party_role" => {
                             if f("role_type_id") == "OrgInternal" {
@@ -493,16 +531,25 @@ impl Orders {
                                 .or_insert((f("origin_facility_id"), end));
                         }
                         "payment" => {
-                            if !f("order_id").is_empty()
+                            // a payment that moved nothing is no evidence of who collected, or of a refund
+                            if matches!(text(&row, "status_id"), "PmntDeclined" | "PmntVoid" | "PmntCancelled") {
+                                continue;
+                            }
+                            let amount = number(&row, "amount");
+                            let original = f("refund_for_payment_id");
+                            if !original.is_empty() {
+                                let back = refunds.entry(original).or_default();
+                                *back = back.saturating_add(amount.unwrap_or_default());
+                            } else if !f("order_id").is_empty()
                                 && f("order_part_seq_id").is_empty()
                                 && f("order_item_seq_id").is_empty()
-                                && f("refund_for_payment_id").is_empty()
                             {
-                                plan.orders.entry(f("order_id")).or_default().payees.insert((
-                                    f("to_party_id"),
-                                    f("from_party_id"),
-                                    f("amount_uom_id"),
-                                ));
+                                plan.orders.entry(f("order_id")).or_default().collected.push(Collected {
+                                    id: f("payment_id"),
+                                    payee: (f("to_party_id"), f("from_party_id"), f("amount_uom_id")),
+                                    refunded: text(&row, "status_id") == "PmntRefunded",
+                                    amount,
+                                });
                             }
                         }
                         "order_header" => {
@@ -518,19 +565,8 @@ impl Orders {
                             );
                         }
                         "order_item" => {
-                            let unit = number(&row, "unit_amount").unwrap_or_default();
-                            let selected = number(&row, "selected_amount")
-                                .filter(|d| !d.is_zero())
-                                .unwrap_or(Decimal::ONE);
-                            let included = number(&row, "amount_already_included").unwrap_or_default();
                             // a line past the decimal's range fails its own order, never the projection of the others
-                            let Some((amount, net)) = number(&row, "quantity")
-                                .unwrap_or(Decimal::ONE)
-                                .checked_sub(number(&row, "quantity_cancelled").unwrap_or_default())
-                                .and_then(|qty| unit.checked_mul(qty))
-                                .and_then(|v| v.checked_mul(selected))
-                                .and_then(|amount| Some((amount, amount.checked_sub(included)?)))
-                            else {
+                            let Some(amount) = line_total(&row) else {
                                 plan.orders.entry(f("order_id")).or_default().overflow = true;
                                 continue;
                             };
@@ -558,10 +594,9 @@ impl Orders {
                             let line = Line {
                                 part: f("order_part_seq_id"),
                                 parent: f("parent_item_seq_id"),
-                                amount: net,
+                                amount,
                                 eligible,
                                 charge,
-                                basis: amount,
                                 shares: vec![],
                             };
                             plan.orders
@@ -573,10 +608,10 @@ impl Orders {
                         _ => unreachable!(),
                     }
                 }
-                cursor = Some(next);
             }
         }
         for (id, order) in &mut plan.orders {
+            order.settle_payees(&refunds);
             order.error = if order.overflow {
                 Some("order_amount_overflow")
             } else {
@@ -588,10 +623,10 @@ impl Orders {
 
     fn source(&self, source: &ValueMap, row: &mut ValueMap, part: &str, vendor: &str) -> Check<()> {
         let shipment = text(source, "shipment_id");
-        let Some((from, to)) = self.proof.endpoints.get(&shipment) else {
+        let Some((from, to)) = self.proof.endpoints.get(shipment) else {
             return Err("shipment_unknown");
         };
-        let route = self.proof.routes.get(&shipment);
+        let route = self.proof.routes.get(shipment);
         let org = |party: &String| self.proof.internal.get(party).cloned().unwrap_or_default();
         let operator = |facility: Option<&String>, fallback: &String| -> Check<String> {
             if let Some(id) = facility.filter(|s| !s.is_empty()) {
@@ -603,7 +638,7 @@ impl Orders {
         let receipt = operator(route.map(|p| &p.1), to)?;
         let owner = self
             .proof
-            .stock_owner(&text(source, "shipment_item_source_id"), &shipment)?
+            .stock_owner(text(source, "shipment_item_source_id"), shipment)?
             .cloned()
             .or_else(|| self.proof.internal.get(vendor).cloned())
             .unwrap_or_else(|| {
@@ -625,7 +660,7 @@ impl Orders {
     }
 }
 
-pub fn prepare(snapshot: &str, source: &mut dyn SnapshotSource, limit: usize) -> Result<(Set, impl Mapper), Error> {
+pub(super) fn prepare(source: &mut dyn SnapshotSource, limit: usize) -> Result<(Vec<Mapping>, Orders), Error> {
     let plan = Orders::load(source, limit)?;
     let mut mappings = vec![];
     let width = plan
@@ -651,14 +686,7 @@ pub fn prepare(snapshot: &str, source: &mut dyn SnapshotSource, limit: usize) ->
             });
         }
     }
-    Ok((
-        Set {
-            snapshot: snapshot.into(),
-            revision: "java-orders-1".into(),
-            mappings,
-        },
-        plan,
-    ))
+    Ok((mappings, plan))
 }
 fn stamp(row: &mut ValueMap, b: &Book) {
     row.insert("organizationPartyId".into(), value(&b.owner));
@@ -677,7 +705,7 @@ impl Mapper for Orders {
         let id = text(source, "order_id");
         let part = text(source, "order_part_seq_id");
         let item = text(source, "order_item_seq_id");
-        let Some(order) = self.orders.get(&id) else {
+        let Some(order) = self.orders.get(id) else {
             return Ok(if id.is_empty() {
                 Outcome::Excluded("not_order_linked")
             } else {
@@ -702,7 +730,7 @@ impl Mapper for Orders {
                     row.insert("remainingSubTotal".into(), Value::Decimal(book.subtotal));
                 }
                 if slot > 0 {
-                    row.insert("leadOrderId".into(), value(&id));
+                    row.insert("leadOrderId".into(), value(id));
                     for field in [
                         "displayId",
                         "externalId",
@@ -726,7 +754,7 @@ impl Mapper for Orders {
                 slot
             }
             ITEM => {
-                let line = &order.items[&item];
+                let line = &order.items[item];
                 let Some(&(i, amount)) = line.shares.get(slot) else {
                     return Ok(Outcome::Excluded("no_allocation"));
                 };
@@ -746,26 +774,27 @@ impl Mapper for Orders {
                     let issuer = self
                         .proof
                         .invoices
-                        .get(&text(source, "invoice_id"))
+                        .get(text(source, "invoice_id"))
                         .cloned()
                         .unwrap_or_default();
-                    order.billed(&item, &issuer)
+                    order.billed(item, &issuer)
                 } else {
-                    order.locate(&item, &part)
+                    order.locate(item, part)
                 };
                 let i = match located {
                     Ok(i) => i,
                     Err(reason) => return Ok(Outcome::Failed(reason)),
                 };
-                if matches!(m.name.as_str(), "order_part" | "order_content") {
+                // a shipment line has its own two organizations, set below
+                if m.name != "shipment_item_source" {
                     stamp(&mut row, &order.books[i]);
                 }
                 if m.name == "order_part" && order.books.len() > 1 {
-                    let total = order.part_totals.get(&part).copied().unwrap_or_default();
+                    let total = order.part_totals.get(part).copied().unwrap_or_default();
                     row.insert("partTotal".into(), Value::Decimal(total));
                 }
                 if m.name == "shipment_item_source" {
-                    let p = match order.items.get(&item) {
+                    let p = match order.items.get(item) {
                         Some(line) if !line.part.is_empty() => &line.part,
                         _ if order.parts.len() == 1 => &order.books[i].part,
                         _ => return Ok(Outcome::Failed("shipment_part_unknown")),
@@ -786,7 +815,7 @@ impl Mapper for Orders {
             } else {
                 format!("order_header_seller_{}", index + 1)
             };
-            let parent = vec![value(&id)];
+            let parent = vec![value(id)];
             if journal.resolve(&name, &parent)?.is_none() {
                 return Ok(Outcome::Blocked {
                     mapping: name,
@@ -810,12 +839,11 @@ struct Routed<M> {
     plan: Orders,
     payments: bool,
 }
-pub fn routed<M: Mapper>(
-    mut set: Set,
-    base: M,
+pub(super) fn routed<M: Mapper>(
+    (mut mappings, base): (Vec<Mapping>, M),
     source: &mut dyn SnapshotSource,
     limit: usize,
-) -> Result<(Set, impl Mapper), Error> {
+) -> Result<(Vec<Mapping>, impl Mapper), Error> {
     let header = table("order_header", "order_id", "");
     let t = source.table("public", &header.name, &header.columns, &header.key)?;
     let plan = if source.count(&t)? == 0 {
@@ -823,45 +851,53 @@ pub fn routed<M: Mapper>(
     } else {
         Orders::load(source, limit)?
     };
-    let payments = set.mappings.iter().any(|m| m.name == "payment");
+    let payments = mappings.iter().any(|m| m.name == "payment");
     if payments {
-        let side = set
-            .mappings
+        let side = mappings
             .iter()
             .find(|m| m.name == "payment_in")
             .ok_or_else(|| Error::new("Missing payment receipt mapping"))?
             .clone();
         for slot in 1..plan.orders.values().map(|o| o.books.len()).max().unwrap_or_default() {
-            set.mappings.push(Mapping {
+            mappings.push(Mapping {
                 name: format!("payment_seller_{}", slot + 1),
                 role: slot.to_string(),
                 ..side.clone()
             });
         }
     }
-    set.revision.push_str("-seller-1");
-    Ok((set, Routed { base, plan, payments }))
+    Ok((mappings, Routed { base, plan, payments }))
 }
 
 impl Orders {
+    /// Whether a payment is one for the orders of several sellers (`isGroupPayment`).
+    fn shares(&self, payment: &ValueMap) -> bool {
+        ["order_part_seq_id", "order_item_seq_id", "refund_for_payment_id"]
+            .iter()
+            .all(|name| text(payment, name).is_empty())
+            && self
+                .orders
+                .get(text(payment, "order_id"))
+                .is_some_and(|order| order.books.len() > 1)
+    }
     fn route(&self, source: &ValueMap, row: &mut ValueMap, payment: bool) -> Check<()> {
         let id = text(source, "order_id");
         if id.is_empty() {
             return Ok(());
         }
-        let order = self.orders.get(&id).ok_or("order_unknown")?;
+        let order = self.orders.get(id).ok_or("order_unknown")?;
         if let Some(reason) = order.error {
             return Err(reason);
         }
         let part = text(source, "order_part_seq_id");
         let item = text(source, "order_item_seq_id");
         if payment && part.is_empty() && item.is_empty() && order.books.len() > 1 {
-            if text(source, "refund_for_payment_id").is_empty() {
+            if self.shares(source) {
                 row.insert("isGroupPayment".into(), value("Y"));
             }
             return Ok(());
         }
-        let index = order.locate(&item, &part)?;
+        let index = order.locate(item, part)?;
         row.insert("orderId".into(), value(&order.books[index].id));
         Ok(())
     }
@@ -987,7 +1023,7 @@ impl<M: Mapper> Mapper for Routed<M> {
             while let Some(r) = apps.next().map_err(super::db)? {
                 let app = Value::string(r.get::<_, String>(0).map_err(super::db)?);
                 let invoice: String = r.get(1).map_err(super::db)?;
-                if let Ok(Some((b, i))) = self.plan.billing(j, &text(source, "payment_id"), &invoice)? {
+                if let Ok(Some((b, i))) = self.plan.billing(j, text(source, "payment_id"), &invoice)? {
                     if i != slot {
                         continue;
                     }
@@ -998,6 +1034,7 @@ impl<M: Mapper> Mapper for Routed<M> {
                         });
                         continue;
                     }
+                    // no leg role or method: the money came to the lead, and this book only has its share
                     let key = vec![payment.clone(), value(&b.owner), value("receivable")];
                     let mut row: ValueMap = ["paymentId", "organizationPartyId", "direction"]
                         .map(String::from)
@@ -1013,6 +1050,30 @@ impl<M: Mapper> Mapper for Routed<M> {
         }
         let mut outcome = self.base.project(m, source, assigned, j)?;
         if let Outcome::Write { row, .. } = &mut outcome {
+            // A shared payment taken through a gateway moves once for each capture, and the captures are not imported.
+            // With none it has no movement yet; one that Java collected is reported, never given its whole amount.
+            if m.entity == super::payments::LEG
+                && self.plan.shares(source)
+                && !text(source, "payment_gateway_config_id").is_empty()
+            {
+                let untaken = [
+                    "PmntProposed",
+                    "PmntPromised",
+                    "PmntAuthorized",
+                    "PmntDeclined",
+                    "PmntCancelled",
+                    "PmntVoid",
+                ];
+                let taken = !untaken.contains(&text(source, "status_id"))
+                    || row.contains_key("acctgTransId")
+                    || row.contains_key("paymentMethodFileId")
+                    || row["reconcileStatusId"].as_str() != Some("PmtrNot");
+                return Ok(if taken {
+                    Outcome::Failed("shared_capture_not_imported")
+                } else {
+                    Outcome::Excluded("shared_payment_not_captured")
+                });
+            }
             if row.contains_key("orderId") {
                 if let Err(reason) = self.plan.route(source, row, m.name == "payment") {
                     return Ok(Outcome::Failed(reason));
@@ -1022,7 +1083,7 @@ impl<M: Mapper> Mapper for Routed<M> {
             {
                 match self
                     .plan
-                    .billing(j, &text(source, "payment_id"), &text(source, "invoice_id"))?
+                    .billing(j, text(source, "payment_id"), text(source, "invoice_id"))?
                 {
                     Ok(Some((b, _))) => {
                         row.insert("sellerOrderId".into(), value(&b.id));

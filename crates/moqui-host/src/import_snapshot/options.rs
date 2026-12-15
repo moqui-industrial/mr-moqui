@@ -22,13 +22,27 @@ use std::path::{Path, PathBuf};
 use moqui_core::driver::ConfDb;
 use moqui_core::entity::crypto::CryptConfig;
 use moqui_lib::error::Error;
+use moqui_tools::etl::snapshot::{source::MAX_PAGE_SIZE, SetDef, SetOption};
 use serde_json::Value;
 use zeroize::Zeroizing;
+
+/// UTC and its other names in the time zone database.
+const UTC: [&str; 8] = [
+    "UTC",
+    "Etc/UTC",
+    "Etc/UCT",
+    "Etc/Universal",
+    "Etc/Zulu",
+    "UCT",
+    "Universal",
+    "Zulu",
+];
 
 pub(super) struct Options {
     pub content_index: Option<PathBuf>,
     pub owner_as_of: Option<i64>,
-    pub set: String,
+    pub key_maps: Option<PathBuf>,
+    pub set: &'static SetDef,
     pub snapshot: String,
     pub source: PathBuf,
     pub journal: PathBuf,
@@ -57,68 +71,45 @@ pub(super) fn parse(args: &[String]) -> Result<Options, Error> {
         }
     }
     let mut take = |name: &str| flags.remove(name).map(str::to_string).ok_or_else(usage);
-    let set = take("--set")?;
+    let name = take("--set")?;
+    let set = crate::import_sets::sets()
+        .find(|set| set.name == name)
+        .ok_or_else(usage)?;
     let source = PathBuf::from(take("--source")?);
     let snapshot = take("--snapshot")?;
     let journal = PathBuf::from(take("--journal")?);
     let operator = take("--operator")?;
-    let owner_as_of = if set == "java-owners" {
-        Some(
-            take("--owner-as-of")?
-                .parse::<i64>()
-                .ok()
-                .and_then(|ms| ms.checked_mul(1000))
-                .ok_or_else(usage)?,
-        )
-    } else {
-        None
-    };
-    let content_index = if set == "java-content" {
-        flags.remove("--content-index").map(PathBuf::from)
-    } else {
-        None
-    };
+    let (mut owner_as_of, mut content_index, mut key_maps) = (None, None, None);
+    // an option of another set stays in `flags`, which refuses it below
+    for &option in set.options {
+        let value = flags.remove(option.flag());
+        if value.is_none() && option.required() {
+            return Err(usage());
+        }
+        match option {
+            SetOption::OwnerAsOf => {
+                let millis = value.map(|ms| {
+                    ms.parse::<i64>()
+                        .ok()
+                        .and_then(|ms| ms.checked_mul(1000))
+                        .ok_or_else(usage)
+                });
+                owner_as_of = millis.transpose()?;
+            }
+            SetOption::ContentIndex => content_index = value.map(PathBuf::from),
+            SetOption::KeyMaps => key_maps = value.map(PathBuf::from),
+        }
+    }
     let number = |value: &str| value.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(usage);
     let page_size = number(flags.remove("--page-size").unwrap_or("512"))?;
     let interrupt_after = flags.remove("--interrupt-after-page").map(number).transpose()?;
-    if !flags.is_empty()
-        || page_size > moqui_tools::etl::snapshot::source::MAX_PAGE_SIZE
-        || !matches!(
-            set.as_str(),
-            "fixture"
-                | "java-proof"
-                | "java-grants"
-                | "java-classifications"
-                | "java-events"
-                | "java-aliases"
-                | "java-party-points"
-                | "java-party-facts"
-                | "java-facility-links"
-                | "java-party-contacts"
-                | "java-store-policies"
-                | "java-invoices"
-                | "java-payments"
-                | "java-content"
-                | "java-notes"
-                | "java-orders"
-                | "java-owners"
-                | "java-marketing"
-                | "java-business-roles"
-                | "java-people"
-                | "java-asset-links"
-                | "java-work-assignments"
-                | "java-work-links"
-                | "java-merchandising"
-                | "java-store-links"
-                | "java-catalog-links"
-        )
-        || source == journal
-    {
+    if !flags.is_empty() || page_size > MAX_PAGE_SIZE || source == journal {
         return Err(usage());
     }
     Ok(Options {
         content_index,
         owner_as_of,
+        key_maps,
         set,
         source,
         snapshot,
@@ -189,6 +180,24 @@ fn decode(text: &str, snapshot: &str) -> Result<(ConfDb, Option<CryptConfig>), E
         };
     if read(&mut settings, "snapshot", true)? != snapshot {
         return Err(Error::new("Source snapshot identity mismatch"));
+    }
+    for (name, what) in [
+        ("time_zone", "its database's dates and times"),
+        ("server_time_zone", "its server"),
+    ] {
+        let zone = read(&mut settings, name, false)?;
+        if zone.trim().is_empty() {
+            return Err(Error::new(format!(
+                "The source settings must give {name}, the zone of {what}. Java logs both at its start: \
+                 \"Database time zone is\" and \"Default locale ..., time zone\""
+            )));
+        }
+        if !UTC.contains(&zone.trim()) {
+            return Err(Error::new(format!(
+                "The source's {name} is {zone}. Its columns keep no zone and the import reads them as UTC, so every \
+                 date and time would be wrong by that zone's offset. Only a source in UTC can be imported now"
+            )));
+        }
     }
     let conf = ConfDb {
         db_type: read(&mut settings, "db_type", true)?,

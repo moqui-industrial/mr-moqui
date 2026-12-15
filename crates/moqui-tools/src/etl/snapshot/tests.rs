@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use super::overlap::Installed;
 use super::source::MemorySource;
 use super::*;
 
@@ -38,6 +39,81 @@ impl Drop for File {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// A directory of this test alone.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        Self(moqui_lib::private_fs::new_dir_in(&std::env::temp_dir(), "moqui-import").unwrap())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The set `name` of the registry at `snapshot`, over what its module prepared.
+fn frozen<M>(name: &str, snapshot: &str, (mappings, mapper): (Vec<Mapping>, M)) -> (Set, M) {
+    let def = SETS.iter().find(|def| def.name == name).unwrap();
+    let set = Set {
+        snapshot: snapshot.into(),
+        revision: def.revision.into(),
+        mappings,
+    };
+    (set, mapper)
+}
+
+/// The rows a target holds, by entity, where the test facade has no such entity.
+struct Held(Vec<(&'static str, ValueMap)>);
+
+/// A target with no dated rows.
+static NOTHING: Held = Held(Vec::new());
+
+impl Installed for Held {
+    fn rows(
+        &self,
+        entity: &str,
+        fields: &[String],
+        by: Option<(&str, &Value)>,
+        visit: &mut dyn FnMut(ValueMap) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for (name, row) in &self.0 {
+            let value = |field: &str| row.get(field).cloned().unwrap_or(Value::Null);
+            if *name == entity && by.is_none_or(|(field, wanted)| value(field) == *wanted) {
+                visit(fields.iter().map(|field| (field.clone(), value(field))).collect())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A row of `table`, `column=value ...`, the other columns null. An instant is in microseconds.
+fn named(table: &Table, text: &str) -> ValueMap {
+    let mut row: ValueMap = table.columns.iter().map(|c| (c.clone(), Value::Null)).collect();
+    for (name, text) in text.split_whitespace().map(|part| part.split_once('=').unwrap()) {
+        let value = match name {
+            "price" | "min_quantity" | "tax_percentage" | "sequence_num" | "seq_num" => Value::Decimal(text.parse().unwrap()),
+            "file_data" => Value::Bytes(text.into()),
+            _ if name.ends_with("_date") || name.ends_with("_stamp") => {
+                Value::Timestamp(jiff::Timestamp::from_microsecond(text.parse().unwrap()).unwrap())
+            }
+            _ => Value::string(text),
+        };
+        assert!(row.insert(name.into(), value).is_some(), "{name}");
+    }
+    row
+}
+
+/// The journal's reason for a row with a key of text, or its state when there is none.
+fn reason(j: &Journal, mapping: &str, key: &[&str]) -> String {
+    let key = encode(&key.iter().map(|part| Value::string(*part)).collect::<Vec<_>>()).unwrap();
+    let sql = "SELECT coalesce(reason,state) FROM outcome WHERE target=? AND mapping=? AND source_key=?";
+    let row = |r: &rusqlite::Row<'_>| r.get(0);
+    j.conn.query_row(sql, params![j.target, mapping, key], row).unwrap()
 }
 
 const SCOPE: &str = "A,'B:C";
@@ -387,6 +463,42 @@ fn a_reconciled_seed_resolves_for_dependents_and_a_new_targets_other_id_fails_it
     assert!(journal.resolve("seed", &key(1)).unwrap().is_none());
 }
 
+/// Each entry prepares from its inputs alone, and a name and a revision say which set a journal is of.
+#[test]
+fn every_set_of_the_registry_prepares_under_its_own_name_and_revision() {
+    let facade = moqui_core::testing::open();
+    let folder = Folder::new();
+    let mut names = std::collections::BTreeSet::new();
+    for def in &SETS {
+        assert!(names.insert(def.name), "{} is listed twice", def.name);
+        assert!(def.revision.starts_with(def.name), "{}", def.revision);
+        assert!(!def.covers.is_empty());
+        let mut source = MemorySource::new(orders::evidence().into_iter().map(|t| (t, vec![])).collect());
+        let prepared = def.prepare(Inputs {
+            snapshot: "frozen",
+            target: &facade,
+            source: &mut source,
+            page_size: 8,
+            crypt: None,
+            owner_as_of: def.options.contains(&SetOption::OwnerAsOf).then_some(7),
+            content_index: None,
+            key_maps: def.options.contains(&SetOption::KeyMaps).then_some(&folder.0),
+        });
+        if def.name == "java-proof" {
+            assert!(prepared.is_err(), "the rehearsal needs its source's key");
+            continue;
+        }
+        let (set, _) = prepared.unwrap();
+        assert_eq!(set.snapshot, "frozen");
+        assert!(set.revision.starts_with(def.revision), "{}", set.revision);
+        assert_eq!(
+            set.revision.ends_with("-7"),
+            matches!(def.name, "java-owners" | "java-content")
+        );
+        journal::plan(&set).unwrap();
+    }
+}
+
 #[path = "grants_tests.rs"]
 mod grants_tests;
 
@@ -398,6 +510,27 @@ mod classifications_tests;
 
 #[path = "party_points_tests.rs"]
 mod party_points_tests;
+
+#[path = "overlap_tests.rs"]
+mod overlap_tests;
+
+#[path = "audit_tests.rs"]
+mod audit_tests;
+
+#[path = "content_tests.rs"]
+mod content_tests;
+
+#[path = "files_tests.rs"]
+mod files_tests;
+
+#[path = "sequences_tests.rs"]
+mod sequences_tests;
+
+#[path = "zone_tests.rs"]
+mod zone_tests;
+
+#[path = "prices_tests.rs"]
+mod prices_tests;
 
 #[path = "periods_tests.rs"]
 mod periods_tests;

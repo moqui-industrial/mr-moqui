@@ -704,35 +704,76 @@ A row that fails, or is blocked by a failed row it depends on, keeps a reason in
 those before enabling writers. The [import rehearsal](../../plans/data-model-review/import/README.md) runs most of
 them against synthetic Java rows, with an interruption and a second clean target.
 
+The sets are one list in the code (`crates/moqui-tools/src/etl/snapshot/registry.rs`): each one's name, what it reads,
+the options it takes, its mapping revision and the function that prepares it. `moqui help import-snapshot` prints it.
+A journal belongs to the revision, so a journal made by another revision of a set is refused.
+
+**Rows the target already holds.** The writer runs with the entity rules off, so a set of dated rows compares its whole
+schedule before the first write, in the source and with the rows installed in the target, by what holds one period at a
+time (a party and role in a facility, a store's category in a role such as its browse root, a party's classifications of
+one type). A source row over an installed one fails as `overlaps-installed-period` and the others go on. An installed
+booking of exclusive equipment, an installed link that would close a cycle and an installed recurrence exception count
+as the source's own do, with the same reasons. The ids a set makes are left out, so a resume does not meet its own rows.
+A party contact that is the same as the installed one in every field (Java and MR both install the payroll tax
+authorities') is taken as that row, as a grant is. Correct the target or the source and resume. The check reads every
+installed row, also one the operator may not view.
+
 | Set | Java tables | Load first | Reasons to review |
 |---|---|---|---|
+| `java-sequences` | `sequence_value_item` | | `invalid-sequence` |
 | `java-grants` | `user_group_member`, `user_group_permission`, their `entity_audit_log` rows | groups, permissions | `conflicting-seed-override`, `missing-seed-override`, `seed-override-differs` |
 | `java-events` | `user_password_history`, `entity_sync_history`, `system_message_error` | accounts, syncs, messages | |
 | `java-aliases` | `screen_path_alias` | | overlapping redirects (the latest start wins) |
 | `java-party-facts` | `party_badge_scan`, `party_dimension` | parties, badges | |
 | `java-party-points` | `party_geo_point` | parties, geo points | |
 | `java-classifications` | `party_classification_appl` | parties, `party_classification` | `missing-classification`, `invalid-period`, `overlapping-classifications` |
-| `java-party-contacts` | `party_contact_mech` | parties, contact mechanisms | `review-contact-consent` (a solicitation grant not verified) |
+| `java-party-contacts` | `party_contact_mech` | parties, contact mechanisms | `review-contact-consent` (a solicitation grant not verified), `missing-installed-contact`, `seed-override-differs` (the installed row a first target matched is not the one here) |
 | `java-facility-links` | `facility_contact_mech`, `facility_group_member`, `facility_party` | facilities, groups, parties | overlapping schedules |
 | `java-catalog-links` | `product_category_member`, `product_category_rollup`, `product_feature_group_appl`, `product_category_feat_grp_appl` | categories, products, features | overlapping periods, ancestry cycles |
 | `java-store-links` | `product_store_party`, `product_store_facility`, `product_store_group_member`, `product_store_group_party`, `product_party`, `product_feature_appl`, `product_subscription_resource` | stores, store groups, products, parties | overlapping periods |
 | `java-merchandising` | `product_assoc`, `product_store_category`, `product_store_product` | stores, categories, products | overlapping periods |
 | `java-store-policies` | `product_store_setting`, `product_store_email` | stores, email templates | |
+| `java-prices` | `product_price`, `product_price_modify`, `product_price_modify_parameter` | products, stores, parties and roles, agreements, registered services | `review-public-price` and the other [prices the rules refuse](../../plans/data-model-review/import/README.md#prices), `overlapping-prices` |
 | `java-work-links` | `work_effort_assoc` (recurrence exceptions to `WorkEffortRecurrenceInstance`) | work efforts | conflicting dependencies |
 | `java-work-assignments` | `work_effort_party`, `work_effort_asset_assign`, `work_effort_contact_mech`, `work_effort_product` | work efforts, parties, assets | overlapping periods |
 | `java-asset-links` | `asset_party_assignment`, `asset_pool_party`, `asset_pool_store`, `asset_meter` | assets, parties | |
 | `java-people` | People's dated tables, among them `employment_leave`, `employment_pay_history`, `employment_pay_detail`, `empl_position_class_skill`, `payroll_garnish_min_wage` | employments, geographies, payroll period types | `conflicting-wage-table`, `missing-wage-table` |
 | `java-business-roles` | `request_party`, `requirement_party`, `sales_opportunity_party`, `gl_account_category_member`, `tax_authority_party` | requests, requirements, deals, accounts, tax authorities | overlapping roles |
 | `java-marketing` | `contact_list_party`, `marketing_campaign_party`, `market_segment_party`, `contact_list_email`, `tracking_code_visit` | lists, campaigns, segments, templates, tracking codes | `invalid-template-period`, `overlapping-template-bindings`, `conflicting-template-categories` |
+| `java-invoices` | `invoice`, `invoice_item`, `invoice_party` and each side's book | parties, master data | `no_book`, `invoice_history_conflict` |
 | `java-orders` | the order header, parts, items and children, `order_item_billing`, `shipment_item_source`, `order_content` | parties, stores, products, facilities, invoices | `order_scope_conflict`, `order_amount_conflict`, `order_amount_overflow`, `item_reference_ambiguous`, `not_order_linked` |
 | `java-owners` (`--owner-as-of`) | requests, requirements, work efforts, returns, budgets, tax statements, counts, asset issuances, receipts and details, subscriptions, product reviews | everything they name, `java-orders` | `owner_unknown`, `owner_conflict`, `inventory_facility_conflict` |
-| `java-invoices` | `invoice`, `invoice_item`, `invoice_party` and each side's book | parties, master data | `no_book`, `invoice_history_conflict` |
-| `java-payments` | `payment`, `payment_application`, `payment_method_trans`, the settlement `acctg_trans` and entries | accounts, methods, invoices, `java-orders` | `seller_billing_unknown`, `seller_billing_conflict` |
-| `java-content` (`--content-index`) | `invoice_content`, `payment_content`, `payment_method_content`, `agreement_content`, `request_content`, `facility_content`, `communication_event_content`, `asset_maintenance_content`, `party_content` | the records and users | each file's evidence status (`missing`, `unverified`, `mismatch`) |
+| `java-payments` | `payment`, `payment_application`, `payment_method_trans`, the settlement `acctg_trans` and entries | accounts, methods, invoices, `java-orders` | `seller_billing_unknown`, `seller_billing_conflict`, `shared_capture_not_imported` |
+| `java-files` | `db_resource`, `db_resource_file`, `db_resource_file_history` | the users of the versions | a path that is not usable or is taken, `installed-file-differs`, `review-difference-version` |
+| `java-content` (`--owner-as-of`, `--content-index`) | `invoice_content`, `payment_content`, `payment_method_content`, `agreement_content`, `request_content`, `facility_content`, `communication_event_content`, `asset_maintenance_content`, `party_content` | the records and users, `java-files` | each file's evidence status (`missing`, `unverified`, `mismatch`), `stored_file_not_imported`, `owner_conflict`, `slot_file_differs`, `slot_file_mismatch`, `slot_key_invalid` |
 | `java-notes` | `party_note`, `order_note`, `request_note`, `work_effort_note`, `facility_note`, `marketing_campaign_note`, and the audience of existing events | accounts, parties, requests, work, orders, facilities, campaigns | each event's `audienceReviewCode` |
+| `java-audit` (`--key-maps`) | the other `entity_audit_log` rows | every set above, whole in this target | a row of a set that is not whole or of a record that is held (`blocked`), `source-decryption`, `review-grant-entity-name` |
+
+An order split by seller must add up to Java's grand total, so `java-orders` rounds as Java did: each line to 2
+digits and each part to its currency. Its lead is the seller the live payments were made to, or the refunded ones
+when none is live. `java-owners`, `java-payments` and `java-notes` read the same split.
 
 `--owner-as-of` is the frozen source's instant (UTC epoch milliseconds) and is part of the journal; keep it on
 resume. `--content-index` names the private index of the copied files; see the rehearsal's record files section.
+
+**The audit log** comes last. `--key-maps` names the directory of the other sets' journals, which say where each record
+went, and each row gets its record's new key, with the old one in `originalKeyJson`. The rows of a record that kept its
+key and is in the target are not changed. A part or line of an order divided by seller takes its history to the order it
+is in, and the header's stays with the order that kept the id. An old key that names no record of the target (Java
+deleted it, say) or more than one (a charge two sellers share) is not given to any, in any table, since a new record can
+get a deleted one's id: its rows have an id made from the old key, `JH...` for none and `JM...` for several, which no
+record has. `java-sequences` also raises each sequence of the target past Java's. Run it first, with update access to
+`SequenceValueItem`; `java-audit` stops when one is behind:
+
+```sql
+SELECT pk_primary_value, changed_entity_name, original_key_json, count(*) FROM entity_audit_log
+WHERE pk_primary_value LIKE 'JH%' OR pk_primary_value LIKE 'JM%' GROUP BY 1, 2, 3;
+```
+
+A verification code is never copied: its rows have `_VALUE_NOT_IMPORTED_` where there was a value. An encrypted field's
+copies are opened with the source's key, which the source settings must give, and sealed for their new row. Java kept the
+first 4000 characters of a value, so a longer encrypted one is `_ENCRYPTED_VALUE_NOT_KEPT_:4000`. The other values are
+Java's text, where a date and time is in epoch milliseconds. The grants' rows are imported by `java-grants`.
 
 ### Run the fixture
 
@@ -772,11 +813,13 @@ resume. `--content-index` names the private index of the copied files; see the r
 3. Save the source settings privately outside both databases, with mode `0600` on Unix. Replace the example
    values with the frozen source's identity and credentials. The identity should bind to an independently
    verified dump digest. The CLI checks it against the settings and journal. It reads the live frozen database
-   and does not calculate a dump digest itself. The optional TLS fields are `ssl_mode` and `ssl_root_cert`.
+   and does not calculate a dump digest itself. `time_zone` and `server_time_zone` are Java's, and only UTC is taken
+   ([the source's time zone](../../plans/data-model-review/import/README.md#the-sources-time-zone)). The optional TLS fields are `ssl_mode` and `ssl_root_cert`.
 
    ```json
    {"snapshot":"fixture-001","db_type":"postgres","host":"127.0.0.1","port":5432,
-    "database":"fixture","user":"snapshot_reader","password":"replace-with-source-password"}
+    "database":"fixture","user":"snapshot_reader","password":"replace-with-source-password",
+    "time_zone":"UTC","server_time_zone":"UTC"}
    ```
 
 4. Supply the **target operator** password through a private pipe. Keep the journal in a private directory.

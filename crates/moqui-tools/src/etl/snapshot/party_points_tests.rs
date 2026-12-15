@@ -16,7 +16,7 @@ use super::*;
 
 #[test]
 fn party_points_preserve_return_visits_and_simultaneous_points_on_replay() {
-    let (set, mut mapper) = party_points::prepare("locations");
+    let (set, mut mapper) = frozen("java-party-points", "locations", party_points::prepare());
     let mapping = &set.mappings[0];
     let stamp = |us| Value::Timestamp(jiff::Timestamp::from_microsecond(us).unwrap());
     let visit = |point, start, end: Option<i64>| {
@@ -68,6 +68,9 @@ fn party_points_preserve_return_visits_and_simultaneous_points_on_replay() {
             )
             .unwrap()
             .unwrap();
+        if (point, start) == ("G1", 1001) {
+            assert_eq!(key[0].as_str(), Some("JAVA_GP_327bff8ccfbdd919692db58f0f0a24f1"));
+        }
         let row = &resumed.rows[&encode(&key).unwrap()];
         assert_eq!(row["partyGeoPointId"], key[0]);
         assert_eq!(row["geoPointId"], Value::string(point));

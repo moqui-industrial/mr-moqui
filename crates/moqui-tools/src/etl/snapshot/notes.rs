@@ -17,11 +17,10 @@
 use super::{
     encode,
     journal::db,
-    owners::{index, table},
-    proof::project_columns,
-    Journal, Mapper, Mapping, Outcome, Set, SnapshotSource,
+    owners::index,
+    shared::{java_id, project_columns, table},
+    Journal, Mapper, Mapping, Outcome, SnapshotSource,
 };
-use moqui_core::resource::blob::blob_id;
 use moqui_lib::{
     error::Error,
     object::{Value, ValueMap},
@@ -38,7 +37,7 @@ const INTERNAL: &str = "RecInternal";
 const EXTERNAL: &str = "RecExternal";
 #[derive(Default)]
 struct Notes(super::orders::Orders);
-pub fn prepare(snapshot: &str) -> (Set, impl Mapper) {
+pub(super) fn prepare() -> (Vec<Mapping>, impl Mapper) {
     let mut mappings = vec![];
     for (name,entity,key,cols) in [
         (EVENT,CE,"communication_event_id","communication_event_type_id contact_mech_type_enum_id status_id parent_comm_event_id root_comm_event_id from_contact_mech_id to_contact_mech_id from_party_id from_role_type_id to_party_id to_role_type_id entry_date datetime_started datetime_ended subject content_type body note reason_enum_id contact_list_id email_message_id last_updated_stamp"),
@@ -116,14 +115,7 @@ pub fn prepare(snapshot: &str) -> (Set, impl Mapper) {
             });
         }
     }
-    (
-        Set {
-            snapshot: snapshot.into(),
-            revision: "java-notes-1".into(),
-            mappings,
-        },
-        Notes::default(),
-    )
+    (mappings, Notes::default())
 }
 
 struct Access {
@@ -300,8 +292,7 @@ impl Mapper for Notes {
                 }
             }
         } else if m.entity == CE {
-            let digest = blob_id(format!("{}:{}", m.name, encode(&key)?).as_bytes());
-            let id = Value::string(format!("JAVA_CE_{}", &digest[..32]));
+            let id = note_id(&m.name, &encode(&key)?);
             let mut body = row.get("noteText").and_then(Value::as_str).unwrap_or("").to_owned();
             if let Some(seq) = row
                 .get("requestItemSeqId")
@@ -390,6 +381,11 @@ impl Mapper for Notes {
     }
 }
 
+/// The event a dated note becomes.
+fn note_id(name: &str, key: &str) -> Value {
+    java_id("CE", &[name, ":", key])
+}
+
 /// Whether a converted note's audience is uncertain, so it is imported internal and reported (M2): a note of a record a
 /// customer or client may see (a work effort, order, party or request) without Java's internal flag. Request notes
 /// have no flag at all. Facility and campaign notes have no outside audience.
@@ -401,6 +397,14 @@ fn note_needs_review(table: &str, internal: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_note_keeps_its_event_id_between_a_rehearsal_and_the_cutover() {
+        assert_eq!(
+            note_id("party_note", r#"["P"]"#).as_str(),
+            Some("JAVA_CE_2e963d0db3994974126b232c6d554f8c")
+        );
+    }
+
     #[test]
     fn a_note_with_no_audience_flag_on_a_record_with_outside_readers_is_reported() {
         assert!(super::note_needs_review("request_note", None));

@@ -14,7 +14,11 @@
 
 //! A read-only snapshot supplies all ownership evidence. Temp indexes are recreated at
 //! every start, so a resume cannot mistake a previously imported role for source evidence.
-use super::{db, proof::project_columns, Journal, Mapper, Mapping, Outcome, Set, SnapshotSource, Table};
+use super::{
+    db,
+    shared::{primary, project_columns, table, Pages},
+    Journal, Mapper, Mapping, Outcome, SnapshotSource, Table,
+};
 use moqui_lib::{
     error::Error,
     object::{Value, ValueMap},
@@ -23,22 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 struct Owners(i64);
 
-pub(super) fn table(name: &str, keys: &str, columns: &str) -> Table {
-    let key: Vec<_> = keys.split_whitespace().map(String::from).collect();
-    let columns = key
-        .iter()
-        .cloned()
-        .chain(columns.split_whitespace().map(String::from))
-        .collect();
-    Table {
-        name: name.into(),
-        schema: "public".into(),
-        key,
-        columns,
-    }
-}
-
-pub fn prepare(snapshot: &str, as_of_us: i64) -> (Set, impl Mapper) {
+pub(super) fn prepare(as_of_us: i64) -> (Vec<Mapping>, impl Mapper) {
     let mappings = [
         ("mantle.work.effort.WorkEffort", table("work_effort", "work_effort_id",
             "universal_id source_reference_id parent_work_effort_id root_work_effort_id work_effort_type_enum_id purpose_enum_id visibility_enum_id resolution_enum_id work_type_enum_id owner_party_id product_store_id status_id status_flow_id priority send_notification_email percent_complete revision_number work_effort_name description location facility_id info_url shipment_method_enum_id estimated_start_date estimated_completion_date actual_start_date actual_completion_date recur_start_cron recur_limit recur_end_date all_day_start all_day_end estimated_work_time estimated_setup_time remaining_work_time actual_work_time actual_setup_time total_time_allowed estimated_work_duration actual_work_duration actual_break_duration time_uom_id actual_cost actual_client_cost total_client_cost_allowed cost_uom_id last_updated_stamp")),
@@ -88,15 +77,8 @@ pub fn prepare(snapshot: &str, as_of_us: i64) -> (Set, impl Mapper) {
             "product_store_id product_id user_id status_id posted_anonymous posted_date_time product_rating product_review last_updated_stamp")),
         ("mantle.product.subscription.Subscription", table("subscription", "subscription_id",
             "subscription_type_enum_id subscription_resource_id subscriber_party_id deliver_to_contact_mech_id order_id order_item_seq_id product_id external_subscription_id resource_instance_id description from_date thru_date purchase_from_date purchase_thru_date available_time available_time_uom_id use_time use_time_uom_id use_count_limit last_updated_stamp")),
-    ].into_iter().map(|(entity,table)| Mapping {name:table.name.clone(),table,entity:entity.into(),role:"primary".into()}).collect();
-    (
-        Set {
-            snapshot: snapshot.into(),
-            revision: format!("java-owners-1-{as_of_us}"),
-            mappings,
-        },
-        Owners(as_of_us),
-    )
+    ].into_iter().map(|(entity, table)| primary(entity, table)).collect();
+    (mappings, Owners(as_of_us))
 }
 
 pub(super) fn evidence() -> Vec<Table> {
@@ -148,14 +130,8 @@ pub(super) fn index(
         let mut add = tx
             .prepare(&format!("INSERT INTO {name} VALUES ({marks})"))
             .map_err(db)?;
-        let mut cursor = None;
-        loop {
-            let rows = source.page(&table, cursor.as_deref(), limit)?;
-            let Some(last) = rows.last() else { break };
-            let next = table.key(last)?;
-            if cursor.as_ref() == Some(&next) || rows.len() > limit {
-                return Err(Error::new("Ownership evidence page did not advance"));
-            }
+        let mut pages = Pages::new(&table, limit);
+        while let Some(rows) = pages.next(source)? {
             for row in &rows {
                 // The status timeline never needs other fields' audit values in the temporary database.
                 if input.name == "entity_audit_log"
@@ -175,7 +151,6 @@ pub(super) fn index(
                 })))
                 .map_err(db)?;
             }
-            cursor = Some(next);
         }
     }
     tx.commit().map_err(db)
@@ -249,23 +224,17 @@ impl Mapper for Owners {
                 None
             }
             "request" => {
-                let mut evidence = vec![
-                    facts.role("request", field("request_id"))?,
-                    facts.store(field("product_store_id"))?,
-                    facts.facility(field("facility_id"))?,
-                    facts.work(field("root_work_effort_id"))?,
-                ];
-                evidence.sort();
-                evidence.dedup();
-                if evidence.iter().flatten().count() > 1 {
-                    return Ok(Outcome::Failed("owner_conflict"));
-                }
                 // Unassigned intake has no organization; a request naming a store, facility or project whose owner is
                 // not an internal organization (or is missing) is reported rather than imported as intake.
                 nullable = ["product_store_id", "facility_id", "root_work_effort_id"]
                     .iter()
                     .all(|name| field(name).is_none());
-                evidence.pop().flatten()
+                facts.request(
+                    field("request_id"),
+                    field("product_store_id"),
+                    field("facility_id"),
+                    field("root_work_effort_id"),
+                )?
             }
             "requirement" => {
                 let role = facts.role("requirement", field("requirement_id"))?;
@@ -350,11 +319,12 @@ impl Mapper for Owners {
 }
 
 // No source party ID can contain a NUL. Never store this marker in an entity or diagnostic.
-const CONFLICT: &str = "\0";
-struct Facts<'a>(&'a Connection, i64);
-type Owner = Result<Option<String>, Error>;
+pub(super) const CONFLICT: &str = "\0";
+/// The tables of [`evidence`] in a journal, as of an instant in microseconds.
+pub(super) struct Facts<'a>(pub(super) &'a Connection, pub(super) i64);
+pub(super) type Owner = Result<Option<String>, Error>;
 impl Facts<'_> {
-    fn lookup(&self, sql: &str, id: Option<&str>) -> Owner {
+    pub(super) fn lookup(&self, sql: &str, id: Option<&str>) -> Owner {
         let Some(id) = id else { return Ok(None) };
         Ok(self
             .0
@@ -363,7 +333,7 @@ impl Facts<'_> {
             .map_err(db)?
             .flatten())
     }
-    fn internal(&self, id: Option<&str>) -> Owner {
+    pub(super) fn internal(&self, id: Option<&str>) -> Owner {
         self.lookup(
             "SELECT party_id FROM d1_party_role WHERE party_id=? AND role_type_id='OrgInternal'",
             id,
@@ -386,6 +356,29 @@ impl Facts<'_> {
             )?;
         }
         Ok(None)
+    }
+    /// The one organization a request's own role, store, facility and project agree on.
+    pub(super) fn request(
+        &self,
+        id: Option<&str>,
+        store: Option<&str>,
+        facility: Option<&str>,
+        work: Option<&str>,
+    ) -> Owner {
+        let mut owners = vec![
+            self.role("request", id)?,
+            self.store(store)?,
+            self.facility(facility)?,
+            self.work(work)?,
+        ];
+        owners.retain(Option::is_some);
+        owners.sort();
+        owners.dedup();
+        Ok(if owners.len() > 1 {
+            Some(CONFLICT.into())
+        } else {
+            owners.pop().flatten()
+        })
     }
     fn period(&self, id: Option<&str>) -> Owner {
         self.internal(
