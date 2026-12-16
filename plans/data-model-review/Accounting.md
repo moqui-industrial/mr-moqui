@@ -63,6 +63,28 @@ this class (2.1). `InvoiceScheduleOccurrence [invoiceScheduleId, occurrenceDate]
 
 ### 2.3 The ledger configuration (K2)
 
+**Built (December 15).** The six tables below that change have a sequenced id and their old key columns as fields with a
+non-unique index on `[organizationPartyId, <type field>]`. Every lookup takes its row through one helper,
+`service/mantle/ledger/LedgerConfigRank.js`: the posting organization and its rollup parents by distance (as of the
+posting's date), the nearest organization with a matching row first, then within it the row with the most dimensions of
+the exact value (an `E` or empty one matches any), and two rows of one rank that answer differently refused as
+`LEDGER_CONFIG_CONFLICT`, naming both. Explicit overrides stay first, and the order of the tables is the lookup's: the
+product's mapping and its categories' (ranked by organization the same way; two categories of one organization that answer
+differently are a conflict), the asset type's, the tax authority's, then the item type's. `AccountingSetup.js` finds a
+mapping by its dimensions under the organization lock and edits the one row of a combination (an asset mapping of a type,
+class and asset saved twice is refused, `MAPPING_EXISTS`); its clone and the chart template's copy give a copy a new id;
+`migrate#PayrollOrigin` finds by fields and makes rows with ids; `store#TaxAuthority` finds the organization's row by its
+fields under the organization lock. The 230 seed rows and `AssetTypeGlAccount`'s 12 carry ids (`DS_<table>_<key>`). The Java
+rows come in through `java-ledger-config`. Specs: `test/ledger/LedgerConfigRank.spec.js` and the store and clone feature of
+`AccountingControls.spec.js`. What follows is the read that led to it. A new row of the six has one writer, `service/mantle/ledger/LedgerConfigStore.js`, which under the organization's lock finds
+the row of the same dimensions and refuses a second (`MAPPING_EXISTS`) or, asked to keep, answers it: the posting defaults' store
+and clone, the chart template's copy, `migrate#PayrollOrigin`, the tax authority's account and the BOSS demo all go through it.
+No unique index on the dimensions: they are all filled (`E` is the stored either), but a dimension added later would change
+the index, which section 2 of the plan refuses once a release is out, so the lock and the one writer keep the rule. A category
+mapping is refused at save (`CATEGORY_MAPPING_CONFLICT`) when a product now in the category is also in another category of the
+organization mapped for the same account type to other accounts; a product put in both later is caught at posting, since the
+save cannot know of it.
+
 How a row is found. Every posting service asks one of these lookups. The first four expand the organization to itself
 and its parents and find over the list (`service/mantle/ledger/LedgerServices.xml:240-261`, `PrtOrgRollup`); the last
 two try the organization and then call themselves for its parent:
@@ -226,6 +248,35 @@ Under Q9 `CollectionPromise.note` and `Invoice.disputeNote` would be `comments`.
 
 ### 3.4 Policies and settings (M4)
 
+**Built (December 15), R42.** The port's switches left `PartyAcctgPreference`, which keeps its Java fields and the two the
+approval kind reads (`invoiceApprovalRequired`, `allowAccountingSelfApproval`). The accounting ones and
+`returnSettlementRequired` are a dated `AccountingPolicy`, the five document fields a dated `DocumentPolicy`
+(`entity/ledger/ConfigEntities.xml`; `invoiceEmailTemplateId` is an `id` now), each in the one form; the order confirmation
+at placement, the sales invoice finalized at ship and the commercial revision are `SalesPolicy` fields, and the kit cost is
+`WarehousePolicy`'s operation policy. All are read as of now (`service/mantle/ledger/OrganizationPolicies.js`,
+`find#AccountingPolicy`, `find#DocumentPolicy`, `SalesApprovals.js switchOn`, `KitCost.js enabled`). Each keeps the trigger and
+shape of the preference it came from. The accounting and document switches are a whole row of the organization whose
+`PartyAcctgPreference` governs it: an organization with a preference of its own reads only its own rows, and with none in
+effect every switch is off, whatever its parent's; only one with no preference of its own takes the row of the preference it
+inherits. The order switches and the kit cost are read field by field: a `SalesPolicy` or an operation policy (the facility's
+row, then the organization's) that leaves one empty takes the nearest parent's that sets it. Of two parents at one distance
+both take the one `find#PartyAcctgPreference` takes, the first its rollup find answers (`OrganizationPolicies.js
+rollupChain`), where the posting match tables of 2.3 refuse the tie. `store#Preferences` still shows and saves the accounting and document switches with the
+preference (one revision for both: the latest change of the preference and of the organization's own policy rows), publishing
+a successor from now that keeps what it is not given; the order switches are saved with the Sales defaults
+(`store#SalesPolicy`, `store#SalesCommercialRevision`, which publishes a successor now) and the kit cost with the operation
+policy. `LedgerServices.store#OrganizationSwitches` sets any of them, wherever kept, for Mantle's own writers (an accounting
+setup, a demo, a spec), the accounting and document ones on the organization whose preference governs it, as an update of that
+preference did; an organization's first own preference takes the switches it inherited; a change at the instant the row in
+effect started corrects that row. No Java table holds these
+switches, so no import set maps them. The one form also reached the accounting policies of the table below:
+`createdByUserId` in place of `changedByUserId` and `changeReason` as `text-long` on `CustomerCreditPolicy`,
+`InvoiceMatchPolicy`, `BudgetControlPolicy`, `DunningLevel` and `SettlementTermLine` (which also names the organization that
+published the line; the term stays shared), and the two fields added to `BankMatchRule`, `MaintenanceCostPolicy`,
+`TaxAuthorityRate` and `FixedAssetClass`. A row keeps the reason it started for; ending it writes the reason as the change
+reason of `thruDate` in the audit log. `CustomerCreditPolicy`'s save keeps a setting not sent (told by its presence among the
+parameters, since one not passed reads as empty) and clears one sent empty.
+
 | Entity | Key | Scope fields | Dated | Change fields | Differs from the one form |
 |---|---|---|---|---|---|
 | `PartyAcctgPreference` (legacy) | `[organizationPartyId]` | | no | audit log on the new fields | the whole shape: one undated row, 45 fields |
@@ -264,6 +315,59 @@ to the organization's document settings. All 23 are new, so the move is free now
 whether any reader needs a switch as of a document's date rather than now.
 
 ### 3.5 Approvals and decisions (M5, Q4)
+
+**Built (December 15)** on `mantle.approval` ([People 3.5, What is built](People.md#what-is-built)); the rest of this
+section is the record of the forms before it.
+
+- **Invoices.** `AakInvoice` (a receivable book) and `AakPayable` (a payable book), each an approval of the invoice for the
+  book's organization (R27), bound to the draft's fingerprint. The drafter and each changer are `ApprovalContributor` rows;
+  a change voids both books' approvals. `invoiceApprovalRequired` and `allowAccountingSelfApproval` stay on
+  `PartyAcctgPreference` as switches the kinds' hook reads. The six approval columns leave `InvoiceOrganization`; the book's
+  projection derives the approver, date and self-approval from the model. Where the kind requires an approval (the
+  organization's `ApprovalPolicy` rows of the kind, else the default step where `invoiceApprovalRequired` is Y) the approver's decision is asked and decided through the engine (`request` by the invoice
+  itself, `decide`): rules, a quorum, steps and separation apply, and the invoice moves only once every step is approved
+  (`change#InvoiceState` answers `APPROVAL_WAITING` till then, keeping the decision). The workflow checks the permission and
+  the contributors first, for its own refusals. Where nothing is required (an invoice of an organization that does not
+  approve its invoices and has no rule of the kind, a bill a Mantle service approves as its step there) the workflow's
+  check is the decision, recorded (`record`). Whether a book needs an approval is the engine's answer (`requirementsFor`),
+  not the switch: a rule of the kind whose band fits the invoice requires its approvers though `invoiceApprovalRequired` is N.
+  R39: a payment is refused where an approval is required and the bill is not approved, else the payer is recorded as
+  approver, self-approved; money taken is always recorded; opening bills are imported decisions. A receivable's finalize
+  waits for the approval by the same test. A write-off's maker, an invoice approver, is its approver (SEC-BOS-127): the
+  decision is recorded, self-approved, whatever the rules would route, since a settlement applies it in the same confirm. The
+  invoice status flow's Approve transitions carry no permission of their own: the workflow and the engine decide, reading
+  `INVOICE_APPROVE` as `ProductAccess.has` does (an administrator holds it with ADMIN's seed grant ended). An invoice is
+  marked sent by hand only with a delivery on its way or out (queued, sending, retrying, sent, uncertain), never a failed or
+  suppressed one. A return's credit,
+  approved before without regard to `invoiceApprovalRequired`, needs an approver other than its drafter where approval is
+  required, unless self-approval is allowed.
+- **Who decides an accounting kind.** The hook answers the engine's `approvers` and `mayDecide` (People 3.5): a step decided
+  by a permission's holders goes to the holders who work for the organization as accounting scopes a user (an agent,
+  employee or member of it or of its parent, `get#PartyInternalOrgIds`), not to its staff alone; an
+  `ACCOUNTING_ALL_ORGANIZATIONS` holder or an administrator decides too without being listed (so the notices and inboxes do
+  not go to every one of them). Each still needs an enabled account holding the kind's permission as accounting reads a user's (the hook's
+  `holdsPermission`, `ProductAccess.heldBy`: an administrator holds every permission, a project client none), and is not
+  self, a contributor or separated. A rule naming a user, a group or a person is the engine's own route.
+- **No backfill of lost authors.** The user-id lists the contributors replace (`InvoiceOrganization.draftChangedByUserIds`,
+  `PaymentRun.changedByUserIds`, the budget's audit-log check of who wrote its amounts) are not carried into
+  `ApprovalContributor`: MR databases before 0.1.0 are disposable (R28) and Java has none of these fields, so there is
+  nothing to convert. A draft changed before the change of model has only the authors recorded since.
+- **Payment runs.** `AakPaymentRun` with `PaymentRunApprovalFact` (the approved total and the organization, per decision),
+  asked and decided through the engine as an invoice is (the run is approved once every step is); the creator and changers
+  of the selection are contributors; a change of the selection or of a supplier's bank details voids the approval with its reason;
+  execution refuses a run whose approval no longer holds. The nine approval columns leave `PaymentRun`.
+- **Budgets.** `AakBudget` on the budget, decided as the budget's own request; every writer of its header (while it is a
+  draft), items and details is a contributor (9.6 and S3 closed: not only the creator is refused). Its revision is a hash of
+  the ids and amounts of the header, items and details, so a deleted item supersedes an earlier vote. `BudgetReview` is
+  gone; the import converts it. The budget, credit hold and standard cost kinds answer `approvers` and `mayDecide` as the
+  invoice kinds do (`account/AccountingApprovers.js`).
+- **Credit holds.** `AakCreditHold` on the hold (`OrderHoldReason`, revision its placement), asked by the hold and decided
+  in one release with the policy's expiry; `CreditHoldRelease` keeps the exposure and limit. The order's enterer and
+  placer do not release it unless `allowAccountingSelfApproval`. `CreditHoldDecision` and the hold's link back to it are
+  gone.
+- **Standard costs** (R43). `AakStandardCost` on `ProductStandardCost`; its drafter, editors and component authors are
+  contributors; `ProductCatalogSetting.allowCostSelfApproval` is the self-approval policy; `approvedByUserId` leaves the
+  entity (the estimate keeps `state`, `approvedDate` and its PDF).
 
 Target fields, from `PeopleApproval` and `PeopleApprovalDecision`: an approval has the record (entity name, id), its
 revision, the organization, who asked and when, a status; a decision has the step, the policy row, the outcome, who (user
@@ -527,6 +631,23 @@ import without dispatching old mail.
    Test a crash after acceptance for A, temporary refusal for B, replay after cleanup and a deliberate resend.
    Keep issue evidence beyond the lifetime of an operation receipt. See [Party](Party.md) for destination keys.
 
+Built (December 15): `send#Invoice` claims its scoped operation key (`EntityLib.operation`) before it issues anything, then
+commits the issued PDF and supporting copies, the message as issued (subject, sender and body with its pay link, kept with
+its digest under `dbresource://mantle/content/invoice-delivery/`), one `MessageDelivery` per valid address (source
+`MdsrcInvoice`, `inTransaction`, the record the invoice) and the receipt's result (with each address's `deliveryId`)
+together; a finalized invoice with one queued address is `InvoiceSent`, none leaves it finalized. The attempts run after the
+commit (`attempt#InvoiceDeliveries`); each sends the stored bytes, verified against their digests (`build#InvoiceMessage`),
+never a new rendering. The ledger (Party, delivery) writes the attempt's key before the hand-off, backs off a temporary
+refusal, settles a worker that stopped by the stored message of the key and keeps an unknown outcome for review; the job
+(`run#Deliveries`) sends what a missed wakeup left. `find#InvoiceDeliveries` gives each address's current outcome, shown on
+BOSS's invoice Overview (Delivery outcomes) and Marble's invoice (Deliveries); a sent message is filed in
+`InvoiceEmailMessage` by an entity rule on the attempt (`InvoiceDelivery.eecas.xml`). The store's notice is queued in the
+finalizing transaction (`InvoiceFinalizedSendEmail` at `post-service`, `MdsrcInvoiceStoreEmail`, one delivery per invoice,
+type and address), not for the finalize of `send#Invoice` (its reason, `ISSUE_REASON`, a parameter of that finalize), and
+one that cannot be queued is logged and never rolls back the finalize. A replay answers the recorded result. A reader of
+the invoice sees why a delivery is not sent in words of its state; the provider's text only with `MESSAGE_DELIVERY_REVIEW`. Not built: the import's dispatch of old mail (none is dispatched: the import writes no
+delivery).
+
 ### 6.2 Lists of ids in text (D2)
 
 | Field | Written | Read | Replace with |
@@ -538,6 +659,12 @@ import without dispatching old mail.
 | `Invoice.draftChangedByUserIds`, `PaymentRun.changedByUserIds` | `InvoiceWorkflow.js:222-231`, `PaymentRuns.js:158-163` | the self-approval rule (3.5) | contributor rows of the approval model |
 
 Nothing today asks "which notices, promises or activities name this invoice"; the join entities make it possible.
+
+Built (December 15): the three join entities, each with an index on `invoiceId` and the invoice `one-nofk` (an invoice
+made and found empty is deleted, `InvoiceServices.xml`); `Collections.js` writes them where it wrote the text, the
+customer's page, a run's notices and the send read them, and a notice names the invoices it is prepared, then sent,
+for (`prepareNotice`, in place of the text the send rewrote). The answers keep an `invoiceIds` text for the screens.
+`closingAcctgTransIds` is dropped. There is no Java source for any of the four (port entities).
 
 ### 6.3 JSON holding record ids (D3)
 
@@ -604,6 +731,13 @@ rounds to, and 28 digits is what the Rust decimal holds; the dictionary is
 and the framework's: retyping it to the same type is the consistent end (a decimal from a double converts without loss
 of the digits the code keeps); for the framework read. `AcctgTrans` has no `exchangeRateToUomId` (its `amountUomId` is
 the base): right as it is.
+
+Built (December 15): the six fields are `number-rate`, `UomConversion.conversionFactor` through Mantle's extension of the
+framework entity. `Currencies.js` keeps a rate as a decimal of 12 places end to end (`rateOf`, rounded half up; a kept
+rate is compared with `eq`), `store#Rate` rounds the factor it is given the same way and refuses one that rounds to
+zero, and the readers that took a factor through `Number` take it as a decimal (`CatalogChecks.js`). Java has no rate on
+its invoices, payments, transactions or assets, and no proposals; `--set java-rates` copies `uom_conversion` with each
+double's shortest decimal rounded to 12 places (`invalid-rate` when it is lost there).
 
 ### 6.7 Gateway entities
 

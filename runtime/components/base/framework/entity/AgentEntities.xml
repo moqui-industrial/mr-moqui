@@ -49,6 +49,10 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="description" type="text-long"/>
         <field name="instructions" type="text-very-long"/>
         <field name="instructionsLocation" type="text-medium"/>
+        <field name="modes" type="text-medium"><description>The modes a user may choose for it, a comma list of manual,
+            plan and auto (docs/ai/Assist.md, Modes); empty is manual only</description></field>
+        <field name="planInstructionsLocation" type="text-medium"><description>What its plans say: a component's Markdown
+            file, sent after the rules of Plan when that mode begins</description></field>
         <field name="roleGroupId" type="id"/>
         <field name="runAsUserId" type="id"/>
         <field name="chatUserId" type="id"/>
@@ -98,9 +102,13 @@ along with this software (see the LICENSE.md file). If not, see
         <description>Which tools an agent may call, in sequence order, the first matching pattern deciding: toolPattern is a
             tool name or a pattern with *, the classification ceiling is the highest it may run (read, write, destructive,
             external), the approval mode is ask (the user decides each), policy (runs without asking, background agents
-            only) or never (the tool is not offered), and callsPerRun limits the calls of one run.</description>
-        <field name="agentId" type="id" is-pk="true"/>
-        <field name="sequenceNum" type="number-integer" is-pk="true"/>
+            only) or never (the tool is not offered), and callsPerRun limits the calls of one run. A rule has an id of its
+            own; its place is sequenceNum, unique for the agent (AGENT_TOOL_POLICY_SEQ), changed by
+            AgentAdminServices.reorder#AgentToolPolicies, which moves the rules it changes past the last place and then into
+            their own in one transaction, so the order never holds a duplicate.</description>
+        <field name="agentToolPolicyId" type="id" is-pk="true"/>
+        <field name="agentId" type="id"/>
+        <field name="sequenceNum" type="number-integer"/>
         <field name="toolPattern" type="text-medium"/>
         <field name="classificationEnumId" type="id"/>
         <field name="approvalModeEnumId" type="id"/>
@@ -111,6 +119,7 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="classificationEnumId"/></relationship>
         <relationship type="one" title="AgentApprovalMode" related="moqui.basic.Enumeration" short-alias="approvalMode">
             <key-map field-name="approvalModeEnumId"/></relationship>
+        <index name="AGENT_TOOL_POLICY_SEQ" unique="true"><index-field name="agentId"/><index-field name="sequenceNum"/></index>
     </entity>
 
     <entity entity-name="AgentToolExposure" package="moqui.agent" use="configuration" cache="true">
@@ -213,6 +222,10 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="constitutionDomains" type="text-medium"/>
         <field name="clientId" type="id"/>
         <field name="contextVersion" type="number-integer"/>
+        <field name="runtimeModeEnumId" type="id"><description>The chosen mode (AgentRuntimeMode): what runs
+            without asking; empty is AgrmApproval, each write asks</description></field>
+        <field name="interactionModeEnumId" type="id"><description>The chosen mode (AgentInteractionMode):
+            AgimPlan looks and plans; empty is AgimDefault</description></field>
         <field name="memoryCreate" type="text-indicator"><description>The temporary memory gate of this conversation: Y
             or N lets or stops the agent making memories here whatever the user's ASSIST_MEMORY preference (the permanent
             gate) says; empty follows the preference. Existing memories are used either way.</description></field>
@@ -251,6 +264,9 @@ along with this software (see the LICENSE.md file). If not, see
             signed in with: the run's steps withhold every sealed permission but the scope's own, as that request did
             (plans/archive/Sealed-Secrets.md §3.6 "Credential scope")</description></field>
         <field name="surfaceEnumId" type="id"/>
+        <field name="runtimeModeEnumId" type="id"><description>The runtime mode the run started with</description></field>
+        <field name="interactionModeEnumId" type="id"><description>The interaction mode the run started
+            with</description></field>
         <field name="externalHarnessId" type="text-medium"><description>External executor owns this run; native claiming and lease recovery must not execute it.</description></field>
         <field name="triggerId" type="id"/>
         <field name="triggerRef" type="text-medium"/>
@@ -463,7 +479,8 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- ========== Approvals, questions and hand-offs ========== -->
 
     <entity entity-name="AgentApproval" package="moqui.agent" use="transactional" cache="never">
-        <description>A write the agent asked to make, decided only by its user (userId) in an interactive session: bound to
+        <description>A write the agent asked to make, decided by its user (userId) in an interactive session, or in their place as
+            decisionChannel says: bound to
             the tool and the canonical hash of its arguments, single use and expiring (expireDate). targetKind and
             targetName are what it calls (a service, a screen transition); snapshotJson is the current values of the
             records it changes (recordRefsJson), shown against the proposed ones, and checked again before it runs (a
@@ -486,33 +503,31 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="statusId" type="id" enable-audit-log="true"/>
         <field name="decisionUserId" type="id"/>
         <field name="decisionDate" type="date-time"/>
-        <field name="decisionChannel" type="text-short"><description>drawer, chat, tui or link</description></field>
+        <field name="decisionChannel" type="text-short"><description>drawer, chat, tui, link, mesh, canvas (the click), policy
+            (a background agent's), mode (a plan file written in Plan) or auto (Auto-approve)</description></field>
         <field name="feedback" type="text-long"/>
+        <field name="feedbackWords" type="text-long"><description>The feedback without what its user pasted or quoted in it, for
+            Auto-approve; none when all of it is their own words</description></field>
         <field name="createdDate" type="date-time"/>
         <field name="expireDate" type="date-time"/>
         <field name="resultJson" type="text-very-long"/>
         <field name="policy" type="text-medium"/>
-        <field name="skillId" type="id"><description>The skill that the approved service changes (targetKind stays what it calls)</description></field>
-        <field name="baseVersionNum" type="number-integer"><description>The skill version before</description></field>
-        <field name="resultVersionNum" type="number-integer"><description>The skill version after the execute</description></field>
-        <field name="candidateExperimentId" type="id"><description>The candidate experiment. Its baseExperimentId is the experiment of the live version</description></field>
-        <field name="passRateBefore" type="number-decimal"><description>A copy from the base experiment, for display</description></field>
-        <field name="passRateAfter" type="number-decimal"><description>A copy from the candidate experiment, for display</description></field>
-        <field name="brokenCount" type="number-integer"><description>A copy from the candidate experiment, for display</description></field>
-        <field name="estimatedCost" type="currency-amount"><description>The cost to run it</description></field>
-        <field name="revertedDate" type="date-time"><description>An undo after the execute (AgaReverted). The statusId audit log records who did it</description></field>
+        <field name="verdict" type="text-short"><description>How Auto-approve judged it: approve, ask or deny; none when it was
+            not asked for in that mode</description></field>
+        <field name="verdictRule" type="text-medium"/>
+        <field name="verdictReason" type="text-long"/>
+        <field name="verdictModelId" type="id"><description>The model that judged it; none for a rule in code</description></field>
+        <field name="llmCallId" type="id"><description>The call of that model (LlmCall)</description></field>
+        <field name="allowsApprovalId" type="id"><description>The approval Auto-approve denied that this one, the user's Allow
+            once, lets through: it has no tool call until the agent makes the same call again</description></field>
         <relationship type="one-nofk" related="moqui.agent.AgentRun" short-alias="run"/>
         <relationship type="one-nofk" related="moqui.agent.AgentToolCall" short-alias="toolCall"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user"/>
         <relationship type="one" related="moqui.basic.StatusItem" short-alias="status"/>
         <relationship type="one" title="AgentClassification" related="moqui.basic.Enumeration" short-alias="classification">
             <key-map field-name="classificationEnumId"/></relationship>
-        <relationship type="one-nofk" related="moqui.agent.AgentSkill" short-alias="skill"/>
-        <relationship type="one-nofk" title="Candidate" related="moqui.agent.AgentExperiment" short-alias="candidateExperiment">
-            <key-map field-name="candidateExperimentId" related="experimentId"/></relationship>
         <index name="AGENT_APPR_RUN"><index-field name="runId"/></index>
         <index name="AGENT_APPR_USER"><index-field name="userId"/><index-field name="statusId"/></index>
-        <index name="AGENT_APPR_SKILL"><index-field name="skillId"/><index-field name="statusId"/></index>
     </entity>
 
     <entity entity-name="AgentQuestion" package="moqui.agent" use="transactional" cache="never">
@@ -563,7 +578,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="artifactId" type="id" is-pk="true"/>
         <field name="runId" type="id"/>
         <field name="conversationId" type="id"/>
-        <field name="artifactKind" type="text-short"><description>response, canvas, file or report</description></field>
+        <field name="artifactKind" type="text-short"><description>response, canvas, file, image, report or plan (an
+            agent's plan: its text, then {summary, steps, status, file}; docs/ai/Assist.md, Plans)</description></field>
         <field name="artifactName" type="text-medium"/>
         <field name="description" type="text-long"/>
         <field name="dialect" type="text-short"/>
@@ -598,7 +614,7 @@ along with this software (see the LICENSE.md file). If not, see
             (sourceLocation, component://name/skill/..., with a contentHash to notice changes; synced at startup, its
             text never edited here) or written here; frontMatterJson keeps the front matter that has no column (unlocks,
             requires, screens, services, risk, agents, surfaces, version, overrides, section purposes); skillKind is
-            procedure, reference or guide. A personal skill has an owner and shadows a site skill of the same name
+            procedure, reference, guide or plan (what a plan for some work must give, docs/ai/Assist.md "Modes"). A personal skill has an owner and shadows a site skill of the same name
             unless that one is locked. Only published rows are in the index (versionNum counts changes); provenance
             says where it came from (framework, component, admin, user, learned), and only a skill a person wrote may
             lower a risk.</description>
@@ -756,6 +772,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="maxRunsPerDay" type="number-integer"/>
         <field name="maxConcurrent" type="number-integer"/>
         <field name="approvalHold" type="text-indicator"/>
+        <field name="runtimeModeEnumId" type="id"><description>For the threads of Agent Code's
+            triggers; a run of an agent of this runtime does not read it and works in Manual</description></field>
+        <field name="interactionModeEnumId" type="id"><description>As runtimeModeEnumId</description></field>
         <field name="failureLimit" type="number-integer"/>
         <field name="failureCount" type="number-integer"/>
         <field name="breakerState" type="text-short"/>

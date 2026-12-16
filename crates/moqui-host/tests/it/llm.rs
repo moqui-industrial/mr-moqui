@@ -42,7 +42,7 @@ const DATA: &str = r#"<entity-facade-xml type="seed">
     <moqui.llm.LlmFeatureBinding featureId="transcribe" modelId="gate-local-stt" reasoningLevel="none"/>
     <moqui.agent.AgentToolExposure toolName="gate_find_enums" serviceName="org.moqui.impl.BasicServices.find#Enumeration"
         title="Find enumerations" lockVersion="1"/>
-    <moqui.agent.AgentToolPolicy agentId="assist" sequenceNum="90" toolPattern="gate_*" classificationEnumId="AgclRead"/>
+    <moqui.agent.AgentToolPolicy agentToolPolicyId="ASSIST_90" agentId="assist" sequenceNum="90" toolPattern="gate_*" classificationEnumId="AgclRead"/>
 </entity-facade-xml>"#;
 
 fn get(address: std::net::SocketAddr, auth: &str, path: &str) -> (u16, String) {
@@ -234,6 +234,10 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
             .unwrap();
         assert_eq!(gate_model.get("usable").map(to_plain_string).as_deref(), Some("yes"));
         assert_eq!(
+            gate_model.get("autoApprove").map(to_plain_string).as_deref(),
+            Some("not evaluated")
+        );
+        assert_eq!(
             gate_model.get("source").map(to_plain_string).as_deref(),
             Some("database")
         );
@@ -295,7 +299,7 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(totals.get("runsToday").map(to_plain_string).as_deref(), Some("1"));
 
-        // the probe against the fake: every capability is yes, an admin's verdict stays
+        // the probe against the fake: every capability but sight is yes, an admin's verdict stays
         let (_, errors) = call(
             "org.moqui.agent.AgentAdminServices.set#ModelCapability",
             &[
@@ -313,7 +317,7 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
         let Some(Value::List(capabilities)) = probed.get("capabilityList") else {
             panic!("{probed:?}")
         };
-        assert_eq!(capabilities.len(), 6);
+        assert_eq!(capabilities.len(), 7);
         for capability in capabilities {
             let Value::Map(capability) = capability else {
                 panic!("{capability:?}")
@@ -321,7 +325,7 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
             let name = capability.get("capability").map(to_plain_string).unwrap_or_default();
             assert_eq!(
                 capability.get("verdict").map(to_plain_string).as_deref(),
-                Some("yes"),
+                Some(if name == "vision" { "no" } else { "yes" }),
                 "{capability:?}"
             );
             assert_eq!(
@@ -349,6 +353,7 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
             ("reasoning-replay", "yes", "probe"),
             ("streaming", "yes", "probe"),
             ("tools", "yes", "probe"),
+            ("vision", "no", "probe"),
         ]
         .iter()
         .map(|(a, b, c)| ((*a).to_string(), (*b).to_string(), (*c).to_string()))
@@ -385,8 +390,8 @@ fn the_llm_tables_the_registry_the_usage_and_the_screens_on_postgres() {
         };
         let probe = by_source("probe");
         assert_eq!(probe.len(), 1, "{probe:?}");
-        // tools, parallel tools, the schema and streaming one call each, the replay and the cache two
-        assert_eq!(probe[0].0, "8");
+        // tools, parallel tools, the schema, streaming and sight one call each, the replay and the cache two
+        assert_eq!(probe[0].0, "9");
         assert!(probe[0].1.parse::<f64>().is_ok_and(|cost| cost > 0.0), "{probe:?}");
         assert_eq!(by_source("test").first().map(|(calls, _)| calls.as_str()), Some("1"));
 

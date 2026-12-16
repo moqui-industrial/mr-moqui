@@ -986,7 +986,7 @@ fn the_account_status_and_the_presence_dots_work_in_chromium() {
             <moqui.security.UserAccount userId="GATE_ADA" username="gate.ada" userFullName="Ada Lovelace"/>
             <moqui.security.UserPreference userId="EX_JOHN_DOE" preferenceKey="CHAT_STATUS_PRESETS"
                 preferenceValue="[{&quot;emoji&quot;:&quot;🚀&quot;,&quot;text&quot;:&quot;Shipping&quot;,&quot;clearAfter&quot;:&quot;60&quot;},{&quot;emoji&quot;:&quot;📅&quot;,&quot;text&quot;:&quot;In a meeting&quot;,&quot;clearAfter&quot;:&quot;0&quot;}]"/>
-            <moqui.chat.ChatRoom chatRoomId="GATE_DM" roomTypeEnumId="CrtDirect" visibilityEnumId="CrvMembers" directKey="EX_JOHN_DOE,GATE_ADA" lastEventSeq="0"/>
+            <moqui.chat.ChatRoom chatRoomId="GATE_DM" roomTypeEnumId="CrtDirect" visibilityEnumId="CrvMembers" directKeyHash="01d6a3d976a8b0f89ee3b67ee1279ec9b8a1cd05255f9150fbe1bb32a4f86d8d" lastEventSeq="0"/>
             <moqui.chat.ChatActor chatActorId="EX_JOHN_DOE" kindEnumId="CakLocal" userId="EX_JOHN_DOE"/>
             <moqui.chat.ChatActor chatActorId="GATE_ADA" kindEnumId="CakLocal" userId="GATE_ADA"/>
             <moqui.chat.ChatRoomMember chatRoomId="GATE_DM" chatActorId="EX_JOHN_DOE" userId="EX_JOHN_DOE" roleEnumId="CmrMember" lastReadEventSeq="0" notificationLevelEnumId="CnlAll"/>
@@ -6118,9 +6118,7 @@ fn a_dev_agent_change_set_is_previewed_reviewed_and_saved_in_chromium() {
         records(include_str!(
             "../../../runtime/components/dev/dev-aide/data/DevAideSecurityData.xml"
         )),
-        records(include_str!(
-            "../../../runtime/components/dev/dev-aide/data/DevAideAgentData.xml"
-        )),
+        common::dev_agent_rows(),
     );
     let dev_aide = std::fs::canonicalize(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -6858,9 +6856,7 @@ fn an_assist_session_worktree_is_made_saved_in_and_ends_with_its_conversation_in
         records(include_str!(
             "../../../runtime/components/dev/dev-aide/data/DevAideSecurityData.xml"
         )),
-        records(include_str!(
-            "../../../runtime/components/dev/dev-aide/data/DevAideAgentData.xml"
-        )),
+        common::dev_agent_rows(),
     );
     let dev_aide = dev_aide_link();
     let gate = common::start_with_files_and_links(

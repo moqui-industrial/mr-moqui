@@ -93,6 +93,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="promptCacheKey" type="text-indicator"><description>Y: a call sends its conversation's id as
             prompt_cache_key (a moqui-ml-helper serve, OpenAI); N: never; empty: the protocol's own (Responses sends
             it, Chat Completions does not)</description></field>
+        <field name="imageMaxSide" type="number-integer"><description>The long side of an image sent to the model, in
+            pixels; empty is 1568, and 2576 is the most (Claude 4.7 and later)</description></field>
         <field name="charsPerToken" type="number-decimal"/>
         <field name="disabled" type="text-indicator"/>
         <field name="lastUpdatedByUserId" type="id"/>
@@ -104,7 +106,8 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="LlmModelCapability" package="moqui.llm" use="configuration" cache="true">
-        <description>What a model can do: tools, parallel-tools, json-schema, streaming, reasoning-replay, prompt-caching.
+        <description>What a model can do: tools, parallel-tools, json-schema, streaming, reasoning-replay, prompt-caching,
+            vision (whether it is sent images; with no verdict a Claude model is and another is not).
             verdict is yes, no or partial; source is probe (probe#Model, with the request and answer as evidence), registry
             or admin. An admin's verdict is never replaced by a probe.</description>
         <field name="modelId" type="id" is-pk="true"/>
@@ -119,11 +122,14 @@ along with this software (see the LICENSE.md file). If not, see
     <entity entity-name="LlmFeatureBinding" package="moqui.llm" use="configuration" cache="true">
         <description>The model a feature uses (assist, title, summarize, classify, ai-field, embed, transcribe,
             transcribe-live, speak, text-action, or a component's own),
-            the model to fall back to when that one is disabled or not configured, and the reasoning level.</description>
+            the model to fall back to when that one is disabled or not configured, the reasoning level, and whether the
+            feature's calls keep to endpoints marked local (LlmEndpoint.isLocal).</description>
         <field name="featureId" type="id" is-pk="true"/>
         <field name="modelId" type="id"/>
         <field name="fallbackModelId" type="id"/>
         <field name="reasoningLevel" type="text-short"><description>none, low, medium, high or max</description></field>
+        <field name="localOnly" type="text-indicator"><description>Y: only an endpoint marked local takes the feature's
+            calls, a fallback and a tier the user picks included; with none usable the call fails</description></field>
         <field name="description" type="text-medium"/>
         <relationship type="one-nofk" related="moqui.llm.LlmModel" short-alias="model"/>
         <relationship type="one-nofk" title="Fallback" related="moqui.llm.LlmModel" short-alias="fallbackModel">
@@ -299,11 +305,8 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="LLM_QRES_USER"><index-field name="userId"/><index-field name="expiresDate"/></index>
         <index name="LLM_QRES_CLIENT"><index-field name="clientId"/><index-field name="expiresDate"/></index>
     </entity>
-    <entity entity-name="LlmQuotaLock" package="moqui.llm" runtime="true" use="transactional" cache="never">
-        <description>The row an admission locks (user:userId, client:clientId), so admissions of one user or client on
-            any node check and reserve one at a time.</description>
-        <field name="lockKey" type="text-medium" is-pk="true"/>
-    </entity>
+    <!-- An admission locks a moqui.server.NamedLock row of scope LlmQuota (user:userId, client:clientId), so admissions
+        of one user or client on any node check and reserve one at a time (crates/moqui-llm/src/usage.rs). -->
 
     <entity entity-name="LlmUsageDaily" package="moqui.llm" use="transactional" cache="never">
         <description>One day of server calls or native harness usage. Only server rows (no driver)
@@ -361,7 +364,7 @@ along with this software (see the LICENSE.md file). If not, see
     </view-entity>
     <view-entity entity-name="LlmCallSummary" package="moqui.llm">
         <description>LlmCall summed for the quota checks, the daily rollup and the dashboard: a find that selects only
-            the totals reads one row of the calls its conditions match (on userId, clientId, source, startDate); one that
+            the totals reads one row of the calls its conditions match (on userId, clientId, source, featureId, startDate); one that
             also selects userId, modelId and source reads a row for each. callCount counts the calls and errorCount those
             with an errorClass (stored null when there is none); currencyUomId is the least of the calls'.</description>
         <member-entity entity-alias="LC" entity-name="moqui.llm.LlmCall"/>
@@ -369,6 +372,7 @@ along with this software (see the LICENSE.md file). If not, see
         <alias entity-alias="LC" name="clientId"/>
         <alias entity-alias="LC" name="modelId"/>
         <alias entity-alias="LC" name="source"/>
+        <alias entity-alias="LC" name="featureId"/>
         <alias entity-alias="LC" name="startDate"/>
         <alias entity-alias="LC" name="callCount" field="callId" function="count"/>
         <alias entity-alias="LC" name="errorCount" field="errorClass" function="count"/>

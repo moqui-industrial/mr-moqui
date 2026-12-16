@@ -898,7 +898,11 @@ fn the_quota_is_the_users_row_else_the_largest_group_row_else_the_conf() {
     let status = usage::check_quota(&facade, &conf.limits, "U1", "all", now).unwrap();
     assert!(!status.is_within());
     assert_eq!(status.limit.from, "conf");
-    assert!(status.exceeded.unwrap().contains("token quota of 1000 today"));
+    let reason = status.exceeded.unwrap();
+    assert!(
+        reason.contains("token quota of 1000 today") && reason.ends_with("(conf llm-facade/limits@user-daily-tokens)"),
+        "{reason}"
+    );
     // the conf's limit is for all sources together: a gateway call counts the agent's calls too
     let status = usage::check_quota(&facade, &conf.limits, "U1", "gateway", now).unwrap();
     assert!(!status.is_within() && status.limit.all_sources);
@@ -956,7 +960,11 @@ fn the_quota_is_the_users_row_else_the_largest_group_row_else_the_conf() {
     let status = usage::check_quota(&facade, &conf.limits, "U1", "all", now).unwrap();
     assert_eq!(status.limit.from, "Q3");
     assert_eq!(status.limit.max_tokens, None);
-    assert!(status.exceeded.unwrap().contains("cost quota of 0.005"));
+    let reason = status.exceeded.unwrap();
+    assert!(
+        reason.contains("cost quota of 0.005") && reason.ends_with("(LlmQuota Q3)"),
+        "{reason}"
+    );
     // a row for the gateway counts gateway calls only; the all row still counts every source for other scopes
     row(
         &facade,
@@ -1805,6 +1813,68 @@ fn an_unreachable_endpoint_falls_back_to_the_bindings_fallback_or_a_local_one() 
             .as_deref(),
         Some("local-small")
     );
+}
+
+/// A feature bound as local only never reaches an endpoint that is not marked local: not its model, its fallback, a
+/// model named with the feature, or where an unreachable endpoint's calls go; an agent with the feature keeps to it.
+#[test]
+fn a_local_only_feature_never_leaves_the_local_endpoints() {
+    let conf = LlmConf::from_conf_text(
+        r#"<moqui-conf><llm-facade>
+        <endpoint id="hosted" protocol="chat-completions" url="https://hosted.example"/>
+        <endpoint id="backup" protocol="chat-completions" url="https://backup.example"/>
+        <endpoint id="local" protocol="chat-completions" url="http://127.0.0.1:1234/" local="true"/>
+        <model id="hosted-big" endpoint="hosted" name="big" tier="thorough"/>
+        <model id="backup-big" endpoint="backup" name="big" tier="balanced"/>
+        <model id="local-small" endpoint="local" name="small" tier="balanced"/>
+        <bind feature="assist" model="hosted-big" fallback="local-small" local-only="true"/>
+        <bind feature="title" model="hosted-big" fallback="backup-big" local-only="true"/>
+        <bind feature="summarize" model="local-small" fallback="backup-big" local-only="true"/>
+        <bind feature="classify" model="hosted-big"/>
+    </llm-facade></moqui-conf>"#,
+    )
+    .unwrap();
+    let facade = facade();
+    let registry = Registry::load(&conf, &facade).unwrap();
+    assert_eq!(registry.resolve_feature("assist").unwrap().model.id, "local-small");
+    let error = registry.resolve_feature("title").unwrap_err().to_string();
+    assert!(
+        error.contains("endpoint hosted of model hosted-big is not local"),
+        "{error}"
+    );
+    assert!(
+        error.contains("endpoint backup of model backup-big is not local"),
+        "{error}"
+    );
+    let named = |feature| {
+        registry.resolve(&Want {
+            model: Some("hosted-big"),
+            feature: Some(feature),
+            ..Want::default()
+        })
+    };
+    assert!(named("summarize").is_err());
+    assert!(named("classify").is_ok());
+    let summarize = registry.resolve_feature("summarize").unwrap();
+    assert!(registry.unreachable_fallback(&summarize, false).is_none());
+
+    // an agent's tier picked in the drawer is no feature's model, so the agent's feature says it
+    let mut agent = crate::run::AgentDef::default();
+    assert!(crate::run::step::keeps_local(&registry, &agent), "assist by default");
+    agent.feature_id = Some("classify".to_string());
+    assert!(!crate::run::step::keeps_local(&registry, &agent));
+
+    // a row turns it on and off over the conf
+    for (feature, local_only) in [("classify", "Y"), ("title", "N")] {
+        row(
+            &facade,
+            "moqui.llm.LlmFeatureBinding",
+            &[("featureId", feature), ("localOnly", local_only)],
+        );
+    }
+    let registry = Registry::load(&conf, &facade).unwrap();
+    assert!(registry.resolve_feature("classify").is_err());
+    assert_eq!(registry.resolve_feature("title").unwrap().model.id, "hosted-big");
 }
 
 /// A run that found an endpoint down keeps to its fallback for the rest of the run, for that endpoint only and that run

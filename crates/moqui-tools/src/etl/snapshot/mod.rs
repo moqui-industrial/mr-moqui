@@ -15,14 +15,18 @@
 //! Offline ordered snapshot imports. Register no service or web endpoint for these capabilities.
 //! Persist IDs before touching the target. A target commit can be replayed before its checkpoint.
 
+mod approvals;
 mod audit;
 mod classifications;
+mod contact_consent;
 mod content;
 mod events;
 mod files;
 mod grants;
+mod identifications;
 mod invoices;
 mod journal;
+mod ledger_config;
 mod marketing;
 mod notes;
 mod orders;
@@ -34,6 +38,7 @@ mod people;
 mod periods;
 mod prices;
 mod proof;
+mod rates;
 mod registry;
 mod sequences;
 mod shared;

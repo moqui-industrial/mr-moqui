@@ -977,6 +977,7 @@ fn a_rejected_write_is_an_error_with_the_feedback() {
         &approval_id,
         &Decider::scripted(USER, Channel::Link),
         &Decision::Reject {
+            pasted: Vec::new(),
             feedback: "Use the other enumeration".to_string(),
         },
     )
@@ -1241,6 +1242,7 @@ fn a_tool_policy_that_cannot_be_read_refuses_the_request() {
         &bed.facade,
         "moqui.agent.AgentToolPolicy",
         &[
+            ("agentToolPolicyId", "MCP_1"),
             ("agentId", "mcp"),
             ("sequenceNum", "1"),
             ("toolPattern", "enum_*"),

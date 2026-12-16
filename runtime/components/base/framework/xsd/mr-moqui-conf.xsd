@@ -1702,7 +1702,7 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:annotation><xs:documentation>The model endpoints, models and feature bindings of the agents and the LLM
             services (crates/moqui-core/src/llm, plans/archive/LLM-A2A-Assist.md section 6). LlmEndpoint, LlmModel and
             LlmFeatureBinding rows override the entries here with the same id. A component or runtime conf merges by
-            endpoint id, model id, bind feature, data-entity package and entity, user-facts service, and ai-task name; limits, content-log, retention, screen-sessions, a2a, mcp and gateway merge
+            endpoint id, model id, bind feature, data-entity package and entity, user-facts service, and ai-task name; limits, auto-approve, content-log, retention, screen-sessions, a2a, mcp and gateway merge
             their attributes.</xs:documentation></xs:annotation>
         <xs:sequence>
             <xs:element name="endpoint" minOccurs="0" maxOccurs="unbounded"><xs:complexType>
@@ -1808,6 +1808,9 @@ along with this software (see the LICENSE.md file). If not, see
                     true: a call sends its conversation's id as prompt_cache_key, which a server keys its prompt cache
                     by (a moqui-ml-helper serve, OpenAI); false: never. Unset is the protocol's own: responses sends
                     it, chat-completions does not.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="image-max-side" type="xs:string" default="1568"><xs:annotation><xs:documentation>The
+                    long side of an image sent to the model, in pixels: a larger image is scaled down to it. 256 to
+                    2576, what Claude 4.7 and later take.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="chars-per-token" type="xs:string"/>
                 <xs:attribute name="disabled" type="boolean-expandable" default="false"/>
             </xs:complexType></xs:element>
@@ -1820,6 +1823,9 @@ along with this software (see the LICENSE.md file). If not, see
                     default-model.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="fallback" type="xs:string"/>
                 <xs:attribute name="reasoning" type="xs:string" default="low"/>
+                <xs:attribute name="local-only" type="xs:string" default="false"><xs:annotation><xs:documentation>true:
+                    only an endpoint marked local takes the feature's calls, its fallbacks and a tier the user picks
+                    included; with none usable the call fails.</xs:documentation></xs:annotation></xs:attribute>
             </xs:complexType></xs:element>
             <xs:element name="limits" minOccurs="0"><xs:complexType>
                 <xs:attribute name="max-concurrent-runs" type="xs:string" default="8"/>
@@ -1835,12 +1841,35 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="user-daily-tokens" type="xs:string" default="10000000"/>
                 <xs:attribute name="user-daily-cost" type="xs:string" default="20"/>
                 <xs:attribute name="approval-ttl-minutes" type="xs:string" default="30"/>
+                <xs:attribute name="plan-ttl-minutes" type="xs:string" default="240">
+                    <xs:annotation><xs:documentation>The minutes a plan of an agent in Plan mode waits for its user's
+                        approval. The plan is kept when the wait runs out.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="lease-seconds" type="xs:string" default="60"/>
                 <xs:attribute name="heartbeat-seconds" type="xs:string" default="15"/>
                 <xs:attribute name="event-text-flush-ms" type="xs:string" default="300"/>
                 <xs:attribute name="user-open-runs" type="xs:string" default="4">
                     <xs:annotation><xs:documentation>The most agent runs of one user waiting or working at once, so one user
                         does not fill the node's agent workers; a start past it is refused (429). 0 is no limit.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="long-wait-seconds" type="xs:string" default="1800">
+                    <xs:annotation><xs:documentation>The longest a drawer or terminal run waits for a command that is still
+                        going when the agent's own wait is over: the run is paused and holds no worker until the command
+                        ends. 0 is not at all.</xs:documentation></xs:annotation></xs:attribute>
+            </xs:complexType></xs:element>
+            <xs:element name="auto-approve" minOccurs="0"><xs:complexType>
+                <xs:annotation><xs:documentation>Auto-approve: the mode in which a classifier approves, asks or denies each
+                    write of an agent whose modes have auto (docs/ai/Assist.md). A convenience, not a security
+                    boundary. The classifier's model is the one bound to the feature auto-approve, else the agent's
+                    own.</xs:documentation></xs:annotation>
+                <xs:attribute name="enabled" type="boolean-expandable" default="false"/>
+                <xs:attribute name="max-denials-in-row" type="xs:string" default="3">
+                    <xs:annotation><xs:documentation>Denials in a row that put a conversation back in Manual; 0 never.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="max-denials" type="xs:string" default="10">
+                    <xs:annotation><xs:documentation>Denials in a conversation that put it back in Manual; 0 never.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="timeout-seconds" type="xs:string" default="20">
+                    <xs:annotation><xs:documentation>How long the classifier has; past it the user is asked.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="environment" type="xs:string">
+                    <xs:annotation><xs:documentation>What the classifier is told of this server, in the administrator's words:
+                        what it is for, which accounts and remotes are yours.</xs:documentation></xs:annotation></xs:attribute>
             </xs:complexType></xs:element>
             <xs:element name="content-log" minOccurs="0"><xs:complexType>
                 <xs:annotation><xs:documentation>Keep the request and response of each call in LlmCall. Off by default;

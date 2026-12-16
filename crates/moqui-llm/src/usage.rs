@@ -21,8 +21,8 @@
 //! scope's calls once, as one row of totals the database sums (the `LlmCallSummary` view; plans/archive/High-Level-Review.md
 //! HL-012), and so the reservations and the month's earlier days.
 //!
-//! A call is admitted ([`admit`]) under a lock row per user and per API client (`LlmQuotaLock`), which checks the
-//! quotas with what the call may use at most and writes that as an `LlmQuotaReservation` in the same short
+//! A call is admitted ([`admit`]) under a lock row per user and per API client (`NamedLock`, scope `LlmQuota`), which
+//! checks the quotas with what the call may use at most and writes that as an `LlmQuotaReservation` in the same short
 //! transaction: a total is the finished calls plus the open reservations, so concurrent calls of one user, on any
 //! node, cannot all pass against the same total (plans/archive/High-Level-Review.md HL-012, HL-030). The reservation goes when
 //! the call's row is written ([`Reservation`] dropped), or stops counting at its `expiresDate` when a node stopped
@@ -52,7 +52,9 @@ pub(crate) const LLM_CALL: &str = "moqui.llm.LlmCall";
 const LLM_USAGE_DAILY: &str = "moqui.llm.LlmUsageDaily";
 const LLM_QUOTA: &str = "moqui.llm.LlmQuota";
 pub(crate) const LLM_QUOTA_RESERVATION: &str = "moqui.llm.LlmQuotaReservation";
-const LLM_QUOTA_LOCK: &str = "moqui.llm.LlmQuotaLock";
+/// The `moqui.server.NamedLock` scope of the admission lock rows (`user:<userId>`, `client:<clientId>`), the one scope the
+/// read fence and a sim allow (`fence::ALLOWED_LOCK_SCOPES`, `cache::SIM_PRODUCTION_LOCK_SCOPES`).
+const LLM_QUOTA_SCOPE: &str = "LlmQuota";
 /// `LlmCall` summed: a find of only its totals reads one row (plans/archive/High-Level-Review.md HL-012).
 const LLM_CALL_SUMMARY: &str = "moqui.llm.LlmCallSummary";
 /// `LlmUsageDaily` summed.
@@ -355,13 +357,19 @@ const SECRET_KEYS: [&str; 17] = [
     "privatekey",
 ];
 
-const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = "[redacted]";
 
 fn normalized_key(key: &str) -> String {
     key.chars()
         .filter(|ch| *ch != '-' && *ch != '_')
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// Whether a word names a secret: one of the keys redacted in JSON, or one that ends with it (`GITHUB_TOKEN`).
+pub(crate) fn secret_name(name: &str, extra_keys: &[String]) -> bool {
+    let name = normalized_key(name);
+    SECRET_KEYS.iter().any(|key| name.ends_with(key)) || extra_keys.iter().any(|key| normalized_key(key) == name)
 }
 
 /// `text` with secrets replaced by `[redacted]`: in JSON, the values of secret-looking keys (`api_key`, `authorization`,
@@ -985,7 +993,7 @@ impl Reserve {
 }
 
 /// [`check_quota`] with what the call may use at most: a limit is over when the use reaches it, or when the use and
-/// `reserve` go past it.
+/// `reserve` go past it. The reason names where the limit is set: the conf attribute or the `LlmQuota` row.
 ///
 /// # Errors
 ///
@@ -1028,9 +1036,16 @@ pub fn check_quota_reserving(
         }
         let period = if limit.period == "month" { "this month" } else { "today" };
         let exceeded = reserve.exceeds(&used, limit.max_tokens, limit.max_cost).map(|reason| {
-            reason
+            // where the limit is set, so whoever reads the reason can find it
+            let set_by = match limit.from.as_str() {
+                "conf" if reason.starts_with("the cost quota") => "conf llm-facade/limits@user-daily-cost".to_string(),
+                "conf" => "conf llm-facade/limits@user-daily-tokens".to_string(),
+                rows => format!("LlmQuota {rows}"),
+            };
+            let reason = reason
                 .replacen(" is used up", &format!(" {period} is used up"), 1)
-                .replacen(" has ", &format!(" {period} has "), 1)
+                .replacen(" has ", &format!(" {period} has "), 1);
+            format!("{reason} ({set_by})")
         });
         let status = QuotaStatus { limit, used, exceeded };
         if !status.is_within() {
@@ -1194,15 +1209,7 @@ pub fn admit(
     transactions.run(moqui_core::transaction::TransactionAttribute::ForceNew, None, || {
         let now = moqui_core::user::stamp_value(now_millis);
         for (key, field, id) in &keys {
-            let mut lock_row = facade.make_value(LLM_QUOTA_LOCK)?;
-            lock_row.set("lockKey", Value::string(key));
-            lock_row.create_if_missing(facade)?;
-            facade
-                .find(LLM_QUOTA_LOCK)?
-                .eq("lockKey", Value::string(key))
-                .for_update(true)
-                .disable_authz()
-                .one()?;
+            facade.lock_named_row(LLM_QUOTA_SCOPE, key)?;
             facade
                 .find(LLM_QUOTA_RESERVATION)?
                 .eq(field, Value::string(*id))

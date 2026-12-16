@@ -29,6 +29,14 @@ use crate::tools::tests::{calls, TEST_CAP};
 use moqui_core::context::{ExecutionContext, ExecutionContextFactory};
 use moqui_core::entity::EntityFacade;
 
+/// The runs that wait on a command ([`super::waits`]).
+#[path = "waits_tests.rs"]
+mod waits_tests;
+
+/// The runs that ask the user's page ([`crate::tools::page`]).
+#[path = "page_tests.rs"]
+mod page_tests;
+
 const USER: &str = "run.tester";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -124,6 +132,20 @@ fn tools(steps: Vec<Step>) -> fake::Reply {
 
 fn stored(bed: &Bed, run_id: &str) -> Vec<StoredEvent> {
     events::stored_after(&bed.facade, run_id, 0, 10_000).unwrap()
+}
+
+/// The parts of `kind` of a conversation's messages, as the clients read them.
+fn history_parts(bed: &Bed, conversation_id: &str, kind: &str) -> Vec<Json> {
+    let rows = |entity: &str, field: &str, id: &str, order: &str| {
+        let find = bed.facade.find(entity).unwrap().eq(field, Value::string(id));
+        find.order_by(order, false).list().unwrap().values().to_vec()
+    };
+    rows(MESSAGE, "conversationId", conversation_id, "messageSeq")
+        .iter()
+        .flat_map(|message| rows(PART, "messageId", &text_of(message, "messageId").unwrap(), "partSeq"))
+        .map(|part| crate::assist::read::part_json(&part, &HashMap::new(), &HashMap::new(), &[]))
+        .filter(|part| part["kind"] == kind)
+        .collect()
 }
 
 fn types(events: &[StoredEvent]) -> Vec<&str> {
@@ -347,6 +369,29 @@ fn tool_calls_run_in_model_order_with_independent_reads_in_parallel() {
         .filter(|kind| kind.starts_with("tool."))
         .collect::<Vec<_>>();
     assert_eq!(kinds.iter().filter(|kind| **kind == "tool.call").count(), 4);
+    // the line a tool gives its call is in the start event and in the history; the others have none
+    let called = all.iter().find(|event| event.event_type == "tool.call").unwrap();
+    assert_eq!(called.payload["title"], "test_read · par-a");
+    assert_eq!(
+        history_parts(&bed, &started.conversation_id, "tool-call")
+            .iter()
+            .map(|part| part["title"].as_str())
+            .collect::<Vec<_>>(),
+        [Some("test_read · par-a"), Some("test_read · par-b"), None, None]
+    );
+    // so is the short result of one that gives it; its output line while it worked went out live and is not kept
+    let ended = all.iter().find(|event| event.event_type == "tool.result").unwrap();
+    assert_eq!(ended.payload["brief"], "1 key");
+    let results = history_parts(&bed, &started.conversation_id, "tool-result");
+    assert_eq!(
+        (&results[0]["brief"], &results[2]["brief"]),
+        (&json!("1 key"), &Json::Null)
+    );
+    let live = engine(&bed.factory).hub().wait(&started.run_id, None, Duration::ZERO);
+    assert!(live
+        .iter()
+        .any(|event| event.event_type == "tool.output" && event.payload["line"] == "reading par-a"));
+    assert!(!types(&all).contains(&"tool.output"));
     assert_eq!(kinds.iter().filter(|kind| **kind == "tool.result").count(), 4);
     assert_eq!(int_of(&run_row(&bed, &started.run_id), "toolCallCount"), Some(3));
 }
@@ -623,6 +668,130 @@ fn an_interactive_run_pauses_at_its_budget_and_a_background_one_fails() {
         text_of(&run_row(&bed, &job.run_id), "errorCode").as_deref(),
         Some("budget_exhausted")
     );
+}
+
+/// A call the quota has no room for ends the run with what is left and where the limit is set, and leaves no empty
+/// message: the conversation goes on once there is room, one that has an empty message from before included.
+#[test]
+fn a_call_over_the_quota_says_which_limit_and_leaves_the_conversation_usable() {
+    let bed = bed_model(
+        "quota-stop",
+        "",
+        r#"<limits user-daily-cost="0.1"/>"#,
+        r#"max-output="1000""#,
+    );
+    let _entered = bed.ctx.enter();
+    // 11800 output tokens at 8 per million are 0.0944, and the next call's 1000 may cost 0.008 with its prompt besides
+    fake::script(
+        &bed.endpoint,
+        vec![fake::Reply::steps(vec![
+            tool("q1", "test_read", json!({"key": "quota"})),
+            Step::Usage(crate::usage::Usage {
+                output: 11_800,
+                ..crate::usage::Usage::default()
+            }),
+            Step::Finish("tool_calls".to_string()),
+        ])],
+    );
+    let started = start_run(&bed.factory, &request("Read it")).unwrap();
+    assert_eq!(wait_for(&bed.factory, &started.run_id, WAIT).unwrap(), RunState::Failed);
+    let run = run_row(&bed, &started.run_id);
+    assert_eq!(text_of(&run, "errorCode").as_deref(), Some("budget_exhausted"));
+    let error = text_of(&run, "errorText").unwrap();
+    assert!(
+        error.contains("the cost quota of 0.1 today has 0.0056 left, and this call may cost 0.0")
+            && error.ends_with("(conf llm-facade/limits@user-daily-cost)"),
+        "{error}"
+    );
+    let messages = || {
+        bed.facade
+            .find(MESSAGE)
+            .unwrap()
+            .eq("conversationId", Value::string(&started.conversation_id))
+            .count()
+            .unwrap()
+    };
+    assert_eq!(messages(), 3, "the user's, the call's and its result");
+
+    // an empty message stored before this was fixed, then room
+    row(
+        &bed.facade,
+        MESSAGE,
+        &[
+            ("messageId", "quota-stop-empty"),
+            ("conversationId", &started.conversation_id),
+            ("messageSeq", "4"),
+            ("role", "assistant"),
+        ],
+    );
+    row(
+        &bed.facade,
+        "moqui.llm.LlmQuota",
+        &[("quotaId", "QUOTA_STOP"), ("userId", USER), ("maxCost", "5")],
+    );
+    fake::script(&bed.endpoint, vec![fake::Reply::text("Going on.")]);
+    let next = start_run(
+        &bed.factory,
+        &StartRequest {
+            conversation_id: Some(started.conversation_id.clone()),
+            ..request("Go on")
+        },
+    )
+    .unwrap();
+    assert_eq!(wait_for(&bed.factory, &next.run_id, WAIT).unwrap(), RunState::Completed);
+    let sent = fake::requests(&bed.endpoint);
+    assert_eq!(roles(sent.last().unwrap()), ["user", "assistant", "tool", "user"]);
+}
+
+/// A run's step reserves what its last call left in the provider's cache as a cache read, so the reserve of a long
+/// conversation's next call is near what it costs and not its whole prompt's price.
+#[test]
+fn a_steps_reserve_counts_what_the_last_step_left_in_the_cache() {
+    let bed = bed_model("cached-reserve", "", "", r#"max-output="100""#);
+    let _entered = bed.ctx.enter();
+    let gated = |gate: &str, step: Step, finish: &str| {
+        fake::Reply::steps(vec![
+            Step::Gate(gate.to_string()),
+            step,
+            Step::Finish(finish.to_string()),
+        ])
+    };
+    fake::script(
+        &bed.endpoint,
+        vec![
+            tools(vec![tool("r1", "test_read", json!({"key": "one"}))]),
+            gated(
+                "cached-reserve-2",
+                tool("r2", "test_read", json!({"key": "two"})),
+                "tool_calls",
+            ),
+            gated("cached-reserve-3", Step::Text("Done.".to_string()), "stop"),
+        ],
+    );
+    let started = start_run(&bed.factory, &request("Read both")).unwrap();
+    // the tokens the call in flight holds, once `calls` requests were sent
+    let reserved = |calls: usize| {
+        wait_until("the call is in flight", || fake::requests(&bed.endpoint).len() == calls);
+        let rows = bed
+            .facade
+            .find("moqui.llm.LlmQuotaReservation")
+            .unwrap()
+            .eq("userId", Value::string(USER))
+            .list()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        int_of(&rows.values()[0], "tokens").unwrap()
+    };
+    // the first call read nothing from the cache, so the second reserves its whole prompt; the second read the prefix
+    let second = reserved(2);
+    fake::open_gate("cached-reserve-2");
+    let third = reserved(3);
+    fake::open_gate("cached-reserve-3");
+    assert_eq!(
+        wait_for(&bed.factory, &started.run_id, WAIT).unwrap(),
+        RunState::Completed
+    );
+    assert!(third * 2 < second, "{third} of {second}");
 }
 
 /// A standard model's tool calls follow the run's step cap: two calls in the first step reach a cap of two, so the drawer
@@ -978,6 +1147,23 @@ fn a_stale_run_is_taken_over_and_a_write_left_running_is_an_unknown_outcome() {
         text_of(&run_row(&bed, "run-held"), "leaseOwner").as_deref(),
         Some("live-node")
     );
+}
+
+/// A read's call that acts (the dev tools' `terminal` typing a line) is never repeated by a takeover: the model is told
+/// it may have run.
+#[test]
+fn a_read_call_that_acts_is_not_run_again_by_a_takeover() {
+    let bed = bed("once");
+    let _entered = bed.ctx.enter();
+    fake::script(&bed.endpoint, vec![fake::Reply::text("Checked what happened.")]);
+    let (run_id, _) = stranded(&bed, "1", ["once-read", "once-write", "oc-next"]);
+    assert_eq!(lease::sweep(&bed.factory).unwrap(), 1);
+    assert_eq!(wait_for(&bed.factory, &run_id, WAIT).unwrap(), RunState::Completed);
+    assert_eq!((calls("once-read").len(), calls("oc-next").len()), (0, 1));
+    assert!(fake::requests(&bed.endpoint)[0]["messages"][2]["text"]
+        .as_str()
+        .unwrap()
+        .contains("outcome of this test_read call is unknown"));
 }
 
 #[test]
@@ -1884,7 +2070,10 @@ fn a_forty_turn_conversation_at_32k_stays_within_budget_with_few_compactions_and
     // the window's budget, with the compact Constitution a 32k model gets
     let first = steps[0].0;
     let prefix = fake::requests(&bed.endpoint)[0].to_string();
-    assert!(prefix.contains("run_tool rule"), "a 32k model gets the compact Constitution");
+    assert!(
+        prefix.contains("run_tool rule"),
+        "a 32k model gets the compact Constitution"
+    );
     assert!(
         first * 5 <= window.budget,
         "the first prompt is {first} tokens, over a fifth of the budget of {}",
@@ -2674,8 +2863,15 @@ fn a_conversation_started_on_a_mapped_screen_carries_its_domain_and_one_elsewher
             .unwrap()
             .and_then(|row| text_of(&row, "constitutionDomains"))
     };
-    assert_eq!(domains_of(Some("/qapps/marble/Order/OrderDetail?orderId=1")).as_deref(), Some("dev,sales"));
-    assert_eq!(domains_of(Some("/apps/marble/OrderX")).as_deref(), Some("dev"), "a prefix is a whole path segment");
+    assert_eq!(
+        domains_of(Some("/qapps/marble/Order/OrderDetail?orderId=1")).as_deref(),
+        Some("dev,sales")
+    );
+    assert_eq!(
+        domains_of(Some("/apps/marble/OrderX")).as_deref(),
+        Some("dev"),
+        "a prefix is a whole path segment"
+    );
     assert_eq!(domains_of(None).as_deref(), Some("dev"));
 }
 
@@ -2686,12 +2882,19 @@ fn a_small_model_reads_a_rule_of_its_runs_constitution_with_the_rule_tool() {
     fake::script(
         &bed.endpoint,
         vec![
-            tools(vec![tool("r1", "run_tool", json!({"name": "rule", "parameters": {"id": "C01"}}))]),
+            tools(vec![tool(
+                "r1",
+                "run_tool",
+                json!({"name": "rule", "parameters": {"id": "C01"}}),
+            )]),
             fake::Reply::text("Read it."),
         ],
     );
     let started = start_run(&bed.factory, &request("What does the first rule say?")).unwrap();
-    assert_eq!(wait_for(&bed.factory, &started.run_id, WAIT).unwrap(), RunState::Completed);
+    assert_eq!(
+        wait_for(&bed.factory, &started.run_id, WAIT).unwrap(),
+        RunState::Completed
+    );
     let sent = fake::requests(&bed.endpoint);
     assert!(sent[0].to_string().contains("run_tool rule"), "the compact section");
     let result = sent[1]["messages"]

@@ -22,6 +22,8 @@
 pub mod artifact;
 pub mod check;
 pub mod hosting;
+mod place;
+mod plan_files;
 pub mod propose;
 pub mod source;
 pub mod specs;
@@ -272,6 +274,10 @@ pub(crate) fn list_arg(args: &Json, key: &str) -> Vec<String> {
         _ => Vec::new(),
     }
 }
+
+#[cfg(test)]
+#[path = "title_tests.rs"]
+mod title_tests;
 
 #[cfg(test)]
 mod tests {

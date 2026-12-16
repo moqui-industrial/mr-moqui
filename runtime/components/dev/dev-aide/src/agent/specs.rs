@@ -19,16 +19,17 @@
 //! [`TIMEOUT`] or when the agent's run is stopped. The child process is this server's own executable with its
 //! environment but the `moqui_conf__` settings, which are the server's and not a test's.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use moqui_llm::run::context::TurnContext;
 use moqui_llm::tools::format::ToolError;
+use moqui_llm::tools::live::LiveLine;
 use moqui_llm::tools::schema::{object, Property};
-use moqui_llm::tools::{caps, AgentTool, Classification, ToolOutcome, ToolSpec};
+use moqui_llm::tools::{caps, title, AgentTool, Classification, ToolOutcome, ToolSpec};
 use serde_json::{json, Value as Json};
 
 use super::{arg, list_arg, session_context};
@@ -82,9 +83,17 @@ impl AgentTool for RunSpecsTool {
         &self.0
     }
 
+    fn title(&self, args: &Json) -> Option<String> {
+        let specs = title::names(&list_arg(args, "specs"), MAX_SPECS);
+        let feature = arg(args, "feature")
+            .map(|feature| format!(" \"{feature}\""))
+            .unwrap_or_default();
+        Some(format!("{} {specs}{feature}", arg(args, "component")?))
+    }
+
     fn call(&self, ctx: &mut TurnContext<'_>, args: Json) -> ToolOutcome {
         match run(ctx, &args) {
-            Ok(answer) => super::json(&answer),
+            Ok(answer) => super::json(&answer).with_brief(brief_of(&answer)),
             Err(error) => error.outcome(),
         }
     }
@@ -130,13 +139,23 @@ fn run(ctx: &mut TurnContext<'_>, args: &Json) -> Result<Json, ToolError> {
         }
     }
     let started = Instant::now();
-    let (output, ended) = run_child(command, || ctx.cancel.is_canceled())?;
+    // each feature's result as it comes, under the call's line
+    let mut live = LiveLine::of(ctx);
+    let canceled = ctx.cancel;
+    let events = &mut *ctx.events;
+    let (output, ended) = run_child(command, || canceled.is_canceled(), |line| live.show(events, line))?;
     let mut answer = read_output(&output);
     answer["component"] = json!(component);
     answer["specs"] = json!(names);
     answer["seconds"] = json!(started.elapsed().as_secs());
     match ended {
-        Ended::Exited(code) => answer["exitCode"] = json!(code),
+        Ended::Exited(code) => {
+            answer["exitCode"] = json!(code);
+            // a spec whose setup or cleanup failed counts in neither the passed nor the failed features
+            if code != 0 {
+                answer["passed"] = json!(false);
+            }
+        }
         Ended::TimedOut => {
             answer["passed"] = json!(false);
             answer["stopped"] = json!(format!("stopped after {} seconds", TIMEOUT.as_secs()));
@@ -209,24 +228,61 @@ enum Ended {
     Canceled,
 }
 
-/// Run `command` to its end, [`TIMEOUT`] or `canceled`: its stdout and stderr together, in the order read.
-fn run_child(mut command: Command, canceled: impl Fn() -> bool) -> Result<(String, Ended), ToolError> {
+/// A run in a few words: `32 passed`, `2 failed, 30 passed`, `failed, 5 passed` (a spec's setup or cleanup failed).
+fn brief_of(answer: &Json) -> String {
+    if answer["stopped"].is_string() {
+        return "stopped".to_string();
+    }
+    let summary = answer["summary"].as_str().unwrap_or_default();
+    let counted = |word: &str| {
+        let (before, _) = summary.split_once(&format!(" {word}"))?;
+        before.rsplit(' ').next()?.parse::<usize>().ok()
+    };
+    match (counted("failed"), counted("passed")) {
+        (Some(failed), Some(passed)) if failed > 0 => format!("{failed} failed, {passed} passed"),
+        (_, Some(passed)) if answer["passed"] == false => format!("failed, {passed} passed"),
+        (_, Some(passed)) => format!("{passed} passed"),
+        _ => "no result".to_string(),
+    }
+}
+
+/// Read `pipe` to its end: all of it, and in `last` its newest line that is not blank.
+fn read_lines(pipe: impl Read, last: &Mutex<String>) -> String {
+    let mut pipe = BufReader::new(pipe);
+    let mut bytes = Vec::new();
+    loop {
+        let start = bytes.len();
+        match pipe.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&bytes[start..]);
+        if !line.trim().is_empty() {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.clear();
+            last.push_str(line.trim());
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Run `command` to its end, [`TIMEOUT`] or `canceled`: its stdout, then its stderr. While it runs `show` gets the
+/// newest line of either, as often as it is looked at.
+fn run_child(
+    mut command: Command,
+    canceled: impl Fn() -> bool,
+    mut show: impl FnMut(&str),
+) -> Result<(String, Ended), ToolError> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| ToolError::new("not_started", format!("The spec run did not start: {err}")))?;
+    let last = Arc::new(Mutex::new(String::new()));
     let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let mut bytes = Vec::new();
-                let _ = pipe.read_to_end(&mut bytes);
-                text = String::from_utf8_lossy(&bytes).into_owned();
-            }
-            text
-        })
+        let last = Arc::clone(&last);
+        std::thread::spawn(move || pipe.map(|pipe| read_lines(pipe, &last)).unwrap_or_default())
     };
     let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
     let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
@@ -248,6 +304,10 @@ fn run_child(mut command: Command, canceled: impl Fn() -> bool) -> Result<(Strin
             break Ended::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(250));
+        let line = last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if !line.is_empty() {
+            show(&line);
+        }
     };
     let mut output = stdout.join().unwrap_or_default();
     output.push_str(&stderr.join().unwrap_or_default());
@@ -289,7 +349,10 @@ fn read_output(output: &str) -> Json {
         at += 1;
     }
     let failed = features.iter().filter(|feature| feature["result"] == "failed").count();
-    let passed = summary.as_deref().is_some_and(|summary| summary.contains(" 0 failed")) && failed == 0;
+    let passed = summary
+        .as_deref()
+        .is_some_and(|summary| summary.contains(" 0 failed") && !summary.contains("setup or cleanup failures"))
+        && failed == 0;
     let mut answer = json!({
         "passed": passed,
         "summary": summary,

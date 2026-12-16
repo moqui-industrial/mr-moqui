@@ -19,8 +19,9 @@ use moqui_lib::error::Error;
 use std::path::Path;
 
 use super::{
-    audit, classifications, content, events, files, grants, invoices, marketing, notes, orders, owners, party_points,
-    payments, people, periods, prices, proof, sequences, source::SnapshotSource, Mapper, Mapping, Set,
+    approvals, audit, classifications, contact_consent, content, events, files, grants, identifications, invoices,
+    ledger_config, marketing, notes, orders, owners, party_points, payments, people, periods, prices, proof, rates,
+    sequences, source::SnapshotSource, Mapper, Mapping, Set,
 };
 
 /// An option of the command that only some sets take.
@@ -152,7 +153,7 @@ const fn set(name: &'static str, revision: &'static str, covers: &'static str, p
 }
 
 /// In the order to run them: each refers to what the target or a set above it holds.
-pub static SETS: [SetDef; 29] = [
+pub static SETS: [SetDef; 34] = [
     SetDef {
         verify: Some(proof::verify),
         ..set(
@@ -197,6 +198,12 @@ pub static SETS: [SetDef; 29] = [
         Ok(party_points::prepare().into())
     }),
     set(
+        "java-identifications",
+        "java-identifications-1",
+        "party, asset and product identifications, a product's other ones among them",
+        |i| Ok(identifications::prepare(i.crypt).into()),
+    ),
+    set(
         "java-classifications",
         "java-classifications-3",
         "party classifications",
@@ -207,6 +214,12 @@ pub static SETS: [SetDef; 29] = [
         "java-party-contacts-3",
         "party contact mechanisms",
         |i| Ok(periods::party_contacts(i.target).into()),
+    ),
+    set(
+        "java-contact-consent",
+        "java-contact-consent-1",
+        "the consent an address's solicitation flag stands for, after party contact mechanisms",
+        |_| Ok(contact_consent::prepare().into()),
     ),
     set(
         "java-facility-links",
@@ -276,9 +289,21 @@ pub static SETS: [SetDef; 29] = [
     ),
     set(
         "java-marketing",
-        "java-marketing-2",
-        "contact lists and their templates, campaigns, segments and tracking visits",
+        "java-marketing-3",
+        "contact lists and their templates, campaigns with their organization, segments and tracking visits",
         |i| Ok(marketing::prepare(i.target).into()),
+    ),
+    set(
+        "java-ledger-config",
+        "java-ledger-config-1",
+        "the posting match tables of invoice, item, payment, instrument, tax authority and variance accounts",
+        |i| Ok(ledger_config::prepare(i.target).into()),
+    ),
+    set(
+        "java-rates",
+        "java-rates-1",
+        "unit conversions and exchange rates, each factor a decimal of 12 places",
+        |i| Ok(rates::prepare(i.target).into()),
     ),
     set(
         "java-invoices",
@@ -288,7 +313,7 @@ pub static SETS: [SetDef; 29] = [
     ),
     set(
         "java-orders",
-        "java-orders-5",
+        "java-orders-6",
         "orders by seller, with their parts, items, billing and shipment lines",
         |i| Ok(orders::prepare(i.source, i.page_size)?.into()),
     ),
@@ -296,7 +321,7 @@ pub static SETS: [SetDef; 29] = [
         options: &[SetOption::OwnerAsOf],
         ..set(
             "java-owners",
-            "java-owners-1-seller-4",
+            "java-owners-2-seller-4",
             "the organization of work, requests, returns, budgets, stock and other records",
             |i| {
                 let as_of = i.owner_as_of.ok_or_else(|| Error::new("Missing owner cutoff"))?;
@@ -308,6 +333,12 @@ pub static SETS: [SetDef; 29] = [
             },
         )
     },
+    set(
+        "java-approvals",
+        "java-approvals-1",
+        "order decisions and budget reviews, each an approval with its decisions",
+        |_| Ok(approvals::prepare().into()),
+    ),
     set(
         "java-payments",
         "java-payments-1-seller-5",

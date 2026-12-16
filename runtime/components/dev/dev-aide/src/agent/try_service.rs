@@ -27,7 +27,7 @@ use moqui_llm::approval::{self, ApprovalRequest, PreviewMode, Requested, Resumed
 use moqui_llm::run::context::TurnContext;
 use moqui_llm::tools::format::ToolError;
 use moqui_llm::tools::schema::{object, Property};
-use moqui_llm::tools::{caps, AgentTool, Classification, ToolInput, ToolOutcome, ToolSpec};
+use moqui_llm::tools::{caps, title, AgentTool, Classification, ToolInput, ToolOutcome, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
 
@@ -79,6 +79,16 @@ impl Default for TryServiceTool {
 impl AgentTool for TryServiceTool {
     fn spec(&self) -> &ToolSpec {
         &self.0
+    }
+
+    fn title(&self, args: &Json) -> Option<String> {
+        let service = arg(args, "service")?;
+        let proposed = args.get("files").is_some_and(|files| !files.is_null()) || arg(args, "changeSet").is_some();
+        Some(match args.get("real").and_then(Json::as_bool) {
+            Some(true) => format!("{service} for real"),
+            _ if proposed => format!("{service} as proposed"),
+            _ => service.to_string(),
+        })
     }
 
     fn call(&self, ctx: &mut TurnContext<'_>, args: Json) -> ToolOutcome {
@@ -211,6 +221,9 @@ fn run(ctx: &mut TurnContext<'_>, args: &Json) -> Result<ToolOutcome, ToolError>
     }
     let parameters = parameters_of(args);
     let real_run = args.get("real").and_then(Json::as_bool).unwrap_or(false);
+    if let Some(refused) = real_run.then(|| approval::mode::refuse(ctx)).flatten() {
+        return Ok(refused);
+    }
     if let Some(refused) = real_refusal(context.tier, real_run, overlay.is_some()) {
         return Err(refused);
     }
@@ -233,7 +246,7 @@ fn run(ctx: &mut TurnContext<'_>, args: &Json) -> Result<ToolOutcome, ToolError>
         return Ok(match approval::request(ctx, &request) {
             Requested::Pause(pause) => ToolOutcome::Pause(pause),
             Requested::Approved(grant) => real(ctx, &grant.approval_id, &service, &request.args),
-            Requested::Refused(why) => ToolOutcome::Failed(why),
+            Requested::Refused(why) | Requested::Denied(why) => ToolOutcome::Failed(why),
         });
     }
     if !moqui_llm::approval::preview::available(&context.facade) {
@@ -276,7 +289,21 @@ fn run(ctx: &mut TurnContext<'_>, args: &Json) -> Result<ToolOutcome, ToolError>
     if let Some(shown) = shown {
         answer["overlay"] = shown;
     }
-    Ok(super::json(&answer))
+    Ok(super::json(&answer).with_brief(brief_of(&answer)))
+}
+
+/// How a try in the sim came out: failed, its errors, or the rows it would write.
+fn brief_of(answer: &Json) -> String {
+    let many = |key: &str| answer[key].as_array().map_or(0, Vec::len);
+    if answer["failed"].is_string() || answer["out"]["error"].is_string() {
+        return "failed".to_string();
+    }
+    match (many("errors"), many("rows")) {
+        (0, 0) => "no rows changed".to_string(),
+        (0, rows) if answer["moreRows"] == true => format!("over {}", title::counted(rows, "row")),
+        (0, rows) => title::counted(rows, "row"),
+        (errors, _) => title::counted(errors, "error"),
+    }
 }
 
 /// Why a try that names proposed text (`asks_proposal`: a change set or files) is refused before anything is read:
