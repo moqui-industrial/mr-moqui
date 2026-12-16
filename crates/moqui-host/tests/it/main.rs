@@ -86,6 +86,9 @@ mod edge_xmpp_s2s;
 mod entity_cache;
 mod entity_db;
 mod etl_runs;
+#[cfg(feature = "llm")]
+mod extract_file;
+mod fence_services;
 mod factory_restart;
 mod field_rw;
 mod gate1;
@@ -95,6 +98,7 @@ mod git_hosting;
 mod git_resources;
 mod git_storage;
 mod grant_periods;
+mod import_evidence;
 mod jingle;
 mod lan_reach;
 mod listener_control;

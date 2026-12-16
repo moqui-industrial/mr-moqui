@@ -764,6 +764,7 @@ macro_rules! tools_js {
     ec.resource.digestBytes = bytes => host.digestBytes(bytes);
     ec.resource.protectContent = (bytes, use) => host.protectContent(bytes, use);
     ec.resource.readProtectedContent = (id, use) => host.readProtectedContent(String(id), use);
+    ec.resource.readObservedContent = (id, use) => host.readObservedContent(String(id), use);
     ec.resource.releaseProtectedContent = (id, use) => host.releaseProtectedContent(String(id), use);
     // HMAC-SHA256 of a message with a secret key, lower-case hex (or "base64url"): a keyed digest that is the same each time
     ec.resource.hmac = (key, message, encoding) => host.textHmac(String(key ?? ""), String(message ?? ""), String(encoding || "hex"));
@@ -2872,6 +2873,8 @@ fn run_sql_count_conf(call: &mut Call<'_>) -> Result<Ret, HostError> {
 /// and return the rows it changed.
 fn run_sql_update_conf(call: &mut Call<'_>) -> Result<Ret, HostError> {
     sql_allowed()?;
+    crate::entity::fence::check_effect(crate::entity::fence::Effect::Sql, "another database")
+        .map_err(|refused| HostError::message(refused.message()))?;
     let sql = call.text_or_empty(0);
     let conf = call.value_or_null(1);
     let mut conn = conf_connection(&conf)?;

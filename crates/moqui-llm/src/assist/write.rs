@@ -184,7 +184,7 @@ pub(crate) fn off_items(user_id: &str) -> Vec<String> {
 }
 
 /// The tail of a message sent from `state`'s page now, with the skills that may fit it when the conversation's frozen
-/// catalog does not list them (plan 7.5, answered question 7).
+/// catalog does not list them (plan 7.5, answered question 7). `answers`: the tab answers for its page (the `page` tool).
 pub(crate) fn tail_of(
     caller: &Caller,
     state: Option<&DrawerState>,
@@ -192,6 +192,7 @@ pub(crate) fn tail_of(
     conversation_id: Option<&str>,
     text: &str,
     surface: Surface,
+    answers: bool,
 ) -> String {
     let locale = moqui_core::l10n::locale();
     let mut spec = state
@@ -216,6 +217,10 @@ pub(crate) fn tail_of(
     spec.skills = skills::tail_skills(&caller.facade, &index, conversation_id, text);
     if crate::run::narrow::narrows(surface) {
         spec.off = off_items(&caller.user_id);
+    }
+    if answers {
+        let path = spec.page.as_ref().map(|(path, _)| path.as_str());
+        spec.sees = crate::sees::line(&caller.factory, &caller.user_id, path);
     }
     build_tail(&spec)
 }
@@ -274,7 +279,7 @@ fn turn_answer(caller: &Caller, started: &Started) -> Answer {
         caller
             .facade
             .find(run::RUN)?
-            .eq("runId", Value::string(&started.run_id))
+            .eq("agentRunId", Value::string(&started.run_id))
             .disable_authz()
             .one()
     })?;
@@ -408,6 +413,7 @@ pub(super) fn turn(caller: &Caller, params: &Params) -> Answer {
         conversation_id.as_deref(),
         &text,
         surface,
+        !super::page::turn_caps(params, surface).is_empty(),
     );
     if let Some(web) = web {
         tail.push_str(&web);
@@ -564,11 +570,11 @@ fn last_user_message(caller: &Caller, conversation_id: &str) -> Result<Option<(S
     else {
         return Ok(None);
     };
-    let message_id = text_of(&message, "messageId").unwrap_or_default();
+    let message_id = text_of(&message, "agentMessageId").unwrap_or_default();
     let parts = quietly(|| {
         facade
             .find(run::PART)?
-            .eq("messageId", Value::string(&message_id))
+            .eq("agentMessageId", Value::string(&message_id))
             .eq("partKindEnumId", Value::string("AgpkText"))
             .order_by("partSeq", false)
             .disable_authz()
@@ -623,6 +629,7 @@ pub(super) fn retry(caller: &Caller, params: &Params) -> Answer {
             Some(&conversation_id),
             &text,
             surface,
+            !super::page::turn_caps(params, surface).is_empty(),
         )),
         None => stored["tail"].as_str().map(str::to_string),
     };
@@ -809,7 +816,7 @@ pub(super) fn submitted(caller: &Caller, params: &Params) -> Answer {
             caller
                 .facade
                 .find("moqui.agent.AgentHandoff")?
-                .eq("handoffId", Value::string(&handoff_id))
+                .eq("agentHandoffId", Value::string(&handoff_id))
                 .disable_authz()
                 .one()
         })?
@@ -825,8 +832,8 @@ pub(super) fn submitted(caller: &Caller, params: &Params) -> Answer {
     let row = read(caller)?;
     Ok(json!({
         "handoffId": handoff_id,
-        "approvalId": text_of(&row, "approvalId"),
-        "runId": text_of(&row, "runId"),
+        "approvalId": text_of(&row, "agentApprovalId"),
+        "runId": text_of(&row, "agentRunId"),
         "status": handoff_status(text_of(&row, "statusId").as_deref()),
     }))
 }
@@ -843,15 +850,15 @@ pub(super) fn return_handoff(caller: &Caller, params: &Params) -> Answer {
         caller
             .facade
             .find("moqui.agent.AgentHandoff")?
-            .eq("handoffId", Value::string(&handoff_id))
+            .eq("agentHandoffId", Value::string(&handoff_id))
             .disable_authz()
             .one()
     })?
     .ok_or_else(|| DrawerError::not_found("hand-off", &handoff_id))?;
     Ok(json!({
         "handoffId": handoff_id,
-        "approvalId": text_of(&row, "approvalId"),
-        "runId": text_of(&row, "runId"),
+        "approvalId": text_of(&row, "agentApprovalId"),
+        "runId": text_of(&row, "agentRunId"),
         "status": handoff_status(text_of(&row, "statusId").as_deref()),
     }))
 }
@@ -1028,7 +1035,7 @@ pub(super) fn feedback(caller: &Caller, params: &Params) -> Answer {
         in_tx(facade, || {
             let Some(mut message) = facade
                 .find(run::MESSAGE)?
-                .eq("messageId", Value::string(&message_id))
+                .eq("agentMessageId", Value::string(&message_id))
                 .for_update(true)
                 .disable_authz()
                 .one()?
@@ -1068,7 +1075,7 @@ pub(super) fn feedback(caller: &Caller, params: &Params) -> Answer {
             }
             message.set("metadataJson", Value::string(metadata.to_string()));
             message.update(facade)?;
-            Ok(Some((feedback, text_of(&message, "runId"))))
+            Ok(Some((feedback, text_of(&message, "agentRunId"))))
         })
     })?;
     let (feedback, run_id) = kept.ok_or_else(|| DrawerError::not_found("assistant message", &message_id))?;

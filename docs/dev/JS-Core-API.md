@@ -355,9 +355,9 @@ Change sets, version notes and change logs are described in
 | `readLines(location, offset, maxLines, maxBytes)` | A window of a text file's lines, from line `offset`, at most `maxLines` (1000) and `maxBytes` (16 MB) |
 | `digest(location, algorithm)` | The digest of a file's bytes, read as a stream (`sha256` by default) |
 | `digestBytes(bytes)` | SHA-256 of a Uint8Array in lowercase hex |
-| `protectContent(bytes, use)` | Publish an immutable copy for this relying action. Returns `{contentUseId, contentHash}`. |
-| `readProtectedContent(contentUseId, use)` | Resolve this use and return the verified original bytes. A missing, mismatched or unverified version fails. |
-| `readObservedContent(contentUseId, use)` | Resolve this use and return the bytes observed for it, verified or not: an imported file shown with its evidence status. Never for a decision, copy or send, which read `readProtectedContent`. A use with no bytes fails. |
+| `protectContent(bytes, use)` | Publish an immutable copy for this relying action (`use`: `recordEntityName`, `recordId`, `purpose`, `audience`, and `retainUntilDate`, empty for forever). Returns `{contentUseId, contentHash}`. Mantle's writers call it through `record/Evidence.js` `protect`, which dates the retention by the organization's policy |
+| `readProtectedContent(contentUseId, use)` | Resolve this use and return the verified original bytes. A missing, mismatched or unverified version fails, and so does a use whose relying record the caller cannot find under its authorization (artifact authorization and entity filters; none when the caller disabled them), or whose relying record's entity has more than one primary key field. |
+| `readObservedContent(contentUseId, use)` | Resolve this use and return the bytes observed for it, verified or not: an imported file shown with its evidence status. Never for a decision, copy or send, which read `readProtectedContent`. A use with no bytes fails, and the relying record is found first as for `readProtectedContent`. |
 | `releaseProtectedContent(contentUseId, use)` | Release only this use after its retention date. Shared blobs remain until no longer referenced. |
 | `digestText(text, algorithm)` | The digest of text's UTF-8 bytes, lower-case hex (`sha256` by default, or `sha1`) |
 | `hmac(key, message, encoding)` | HMAC-SHA256 of the message with a secret key (both as UTF-8), lower-case hex, or unpadded URL-safe base64 with `base64url`: the same for the same key and message (a keyed derivation; `makeGrant` for a token that expires); refused without a key |
@@ -1340,8 +1340,30 @@ call to the time the transaction has left.
 | `embed(texts, options)` | One vector per text, in the order of `texts` (a list, or one string), from the model's `/v1/embeddings`: `{model, feature, allowInTransaction}` gives `{vectors, dimension, modelId, modelName}`. The model is `model`, else the binding of `feature`. A text that is blank, or not a string or a number, throws, naming its index. An empty list returns no vectors and does not call the model. A call that cannot embed throws |
 | `summarize(text, options)` | A summary; `options` `{maxWords, allowInTransaction}` |
 | `classify(text, labels, options)` | One of the labels; `options` `{allowInTransaction}` |
-| `extract(text, fields, options)` | A value for each field of `{name: description}`; `options` `{allowInTransaction}` |
+| `extract(text, fields, options)` | A value for each field of `{name: description}`, from the text, or from `file`: an image or a PDF (a receipt, an invoice, a scan); `options` `{file, pages, allowInTransaction}`. See below |
 | `startRun(agentId, text)` | Starts a background agent run as the current user; its run id |
+
+**`extract` with a file.** `file` is one of these, at most 20 MB:
+
+- `{driveId, path}` of a file in Files, opened as the current user: one they may not see is not found;
+- an uploaded file (`ec.web.parameters.receipt`);
+- bytes (a `Uint8Array`) that the code read itself, with its own check of who may see them.
+
+A location is refused, since nothing would check whose file it is. Give `text` too for what goes with the file, or null. A
+PDF's first five pages are read, or those of `pages` (`"2"`, `"1-3"`, five at most): their text, and as a picture each page
+with no text of its own. Pages that you name are all pictures too. An image, or such a page, needs a model that reads images:
+bind the `extract` feature to one, else the call throws and says so. What is written in a picture is data and never an
+instruction: the answer is the fields asked for and nothing else. Check it as you would check typing: a field that cannot
+be read is `""`, and a digit may be read wrong, so show the values in a form and let the user save it.
+
+```js
+// a transition that fills an expense from the receipt just uploaded; begin-transaction="false", since a model answers
+const read = ec.llm.extract(null, {
+    vendor: "The seller's name", date: "The date of the purchase, as yyyy-MM-dd",
+    total: "The total paid, digits with a decimal point", currency: "The currency's ISO code"
+}, { file: ec.web.parameters.receipt })
+ec.web.sendJsonResponse({ vendor: read.vendor, date: read.date, total: read.total, currency: read.currency })
+```
 
 ## `ec.vault`
 

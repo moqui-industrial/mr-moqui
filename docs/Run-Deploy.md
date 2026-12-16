@@ -851,7 +851,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `calls/agent@services` | empty | A comma list of the services an agent user's `moqui.call.agentService` preference may name; empty asks no agent to join a call ([Call-Agent](interfaces/Call-Agent.md)) |
 | `calls/presenter@enabled` | `false` | Whether a call's host may add Assist as a presenter ([Assist, Presenter](ai/Assist.md#presenter-in-a-call)) |
 | `calls/presenter@worker-urls`, `calls/presenter@token`, `calls/presenter@token-file` | empty | The browser workers this node dials (`ws://` URLs, comma separated) and their bearer token (a secret) or a file with it; empty starts a child worker on this machine, for development |
-| `calls/presenter@server-url`, `calls/presenter@max-sessions` | empty, `2` | The origin the worker's browser opens this server at (empty: `https://localhost` and the HTTPS port); the sessions a child worker runs at once |
+| `calls/presenter@server-url`, `calls/presenter@max-sessions` | empty, `2` | The origin the worker's browser opens this server at, also for Assist's [screenshots](ai/Assist.md#screenshots) with the presenter off (empty: this server's own port on `localhost`, HTTPS unless that listener is off; set it behind a proxy that ends TLS); the sessions a child worker runs at once |
 | `calls/presenter@act-preview-ms`, `@idle-minutes`, `@max-minutes`, `@no-host-minutes`, `@failure-limit` | `600`, `30`, `240`, `5`, `3` | The pointer's moment before an act; the stops of an idle, long, hostless or failing presenter |
 | `calls/presenter@external-allow`, `calls/presenter@external-block` | empty | With external sites on (not built yet), the only domains reachable, and the domains refused |
 | `calls/presenter@mcp-hold-minutes` | `5` | An MCP client's hold on a presenter (the `present` tool, [MCP](ai/MCP.md#discovery-and-the-tools)) is let go after this long with no call of it, so the call's queue goes on |
@@ -2016,7 +2016,7 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    The two terminal tables are made again at the next start, keyed by the user's id; name the OS accounts again
    ([Terminal](ui/Terminal.md#os-accounts)).
 
-   Later in December 2026 (plans/Data-Model-Review.md, the third round of faults), on Postgres: the git object ids
+   Later in December 2026 (plans/archive/Data-Model-Review.md, the third round of faults), on Postgres: the git object ids
    wide enough for SHA-256 (the `git_*` tables are in the content database), the SMS day counts' key, and the login
    history keyed by an id of its own, its rows kept:
 
@@ -2076,6 +2076,16 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    DELETE FROM instance_preference WHERE setting_key IN ('instance.defaultLocale', 'instance.defaultTimeZone');
    DELETE FROM instance_setting WHERE setting_key IN ('instance.defaultLocale', 'instance.defaultTimeZone');
    ```
+
+   The data model review's second batch (late December 2026) renames and moves fields of the framework's own entities
+   (the retry, lease, expiry, hash and JSON names, running state moved to companion rows such as `VoiceTrunkState`,
+   `MeshRadioState`, `EmailAccountSync` and `UserLoginKeyUse`, and `enabled`/`active` inverted to `disabled`). The
+   table check only adds the new columns beside the old ones: an old `enabled` stays unread, and the new `disabled` is
+   empty, so every row that was off turns on. There is no conversion: a database made before this batch, all of them
+   development, test or demo databases (plans/archive/Data-Model-Review.md R28), is cleaned and loaded again. An edge node and
+   its central server, and a mail edge node and the server it reports to, are upgraded in lockstep: the replicated
+   `voiceTrunks` and `voiceFallbacks` sets and the full-mailbox mark (`EmailAccountSync.quotaFullDate`) carry the new
+   names.
 
 A deploy marker for the dashboards can be posted from the upgrade script ([Monitoring](tools/Monitoring.md#deploy-markers-and-annotations)).
 
@@ -3166,7 +3176,7 @@ every package; the manager's end needs `instances` too). The instance opens no p
 - **Pairing.** A provision gives the new container its one-time token as the file `/run/secrets/moqui-pairing-token`
   (`manage@token-file`), never in its environment, labels or command. It works once, within 15 minutes, for that
   instance only: the manager finds the row by the token's SHA-256, checks it in constant time, clears it, and pins the
-  instance's link key and bundle key on the row (`linkKeyFingerprint`, `linkBundleKey`). An instance the manager did
+  instance's link key and bundle key on the row (`linkKeyHash`, `linkBundleKey` on `AppInstancePairing`). An instance the manager did
   not make (an existing server being adopted) pairs with a code made on its page in System › Instances (*Make a pairing
   code*, `create#InstancePairingCode`), shown once with the manager's address and link key fingerprint; on the instance
   `org.moqui.dev.InstanceLinkServices.pair#Manager` (`url`, `pin`, `code`, INSTANCE_ADMIN) pairs and dials. What the
@@ -3189,7 +3199,7 @@ every package; the manager's end needs `instances` too). The instance opens no p
   runs only on a link whose "unsealed" the manager took: it unsealed the instance on that link by transit, or the
   instance proved on it that it holds its root key, by a signature over the link's generation and a challenge of the
   manager's with an Ed25519 key derived from the root key (`moqui_core::seal::unsealed_proof_seed`), whose public half
-  the manager pinned (`AppInstance.unsealProofKey`). A claim with neither is taken as sealed, and the command is refused
+  the manager pinned (`AppInstanceSeal.unsealProofKey`). A claim with neither is taken as sealed, and the command is refused
   ("taken as sealed"). The manager pins that key from the root key it unwraps at a transit unseal (`unsealProofTrust`
   transit); for an environment whose method it does not unseal (tpm, passphrase, shamir) it takes the key the instance
   gives on its first unsealed link (first-use: nothing the manager holds checks that first one, so whoever held a new
@@ -3483,7 +3493,10 @@ whose `component-dir` is not named `components` (Moqui Java's `runtime/component
 | Hazelcast for a cluster | The shared database and HTTPS between members |
 | `JAVA_TOOL_OPTIONS` heap sizing | No JVM, so no heap to size |
 
-Component and data changes for a Java deployment are in [Moqui-Java-Migration.md](dev/Moqui-Java-Migration.md).
+Component and data changes for a Java deployment are in [Moqui-Java-Migration.md](dev/Moqui-Java-Migration.md). A Java
+database is not upgraded in place: it is frozen, rehearsed with `./moq import-rehearsal` and imported into a clean target
+([Moving a Moqui Java database](dev/Moqui-Java-Migration.md#moving-a-moqui-java-database)), with the write cutoff and the
+recovery of [The cutover](dev/Moqui-Java-Migration.md#the-cutover).
 
 ## Directory layout
 

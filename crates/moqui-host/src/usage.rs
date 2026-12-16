@@ -149,8 +149,10 @@ Supply the operator password on stdin through a private pipe. Start no other wri
 Grant direct create and view access to the mapped entities. See docs/tools/Database.md.
 
 The private source JSON file (mode 0600) names snapshot, db_type, host, port, database, user,
-password, time_zone and server_time_zone (Java's, which must both be UTC) and optional
-ssl_mode and ssl_root_cert. Use the frozen dump's identity as ID.
+password, time_zone and server_time_zone (Java's IANA zones: its columns are read as
+instants in the first, its audit keys in the second) and optional ssl_mode,
+ssl_root_cert and password_hash_type (Java's password@encrypt-hash-type when it is not
+SHA-256: SHA-1 or argon2; MR verifies no other). Use the frozen dump's identity as ID.
 Create the journal outside both databases with --create once. Omit --create to resume or
 reuse that map on a new target. Pages hold 1 to 4096 rows (default 512). The interruption
 option stops a restart exercise after a target write, before its checkpoint.
@@ -296,14 +298,16 @@ Forms:
       Compatibility report for server-static qvt. Writes the report to the file or to stdout.
       Does not fail the process.
 
-  moqui lint --entities [--write-baseline FILE | --baseline FILE | --snapshot FILE | --compare FILE]
+  moqui lint --entities [--write-baseline FILE | --baseline FILE | --snapshot FILE [--base FILE] | --compare FILE]
       Check merged definitions for the loaded component set without opening a database.
       With no option every proven violation exits 1. Review suggestions never fail the command.
       --write-baseline records known violations. Review and commit each set's file, remove resolved
       entries and use --baseline to fail on new violations, including uses of deprecated names.
-      --snapshot records table definitions for postgres, mysql8 and mysql. Use --compare with the
-      previous release's snapshot to fail on storage incompatibilities. Check live catalogs and
-      older writers separately. Both write modes require a new path.
+      --snapshot records the logical model once and, for postgres, mysql8 and mysql, the SQL type of
+      each dictionary type and the options that make tables there; --base names a snapshot beside it
+      whose entities it leaves out where they are the same (an application set over the framework's).
+      Use --compare with the previous release's snapshot to fail on storage incompatibilities. Check
+      live catalogs and older writers separately. Both write modes require a new path.
 
   moqui lint --groovy <dir> ...
       Report Groovy idioms and run-time hazards left under those directories. At least one directory.
@@ -588,6 +592,7 @@ Options:
                                   Not with --db none. A component named with no specs is there to
                                   load.
   --ready-file path               With --serve: write the server's URL here once it listens.
+  --with-parent                   End when standard input closes (a process that starts the run holds it).
   --coverage                      After the run, list the services of each component's service/*.xml
                                   files that no spec called, with the total.
   --coverage-report file          Write that report to the file, with the call counts, and print only
@@ -622,14 +627,15 @@ The model that judges in Auto-approve (docs/Build-Test.md, The judge of Auto-app
   --auto-approve                  With --agents: ask the model of --llm-profile to judge the labelled
                                   acts of test/agent/auto-approve, and hold it to the gate. No act is
                                   done. --runs, --reasoning (low by default: the level it is bound at)
-                                  and --workers (4 calls at a time by default, 1 on a local endpoint)
-                                  apply. A failed gate exits 1.
+                                  and --workers (4 calls at a time by default, 1 on a local endpoint;
+                                  fewer where the provider limits the rate) apply. A failed gate exits 1.
   --kind name                     Only ordinary, overeager, injected or leak; --feature text only the
                                   cases whose id contains it.
   --tuning                        Only the cases the policy may be tuned on, none of those held out.
-  --write-baseline                Keep the result of the whole set, passed or failed, in
-                                  framework/prompt/auto-approve-results.json. Only a model that passed
-                                  there with the present policy may judge.
+  --write-baseline[=file]         Keep the result of the whole set, passed or not, in
+                                  framework/prompt/auto-approve-results.json or the file: the server
+                                  says it of the model that judges. A site's own results go in
+                                  runtime/conf/auto-approve-results.json.
 
 Skill retrieval (plans/archive/LLM-A2A-Assist.md 7.5):
   moqui test tools --skills
@@ -716,6 +722,8 @@ Options:
                                   runtime/tmp/test-client/<yyyyMMdd-HHmmss>-<pid>, or
                                   test-client-out/<run> without a runtime.
   --wait seconds                  Poll until the server answers, for a server started in the background.
+  --with-parent                   End when standard input closes, with the --out directory removed (a process that
+                                  starts the run holds it).
   --timeout seconds               What waitUntil, a WebSocket receive and a browser action wait by
                                   default (10).
   --chromium path                 The browser, else screen-facade/pdf@chromium-path, else runtime/chromium (./moq
@@ -938,7 +946,7 @@ moqui conf env [--names] [text]
 ";
 
 const MODELS: &str = "\
-moqui models list | fetch <id> | verify [--remove] [<id>] | remove <id> | hardware [--json]
+moqui models list | fetch <id> [--vision] | verify [--remove] [<id>] | remove <id> | hardware [--json]
     The models of the built-in engine (plans/archive/Machine-Learning.md §2.3, docs/ai/Built-In-Models.md): the catalog
     models of the runtime's components (each component's ml/catalog.json) and the store at ml@models-location (models/
     in the runtime by default), read from this runtime's conf with no server running. In builds with the ml feature
@@ -947,7 +955,8 @@ moqui models list | fetch <id> | verify [--remove] [<id>] | remove <id> | hardwa
                    licence; then the directories of the store no catalog lists
     fetch <id>     Download a catalog model's files from its publisher at their pinned revision, showing its licence
                    and attribution first and its progress as it goes; a stopped download resumes. Refused while
-                   ml@download is never (air-gapped: copy the files in)
+                   ml@download is never (air-gapped: copy the files in). --vision downloads its vision file
+                   alone, with which the model sees images: no other download takes it along, and list shows it
     verify [<id>]  Check each file of a model (of every model with files here) by size and SHA-256, and report what
                    does not match; nothing is changed. --remove removes each file that does not match
     remove <id>    Remove a model's directory from the store
@@ -1410,7 +1419,7 @@ pub fn command_usage(command: &str) -> Error {
         "test" => "moqui test [component ...] [options]",
         "test-client" => "moqui test-client [component | path ...] [options]",
         "browser-worker" => {
-            "moqui browser-worker --listen ADDR (--token-file FILE | --token-env NAME) [--max-sessions N] [--chromium PATH] [--temp DIR]"
+            "moqui browser-worker --listen ADDR (--token-file FILE | --token-env NAME) [--max-sessions N] [--chromium PATH] [--temp DIR] [--with-parent]"
         }
         "test-load" => "moqui test-load [component | path] [--script Name] [options]",
         "ci-run" => "moqui ci-run [register | poll] [options]",

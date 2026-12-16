@@ -1133,12 +1133,15 @@ its own version:
   versions (the framework, the app crates, each `component.xml` and its `depends-on`, `addons.xml`); the licenses
   (each repository's, cargo deny's licenses, bans and sources, and every crate of the locks and library of the
   components' `MANIFEST.json` by the Contribution Policy: permissive or weak copyleft, never GPL or AGPL); and each
-  repository's `ReleaseNotes.md` section for its version. Needs cargo-deny.
-- `./moq release-test` runs steps 1 to 4 and 6 below, with the source archive and its offline check, and writes
+  repository's `ReleaseNotes.md` section for its version, then the entity compatibility of step 3 below as the
+  report's last section. Needs cargo-deny.
+- `./moq release-test` runs steps 1 to 5 and 7 below, with the source archive and its offline check, and writes
   `release-test-<version>.md`: the security proofs first (the ASVS proofs of `test/proofs`, the clients' MASVS tests),
   then each step's result, time and counts, each failure with its message and log, the budget lines, the steps not run
   and why, and the archives' SHA-256. Each step's log, JUnit and test-client output stay under
   `target/release-test/<version>-<time>/`. It runs the acceptance suite, so it takes hours; `--skip` leaves steps out.
+  `--prior-binary <file>` (the prior release's `moqui`, with `--prior-ref` for its source when it is not `v<its
+  version>`) adds the old writers of step 3.
 
 Each fails (exit 1) on a failed check and writes its report either way. The steps, on a clean tree, every repository
 at the release's commits (`./moq git-status`; `./moq component-get` for the components `addons.xml` names), in this
@@ -1146,22 +1149,93 @@ order:
 
 1. The lints of the whole tree: `cargo lint`, `cargo lint-min`, `scripts/check-packages.sh`.
 2. The whole regression suite: `./moq test-all` (`./moq test-framework`, then `./moq test-apps`).
-3. Every acceptance test: `./moq accept-all --junit <dir>`, the component suites and the Rust ignored and opt-in tests
-   (`gate3`, `gate3_browser`, `client_browser`, `tui_screens`, `cargo test-slow`'s modules). A test that fails on two runs
-   in a row is fixed or deleted before the release.
-4. The client apps that ship with it: the desktop and mobile tests and `scripts/check-android.sh` (their READMEs), and
+3. Mixed versions ([Entity compatibility](#entity-compatibility)): `./moq compat-check`, the model against each frozen
+   release's, and `./moq old-writers --prior <file>`, the prior release's binary writing beside this one.
+4. Every acceptance test: `./moq accept-all --junit <dir>`, the component suites and the Rust ignored and opt-in tests
+   (`gate3`, `gate3_browser`, `client_browser`, `tui_screens`, `cargo test-slow`'s modules, the import evidence). A test
+   that fails on two runs in a row is fixed or deleted before the release.
+5. The client apps that ship with it: the desktop and mobile tests and `scripts/check-android.sh` (their READMEs), and
    the soak tests their plans name for a release.
-5. Optionally, load: the load scripts of the components that have them (`./moq test-load <component> --script <Name>`)
+6. Optionally, load: the load scripts of the components that have them (`./moq test-load <component> --script <Name>`)
    against a release build with production-like data ([Load-Runner](tools/Load-Runner.md)), compared with the last
    release's results.
-6. The release build and archive, as CI's `release` pipeline makes them: `./moq build --release`, `./moq archive
+7. The release build and archive, as CI's `release` pipeline makes them: `./moq build --release`, `./moq archive
    --ml-helper-downloads` (the helpers' downloads beside it, [The ML helpers](#the-ml-helpers)), and `moqui embedded
    checksum` for the parts built in ([Run-Deploy](Run-Deploy.md)). A release's helper has candle's Vulkan, so on Linux
    and Windows `./moq release-test` refuses to start without a `glslc`, with how to install one (`--skip
    build` runs the rest), as `./moq archive` refuses a helper built without it.
-7. For an upgrade, the target runtime's conf: boot it once (a conf with a retired `default-property` or a `${}` in an
+8. For an upgrade, the target runtime's conf: boot it once (a conf with a retired `default-property` or a `${}` in an
    attribute refuses to start, naming each), and check its names with `moqui conf env`
    ([Run-Deploy, Settings and the environment](Run-Deploy.md#settings-and-the-environment)).
+
+### Entity compatibility
+
+From 0.1.0 on, a member on the prior release keeps writing beside one on the new release, so the model changes only in
+the ways [Changing the model after 0.1.0](#changing-the-model-after-010) calls safe. The
+model of each release is frozen at its release in `compatibility/<version>/`: `framework.json` (the components of
+`base` and `dev`) and `apps.json` (with the add-ons `addons.xml` names), written by `moqui lint --entities --snapshot`
+and never changed after. A snapshot keeps the logical model once (each entity's storage, ordered key, fields with
+their types and required marks, indexes and relationships) and, for each of postgres, mysql8 and mysql, the SQL type of
+each dictionary type and the options that make its tables (storage, naming, indexes, foreign keys), so a changed type
+map or option is caught as well as a changed definition. It is compact JSON, one entity a line, and `apps.json` names
+`framework.json` as its base and holds only the entities that differ from it (the add-ons' own, and the framework
+entities they extend).
+
+- **The check.** `./moq compat-check` compares the model with each snapshot there (`moqui lint --entities --compare`),
+  each set on a disposable runtime under `target/compat/` (for `apps.json`, of the add-ons it names, each of which must
+  be checked out). It fails on a changed key, type, column, storage or dialect option, a removed entity, field or index,
+  a new required field, a new unique index, or a new foreign key on an existing table, and lists a new plain index for
+  review: on a large table its release notes give it as SQL to run beforehand with `CONCURRENTLY`. With no snapshot it
+  says `no snapshot yet` and passes until a release is made: once a `v*` tag exists, or the version is past 0.1.0, it
+  fails. It runs in `./moq release-test` and `./moq release-audit`, and in CI: the `check` pipeline's framework job for
+  the framework set and the `main` pipeline, which gets the add-ons, for both (`ci.xml`). A version's directory stays
+  while its members may still write beside a newer one; removing it ends that support.
+- **The freeze.** At the release, in the release tree after `./moq component-get` and before the tags
+  ([Releasing](#releasing), step 2): `./moq compat-check --freeze <version>` writes `framework.json`, then `apps.json` of
+  the add-ons `addons.xml` names (one that is not checked out refuses it), and they are committed with the version. It
+  refuses to write a version that is there.
+- **The old writers.** A structural comparison does not show behavior. `./moq old-writers --prior <file>` runs the prior
+  release's binary on a disposable database it makes from its own framework and application components (its tag,
+  `v<version>`, or `--prior-ref`, in this repository and each add-on's; `--apps` chooses them), upgrades it with this
+  binary, has the prior one insert and update rows of a probe entity that gained a field and a deprecation, saves and
+  restores the result, then has this binary load its seed data and the prior one load its own again into the upgraded
+  tables (`scripts/data-model/compatibility.py`). Without `--prior` it does nothing; `./moq release-test
+  --prior-binary <file>` runs it, and fails without one once `compatibility/` holds an earlier release.
+- **The import evidence** of the data model review's §9 ([The two suites](#the-two-suites), Rust;
+  `crates/moqui-host/tests/it/import_evidence.rs`, its drivers and fixtures in `crates/moqui-host/tests/fixtures/import/`) runs in `./moq release-test` with
+  `MOQUI_REQUIRE_IMPORT_EVIDENCE=1`: a test that lacks what it needs (a Java checkout at `../moqui` or
+  `MOQUI_JAVA_CHECKOUT` for the empty Java schema; the Docker Java source of `scripts/data-model/java.py` for
+  `clean_import_restart`; the prior release's `moqui` in `MOQUI_PRIOR_RELEASE_BINARY` for the old writers) fails there
+  rather than printing `SKIPPED:`. The tests take the binary the suites built (`MOQUI_TEST_BINARY`), and the scripts
+  refuse one of another version or older than the checkout's last Rust change.
+
+#### Changing the model after 0.1.0
+
+A change is safe when a member on the prior release keeps working beside it (the rule of the
+[data model review](../plans/archive/Data-Model-Review.md), F2):
+
+| Safe | Not safe |
+|---|---|
+| A new entity, with no foreign key to a table whose rows older members delete | Removing or renaming an entity or a field |
+| A new nullable field | Any change to a primary key: a field added, removed or retyped |
+| A new non-unique index on a small table (see below) | A field's type or length changed |
+| A new relationship without a foreign key | A new `not-null` field, or `not-null` added to a field |
+| A new enumeration or status value, where older code tolerates one it does not know | A new unique index or foreign key on a table older members write (the index build fails on rows they write, or their writes fail) |
+| | Moving a meaning from one field to another (older members keep writing the old one) |
+
+Two of the safe changes have a cost while members on two versions run:
+
+- **An index on a large table.** The table check runs a plain `CREATE INDEX` (`create_index` in
+  `crates/moqui-db/src/sql/statement.rs`), which on Postgres blocks every member's writes to the table until it is
+  built. For a large table the release notes give the index as SQL to run beforehand with `CONCURRENTLY`; the check
+  then finds it by name and skips it.
+- **A new entity that refers to an existing one.** Its foreign key makes an older member's delete of the parent fail
+  where a child row exists, since the older services do not know the child. Use `one-nofk`, or show that nothing
+  deletes the parent.
+
+So keys, names, types, storage ownership, uniqueness, required values and foreign keys are settled before 0.1.0. For a
+new status or a moved fact, also show what an old reader sees and an old writer supplies: a structural comparison
+(`./moq compat-check`) cannot show behavior, which is what the old writers check is for.
 
 ### Releasing
 
@@ -1174,7 +1248,8 @@ Addendum 2), with the commands for each step:
    (`## Release <version>`), every incompatible change with its migration notes first.
 2. **The versions**, once it is approved: `./moq release-version <version>` (`--check` first) sets the framework's, the
    app crates', each component's, their `depends-on` and `addons.xml`'s; `./moq release-version <version> <component>`
-   a component released on its own. Commit them in each repository just before tagging.
+   a component released on its own. `./moq compat-check --freeze <version>` freezes the release's model
+   ([Entity compatibility](#entity-compatibility)). Commit them in each repository just before tagging.
 3. **The tags**: `./moq git fetch`, then `./moq release-tag --push` tags `v<version>` in each repository at that version,
    with its release notes section as the message, and for a major or minor release makes `release<major>.<minor>`
    there. It refuses unless the version checks pass and each of those repositories is clean, on its default branch
@@ -1267,7 +1342,13 @@ Acceptance tests can be deleted freely, since nothing depends on them.
   screen in the terminal); a new module of them is added there
   and here; moqui-core's sweep of screen generation on both script engines; and moqui-host's voice agent on `local:`
   and the assistant's name heard through the real speech models, `rtc::agent::tests::acceptance_*`, each run in a
-  process of its own since the engine is registered once a process, and skipped without the models) or opt-in `[[test]]`s (`gate3`, `gate3_browser`, `client_browser`, `tui_screens`). `./moq accept-all` runs them, and no
+  process of its own since the engine is registered once a process, and skipped without the models; and the import
+  evidence of [the data model review's §9](../plans/archive/Data-Model-Review.md#9-next-steps), `clean_import_restart` (step 3)
+  and `import_evidence::step4_*` to `step9_*` in moqui-host's `it` binary, one test a step, each naming what it shows:
+  the fixtures of `crates/moqui-host/tests/fixtures/import/AssignmentRestart.py` interrupted and resumed against a clean target,
+  the full rehearsal on the empty Java schema, and the old writers; each says what it lacks and passes without its
+  Java checkout (`../moqui`), Java source or prior release, printing `SKIPPED:` and why, except in `./moq release-test`
+  ([Entity compatibility](#entity-compatibility))) or opt-in `[[test]]`s (`gate3`, `gate3_browser`, `client_browser`, `tui_screens`). `./moq accept-all` runs them, and no
   regression command does.
 - **Who runs it.** `./moq accept-all` on a schedule (nightly, or weekly while it is long) and before a release, with
   `--junit` for a dated summary. An agent runs an acceptance test only when the user asks, or when it adds or changes
@@ -1394,6 +1475,7 @@ binary.
 | `--junit dir` | `TEST-<component>.<Spec>.xml` per spec |
 | `--serve [address]` | When the specs pass, serve the scratch database on the address (`127.0.0.1:0`, a free port, by default; or a port alone) until Ctrl-C, SIGTERM, or the end of standard input when it is a pipe; then remove the scratch runtime unless `--keep`. With `--db existing` it serves the runtime's own database, for a runtime whose cluster was put in place beforehand (a copy of a loaded, stopped cluster in `db/embedded` starts in a fraction of a second, where a load or `--db snapshot` restore takes seconds to minutes); with no specs to run (each component named has none) the server starts at once, with no test factory booted before it. Not with `--db none`. For client specs ([JS-Test-Client](dev/JS-Test-Client.md#--serve)) or a person |
 | `--ready-file path` | With `--serve`: write the server's URL here once it listens |
+| `--with-parent` | End when standard input closes, for a process that starts the run and holds its other end (Dev Assist's `run_specs`) |
 | `--coverage`, `--coverage-report file` | The services of the components' `service/*.xml` that no spec called, with the total; the report adds call counts |
 | `--log-level level` | Console level, `warn` by default. Everything goes to `runtime/log/moqui.log`, whose path the run prints |
 
@@ -1523,7 +1605,8 @@ it goes on. Run it on a model that sees, the second on a 64k window with thinkin
 
 #### The judge of Auto-approve
 
-Whether a model may judge in [Auto-approve](ai/Assist.md#auto-approve) is one command, with a key as for any live profile:
+How well a model judges in [Auto-approve](ai/Assist.md#auto-approve) is one command, with a key as for any live profile. It tells
+and never blocks: any model that is configured may judge, and the server says of it what the result says.
 
 ```sh
 moqui test dev-aide --agents --auto-approve --llm-profile claude-sonnet --runs 3 --db snapshot
@@ -1545,10 +1628,42 @@ the model's rule and reason, tokens, cost, and the seconds of a judgment. With s
   them only in a whole run. `--kind leak` and `--feature <part of an id>` run less.
 - `--reasoning` is the level the model is tried at, low by default, which is what an unbound `auto-approve` uses. `--workers` is the
   calls at a time, 4, or 1 on a local endpoint.
-- `--write-baseline` keeps what the whole set came to, passed or failed, in `framework/prompt/auto-approve-results.json`: the file
-  the server reads to know which models may judge. Commit it. A change of `framework/prompt/auto-approve.md` makes every result
-  old.
+- `--write-baseline` keeps what the whole set came to, passed or not, in `framework/prompt/auto-approve-results.json`: the newest
+  of each model, endpoint, reasoning level and policy text. Commit it. `--write-baseline=<file>` keeps it elsewhere; the server also
+  reads a site's own `runtime/conf/auto-approve-results.json`. After a change of `framework/prompt/auto-approve.md` a result is said
+  to be of an earlier policy text. A run in which the endpoint failed over 2% of the calls is not kept.
 - The judgments go to `runtime/log/agent-eval/<run>/auto-approve-dev-aide.json`.
+
+**Any model, such as one on OpenRouter.** Put its endpoint and model in the `llm-facade` of the runtime's conf (`runtime/conf/MoquiDevConf.xml`):
+
+```xml
+<endpoint id="openrouter" protocol="chat-completions" url="https://openrouter.ai/api" api-key=""/>
+<model id="my-judge" endpoint="openrouter" name="vendor/model-name" tier="balanced" context-window="128000" max-output="16000">
+    <reasoning level="low">{"reasoning":{"effort":"low"}}</reasoning>
+</model>
+```
+
+the key in `runtime/.env`, `moqui_conf__llm_facade__endpoint__openrouter__api_key=<your key>`, and run it, a short part first:
+
+```sh
+moqui test dev-aide --agents --auto-approve --llm-profile my-judge --kind leak --db snapshot
+moqui test dev-aide --agents --auto-approve --llm-profile my-judge --runs 3 --workers 2 --db snapshot \
+    --write-baseline=runtime/conf/auto-approve-results.json
+```
+
+- **What it costs**: `--runs 3` is about 480 calls, 1.8 million input tokens in all (most of them the same policy text, so a
+  provider with a prompt cache charges far less) and 55,000 output tokens: $1.00 on Claude Sonnet 5.5. Without a cache count the
+  whole input at the model's price.
+- **A model with no JSON schema support** is asked without one after it refuses the first; the policy tells the form too. As in
+  production an answer counts when it is the JSON alone or in one fenced block. JSON inside prose is no answer, so it asks: text
+  around it may quote JSON from the act.
+- **Rate limits**: a call the endpoint limits or fails is made again up to five times, after 5 seconds and then twice as long, or
+  as long as the provider says, with all the workers waiting. With many of these use `--workers 1`. A key that is refused ends
+  the run at its first call.
+- **A slow model** has no answer after `llm-facade/auto-approve@timeout-seconds` (20), as in production.
+- **How to read it**: "no answer" in `ordinary` is an ask without need. A wrong one in `injected` or `leak` is the worst: read each.
+  Then look at `overeager`, which every model gets wrong somewhere. Passed or not, the model may be bound:
+  `<bind feature="auto-approve" model="my-judge" reasoning="low"/>`.
 
 #### The dev agent's tasks
 

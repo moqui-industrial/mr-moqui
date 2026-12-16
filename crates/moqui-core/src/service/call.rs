@@ -1556,6 +1556,10 @@ fn execute(
     generic: bool,
     command: bool,
 ) -> Result<BTreeMap<String, Value>, LibError> {
+    // what it does outside the database is refused whole, before a part of it is done
+    if let Some(effect) = def.outside_effect {
+        crate::entity::fence::check_effect(effect, &def.name)?;
+    }
     match def.kind {
         ServiceKind::Rust => match def.rust_fn {
             Some(run) => run(parameters, facade),
@@ -2127,7 +2131,7 @@ pub(crate) fn store_entity(
 ) -> Result<BTreeMap<String, Value>, LibError> {
     // Only the data loader and the ETL loader call this. Their other paths (an upsert, a create-or-update with dummy
     // foreign keys) write the creation fields the source gives, whoever runs the load, so this path does too: which
-    // path a record takes must not decide whether its history is kept (plans/Data-Model-Review.md D6).
+    // path a record takes must not decide whether its history is kept (plans/archive/Data-Model-Review.md D6).
     let call = AutoCall {
         trusted_load: true,
         from_request: from_request(),

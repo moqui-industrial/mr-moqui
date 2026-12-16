@@ -68,6 +68,71 @@ pub fn store(
     )
 }
 
+/// [`store`] of a picture a chat room's file holds, which goes when that file does (`AgentArtifact.chatAttachmentId`,
+/// ChatServices remove#AttachmentFile).
+///
+/// # Errors
+///
+/// As [`store`].
+pub fn store_of_chat(
+    resources: &ResourceFacade,
+    facade: &EntityFacade,
+    place: &Place<'_>,
+    chat_attachment_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<ImageRef, Error> {
+    let image = model_image::render(bytes, STORED_SIDE)?;
+    quietly(|| {
+        in_tx(facade, || {
+            // the file's row is held till this commits, as its removal holds it: a copy is either seen by the removal, or
+            // not made of a file that went meanwhile
+            facade
+                .find("moqui.chat.ChatAttachment")?
+                .eq("chatAttachmentId", Value::string(chat_attachment_id))
+                .for_update(true)
+                .disable_authz()
+                .one()?
+                .ok_or_else(|| Error::new("the chat file was removed meanwhile"))?;
+            let stored = store_made(resources, facade, place, name, &image)?;
+            facade
+                .find(ARTIFACT)?
+                .eq("agentArtifactId", Value::string(&stored.artifact_id))
+                .disable_authz()
+                .update_all([("chatAttachmentId".to_string(), Value::string(chat_attachment_id))])?;
+            Ok(stored)
+        })
+    })
+}
+
+/// Delete the images of the artifacts `artifact_ids` with their files: what was stored for a message or an answer that
+/// was not taken. One that fails is logged.
+pub fn forget(resources: &ResourceFacade, facade: &EntityFacade, artifact_ids: &[&str]) {
+    for id in artifact_ids {
+        let files = quietly(|| {
+            in_tx(facade, || -> Result<Vec<String>, Error> {
+                let parts = facade
+                    .find(ARTIFACT_PART)?
+                    .eq("agentArtifactId", Value::string(*id))
+                    .disable_authz();
+                let files = parts.clone().list()?;
+                let files = files.iter().filter_map(|part| text_of(part, "fileLocation")).collect();
+                parts.delete_all()?;
+                facade
+                    .find(ARTIFACT)?
+                    .eq("agentArtifactId", Value::string(*id))
+                    .disable_authz()
+                    .delete_all()?;
+                Ok(files)
+            })
+        });
+        match files {
+            Ok(files) => crate::retention::remove_files(Some(resources), files),
+            Err(error) => tracing::error!("the image {id}, of no use now, was not deleted: {error}"),
+        }
+    }
+}
+
 fn store_made(
     resources: &ResourceFacade,
     facade: &EntityFacade,
@@ -81,14 +146,14 @@ fn store_made(
             let now = now_millis();
             let mut row = facade.make_value(ARTIFACT)?;
             row.set_sequenced_id_primary(facade)?;
-            let artifact_id = text_of(&row, "artifactId").unwrap_or_default();
+            let artifact_id = text_of(&row, "agentArtifactId").unwrap_or_default();
             row.set("artifactKind", Value::string("image"));
             row.set("artifactName", Value::string(&name));
             if let Some(id) = place.conversation_id {
                 row.set("conversationId", Value::string(id));
             }
             if let Some(id) = place.run_id {
-                row.set("runId", Value::string(id));
+                row.set("agentRunId", Value::string(id));
             }
             row.set("versionNum", Value::I64(1));
             row.set("createdDate", stamp(now));
@@ -259,7 +324,7 @@ fn write_part(
         "height": reference.height,
     });
     let mut row = facade.make_value(ARTIFACT_PART)?;
-    row.set("artifactId", Value::string(artifact_id));
+    row.set("agentArtifactId", Value::string(artifact_id));
     row.set("partSeq", Value::I64(part_seq));
     row.set("partKindEnumId", Value::string("AgpkFile"));
     row.set("dataJson", Value::string(data.to_string()));
@@ -275,7 +340,7 @@ fn part(facade: &EntityFacade, artifact_id: &str, part_seq: i64) -> Result<Optio
     let row = quietly(|| {
         facade
             .find(ARTIFACT_PART)?
-            .eq("artifactId", Value::string(artifact_id))
+            .eq("agentArtifactId", Value::string(artifact_id))
             .eq("partSeq", Value::I64(part_seq))
             .disable_authz()
             .one()
@@ -344,13 +409,13 @@ fn owned(
     let row = quietly(|| {
         facade
             .find(ARTIFACT)?
-            .eq("artifactId", Value::string(artifact_id))
+            .eq("agentArtifactId", Value::string(artifact_id))
             .disable_authz()
             .one()
     })?;
     let (field, id) = match place.conversation_id {
         Some(id) => ("conversationId", Some(id)),
-        None => ("runId", place.run_id),
+        None => ("agentRunId", place.run_id),
     };
     let bound = row.and_then(|row| text_of(&row, field));
     if id.is_none() || bound.as_deref() != id {

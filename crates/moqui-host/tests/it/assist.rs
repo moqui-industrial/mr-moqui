@@ -40,10 +40,10 @@ const ENDPOINT: &str = "assist-fake";
 const WAIT: Duration = Duration::from_secs(60);
 
 const DATA: &str = r#"<entity-facade-xml type="seed">
-    <moqui.llm.LlmEndpoint endpointId="assist-fake" protocol="fake" description="Assist fake" isLocal="Y"/>
-    <moqui.llm.LlmModel modelId="assist-fast" endpointId="assist-fake" providerModel="fake-fast" tier="fast"
+    <moqui.llm.LlmEndpoint llmEndpointId="assist-fake" protocol="fake" description="Assist fake" isLocal="Y"/>
+    <moqui.llm.LlmModel modelId="assist-fast" llmEndpointId="assist-fake" providerModel="fake-fast" tier="fast"
         contextWindow="32768"/>
-    <moqui.llm.LlmModel modelId="assist-thorough" endpointId="assist-fake" providerModel="fake-thorough" tier="thorough"
+    <moqui.llm.LlmModel modelId="assist-thorough" llmEndpointId="assist-fake" providerModel="fake-thorough" tier="thorough"
         contextWindow="32768"/>
     <moqui.llm.LlmModelCapability modelId="assist-fast" capability="vision" verdict="yes" source="admin"/>
     <moqui.llm.LlmFeatureBinding featureId="assist" modelId="assist-fast" reasoningLevel="none"/>
@@ -299,7 +299,7 @@ fn the_drawer_calls_over_http_on_postgres() {
         "fake-thorough",
         "the client's tier chose the model"
     );
-    let run_row = &rows(&factory, "moqui.agent.AgentRun", "runId", &run_id)[0];
+    let run_row = &rows(&factory, "moqui.agent.AgentRun", "agentRunId", &run_id)[0];
     assert_eq!(field(run_row, "tier"), "thorough");
     let message = &rows(&factory, "moqui.agent.AgentMessage", "clientMessageId", "john-m1")[0];
     let metadata = field(message, "metadataJson");
@@ -938,7 +938,7 @@ fn the_drawer_calls_over_http_on_postgres() {
         let stored: Vec<String> = facade
             .find("moqui.agent.AgentRunEvent")
             .unwrap()
-            .eq("runId", Value::string(&ask_run))
+            .eq("agentRunId", Value::string(&ask_run))
             .disable_authz()
             .list()
             .unwrap()
@@ -959,8 +959,8 @@ fn the_drawer_calls_over_http_on_postgres() {
         let facade = factory.entity().unwrap();
         let mut watch = facade.make_value("moqui.agent.AgentHandoff").unwrap();
         for (name, value) in [
-            ("handoffId", "AST_WATCH"),
-            ("runId", approval_run.as_str()),
+            ("agentHandoffId", "AST_WATCH"),
+            ("agentRunId", approval_run.as_str()),
             ("userId", "EX_JOHN_DOE"),
             ("statusId", "AghWatching"),
         ] {
@@ -1247,8 +1247,8 @@ fn the_drawer_calls_over_http_on_postgres() {
 }
 
 const CANVAS_DATA: &str = r#"<entity-facade-xml type="seed">
-    <moqui.llm.LlmEndpoint endpointId="assist-fake" protocol="fake" description="Assist fake" isLocal="Y"/>
-    <moqui.llm.LlmModel modelId="assist-fast" endpointId="assist-fake" providerModel="fake-fast" tier="fast"
+    <moqui.llm.LlmEndpoint llmEndpointId="assist-fake" protocol="fake" description="Assist fake" isLocal="Y"/>
+    <moqui.llm.LlmModel modelId="assist-fast" llmEndpointId="assist-fake" providerModel="fake-fast" tier="fast"
         contextWindow="32768"/>
     <moqui.llm.LlmFeatureBinding featureId="assist" modelId="assist-fast" reasoningLevel="none"/>
     <moqui.security.UserGroup userGroupId="AST_CANVAS" description="Canvas before"/>
@@ -1331,8 +1331,8 @@ fn tool_results(factory: &Arc<ExecutionContextFactory>, conversation_id: &str) -
         for part in rows(
             factory,
             "moqui.agent.AgentMessagePart",
-            "messageId",
-            &field(message, "messageId"),
+            "agentMessageId",
+            &field(message, "agentMessageId"),
         ) {
             out.push(field(&part, "textValue"));
         }
@@ -1414,7 +1414,7 @@ fn the_canvas_over_http_on_postgres() {
         "the result does not repeat the program: {}",
         results[3]
     );
-    let events = rows(&factory, "moqui.agent.AgentRunEvent", "runId", &run_id);
+    let events = rows(&factory, "moqui.agent.AgentRunEvent", "agentRunId", &run_id);
     assert!(
         events.iter().any(|event| field(event, "eventType") == "canvas.open"),
         "no canvas.open event"
@@ -1491,7 +1491,7 @@ fn the_canvas_over_http_on_postgres() {
     let approval = &rows(
         &factory,
         "moqui.agent.AgentApproval",
-        "approvalId",
+        "agentApprovalId",
         &str_of(&done["approvalId"]),
     )[0];
     assert_eq!(
@@ -2101,7 +2101,7 @@ fn the_drawer_extras_over_http_on_postgres() {
             (
                 "moqui.llm.LlmEndpoint",
                 vec![
-                    ("endpointId", "assist-audio".to_string()),
+                    ("llmEndpointId", "assist-audio".to_string()),
                     ("protocol", "chat-completions".to_string()),
                     ("baseUrl", format!("http://127.0.0.1:{port}")),
                     ("isLocal", "Y".to_string()),
@@ -2111,7 +2111,7 @@ fn the_drawer_extras_over_http_on_postgres() {
                 "moqui.llm.LlmModel",
                 vec![
                     ("modelId", "assist-whisper".to_string()),
-                    ("endpointId", "assist-audio".to_string()),
+                    ("llmEndpointId", "assist-audio".to_string()),
                     ("providerModel", "whisper-test".to_string()),
                     ("tier", "fast".to_string()),
                 ],
@@ -2144,7 +2144,7 @@ fn the_drawer_extras_over_http_on_postgres() {
                 "moqui.llm.LlmModel",
                 vec![
                     ("modelId", "assist-voice".to_string()),
-                    ("endpointId", "local".to_string()),
+                    ("llmEndpointId", "local".to_string()),
                     ("providerModel", "fake:tts".to_string()),
                     ("tier", "fast".to_string()),
                 ],
@@ -2591,6 +2591,48 @@ fn the_drawer_settings_over_http_on_postgres() {
     assert_eq!(status, 200, "{cleared}");
     assert_eq!(cleared["general"]["turns"]["value"], Json::Null, "{cleared}");
     assert_eq!(max_steps(&ann), 100);
+
+    // how Assist sees screens: text at first, and what a message's context says of her page then
+    let says = |path: &str| {
+        let ctx = factory.new_context();
+        let _entered = ctx.enter();
+        moqui_llm::sees::line(&factory, "AST_ANN", Some(path))
+    };
+    let call = "/apps/BasicComms/Calls/PresenterCall";
+    assert_eq!(settings["general"]["screens"]["value"], "text", "{settings}");
+    assert_eq!(says(call), None);
+    let (status, refused) = ann.post("settings", &json!({"kind": "screens", "value": "picture"}));
+    assert_eq!((status, refused["code"].as_str()), (400, Some("invalid")), "{refused}");
+    let (status, set) = ann.post("settings", &json!({"kind": "screens", "value": "auto"}));
+    assert_eq!(
+        (status, &set["general"]["screens"]["value"]),
+        (200, &json!("auto")),
+        "{set}"
+    );
+    assert!(
+        says(call).is_some_and(|line| line.contains("no text rendering")),
+        "a screen with no terminal form"
+    );
+    assert_eq!(says("/apps/BasicComms/Chat?x=1"), None, "one that has it");
+    let (status, set) = ann.post("settings", &json!({"kind": "screens", "value": "page"}));
+    assert_eq!(status, 200, "{set}");
+    assert!(says("/apps/BasicComms/Chat").is_some_and(|line| line.contains("their own page")));
+    let (_, set) = ann.post("settings", &json!({"kind": "screens", "value": ""}));
+    assert_eq!(set["general"]["screens"]["value"], "text", "{set}");
+
+    // what an act in her page may load: what its definition shows to only read, and no more
+    let (status, told) = ann.post(
+        "page",
+        &json!({"reads": ["/apps/gallery/List", "/apps/tools/Database/SpeedTest", "/apps/BasicComms/Chat", "/apps/nowhere/At"]}),
+    );
+    assert_eq!(status, 200, "{told}");
+    for (path, reads) in [
+        ("/apps/tools/Database/SpeedTest", false),
+        ("/apps/BasicComms/Chat", false),
+        ("/apps/nowhere/At", false),
+    ] {
+        assert_eq!(told["reads"][path], reads, "{path}: {told}");
+    }
 
     // summarize answers over its transition
     let (status, summarize) = ann.post("summarize", &json!({"conversationId": "AST_SET_CONV"}));

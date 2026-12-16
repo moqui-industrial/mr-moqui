@@ -61,6 +61,10 @@ fn table() -> Vec<(&'static str, Does)> {
         ),
         ("browser", Does::Elsewhere("a presenter's own, in a call")),
         (
+            "call_screen",
+            Does::Elsewhere("a call's member's own: it takes one picture and changes nothing"),
+        ),
+        (
             "page",
             Does::Elsewhere("it reads, points and goes in the user's own page: moqui-llm run/page_tests.rs"),
         ),
@@ -90,6 +94,10 @@ fn table() -> Vec<(&'static str, Does)> {
         (
             "present_plan",
             Does::Elsewhere("the conversation's own: the other parts of this test"),
+        ),
+        (
+            "preview",
+            Does::Elsewhere("pictures of a page, which read: a_screen_is_looked_at_in_plan"),
         ),
         (
             "propose_edit",
@@ -164,11 +172,11 @@ fn gate() -> crate::common::Gate {
     let data = include_str!("../../../../runtime/components/dev/dev-aide/data/DevAideSecurityData.xml").replace(
         "</entity-facade-xml>",
         &format!(
-            r#"{agent}    <moqui.llm.LlmEndpoint endpointId="{ENDPOINT}" protocol="fake" description="Plan mode fake" isLocal="Y"/>
-    <moqui.llm.LlmModel modelId="{ENDPOINT}" endpointId="{ENDPOINT}" providerModel="fake-1" tier="fast" contextWindow="65536"/>
+            r#"{agent}    <moqui.llm.LlmEndpoint llmEndpointId="{ENDPOINT}" protocol="fake" description="Plan mode fake" isLocal="Y"/>
+    <moqui.llm.LlmModel modelId="{ENDPOINT}" llmEndpointId="{ENDPOINT}" providerModel="fake-1" tier="fast" contextWindow="65536"/>
     <moqui.llm.LlmFeatureBinding featureId="assist" modelId="{ENDPOINT}" reasoningLevel="none"/>
-    <moqui.llm.LlmEndpoint endpointId="{judge}" protocol="fake" description="Auto-approve fake" isLocal="Y"/>
-    <moqui.llm.LlmModel modelId="{judge}" endpointId="{judge}" providerModel="fake-2" tier="fast" contextWindow="65536"/>
+    <moqui.llm.LlmEndpoint llmEndpointId="{judge}" protocol="fake" description="Auto-approve fake" isLocal="Y"/>
+    <moqui.llm.LlmModel modelId="{judge}" llmEndpointId="{judge}" providerModel="fake-2" tier="fast" contextWindow="65536"/>
     <moqui.llm.LlmFeatureBinding featureId="auto-approve" modelId="{judge}" reasoningLevel="low"/>
     <moqui.basic.EnumerationType enumTypeId="PlanType" description="Plan"/>
     <moqui.basic.Enumeration enumId="PLAN_E1" enumTypeId="PlanType" description="Old"/>
@@ -197,6 +205,11 @@ fn gate() -> crate::common::Gate {
             ("moqui_conf__llm_facade__auto_approve__enabled", "true"),
             ("moqui_conf__llm_facade__auto_approve__max_denials_in_row", "0"),
             ("moqui_conf__llm_facade__auto_approve__max_denials", "0"),
+            // more runs of one user than a person starts in the limit's time
+            (
+                "moqui_conf__artifact_execution_facade__artifact_execution__AT_LLM__tarpit_enabled",
+                "false",
+            ),
         ],
         &[
             (
@@ -362,7 +375,7 @@ fn plan_files(factory: &Arc<ExecutionContextFactory>, site: &std::path::Path) {
         .unwrap()
         .find("moqui.agent.AgentApproval")
         .unwrap()
-        .eq("runId", Value::string(&run_id))
+        .eq("agentRunId", Value::string(&run_id))
         .disable_authz()
         .list()
         .unwrap()
@@ -449,7 +462,7 @@ fn a_plan_is_kept_in_a_file(factory: &Arc<ExecutionContextFactory>, site: &std::
     facade
         .find("moqui.agent.AgentRun")
         .unwrap()
-        .eq("runId", Value::string(&run_id))
+        .eq("agentRunId", Value::string(&run_id))
         .disable_authz()
         .update_all([(
             "pauseExpireDate".to_string(),
@@ -808,6 +821,140 @@ fn tried_steps(factory: &Arc<ExecutionContextFactory>) {
     assert_eq!(rows(factory, "moqui.basic.Enumeration", "enumId", "PLAN_E1"), ["Old"]);
 }
 
+/// The browser of `preview`: it gives pictures, and keeps the request and the proposed text that its page was drawn with.
+#[derive(Default)]
+struct Looks(std::sync::Mutex<Vec<(moqui_llm::picture::PageRequest, bool)>>);
+
+impl moqui_llm::picture::PagePictures for Looks {
+    fn take(
+        &self,
+        request: &moqui_llm::picture::PageRequest,
+    ) -> Result<moqui_llm::picture::PagePicture, moqui_llm::picture::PictureError> {
+        let factory = moqui_core::context::ExecutionContext::with_current(|ec| Arc::clone(ec.factory())).unwrap();
+        let token = request.path.split_once("moquiPreview=").map(|(_, token)| token);
+        let stands = token
+            .and_then(|token| moqui_core::screen::overlay::for_token(&factory, token))
+            .is_some_and(|overlay| !overlay.is_empty());
+        self.0.lock().unwrap().push((request.clone(), stands));
+        Ok(moqui_llm::picture::PagePicture {
+            bytes: vec![1],
+            more: vec![vec![2], vec![3]],
+            path: "/apps/tools/Home".to_string(),
+            title: "Home".to_string(),
+            ..moqui_llm::picture::PagePicture::default()
+        })
+    }
+}
+
+/// Dev Assist looks at a screen in Plan too, since that writes nothing: as saved, and as proposed, whose text stands in
+/// place only while the pictures are taken. A model that sees nothing is told so and no page is opened.
+fn a_screen_is_looked_at_in_plan(factory: &Arc<ExecutionContextFactory>) {
+    let file = "component://my-site/screen/Look.xml";
+    let call = |files: Option<&str>| {
+        // the fragment is not sent, and takes nothing with it
+        let mut parameters = json!({"path": "/apps/tools/Home?a=1#top"});
+        if let Some(text) = files {
+            parameters["files"] = json!([{"file": file, "text": text}]);
+        }
+        ("run_tool".to_string(), lazy("preview", parameters))
+    };
+    let looks = Arc::new(Looks::default());
+    moqui_llm::picture::install_page_pictures(looks.clone());
+    let (_, _, blind) = planning(factory, vec![calls(&[call(None)]), Reply::text("No.")]);
+    assert!(blind[0].contains("reads no images"), "{blind:?}");
+    assert!(looks.0.lock().unwrap().is_empty());
+    let verdict = |sees| {
+        let _authz = moqui_core::context::ExecutionContext::with_current(|ec| ec.disable_authz());
+        moqui_llm::registry::store_verdict(
+            &factory.entity().unwrap(),
+            ENDPOINT,
+            "vision",
+            sees,
+            moqui_llm::registry::VerdictSource::Admin,
+            None,
+        )
+        .unwrap();
+    };
+    verdict(moqui_llm::registry::Verdict::Yes);
+    let screen = "<screen><widgets><label text=\"Look\"/></widgets></screen>";
+    let script = |code: &str| format!("<screen><actions><script>{code}</script></actions><widgets/></screen>");
+    let saves = script("ec.service.sync().name('org.moqui.dev.ComponentServices.save#ConfFile').call()");
+    let asked = [
+        call(None),
+        call(Some(screen)),
+        call(Some("<screen><widgets>")),
+        call(Some(&script("const a = ;"))),
+        call(Some(&saves)),
+    ];
+    let (_, _, said) = planning(factory, vec![calls(&asked), Reply::text("I looked.")]);
+    moqui_llm::picture::clear_page_pictures();
+    verdict(moqui_llm::registry::Verdict::No);
+    assert!(
+        said[0].contains("3 pictures") && said[0].contains("as saved"),
+        "{said:?}"
+    );
+    assert!(said[0].contains("light, dark, 390 px wide"), "{said:?}");
+    assert!(said[1].contains("the proposed screens in place"), "{said:?}");
+    for at in [2, 3] {
+        assert!(
+            said[at].contains("Look.xml"),
+            "what does not parse is said: {}",
+            said[at]
+        );
+    }
+    assert!(
+        said[4].contains("not_in_preview") && said[4].contains("save#ConfFile"),
+        "what a page that is drawn may not call is said: {}",
+        said[4]
+    );
+    let seen = looks.0.lock().unwrap();
+    let [(saved, none), (proposed, stood)] = seen.as_slice() else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        (saved.user_id.as_str(), saved.path.as_str()),
+        ("EX_JOHN_DOE", "/apps/tools/Home?a=1")
+    );
+    let sizes: Vec<(u32, bool)> = saved.looks.iter().map(|look| (look.size.width, look.dark)).collect();
+    assert_eq!(sizes, [(1440, false), (1440, true), (390, false)]);
+    assert!(!none && *stood, "{seen:?}");
+    let context = factory.new_context();
+    let _entered = context.enter();
+    moqui_core::user::internal_login_user("john.doe").unwrap();
+    let (_, token) = proposed.path.split_once("&moquiPreview=").unwrap();
+    let after = moqui_core::screen::overlay::for_token(factory, token);
+    assert!(
+        after.is_none_or(|overlay| overlay.is_empty()),
+        "the proposal is gone after"
+    );
+
+    // and the server refuses it all the same when such a page calls it by a way that was not seen: no file is written
+    let conf = factory
+        .components()
+        .iter()
+        .find(|component| component.name == "my-site")
+        .unwrap()
+        .location
+        .join("MoquiConf.xml");
+    let parameters = std::collections::BTreeMap::from([
+        ("fileIndex".to_string(), Value::I64(0)),
+        ("text".to_string(), Value::string("<moqui-conf/>")),
+        ("expectedHash".to_string(), Value::string("x")),
+    ]);
+    let before = std::fs::read(&conf).ok();
+    let guard = moqui_core::entity::fence::enter("a preview of proposed screen text");
+    let _authz = context.disable_authz();
+    let answered = moqui_core::service::sync("org.moqui.dev.ComponentServices.save#ConfFile", &parameters);
+    let said = format!("{answered:?} {}", context.message().errors().join("; "));
+    context.message().clear_errors();
+    assert!(
+        said.contains("read fence:") && said.contains("save#ConfFile"),
+        "{said} {:?}",
+        guard.violations()
+    );
+    assert_eq!(std::fs::read(&conf).ok(), before);
+}
+
 #[test]
 fn an_agent_in_plan_writes_nothing_but_its_plan() {
     if !crate::common::own_process() {
@@ -870,7 +1017,7 @@ fn an_agent_in_plan_writes_nothing_but_its_plan() {
             "{tool} {arguments} was not refused for Plan: {result}"
         );
     }
-    assert!(rows(&factory, "moqui.agent.AgentApproval", "runId", &run_id).is_empty());
+    assert!(rows(&factory, "moqui.agent.AgentApproval", "agentRunId", &run_id).is_empty());
     assert_eq!(rows(&factory, "moqui.basic.Enumeration", "enumId", "PLAN_E1"), ["Old"]);
     assert!(rows(&factory, "moqui.agent.AgentMemory", "userId", "EX_JOHN_DOE").is_empty());
     let site = gate.runtime.join("components/addon/my-site");
@@ -881,5 +1028,6 @@ fn an_agent_in_plan_writes_nothing_but_its_plan() {
     an_approved_change_makes_no_file_plans_own(&factory, &site);
     a_change_set_deletes_files(&factory, &site);
     tried_steps(&factory);
+    a_screen_is_looked_at_in_plan(&factory);
     crate::auto_mode::every_tool_in_auto(&factory, &site);
 }

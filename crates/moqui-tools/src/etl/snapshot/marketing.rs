@@ -15,7 +15,7 @@
 //! Java lists have individual template bindings. Materialize the policy in force after each
 //! change, including a template ending while another stays active. Each source has at most
 //! two boundaries. Exactly one input owns each emitted period. Keep every contributing key.
-//! A campaign's organization is its `organizationPartyId` alone (plans/Data-Model-Review.md 12 #48): the import derives it
+//! A campaign's organization is its `organizationPartyId` alone (plans/archive/Data-Model-Review.md 12 #48): the import derives it
 //! from the campaign's MarketingOrganization party rows (the period that starts last), which stay as its history (the
 //! campaign's parties leave the retired role out), and refuses a campaign whose rows name two organizations at once. A campaign with no such row stays unowned,
 //! for adoption.
@@ -55,7 +55,7 @@ pub(super) fn prepare(target: &dyn Installed) -> (Vec<Mapping>, impl Mapper + '_
             "marketing_campaign_id",
             "parent_campaign_id status_id campaign_name campaign_summary budgeted_cost actual_cost estimated_cost cost_uom_id
              from_date thru_date is_active converted_leads expected_response_percent expected_revenue num_sent start_date
-             created_by_user_id last_updated_stamp",
+             last_updated_stamp",
         ),
     }];
     mappings.extend(links_mappings);
