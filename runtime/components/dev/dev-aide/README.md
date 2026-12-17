@@ -14,7 +14,8 @@ crate is linked into the builds with the `devtools` feature: Maximal (the defaul
 What is here:
 
 - `src/`: the crate: the workspace files and their confinement (`confine.rs`), the git layer (`git.rs`, `vcs.rs`), the
-  views' services, the data load, hosted roots, Run locally, worktrees, the group server client (`hosting/`), the
+  views' services, the data load, hosted roots, Run locally, the container runs it shares with agents' specs
+  (`container_run/`), worktrees, the group server client (`hosting/`), the
   dev agent's tools (`agent/`), and the HEMP services (`hemp/`, `HempServices.xml`: reading a component's `hemp/` set,
   the story editor's operations, the activity clipboard, links, Rename and Move, the Existing System's overlaps and
   gaps, and each activity's derived state in `hemp/state.rs`, which the story rows and the Overview share; Technical
@@ -64,13 +65,17 @@ See [the two suites](../../../../docs/Build-Test.md#the-two-suites). The regress
   sections the skills name among them) and the Book screen.
 - `cargo test -p dev-aide`: confinement, the git parsers, the Overview's counts on fixture sets, the Browser's sections and its
   sides by flow (`--lib browser`), the edit buffers, the data load, the
-  local runs, the worktrees, and the HEMP operations on texts (`cargo test -p dev-aide --lib hemp`). The opt-in real-engine run of Run locally needs Docker or Podman.
+  local runs, the worktrees, and the HEMP operations on texts (`cargo test -p dev-aide --lib hemp`). The opt-in runs on a real engine
+  (`MOQUI_CI_DOCKER_SOCKET=/run/user/1000/podman/podman.sock cargo test -p dev-aide --lib in_a_real -- --ignored`) need
+  Podman or Docker, for an agent's runs the image of `podman/build.sh --agent-image`, and for its specs a built `moqui`
+  (`MOQUI_AGENT_MOQUI=$PWD/target/debug/moqui`).
 - `moqui test-client runtime/components/dev/dev-aide --offline`: the client in headless Chromium. `test/vectors/` are
   the visual views' operations, which the page tests make and the crate's tests apply
   (`MOQUI_REGENERATE_VECTORS=1 cargo test -p dev-aide` writes their outlines and texts again).
 - `cargo test -p moqui-host --test it devaide`: saves, the lock and tiers, git and Publish on scratch repositories, an
   entity save's relink, a docs export; `devaide_group` runs the instance as its own group server (Connect, the scoped
-  keys, merge requests, review threads, statuses, the agreement, the `hosting` tool, worktrees, local jobs).
+  keys, merge requests, review threads, statuses, the agreement, the `hosting` tool, worktrees, local jobs); `landing`
+  has an agent's worktrees from their making to their landing.
 
 The Chromium smokes are acceptance tests (`./moq accept-all`), each run alone with
 `cargo test -p moqui-host --test gate3_browser <name>`: `the_workspace`, `the_artifact_browser`, `the_entity_modeler`,

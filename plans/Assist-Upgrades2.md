@@ -1,6 +1,6 @@
 # Assist upgrades 2: screen tools, then worktrees, containers and concurrent workers
 
-Status 2026-12-16: a plan, nothing built. [Assist-Upgrades](archive/Assist-Upgrades.md) is complete and archived; this
+Status 2026-12-16: being built; the state of each batch is in [Progress](#progress). [Assist-Upgrades](archive/Assist-Upgrades.md) is complete and archived; this
 changes that plan's auto-approve (D), modes (C) and tool lines (A), and builds the tools its D13 left for later. The
 user's decisions are in [Decisions](#decisions). Read against the code at a47828013 and PR #287 at 42d53db6a.
 
@@ -323,6 +323,28 @@ shares `assist` with the plain one. So **each worker agent gets a feature of its
 - A model whose window is under the agent's `minContextWindow` is flagged as now. `qwen4` has 131072 in the dev conf,
   which is what Dev Assist asks for.
 
+### F5. What a local worker may send to a remote manager
+
+A worker that keeps to local models may work for a manager that does not: it reads what is private, and the manager only
+coordinates. Keeping to local goes down to workers since F4. Up it did not: the worker's answer went to the manager's
+model as it was (E20).
+
+- **The answer waits for its user.** It is shown whole on the worker's card, where its user reads it whether or not it goes on.
+  They choose: **Send it**; **Edit and send**; or **Say only that it is done**, after which the manager knows the state
+  and no more. This asks in every mode, also in Auto-approve with no judge, and no policy, lesson or earlier
+  answer decides it. While it waits, the manager is told that the result is with the user.
+- **All that comes back is held, not the answer alone**: its questions, its errors, its pictures and its files. What the manager
+  is told without asking is fixed words: started, works, asks its user, ended, failed. The title and the task are the
+  manager's own.
+- **Such a worker does not write**: no record, no file, no worktree, no message. What it wrote somewhere else could be read
+  there by the remote model. Its tools are the reads of its policy.
+- **Its thread and its tool results** are never in an answer of `task_status`, nor in what the manager reads of a conversation.
+- **The manager is told how to work so**: to ask for a small answer in a fixed form, a number, a yes or a list of three, which a
+  person can judge at a glance, and that a result can go to the user without passing by it.
+- When it applies: the worker keeps to local endpoints by its own agent, feature or conversation (a private one too, once
+  [Self-Audit](Self-Audit.md#private-conversations) has them), and its manager's model is at one that is
+  not local at the time of sending. Both local, or neither, go as before.
+
 ## G. Read-only workers
 
 Seed data of `dev-aide`, with a prompt each:
@@ -393,6 +415,68 @@ A layer moved stays in RAM until the model is loaded again.
 layers on one GPU took it from 70 to 58), and the time from an unload to the next answer (over a minute in a test, with the
 engine's start in it; the load alone about 15 s). Then the case it is for: a call with ASR and TTS on the GPU while Qwen4
 answers as Assist. If stepping aside does not keep speech live and Qwen4 usable, say so here and leave the unload alone.
+
+### Measured
+
+2026-12-16, `crates/moqui-ml/tests/qwen4_room.rs` on the reference box: the 3 bit file (GSQ-RCO IQ3_S) at 131,072 tokens,
+fp8 caches, no drafts, a release build. Other lanes were at work, so the machine's load was 2 to 6 unless said; Qwen4's
+speeds alone are the best of three runs, and the speech figures the worst of four.
+
+**What its contexts leave** (GiB free on the 5070 Ti / the 5060 Ti once each context has run). Speech to text and text to
+speech at 0.6B, the embedder and the reranker all load beside it on the second GPU, and none on the first.
+
+| Contexts | With the vision tower | Without it | The second GPU with the four small models too |
+| --- | --- | --- | --- |
+| 1 | 0.8 / 12.5 | 1.0 / 13.1 | 6.6, 7.1 without the tower |
+| 2 | 0.9 / 10.6 | 0.8 / 11.6 | 4.7, 5.6 |
+| 3 | 0.9 / 8.7 | 0.9 / 9.7 | 2.9, 3.7 |
+| 4 | 1.1 / 7.1 | 1.0 / 8.0 | 1.3, 2.2 |
+
+**A layer moved** takes 2 to 3 ms to RAM (its pages are the file's) and 0.09 to 0.15 s back, once the body's header is kept
+and not read again for each (0.26 and 0.37 s before). On one GPU, from the plan's 8 layers in RAM: 84 tokens a second, 70.9 at 12, 62.2 at 16,
+56.0 at 20, 47.9 at 28, about 0.45 ms a token for each layer; a 2,048-token prompt goes from 2,450 tokens a second to
+1,007. On two GPUs 8 layers from the first take 126 to 77 and 5 from the second 126 to 87 (load 4 to 8).
+
+**An unload** costs 6 to 8 s to the next answer, on one GPU or two, with the files in the page cache; from the engine's start
+34 to 38 s, most of it the SHA-256 of 38 GB. A conversation then runs its prompt again: 5,800 tokens 1.8 s on two GPUs
+(2.9 on one), 24,000 7.8 s (11.7), 75,500 26.5 s, against 0.1 to 0.3 s to park it and 0.3 to 1 GiB of RAM each. So parked
+conversations go with the model: keeping them would hold up to `parked_mb` of RAM for a model that is not loaded, to save
+about 2 s of 9 for a usual Assist conversation.
+
+**A call beside Qwen4**: the 0.6B speech models, each sentence and each 9 s turn over and over. "Late" is the longest a 100 ms
+push of a turn was held up, "waited" how long a player that starts at the first sound would have stood still in all, in a
+sentence of about 6 s. The machine's load was 6 to 14.
+
+| | Qwen4 alone | Speech alone | Speech while it writes a reply | Speech while it runs 4,600-token prompts |
+| --- | --- | --- | --- | --- |
+| Two GPUs, no device named: speech goes to the second and nothing moves | 125 tok/s | RTF 0.25, first sound 26 ms, late 93 ms | RTF 0.40, 56 ms, late 134 ms, waited 48 ms | RTF 0.29, 90 ms, late 139 ms, waited 20 ms |
+| Two GPUs, speech set to the first: 20 layers aside | 51 tok/s | 0.22, 27 ms, 69 ms | 0.41, 51 ms, 489 ms, waited 57 ms | 0.36, 32 ms, 562 ms, waited 0.45 s |
+| One GPU: 18 layers aside, 26 in RAM | 44 tok/s (78 before) | 0.22, 30 ms, 76 ms | 0.39, 43 ms, 125 ms, waited 48 ms | 0.68, 0.62 s, 824 ms, waited 0.59 s |
+
+- **Moving layers alone did not keep speech live.** Beside prompts the RTF was 4.6 to 4.9 on one GPU, with 25 s of waiting, and 1.3 to
+  1.4 on two: the GPU runs all models' work in turn, and each of speech's small steps waited behind a prompt's. So while a
+  speech call runs on its GPU a prompt is left out of the steps, for a second at most before each piece and in all for about
+  as long as it runs. Another caller's reply goes on: beside a 20,000-token prompt and speech at once its longest wait
+  between two tokens was 0.4 to 0.5 s, as beside the prompt alone, and the prompt took 38 s instead of 17.
+- **Nor with no more room than the load asks.** A long prompt ran out of GPU memory beside speech, because the loaded models' working
+  memory was free when the room was counted. What steps aside now leaves that, and what its own steps need. The speech
+  models take 0.2 to 0.4 GiB of it, not the 1 and 1.5 their catalog entries said for a CPU too, so a GPU counts 0.5 and 0.75.
+- With both, speech stays live and Qwen4 is usable, so 3 to 5 are built. After the speech models' unload the layers
+  were back in 70 to 91 s, and the same prompt gave the same reply at the first speed.
+- **A long prompt ran out of memory by itself**: some 30,000 to 120,000 tokens, with the model alone on the GPUs and 0.9 GiB free,
+  3 times of 5. The sparse attention's scores came in tensors of 64 MiB that grew with each piece, and CUDA's pool, which takes
+  memory 32 MiB at a time, took new parts for each though only 0.2 GiB was in use. In tensors of 8 MiB a prompt of 120,000
+  tokens takes 0.2 GiB.
+- **After a cycle the pool holds 0.4 GiB more** with every layer back, in parts other tensors still hold a piece of; trimming it
+  gives none of that back. So layers return as soon as they fit with what a step needs, with no margin more.
+- **On two GPUs the better answer is the second one**, so a model set to no device goes to a GPU that has room before
+  anything moves.
+- **Opened within a moment of each other**, the speech models and Qwen4 all load and work: it waits for their loads, and
+  they for its own.
+- **Two callers at once** (two contexts, two GPUs, 300-token replies): 83 tokens a second each, 33 with the speech
+  models on the first GPU and 18 layers aside, 84 once they are unloaded and the layers back. On one GPU 40, 23 and 41.
+
+Not measured: the 1.7B speech models, the 4 bit file, and the voice agent in a real call.
 
 ## J. Screen tools
 
@@ -599,6 +683,9 @@ From [Assist-Upgrades](archive/Assist-Upgrades.md), checked against the code on 
 - **Claude Code or Codex in a container**: PR #287's adapters. They need exec, credentials and egress rules.
 - **More screen tools**: the second wave is in [Future-Plans](Future-Plans.md#assist-after-the-upgrades).
 - Workers for plain Assist: the engine of F serves any agent with `allowedWorkers`; which would help is not known.
+- **The screen index, built in the background once the server is ready.** The first `discover` on a fresh server builds it
+  (14 s measured in a debug build with all components; the user has seen 6 to 10 s). It must never delay the server's
+  start. Good enough as it is for now (the user, 2026-12-16).
 
 ## Build order
 
@@ -617,6 +704,93 @@ A batch is reviewed by a fresh agent before the next starts.
 
 Batch 6 may come later than 7 if the first writers work on components with no Rust. Batch 8 needs none of the others and
 may come at any time, and so may batch 2 after 1.
+
+## Progress
+
+Built in three lanes at once, one agent in each, where the files of the parts differ; J starts first (E11). A fresh agent
+reviews each batch before it is merged, and another checks its fixes. This file is changed only by whoever coordinates.
+
+| Wave | Lane 1 | Lane 2 | Lane 3 |
+| --- | --- | --- | --- |
+| 1 | `Effect::Live` in the fence; **J1** definition, include, extend, the server entry that runs a tool | Time zone fault; last sign-in (mr-mantle); left-over Chromium; **A** container run and image | **F4** a model for each agent; `--llm-profile` with several models |
+| 2 | **J3** catalog, running, approval, the grant, Take back | **B** specs of a worktree | **J2** the block, the note, `state`, finding tools from elsewhere |
+| 3 | **J4** whiteboards | **D, rules**, then **C** commands in a container | **I** measured, then built if it helps |
+| 4 | **J5** sheets and grids, **J7** dashboards | **D, landing** | **J6** calendars, **J8** chat |
+| 5 | **F1, F2** record, engine, tools, waits, budget shares, stops counted together | **E** Rust builds | J's evals on Sonnet and Qwen4, and fixes |
+| 6 | **F3** web card and terminal lines | **G** explore and review workers | Classifier set after D; its two known misses; its own context on a local server |
+| 7 | Evals: workers against one agent, the local model with 1 to 3 workers, mixed models step 1. **The H gate** | | |
+| 8 | **H** writing workers | | |
+| 9 | The whole mixed-model test, the reviewer's planted fault, final regression | | |
+
+Dependencies kept: J1 before J2 and J3; the fence and J3 before J4 to J8; the place field of D's rules before B's
+host run is finished (B lands its container path first, the host's row with D); J3 and D before F's approval changes;
+A to D, F and G before H.
+
+| Batch | State |
+| --- | --- |
+| Fence and J1 | merged 2026-12-16 |
+| Small fixes and A | merged 2026-12-16 |
+| B | merged 2026-12-16 |
+| D's rules and C | merged 2026-12-16 |
+| D, landing | merged 2026-12-16 |
+| F1, F2, F5 | building |
+| I | merged 2026-12-17 |
+| J6, J8 | building |
+| F4 | merged 2026-12-16 |
+| J3 | merged 2026-12-16 |
+| J2 | merged 2026-12-16 |
+| J4 | merged 2026-12-16 |
+| J5, J7 | fixing their review |
+
+## Settled before building
+
+The plan was read against the code again on 2026-12-16, at 7161cf4b6, before building. Where these differ from a part above,
+these hold.
+
+**Screen tools**
+
+- *Preview*: the sim cannot show a change made in memory, and it refuses `save#DataGridChanges` (an outside effect). So
+  `agent-tool` gets an optional `preview` script, run in the read fence, that says what the call would change. The card shows it.
+- *Document tools* are held at run time as well as by `moqui check`, which cannot see into a script: a granted call runs in a
+  fence that lets through only `Effect::Live` and saves of its own document, so a send or a delete fails.
+- *The grant* is a new entity in `AgentEntities.xml`, asked in `approval::request` after the mode check, so Plan still
+  refuses. Take back's inverse is kept with the call, with a size cap. Where the document is on the stage of a live call with a guest, or
+  that cannot be told, it asks again.
+- *Assist's edits* use an editor key of their own (`assist:<userId>`) in rooms and sheet undo.
+- *Boards*: `edit_board` follows `apply` (nesting check, size limits) and not `append`; `board_read` reads stored state
+  without seeding a row; a board nobody has open is saved once for a group of calls.
+- *Notes*: the mode note looks only at the newest system message, so notes are told apart by their metadata key.
+- *Calendars*: the six screens do not all have the same transitions. Each includes only the tools it can serve;
+  `calendar_free` is on Commons alone.
+- *MCP*: screen tools are in its catalog, and with no conversation there is no grant, so each write asks.
+- `agent-skill` is one for a screen; an extend replaces it. `in-parameters` is declared locally in the screen XSD.
+
+**Containers, worktrees and approval**
+
+- *Files out*: there is no exec, and a tmpfs is gone when the container stops. Each run gets one writable folder of its
+  own, watched for size. The server compares it with the tree it prepared, follows no link and trusts no list made inside.
+- *Engine*: rootless Podman first, then the engine that holds the image.
+- *Chromium's sandbox* needs `SYS_CHROOT` and its seccomp profile: added for browser spec runs only, and said in Attack-Surface-Dev.
+- *Agent policies*: `run_specs` is capped at read, so it could not ask; its ceiling is raised. `container` is a read that may
+  pause, so Plan can use it without `keep`. The data is `seed-initial`, so an existing database needs a reload, with no upgrade step.
+- *The place field* on `ApprovalRequest` is read first, so deletions and marked files in a worktree run free and are
+  marked on the landing card.
+- *Landing* works the merge out with `git merge-tree` first, so a conflict changes nothing. Each spec run stores the hash of
+  the tree it tested; the card shows only runs of that exact tree. Landing in the main tree keeps `merge#Branch`'s tier.
+- *Making a worktree* becomes a `vcs` action; today only a Workspace screen does it.
+- `prompt/dev.md` is 10 characters under its cap, so the new text goes in a skill with one line in the prompt.
+
+**Workers**
+
+- *A worker's end* reaches a waiting manager through `waits::end`; `submit_input` would drop it today. A working manager reads it as
+  a form of its own, marked untrusted.
+- *An answer while tasks are open* needs a pause with no tool call, which is new. `task_wait` also works on surfaces that do
+  not narrow, and goes on waiting after the 1800 s limit of other long waits.
+- *Read-only workers* end their policy with a rule that offers nothing else, and agent and rules load together: today a
+  policy with no matching rule offers writes.
+- `delegate_task` finds its task by tool call after a crash. The `agent__<id>` tools go, with their three tests; no shipped agent uses them.
+- *A fallback* chosen at the start of a run is recorded too, not only one after a failure.
+- `AgentDelegatedTask` gains the child run, agent, mode, `terminalCause`, budget share, and for H the paths and worktree.
 
 ## Commits and checks
 
@@ -706,3 +880,15 @@ The user's, 2026-12-15:
   §4.2 for agents' drawings only.
 - **E14** (2026-12-16) Where there is no container engine, running a worktree's specs on the host asks, or is judged in
   Auto-approve (B). Edits there stay free, as E5 says.
+- **E15** (2026-12-16) `AgentDelegatedTask` goes in the framework's `AgentEntities.xml`, with the tool names of F1;
+  `plans/agent-code` is changed to match in the same commit.
+- **E16** (2026-12-16) H is built if workers win on time or quality in the test at the end of batch 5. If they win on neither, the
+  user decides.
+- **E17** (2026-12-16) The local model of the tests is Qwen4 at 3 bits (`qwen4-35b-a3b-gsq-rco-iq3_s`), which leaves room on the
+  GPUs for the small models. The evals on Claude may cost up to $100 in all.
+- **E18** (2026-12-16) A suite over its regression budget at the end is raised to its measured time, with a dated note.
+- **E19** (2026-12-16) A commit of an agent that no person approved is not signed, so the owner's signature says that someone
+  looked. One that a person approved, and the merge commit of a landing, are signed as git is configured.
+- **E20** (2026-12-16) The answer of a worker that keeps to local models goes to a manager on a remote model only when its user
+  sends it, in every mode, and such a worker writes nothing (F5). Marking data itself as for local models alone is a plan
+  of its own ([Future-Plans](Future-Plans.md#data-for-local-models-only)).

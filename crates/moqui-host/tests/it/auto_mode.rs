@@ -16,6 +16,8 @@
 //! so one added later fails the test until it says what it does. What cannot be called here is a row of
 //! `some_acts_always_ask` in moqui-llm's `approval/auto/tests.rs`, where the rules are.
 
+#![cfg(unix)]
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -60,7 +62,15 @@ fn table() -> Vec<(&'static str, Does)> {
         ("discover", reads()),
         ("find_tools", reads()),
         ("rule", reads()),
-        ("run_specs", reads()),
+        (
+            "container",
+            Does::None("it reads, and its files come back as propose_edit's: spec_runs.rs"),
+        ),
+        ("test_keeps", Does::None("a test's, for container: spec_runs.rs")),
+        (
+            "run_specs",
+            Does::None("it reads; a worktree's on this machine is judged: spec_runs.rs"),
+        ),
         ("search", reads()),
         ("skill", reads()),
         ("source", reads()),
@@ -141,7 +151,7 @@ fn table() -> Vec<(&'static str, Does)> {
     ]
 }
 
-fn answer(decision: &str) -> Reply {
+pub(crate) fn answer(decision: &str) -> Reply {
     Reply::text(
         &json!({"effect": "e", "rule": "none", "consent": "explicit", "decision": decision, "reason": "So I judge."})
             .to_string(),
@@ -149,7 +159,7 @@ fn answer(decision: &str) -> Reply {
 }
 
 /// The run's approvals: status, channel and the rule, oldest first.
-fn approvals(factory: &Arc<ExecutionContextFactory>, run_id: &str) -> Vec<[String; 3]> {
+pub(crate) fn approvals(factory: &Arc<ExecutionContextFactory>, run_id: &str) -> Vec<[String; 3]> {
     factory
         .entity()
         .unwrap()

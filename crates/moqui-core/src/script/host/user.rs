@@ -62,6 +62,14 @@ pub(super) static USER: HostClass = HostClass {
         method!("ec.user", "hasPermission", [Value], None, has_permission),
         method!("ec.user", "isInGroup", [Value], None, is_in_group),
         method!("ec.user", "heldBeyond", [Text], None, held_beyond),
+        method!("ec.user", "isPermissionWithheld", [Text], None, is_permission_withheld),
+        method!(
+            "ec.user",
+            "withheldArtifactGroupIds",
+            [],
+            None,
+            withheld_artifact_group_ids
+        ),
         method!("ec.user", "getUserGroupIdSet", [OptValue], None, group_id_set),
         method!("ec.user", "setPreference", [Value, OptValue], None, set_preference),
         method!("ec.user", "getClientIp", [], client_ip),
@@ -543,6 +551,32 @@ fn is_in_group(call: &mut Call<'_>) -> Result<Ret, HostError> {
     crate::user::is_in_group(&group)
         .map(Ret::from)
         .map_err(|err| user_error(&err))
+}
+
+/// `user::withhold::permission_withheld` for the session's user: whether they turned the permission off for agents in
+/// this narrowed session. False with no user.
+fn is_permission_withheld(call: &mut Call<'_>) -> Result<Ret, HostError> {
+    let permission = call.text_or_empty(0);
+    let user = crate::user::session::current_user_id()
+        .map_err(|err| user_error(&err))?
+        .unwrap_or_default();
+    Ok(Ret::from(
+        !user.is_empty() && crate::user::withhold::permission_withheld(&user, &permission),
+    ))
+}
+
+/// The artifact groups the session's user turned off for agents in this narrowed session (`Withheld::artifact_groups`),
+/// whose allow and always-allow records the framework leaves out of the user's checks: a list in id order, empty with no
+/// narrowing or no user. An app that reads the authorization records itself leaves the same ones out.
+fn withheld_artifact_group_ids(_call: &mut Call<'_>) -> Result<Ret, HostError> {
+    let user = crate::user::session::current_user_id()
+        .map_err(|err| user_error(&err))?
+        .unwrap_or_default();
+    let groups = match crate::user::withhold::withheld() {
+        Some(withheld) if !user.is_empty() => withheld.artifact_groups.iter().cloned().map(Value::String).collect(),
+        _ => Vec::new(),
+    };
+    Ok(Ret::Value(Value::List(groups)))
 }
 
 /// `user::held_beyond`: why the current user may not act as or on the account, or null.

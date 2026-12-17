@@ -2269,7 +2269,7 @@
       <q-tooltip v-if="tier === 'view' && siteChanges">Publishing needs the extend tier of Dev AIDE; you have view</q-tooltip></span>
   </div>
   <q-banner v-if="root && root.worktreeOf" dense class="bg-blue-1 text-black" id="DevWorktreeBanner">A worktree of {{(roots.find((item) => item.id === root.worktreeOf) || {}).label || root.worktreeOf}}
-    for an Assist session: not loaded, so the server keeps running the main tree. Check and commit here; a session that needs to run what it changes works in the main tree.</q-banner>
+    for an Assist session: not loaded, so the server keeps running the main tree. Check and commit here, and Dev Assist runs its specs on it; a session that needs to see its changes live works in the main tree.</q-banner>
   <q-banner v-if="root && root.kind === 'hosted'" dense class="bg-blue-1 text-black" id="DevHostedBanner">{{root.hostedBranch.repositoryId}} at {{root.hostedBranch.branch}}, hosted on this server:
     not loaded or run. Each Save is a commit to {{root.hostedBranch.branch}} as you{{hostedInfo && hostedInfo.refusal ? '; ' + hostedInfo.refusal : ''}}.</q-banner>
   <q-banner v-if="restartNeeded" dense class="bg-amber-2 text-black" id="DevRestartBanner">{{ t('A change needs a restart to apply') }}.
@@ -2552,7 +2552,7 @@
           <q-btn v-if="group === 'changes' || group === 'untracked'" dense flat no-caps size="sm" label="Stage all" @click="stage(entries)"></q-btn>
         </div>
         <div v-for="entry in entries" :key="group + entry.path" class="row items-center no-wrap m-dev-change" :data-path="entry.path">
-          <span class="m-file-status" :class="'m-file-status-' + entry.letter">{{entry.letter}}</span>
+          <span class="m-file-status" :class="'m-file-status-' + entry.letter" :title="entry.filtered ? 'Touched. Git runs a filter on it, so whether it is changed shows once it is staged' : null">{{entry.letter}}{{entry.filtered ? "?" : ""}}</span>
           <a class="ellipsis q-ml-xs cursor-pointer" @click="showDiff(entry, group === 'staged')">{{entry.path}}</a><q-space></q-space>
           <q-btn v-if="group === 'staged'" dense flat round size="xs" icon="remove" :aria-label="'Unstage ' + entry.path" @click="unstage([entry])"><q-tooltip>Unstage</q-tooltip></q-btn>
           <q-btn v-else-if="group !== 'conflicts'" dense flat round size="xs" icon="add" :aria-label="'Stage ' + entry.path" @click="stage([entry])"><q-tooltip>Stage</q-tooltip></q-btn>

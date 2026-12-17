@@ -3279,7 +3279,8 @@ fn the_git_depth_writes_on_scratch_repositories() {
         ("components/addon/my-site/component.xml", SITE_COMPONENT),
         ("components/addon/my-site/notes.txt", NOTES),
     ];
-    let gate = start_with_files_and_links(
+    // apart from this checkout: Fetch all and Pull all below go to every repository of the runtime
+    let gate = crate::common::start_apart(
         "dev-aide-git",
         Some(&security),
         &[
@@ -3337,6 +3338,26 @@ fn the_git_depth_writes_on_scratch_repositories() {
         NOTES.replace("eleven\n", "ELEVEN\n")
     );
     vcs("commit#Changes", &[("summary", "Eleven")]).unwrap();
+
+    // a hunk would pass by a filter that keeps a secret out of git: the whole file is staged, and a staged hunk comes back
+    git(&site, &["config", "filter.hide.clean", "sed s/password=.*/password=/"]);
+    std::fs::write(site.join(".git/info/attributes"), "notes.txt filter=hide\n").unwrap();
+    let before = std::fs::read_to_string(&notes).unwrap();
+    std::fs::write(&notes, format!("{before}password=hunter2\n")).unwrap();
+    for service in ["stage#Hunks", "discard#Hunks"] {
+        let refused = vcs(service, &[("path", "notes.txt"), ("hunks", "0")]).unwrap_err();
+        assert!(refused.contains("the whole file"), "{service}: {refused}");
+    }
+    assert_eq!(git(&site, &["diff", "--cached"]), "");
+    vcs("stage#Files", &[("paths", "notes.txt")]).unwrap();
+    let staged = git(&site, &["diff", "--cached"]);
+    assert!(staged.contains("+password=") && !staged.contains("hunter2"), "{staged}");
+    vcs("unstage#Hunks", &[("path", "notes.txt"), ("hunks", "0")]).unwrap();
+    assert_eq!(git(&site, &["diff", "--cached"]), "");
+    vcs("discard#Files", &[("paths", "notes.txt")]).unwrap();
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), before);
+    git(&site, &["config", "--unset", "filter.hide.clean"]);
+    std::fs::remove_file(site.join(".git/info/attributes")).unwrap();
 
     // a branch made, renamed and deleted; the branches list it with its upstream state
     vcs("create#Branch", &[("branch", "feature/x"), ("switch", "false")]).unwrap();
@@ -3604,6 +3625,21 @@ fn the_git_depth_writes_on_scratch_repositories() {
     // Repositories: every root with its state; Fetch all and Pull all root by root
     let fetched = call(&factory, "john.doe", &format!("{VCS}fetch#All"), &[]).unwrap();
     assert_eq!(text(&fetched, "failed"), "0", "{fetched:?}");
+    let inside = |done: &std::collections::BTreeMap<String, Value>| {
+        let results = moqui_lib::json::to_json(&done["results"]);
+        let ids: Vec<String> = results
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["rootId"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(
+            ids.iter()
+                .all(|id| id == "my-site" || gate.runtime.join("components/addon").join(id).join(".git").exists()),
+            "only the test's own repositories: {results}"
+        );
+    };
+    inside(&fetched);
     let listed = call(&factory, "john.doe", &format!("{VCS}list#Repositories"), &[]).unwrap();
     let listed = moqui_lib::json::to_json(&listed["repositories"]);
     let mine = listed
@@ -3616,6 +3652,7 @@ fn the_git_depth_writes_on_scratch_repositories() {
     assert_eq!(mine["branch"], "main", "{mine}");
     assert!(mine["lastFetch"].as_u64().is_some(), "{mine}");
     let pulled = call(&factory, "john.doe", &format!("{VCS}pull#All"), &[]).unwrap();
+    inside(&pulled);
     let results = moqui_lib::json::to_json(&pulled["results"]);
     assert!(
         results.as_array().unwrap().iter().any(|row| row["rootId"] == "my-site"),

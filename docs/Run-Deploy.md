@@ -1819,7 +1819,7 @@ still running then holds what it decrypted, so the process ends with status 75, 
 starts it again, sealed by that file. A signal while sealed, or after the unseal and before the listener opens, ends
 the process. The unit takes the socket from `moqui-operator.socket` and sets `LimitCORE=0`; the server also turns core
 dumps off itself, and on Linux makes itself not dumpable (`PR_SET_DUMPABLE=0`, so another process of its user cannot
-read its memory) and locks the root key's page out of swap (`mlock`; a `LimitMEMLOCK` too low for it is logged). The
+read its memory; a server in the environment variable `MOQUI_AGENT_RUN`, which Dev AIDE gives an agent's command in a container, leaves that out with a warning, but for a `production` one, which takes it for an error) and locks the root key's page out of swap (`mlock`; a `LimitMEMLOCK` too low for it is logged). The
 server logs an error when it runs as root, since every child of it would be root too.
 
 #### Where secrets live
@@ -1961,6 +1961,11 @@ OpenSearch, and `podman/quadlet/` runs the single container as a systemd service
 (2222), and the image's health check asks `https://127.0.0.1:8443/health`. Everything is in
 [podman/README.md](../podman/README.md).
 
+On a dev instance `podman/build.sh --agent-image --chromium` makes the image that Dev Assist's specs run in
+([Dev-AIDE, The container for agents](tools/Dev-AIDE.md#the-container-for-agents)): make it on the server's own machine, and again
+after an upgrade of its system. Without it the specs run on the machine itself, and those of a worktree with changes ask
+first. On a shared dev server it is used once an administrator sets `dev-aide@agent-container` to `true`.
+
 ### Upgrading
 
 A Constitution document customized before the revision of Nov 28, 2026 (`runtime/conf/Constitution.json`, or an
@@ -1991,9 +1996,31 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
 4. Start the server: `sudo systemctl start moqui`. The table check adds new tables and columns (`startup-add-missing`,
    which needs the database user's right to alter tables; without it, add each new column by hand before the upgrade:
    since the Runtime-Config release, `cluster_member.listener_summary`, `VARCHAR(255)`, `ClusterMember.listenerSummary`,
-   without which a member logs once that its listener summary is not written and goes on). New seed data is not
+   without which a member logs once that its listener summary is not written and goes on; since December 2026,
+   `git_repository.trusted_remote_url`, `TEXT` on Postgres and `VARCHAR(255)` on MySQL, `GitRepository.trustedRemoteUrl`,
+   without which no repository row is written). New seed data is not
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
+
+   The framework's `GIT_REPOSITORY_ADMIN` and `WIKI_ANY_HTML` (Big-Reviews1 2.2) are such seed rows: on a database made
+   before them ADMIN holds neither until that seed load, so until then no one makes or repoints a drive's or a wiki
+   space's mirror or allows any HTML in a space.
+
+   Since Big-Reviews1 2.6 an internal note on an invoice, payment or order two of the organizations share is its writer's
+   organization's. The filters that hold it, the `NoteWriter` rows of Mantle's `data/10-seed/01OrganizationFilterSets.xml`
+   and of Marble's `data/ZmeMarbleErpSetupPermissionData.xml`, are seed data, so the seed load above adds them. Notes
+   written before keep the record's visibility. Also since then, a REST client or user that is not a system administrator
+   makes a payment from one of the organizations (`create#Payment`, `create#InvoicePayment`, `create#RefundPayment`,
+   `add#OrderPartPayment`) only Proposed or Promised, and only for an organization it works for; an incoming payment
+   received may still be recorded Delivered. Such a payment moves on by the reviewed services: a draft
+   (`create#PaymentDraft`) by `preview#PaymentState` and `change#PaymentState`, a bill's payment by a payment run or
+   `preview#Settlement` and `apply#Settlement`, and a refund by `preview#PaymentRefund` and `refund#ReviewedPayment`.
+
+   A repository mirror whose `remoteUrl` is not https or http (`file://`, ssh, `git@host:path`, a path; BOSS Code mirrors
+   from `create#Mirror` and `saveMirror`, drive and wiki mirrors take them) has no `trustedRemoteUrl` on a database made
+   before December 2026, so `fetch#AllGitRepositories` skips it, logging an error once per repository and URL, until a
+   holder of `GIT_REPOSITORY_ADMIN` (after that seed load) saves its URL again: System › Resource › Git Repositories, the
+   mirror's settings in BOSS, or the drive's or space's settings ([Attack-Surface-Git](security/Attack-Surface-Git.md)).
 
    For the record registry update, rename `user_recent_record.record_entity` to `record_entity_name`,
    keeping its primary key position. The home screen protocol still calls the parameter `recordEntity`.

@@ -47,7 +47,8 @@ pub fn auto_intro(agent: &str, judge: Option<&str>) -> String {
     let judge = judge.map_or_else(String::new, |judge| format!("{judge}. "));
     format!(
         "Turn on Auto-approve? A model then checks each change {agent} wants to make, in your place. What you asked for \
-         and can be undone is done at once. Shells, pushes, deletions, configuration and permissions, and whatever is \
+         and can be undone is done at once, and edits and commits in the conversation's own worktree unchecked, as nothing \
+         there is live. Landing that work in the main tree, shells, pushes, deletions, configuration and permissions, and whatever is \
          unclear still ask you. What looks harmful is denied; /allow lets that one call through once. It goes by what \
          you write yourself, so say what you want done and what not. {judge}It is a convenience and not a guard: it can let \
          through more than you meant, so commit first and look at what it changed. It turns itself off after several \
@@ -86,6 +87,10 @@ pub enum Command {
     Mode(String),
     /// `/allow`: the call Auto-approve denied last, once.
     Allow,
+    /// `/back`: the last call of a screen's tool, taken back.
+    Back,
+    /// `/grants`: the documents the agent may change without asking, and their end.
+    Grants,
     New,
     Help,
 }
@@ -100,6 +105,8 @@ impl Command {
             "plan" => Some(Command::Plan(argument)),
             "mode" => Some(Command::Mode(argument.to_lowercase())),
             "allow" => Some(Command::Allow),
+            "back" => Some(Command::Back),
+            "grants" => Some(Command::Grants),
             "new" => Some(Command::New),
             "help" => Some(Command::Help),
             _ => None,
@@ -119,7 +126,7 @@ pub fn help(modes: &[String]) -> String {
         };
         format!("/plan [text] · /mode {} · {allow}", modes.join("|"))
     };
-    format!("{modes}/new · /help")
+    format!("{modes}/back · /grants · /new · /help")
 }
 
 /// The conversation's newest plan, as the server has it.

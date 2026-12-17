@@ -19,17 +19,24 @@
 //! again when called. The read tools are listed over MCP too (13.6). `terminal` reads and drives the user's command
 //! lines and shells after an approval per session per run (plans/archive/Terminal-Fancy2.md §4.3).
 
+mod act_place;
 pub mod artifact;
 pub mod check;
+pub mod container;
+mod container_files;
 pub mod hosting;
+mod land;
+mod landing;
 mod place;
 mod plan_files;
 pub mod preview;
 pub mod propose;
 pub mod source;
 pub mod specs;
+mod specs_output;
 pub mod terminal;
 pub mod try_service;
+mod unjudged;
 pub mod vcs;
 
 use std::path::{Path, PathBuf};
@@ -59,7 +66,8 @@ pub(crate) fn context(least: Tier) -> Result<Context, ToolError> {
 pub(crate) fn session_context(ctx: &TurnContext<'_>, least: Tier) -> Result<Context, ToolError> {
     let mut context = context(least)?;
     if let Some(run) = ctx.run {
-        context.redirect = crate::worktree::redirects(&context.roots, &run.conversation_id, &ctx.user.user_id);
+        context.redirect = crate::worktree::session_redirects(&context, &run.conversation_id, &ctx.user.user_id)
+            .map_err(|err| ToolError::new("no_worktree", err.to_string()))?;
     }
     Ok(context)
 }
@@ -73,7 +81,8 @@ pub(crate) fn session_context(ctx: &TurnContext<'_>, least: Tier) -> Result<Cont
 pub fn session_file(conversation_id: &str, named: &str) -> Result<PathBuf, String> {
     let mut context = context(Tier::View).map_err(|error| error.instruction)?;
     let user = moqui_core::user::current_user_id().ok().flatten().unwrap_or_default();
-    context.redirect = crate::worktree::redirects(&context.roots, conversation_id, &user);
+    context.redirect =
+        crate::worktree::session_redirects(&context, conversation_id, &user).map_err(|err| err.to_string())?;
     file(&context, named)
         .map(|found| found.path)
         .map_err(|error| error.instruction)

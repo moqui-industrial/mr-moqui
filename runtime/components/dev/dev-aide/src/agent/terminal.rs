@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use moqui_lib::object::Value;
 use moqui_llm::approval::auto::shown::line_before;
 use moqui_llm::approval::auto::typed::Line;
-use moqui_llm::approval::{self, mode, ApprovalRequest, ChangeRow, Requested, Resumed, TargetKind};
+use moqui_llm::approval::{self, auto, mode, ApprovalRequest, ChangeRow, Requested, Resumed, TargetKind};
 use moqui_llm::provider::pump::CancelToken;
 use moqui_llm::run::context::TurnContext;
 use moqui_llm::run::waits;
@@ -52,11 +52,12 @@ use moqui_llm::tools::schema::{object, Property};
 use moqui_llm::tools::{caps, AgentTool, Classification, ToolInput, ToolOutcome, ToolSpec, Waited};
 use serde_json::{json, Value as Json};
 
-use super::arg;
+use super::{arg, unjudged};
 use crate::tier::Tier;
 
 #[path = "terminal_title.rs"]
 mod title;
+pub(super) use title::typed as one_line;
 
 const SERVICES: &str = "org.moqui.terminal.TerminalServices.";
 /// What a run reads and types in once approved for a session.
@@ -175,7 +176,18 @@ impl AgentTool for TerminalTool {
             return match card(&args, &session_id, false) {
                 Ok(request) => {
                     let line = line_before(ctx, &session_id);
-                    ask(ctx, &typed(request, &args, &session_id, &line))
+                    let mut request = typed(request, &args, &session_id, &line);
+                    // what it runs may be the worktree's, which nobody judged
+                    if !auto::moves_only(&args) {
+                        let facts = match super::session_context(ctx, Tier::View) {
+                            Ok(context) => unjudged::facts(ctx, &context),
+                            Err(error) => unjudged::unknown(&error.instruction),
+                        };
+                        if !facts.is_null() {
+                            request.facts["worktrees"] = facts;
+                        }
+                    }
+                    ask(ctx, &request)
                 }
                 Err(error) => error.outcome(),
             };
@@ -279,6 +291,7 @@ fn typed(mut request: ApprovalRequest, args: &Json, session_id: &str, before: &L
             label: "After".to_string(),
             current: String::new(),
             proposed: before.shown.clone(),
+            ..ChangeRow::default()
         });
     }
     let title = request
@@ -330,6 +343,7 @@ fn open_card(ctx: &TurnContext<'_>, args: &Json) -> Result<ApprovalRequest, Tool
         label: label.to_string(),
         current: String::new(),
         proposed: value,
+        ..ChangeRow::default()
     };
     Ok(ApprovalRequest {
         target_kind: TargetKind::Tool,
@@ -474,6 +488,7 @@ fn card(args: &Json, session_id: &str, end: bool) -> Result<ApprovalRequest, Too
         label: label.to_string(),
         current: String::new(),
         proposed: value,
+        ..ChangeRow::default()
     };
     let title = if field("title").is_empty() {
         session_id.to_string()

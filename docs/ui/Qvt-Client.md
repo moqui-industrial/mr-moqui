@@ -94,10 +94,15 @@ screen) with the extra path and query, and gives `callback` a component. It retu
   for a `.qvue` it has not bundled, and a `.qjs` is none on the runtime build either way
   (`crates/moqui-core/src/screen/qvue_bundle.rs`; specs `WebrootPublic.runtime.spec.js` and moqui-core
   `a_qvue_asked_for_as_its_bundle_is_compiled_and_named_by_its_path`).
-- `.qjs`: an object expression or `define(...)`. Without a `template` the template is the `.qvt` of the same screen.
+- `.qjs`: an object expression or `define(...)`. Without a `template` the template is the `.qvt` of the same screen. The text is run
+  as a script only when it was asked for as `.qjs` or the server answered a `.qvt` request as `qjs` (`X-Moqui-Qvt`), never by what it
+  begins with: a merged render may begin with what the request sent.
 - `.qvt`: the response header `X-Moqui-Qvt` chooses the handler in `moqui.qvtHandlers`:
   `merged-fragment` (the default) wraps the text as the template `<div id="divId">text</div>`, and `<script>` and `<link>` in it become
   `m-script` and `m-stylesheet`; `static-template` is the script of a server-static screen (below). A handler may return a promise.
+  An `application/json` answer instead names where to go: its `screenUrl` in the shell, else its `redirectUrl` when that is a
+  followable link (`moqui.followableLink`: a path or an http, https, mailto or tel URL). Text of another type is never read as
+  JSON here, nor by `m-form` (`moqui.isJsonAnswer`), whatever it looks like.
 - A response with `Cache-Control: max-age` is kept by screen path in `moqui.componentCache` (50 entries). A merged response says
   `private, no-store` and is never kept. For a static template the cache holds the means to make a component, and each use makes its own, since
   each use fetches its own data. A `.qvue` or `.qjs` of a screen that says `server-static` for its mode is the same for everyone, and the
@@ -202,7 +207,7 @@ color, so a `text-<color>` class picks it, not `color=`, whose `bg-*` class woul
 | `m-subscreens-stack` | `subscreens-panel type="stack"`: the first subscreen in menu order under the others, with a `q-breadcrumbs` back to it when another is active; no tabs |
 | `m-container-split` | `container-split`: a `q-splitter` of the `side` and `main` slots; `id`, `side-width` (320), `min-main` (480), `side-position` (`left`, `right`), `select-parameter`, `back-text`, `height` (by default the viewport below the split, so each pane scrolls in itself; see Layout panels below) |
 | `m-menu-nav-item`, `m-menu-subscreen-item`, `m-menu-item-content`, `m-menu-icon` | the navigation of the shell; `m-menu-icon` is a menu image of type icon (`name`, `size`) |
-| `m-screen-context` | the `context` element: while mounted it registers `recordEntity`, `recordId`, `title` and `selectionForm` with the root (`setScreenContext`), again when one changes, and takes them back when unmounted (see Shell data and providers) |
+| `m-screen-context` | the `context` element: while mounted it registers `recordEntity`, `recordId`, `title` and `selectionForm` with the root (`setScreenContext`), again when one changes, and takes them back when unmounted; `state` is what is shown now, for Assist (see Shell data and providers) |
 | `m-status-bar` | the `status-bar` element (style-guide §3.3, §5.2): `bar` (what `org.moqui.ui.StatusServices.get#StatusBar` answers: `current`, `stages` with `state` done, current or todo and `color`, `transitions` with `isNext` and `isDanger`), else `status-id`, `status-type-id`, `status-flow-id`, `stages` and `allowed-status-ids` (lists or comma text) and `read-only`, which it asks of `bar-url` (`/statusBar`, the root screen's transition) and again when one changes, as a server-static screen does; `action` (the transition), `parameters`, `parameter-name` (`statusId`), `title`, `confirm` (true), `labels` (a server-static screen's `labels`, the app's titles by status id, read by `moqui.listViews.labels` as a board's `columnLabels` are: a stage, the current status and a transition without a name of its own (`named`) take the title over the description; the server-merged macros write the titles into `bar`). A stage is a `q-chip dense square`: the current one filled in its color, a done one `m-tonal` with a check, one to come outlined; a transition is a button in an `m-form` of its own posting `action` with the new status: the next stage filled primary, the others tonal (negative for those that end badly), each asking "Label: title?" (`moqui.statusBarView`) |
 | `m-number-card` | the `number-card` element: a `q-card flat bordered` with the `title` as `text-overline`, the `value` (`text-h5`; `size` `sm` is `text-h6`, `lg` `text-h4`), the `delta` with an arrow, green or red by its sign against `delta-good` (`up`, the default, or `down`; no sign is muted: `moqui.numberCardDelta`), and the `icon`; with `href` the whole card is an `m-link` (`external`: a plain anchor). The `dashboard` element around cards is no component: a `div.m-dashboard` CSS grid, columns of at least its `min-width` (`--m-dashboard-min`, 200 px), each child in a `div.m-dashboard-item` (an empty one hidden, a `section-iterate`'s rows each a cell). `sparkline` (numbers with commas, or a list) draws the value's recent history under it with `moqui.sparklinePath` (MoquiLib.js) |
 | `m-nav-card` | the `nav-card` element, a navigation tile: a `q-card flat bordered` with the `icon` in a tonal `q-avatar` (36 px; `size` `lg` 48 px), the `title` as `text-subtitle1 text-weight-medium` and the `text` as `text-caption m-muted`. With `href` the title is the card's link, an `m-link` (`external`: a plain anchor), and the style sheet stretches it over the card (`m-nav-card-link`), so the whole card is one link without an anchor around the others; the default slot holds the element's child links, written as text links (`m-link-text`) in a row along the bottom that stays above the card's link and is left out when there are none. Laid out by `dashboard`, as number cards are. The gallery's `NavCards` screen shows it |
@@ -488,7 +493,7 @@ see it waiting; an approval that each of several users decides is a message per 
 (`approveServiceName`, `refuseServiceName`) with `recordEntityName`, `recordId`, `message` (the messageJson map) and, for a refuse,
 `reason` (required when the topic has `refuseReasonRequired`).
 
-**Screen context.** The `context` element (`<context record-entity record-id title selection-form/>`) writes an `m-screen-context`; in a
+**Screen context.** The `context` element (`<context record-entity record-id title selection-form state/>`) writes an `m-screen-context`; in a
 server-static screen its attributes are bound over the screen's actions data. The root keeps the registrations of the mounted ones in
 `screenContexts` and exposes the latest as:
 
@@ -501,6 +506,11 @@ screenContext: { path, parameters,                         // currentPath (/apps
 assistReach: ["m-canvas", "m-tray"?, "m-quick-create"?]   // ids Assist may reach: the q-page-container, the tray while open, the
                                                            // quick-create dialog while open; never the header, drawer or palette
 ```
+
+`state` is for an agent: what the screen or a component of its own shows now, at most 20 short values by name. In XML it is an
+expression that gives a map; a `.qvue` component writes `<m-screen-context :state="{selected: ids.length, unsaved}"></m-screen-context>`,
+which with no other attribute adds to the screen's context and takes the place of none. The mounted ones are in `moqui.screenStates`,
+which Assist reads when a message is sent ([The page state](../ai/Assist.md#the-page-state)).
 
 `forms` comes from the forms mounted now (`moqui.screenForms`: each `m-form`, `m-form-link` and `m-form-list`, and the `m-checkbox-set`
 of a list's selection; `moqui.screenFormsContext` gathers them): a single form by its name with its field names, a find form (`m-form-link`)
@@ -1298,9 +1308,9 @@ transition, and normally has no submit button of its own (one it has does the sa
 1. Next with a step form submits it (`submitForm`: the Quasar rules first; a refused validation or a failed request leaves the
    wizard where it is). A step without a form goes to the next step at once.
 2. The answer of the step form goes to the wizard instead of `m-form`'s own `screenUrl` handling (`moqui.wizardAfterAnswer`):
-   errors or validation errors stay (the field errors show on their fields); `redirectUrl` is followed; a `screenPathList` that is
-   not the current step (the transition's `default-response` named another screen, such as `../Review` to skip a step or the
-   record the wizard made) is followed with `screenUrl`; otherwise, on a step before the last, the wizard goes to the next step
+   errors or validation errors stay (the field errors show on their fields); `redirectUrl` is followed when it is a followable
+   link, and stays when it is not; a `screenPathList` that is not the current step (the transition's `default-response` named
+   another screen, such as `../Review` to skip a step or the record the wizard made) is followed with `screenUrl`; otherwise, on a step before the last, the wizard goes to the next step
    with the current parameters, the step's own and the answer's `screenParameters` (`moqui.wizardStepUrl`), so a transition passes
    the draft record's id with `<default-response url="."><parameter name="importId"/></default-response>`. The last step's answer
    is followed when it names a screen and stays when it does not. A step form's answer adds no "Submit successful" toast.

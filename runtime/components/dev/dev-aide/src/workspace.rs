@@ -90,7 +90,7 @@ impl Context {
         crate::notify::ensure(&factory);
         let facade = factory.entity().ok_or_else(|| LibError::new("no entity facade"))?;
         let settings = Settings::of(&factory, Some(&facade));
-        let mut roots = roots::roots(&factory, &settings, Some(&facade));
+        let mut roots = roots::roots(&factory, &settings, Some(&facade))?;
         // a hosted root only for a user who may view its repository (crate::hosted): every listing and `root` of this
         // context answers alike, as if the others were not there
         roots.retain(|root| root.hosted_branch.as_ref().is_none_or(crate::hosted::visible));
@@ -111,7 +111,7 @@ impl Context {
         let factory = Arc::clone(ec.factory());
         let facade = factory.entity().ok_or_else(|| LibError::new("no entity facade"))?;
         let settings = Settings::of(&factory, Some(&facade));
-        let mut roots = roots::roots(&factory, &settings, Some(&facade));
+        let mut roots = roots::roots(&factory, &settings, Some(&facade))?;
         roots.retain(|root| root.hosted_branch.is_none());
         Ok(Self {
             factory,
@@ -265,12 +265,12 @@ fn statuses(git: &Git, root: &Root, dir: &str) -> Vec<(String, char)> {
     if root.kind != RootKind::Git {
         return Vec::new();
     }
-    let mut args = vec!["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored"];
+    let mut args = vec!["--untracked-files=all", "--ignored"];
     if !dir.is_empty() {
         args.extend(["--", dir]);
     }
-    match git.read(&root.path, &args) {
-        Ok(out) => git::parse_status(&out)
+    match git.status(&root.path, &args) {
+        Ok(status) => status
             .entries
             .into_iter()
             .map(|entry| (entry.path.trim_end_matches('/').to_string(), entry.letter()))
@@ -408,11 +408,7 @@ fn get_overview(
             "components": root.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(", "),
         });
         if root.kind == RootKind::Git && git_available {
-            if let Ok(out) = git.read(
-                &root.path,
-                &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
-            ) {
-                let status = git::parse_status(&out);
+            if let Ok(status) = git.status(&root.path, &["--branch", "--untracked-files=all"]) {
                 let site = status
                     .entries
                     .iter()
