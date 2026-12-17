@@ -1209,7 +1209,7 @@ fn a_client_allowing_one_other_mcp_agent_is_served_by_its_policy() {
     row(
         &bed.facade,
         "moqui.agent.AgentToolPolicy",
-        &[("agentId", "workbench"), ("sequenceNum", "1"), ("toolPattern", "enum_find"), ("approvalModeEnumId", "AgamNever")],
+        &[("agentToolPolicyId", "WB_1"), ("agentId", "workbench"), ("sequenceNum", "1"), ("toolPattern", "enum_find"), ("approvalModeEnumId", "AgamNever")],
     );
     let names = |bed: &Bed| -> Vec<String> {
         let (status, listed) = rpc(bed, &key, "tools/list", json!({"_meta": meta(json!({}))}));
@@ -1226,7 +1226,7 @@ fn a_client_allowing_one_other_mcp_agent_is_served_by_its_policy() {
     row(
         &bed.facade,
         "moqui.llm.LlmApiClient",
-        &[("clientId", "WB_CLIENT"), ("userId", USER), ("loginKey", &hash), ("scopes", "mcp"), ("allowedAgents", "workbench")],
+        &[("llmApiClientId", "WB_CLIENT"), ("userId", USER), ("loginKey", &hash), ("scopes", "mcp"), ("allowedAgents", "workbench")],
     );
     assert!(!names(&bed).iter().any(|name| name == "enum_find"), "the workbench agent's never rule");
 }

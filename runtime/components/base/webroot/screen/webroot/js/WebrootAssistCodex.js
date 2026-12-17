@@ -48,6 +48,9 @@
     const WORKSPACE = "/workspace";
     const INBOX = WORKSPACE + "/inbox";
     const MAX_OUTPUT = 20000;
+    // The most base64 of a file in one fs/writeFile: the app-server closes a WebSocket on a frame of 16 MiB or more
+    // (tungstenite's default), so a larger file goes in parts joined in the sandbox. A multiple of 4: whole bytes.
+    const WRITE_PART = 8 << 20;
 
     // ---- the connection: JSON-RPC 2.0 over the host's socket ----
 
@@ -207,6 +210,24 @@
     codex.inboxName = (name) => {
         const base = String(name || "file").split(/[\\/]/).pop().replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^\.+/, "_").slice(0, 120);
         return base || "file";
+    };
+
+    // Write `data` (base64) at `path` with `call` (the app-server's fs/writeFile), in parts of WRITE_PART joined by
+    // `cat` in the sandbox when it is larger; the parts are removed after.
+    codex.writeFile = (call, path, data) => {
+        if (data.length <= WRITE_PART) return call("fs/writeFile", { path, dataBase64: data });
+        const parts = [];
+        for (let at = 0; at < data.length; at += WRITE_PART) parts.push(path + ".part" + String(parts.length).padStart(3, "0"));
+        const written = parts.reduce((done, part, i) => done.then(() =>
+            call("fs/writeFile", { path: part, dataBase64: data.slice(i * WRITE_PART, (i + 1) * WRITE_PART) })), Promise.resolve());
+        return written
+            .then(() => call("command/exec", { command: ["sh", "-c", 'out="$1"; shift; cat "$@" > "$out" && rm -f "$@"', "sh", path].concat(parts),
+                cwd: WORKSPACE, timeoutMs: 120000 }))
+            .then((result) => {
+                if (!result || result.exitCode !== 0) throw new Error("the parts of " + path + " were not joined: "
+                    + ((result && (result.stderr || result.stdout)) || "cat failed").trim());
+                return {};
+            });
     };
 
     // The last part of a long output.
@@ -652,7 +673,7 @@
                 return this.call("fs/createDirectory", { path: INBOX, recursive: true })
                     .then(() => Promise.all(files.map((file) => readBase64(file).then((data) => {
                         const path = INBOX + "/" + codex.inboxName(file.name);
-                        return this.call("fs/writeFile", { path, dataBase64: data }).then(() => (/^image\//.test(file.type)
+                        return codex.writeFile((method, params) => this.call(method, params), path, data).then(() => (/^image\//.test(file.type)
                             ? { type: "localImage", path } : { type: "mention", name: codex.inboxName(file.name), path }));
                     }))));
             },

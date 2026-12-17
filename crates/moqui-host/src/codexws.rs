@@ -405,7 +405,7 @@ fn mcp_key(factory: &Arc<ExecutionContextFactory>, user_id: &str) -> Result<Stri
             .entity()
             .ok_or_else(|| CoreError::new("the entity facade is not installed"))?;
         let mut client = facade.make_value("moqui.llm.LlmApiClient")?;
-        client.set("clientId", moqui_lib::object::Value::string(format!("WB_{user_id}")));
+        client.set("llmApiClientId", moqui_lib::object::Value::string(format!("WB_{user_id}")));
         client.set("description", moqui_lib::object::Value::string("Workbench sandbox (Codex), its MCP key"));
         client.set("userId", moqui_lib::object::Value::string(&user_id));
         client.set(
