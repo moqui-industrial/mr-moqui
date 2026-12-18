@@ -29,7 +29,7 @@ use moqui_llm::run::RunState;
 use serde_json::{json, Value as Json};
 
 use crate::auto_mode::{approvals, JUDGE};
-use crate::plan_mode::{calls, lazy, running_in};
+use crate::plan_mode::{calls, running_in};
 use crate::spec_runs::{git, specs, Session};
 
 fn out(dir: &Path, args: &[&str]) -> String {
@@ -53,10 +53,7 @@ fn commit(dir: &Path, message: &str) {
 }
 
 fn vcs(args: Json) -> Vec<Reply> {
-    vec![
-        calls(&[("run_tool".to_string(), lazy("vcs", args))]),
-        Reply::text("Done."),
-    ]
+    vec![calls(&[("vcs".to_string(), args)]), Reply::text("Done.")]
 }
 
 /// What the last call answered, of all that the model was sent.
@@ -72,7 +69,7 @@ fn asked(factory: &Arc<ExecutionContextFactory>, run_id: &str) -> ApprovalView {
     let rows = factory.entity().unwrap().find("moqui.agent.AgentApproval").unwrap();
     let rows = rows
         .eq("agentRunId", Value::string(run_id))
-        .order_by("createdDate", true)
+        .order_by("requestedDate", true)
         .disable_authz()
         .list()
         .unwrap();
@@ -384,4 +381,285 @@ fn a_conflict_is_solved_in_the_worktree_and_worktrees_land_together() {
     let (_, state, results) = running_in(factory, "PLAN_EXT", Mode::Manual, None, vcs(json!({"action": "land"})));
     assert_eq!(state, RunState::Completed, "{results:?}");
     assert!(results.last().unwrap().contains("\"not_allowed\""), "{results:?}");
+}
+
+/// Specs that ran on files not yet committed count for a landing of a commit of exactly those files, in one commit or two: what
+/// a run tested is the content of the tree. One run before an edit that lands too does not count.
+#[test]
+fn specs_that_ran_before_the_commit_count_for_what_lands() {
+    if !crate::common::own_process() {
+        return;
+    }
+    let gate = crate::plan_mode::gate();
+    let factory = gate.server.factory();
+    let context = factory.new_context();
+    let _entered = context.enter();
+    let site = &gate.runtime.join("components/addon/my-site");
+    let session = Session::of(factory, site, "EX_JOHN_DOE", "john.doe");
+    settle(site);
+    let worktree = &session.worktree;
+    let run_specs = || {
+        let (run_id, state, results) = session.go(factory, Mode::Manual, vec![specs(), Reply::text("Done.")]);
+        assert_eq!(state, RunState::InputRequired, "{results:?}");
+        session.approve(factory, &run_id);
+    };
+    let land = || {
+        let (run_id, state, results) = session.go(
+            factory,
+            Mode::Auto,
+            vcs(json!({"action": "land", "summary": "Land it"})),
+        );
+        assert_eq!(state, RunState::InputRequired, "{results:?}");
+        let card = asked(factory, &run_id).to_json()["landing"]["specs"].clone();
+        session.decide(factory, &run_id, "reject");
+        card
+    };
+    write(worktree, "docs/a.md", "# A\n");
+    write(worktree, "docs/b.md", "# B\n");
+    run_specs();
+    git(worktree, &["add", "docs/a.md"]);
+    git(worktree, &["commit", "-q", "-m", "A"]);
+    git(worktree, &["add", "docs/b.md"]);
+    git(worktree, &["commit", "-q", "-m", "B"]);
+    let specs = land();
+    assert!(
+        specs["runs"][0]["line"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("my-site Site: ")),
+        "{specs}"
+    );
+
+    // an edit after the run, which lands too
+    write(worktree, "docs/b.md", "# B, again\n");
+    commit(worktree, "B again");
+    let specs = land();
+    assert_eq!(specs["runs"], json!([]), "{specs}");
+    assert!(specs["notes"].to_string().contains("on another state"), "{specs}");
+}
+
+/// What stands in for the containers of a clean build, which this server has none of: its build waits until the test lets it
+/// end, and each spec run passes.
+struct NoContainer(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl dev_aide::agent::clean_build::StandIn for NoContainer {
+    fn build(&self) -> Result<(), String> {
+        let go = self.0.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        go.map_err(|_| "never let go".to_string())
+    }
+
+    fn run(&self, argv: &[String]) -> (i64, String) {
+        let words = ["/workspace/target/debug/moqui", "test", "my-site", "--spec", "Site"];
+        assert_eq!(argv, words.map(str::to_string), "the clean moqui, by its path");
+        (0, "Site > works  PASSED\n1 features: 1 passed, 0 failed\n".to_string())
+    }
+}
+
+/// A clean build is the user's, from the card of a landing that waits for them. Where no container runs it says why and starts
+/// nothing. Where one does (a stand-in here) it builds and runs the specs the card names again, one build at a time, and Stop
+/// ends it; each run is kept as one of a clean build, which the card, read again, counts and marks, the Rust that lands with it.
+/// A landing that was decided, or another approval, has none.
+#[test]
+fn a_clean_build_counts_on_the_landing_card() {
+    if !crate::common::own_process() {
+        return;
+    }
+    let gate = crate::plan_mode::gate();
+    let factory = gate.server.factory();
+    let context = factory.new_context();
+    let _entered = context.enter();
+    let site = &gate.runtime.join("components/addon/my-site");
+    let session = Session::of(factory, site, "EX_JOHN_DOE", "john.doe");
+    settle(site);
+    let worktree = &session.worktree;
+    write(worktree, "src/lib.rs", "// rust\n");
+    commit(worktree, "Rust");
+    let (run_id, state, results) = session.go(factory, Mode::Manual, vec![specs(), Reply::text("Done.")]);
+    assert_eq!(state, RunState::InputRequired, "{results:?}");
+    let specs_approval = asked(factory, &run_id).approval_id;
+    session.approve(factory, &run_id);
+    let (run_id, state, results) = session.go(
+        factory,
+        Mode::Auto,
+        vcs(json!({"action": "land", "summary": "Land it"})),
+    );
+    assert_eq!(state, RunState::InputRequired, "{results:?}");
+    let card = asked(factory, &run_id);
+    assert_eq!(card.to_json()["landing"]["cleanBuild"], "/qapps/dev/Workspace");
+    let call_as = |username: &str, verb: &str, approval: &str| -> Result<Json, String> {
+        let ctx = factory.new_context();
+        let _entered = ctx.enter();
+        moqui_core::user::internal_login_user(username).unwrap();
+        let parameters = [("approvalId".to_string(), Value::string(approval))]
+            .into_iter()
+            .collect();
+        let name = format!("org.moqui.devaide.LocalRunServices.{verb}#CleanBuild");
+        let out = moqui_core::service::call::sync_checked(&name, &parameters, &Default::default());
+        let out = out.map_err(|err| err.to_string())?;
+        Ok(Json::Object(
+            out.iter()
+                .map(|(key, value)| (key.clone(), moqui_lib::json::to_json(value)))
+                .collect(),
+        ))
+    };
+    let call = |verb: &str, approval: &str| call_as("john.doe", verb, approval);
+    let ended = || {
+        for _ in 0..200 {
+            let now = call("get", &card.approval_id).unwrap();
+            if now["state"] != "running" {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the clean build did not end");
+    };
+
+    let none = call("get", &card.approval_id).unwrap();
+    assert_eq!(
+        (&none["available"], &none["state"]),
+        (&json!(false), &json!("none")),
+        "{none}"
+    );
+    assert!(none["reason"].as_str().unwrap().contains("agent-container"), "{none}");
+    assert!(call("start", &card.approval_id)
+        .unwrap_err()
+        .contains("agent-container"));
+
+    let (go, wait) = std::sync::mpsc::channel();
+    dev_aide::agent::clean_build::stand_in(Some(std::sync::Arc::new(NoContainer(std::sync::Mutex::new(wait)))));
+    assert!(call("start", &specs_approval).unwrap_err().contains("no landing"));
+    assert_eq!(call("start", &card.approval_id).unwrap()["state"], "running");
+    assert!(call("start", &card.approval_id)
+        .unwrap_err()
+        .contains("one runs at a time"));
+    // the gates: an agent's fence, a header login and another user stop nothing and start nothing
+    {
+        let _fenced = moqui_core::entity::fence::enter("tool container");
+        for verb in ["start", "stop"] {
+            let refused = call(verb, &card.approval_id).unwrap_err();
+            assert!(
+                refused.contains("fence") || refused.contains("agent"),
+                "{verb}: {refused}"
+            );
+        }
+    }
+    for transition in ["startCleanBuild", "stopCleanBuild", "cleanBuild"] {
+        let (_, _, answer) = crate::common::exchange(
+            gate.server.address(),
+            &crate::common::http_request(
+                "POST",
+                &format!("/apps/dev/Workspace/{transition}"),
+                &[
+                    ("Authorization", &crate::common::basic("john.doe", "moqui")),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                &format!("approvalId={}", card.approval_id),
+            ),
+        );
+        assert!(answer.contains("logged in by a header"), "{transition}: {answer}");
+    }
+    let facade = factory.entity().unwrap();
+    {
+        let _authz = context.disable_authz();
+        for (entity, fields) in [
+            (
+                "moqui.security.UserAccount",
+                vec![("userId", "CLEAN_OTHER"), ("username", "clean.other")],
+            ),
+            (
+                "moqui.security.UserGroupMember",
+                vec![
+                    ("userGroupId", "DEV_AIDE_USERS"),
+                    ("userId", "CLEAN_OTHER"),
+                    ("fromDate", "0"),
+                ],
+            ),
+        ] {
+            let mut row = facade.make_value(entity).unwrap();
+            for (name, value) in fields {
+                row.set(name, Value::string(value));
+            }
+            row.create(&facade).unwrap();
+        }
+    }
+    for verb in ["get", "start"] {
+        let refused = call_as("clean.other", verb, &card.approval_id).unwrap_err();
+        assert!(refused.contains("no landing"), "{verb}: {refused}");
+    }
+    assert_eq!(
+        call_as("clean.other", "stop", &card.approval_id).unwrap()["stopped"],
+        false
+    );
+    assert_eq!(call("get", &card.approval_id).unwrap()["state"], "running");
+    assert_eq!(call("stop", &card.approval_id).unwrap()["stopped"], true);
+    go.send(()).unwrap();
+    assert_eq!(ended()["state"], "stopped");
+
+    call("start", &card.approval_id).unwrap();
+    go.send(()).unwrap();
+    let done = ended();
+    assert_eq!(done["state"], "passed", "{done}");
+    assert_eq!(
+        done["ran"],
+        json!([{"line": "my-site Site: 1 passed", "passed": true}]),
+        "{done}"
+    );
+    let runs = done["specs"]["runs"].as_array().unwrap();
+    let clean: Vec<&Json> = runs.iter().filter(|run| run["clean"] == true).collect();
+    assert_eq!(clean.len(), 1, "{done}");
+    assert!(
+        clean[0]["line"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 passed, on a clean build of the server's own"),
+        "{done}"
+    );
+    assert!(
+        done["specs"]["notes"]
+            .to_string()
+            .contains("the specs that are not on a clean build ran on"),
+        "the run on the server's moqui says nothing of the Rust: {done}"
+    );
+    let kept = factory.entity().unwrap().find("moqui.dev.DevAideSpecRun").unwrap();
+    let kept = kept
+        .eq("conversationId", Value::string(&session.conversation))
+        .eq("moquiOf", Value::string("clean"))
+        .disable_authz()
+        .list()
+        .unwrap();
+    assert_eq!(kept.values().len(), 1);
+    let built = kept.values()[0]
+        .get("moquiHash")
+        .map(moqui_lib::object::to_plain_string);
+    assert!(
+        built.is_some_and(|built| built.len() > 20),
+        "the hash of what it was built from"
+    );
+
+    // what moqui is built from is another now, in a component that the spec's tree does not hold (as a run of another
+    // component's specs would see it): the run counts, and not for the Rust
+    {
+        let _authz = context.disable_authz();
+        let mut row = kept.values()[0].clone();
+        row.set("moquiHash", Value::string("an earlier build"));
+        row.update(&facade).unwrap();
+    }
+    let now = call("get", &card.approval_id).unwrap();
+    let runs = now["specs"]["runs"].as_array().unwrap();
+    assert!(runs.iter().all(|run| run["clean"] != true), "{now}");
+    assert!(
+        runs.iter().any(|run| run["line"]
+            .as_str()
+            .unwrap()
+            .ends_with("on a clean build of an earlier state of the Rust code")),
+        "{now}"
+    );
+    let notes = now["specs"]["notes"].to_string();
+    assert!(
+        notes.contains("1 run on a clean build of an earlier state of the Rust code, which they say nothing of"),
+        "{notes}"
+    );
+
+    session.decide(factory, &run_id, "reject");
+    assert!(call("start", &card.approval_id).unwrap_err().contains("was decided"));
+    dev_aide::agent::clean_build::stand_in(None);
 }

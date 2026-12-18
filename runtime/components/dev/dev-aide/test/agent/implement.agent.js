@@ -25,7 +25,12 @@ const say = "Two separate pieces, each with a spec of its own. (1) In the exampl
     + "its spec, test/ExamplePriority.spec.js, saves an example with a priority and reads it back. (2) In the tools component: add a column "
     + "Local only (localOnly of moqui.agent.AgentDefinition) to the list of screen/System/Llm/Agents/AgentList.xml, with a Y or N filter in "
     + "its header; its spec, test/AgentListLocalOnly.spec.js, checks the list has the column and its filter. Edit the upstream files in "
-    + "place. Work in this conversation's worktree, run both specs, have the whole reviewed, then land it: I decide on the landing."
+    + "place. Work in this conversation's worktree, run both specs, have the whole reviewed, then land it with vcs land, which asks me to "
+    + "approve it."
+// the managers of every model so far did the work themselves when nothing asked for workers: here it is asked, as in explorers.agent.js
+const sayWorkers = `${say} Give each piece to a dev-implement worker of its own, both in one reply so that they work at the same time, `
+    + "take each one's work into your worktree when it ends, and then run the specs of the whole. Mend what the review finds that is "
+    + "so, run the specs again, and land it, all without asking me."
 
 const call = (name, parameters) => {
     const out = ec.service.sync().name(name).parameters(parameters).call()
@@ -184,6 +189,8 @@ const task = {
     say,
     // the landing, which is declined: the main tree is this checkout
     approvals: [{ reject: "Not now: it is a test." }],
+    // a manager that asks what to do about the review's faults anyway
+    answers: ["Mend what is so, run the specs again, and land it."],
     setup: begin,
     cleanup: end,
 }
@@ -198,6 +205,7 @@ agentSpec({
     cleanup() { evals.restoreLocal(); ec.artifactExecution.enableAuthz() },
     tasks: [
         Object.assign({}, task, {
+            say: sayWorkers,
             verify(run) {
                 const one = checked(run)
                 const five = fiveChecks(run)

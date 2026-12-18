@@ -14,10 +14,14 @@ component's `plan/` folder a space of its own ([Folder spaces](../docs/data/Revi
 - The data model review is built through Step 9: [Data-Model-Review](archive/Data-Model-Review.md) (December 12 to 16,
   2026) is archived with its [domain files](archive/data-model-review/README.md), baseline and import records, after a
   whole import rehearsal on a real Java database. What is open is in [Remaining-Work](Remaining-Work.md#data-model-before-010)
-  (keys and companions to settle before 0.1.0), [Future-Plans](Future-Plans.md#data-model) and
+  (what to settle before 0.1.0), [Future-Plans](Future-Plans.md#data-model) and
   [Testing-Needed](Testing-Needed.md#java-import); the rule for changes after 0.1.0 is in
   [Build-Test](../docs/Build-Test.md#changing-the-model-after-010), the import and compatibility scripts in
   [scripts/data-model](../scripts/data-model/README.md).
+- [Data-Model-Review2](archive/Data-Model-Review2.md) is the follow-up of 2026-12-18, built and archived the same day: 25 points
+  (PostgreSQL types and collation, indexes, extensions, due dates, log tables) and [what a sweep found
+  unbuilt](archive/Data-Model-Review2-Sweep.md). It leaves [the review of relationships and foreign
+  keys](Remaining-Work.md#the-review-of-relationships-and-foreign-keys), for before 0.1.0.
 
 **Three reviews of December 14 and 15**
 - [Big-Reviews1.md](Big-Reviews1.md) is the pass after the data model: the significant findings of the
@@ -55,12 +59,11 @@ results. The [shared review protocol](ui-review-shared-gallery.md#common-review-
   Constitution, wiki pages, drive files and report panels) and MCP Apps (the `ui://` report chart and record card) are
   built: [MCP-Resources-Prompts-Apps](archive/MCP-Resources-Prompts-Apps.md) (MP1 to MA2, Dec 11, 2026) is archived,
   its live checks in [Testing-Needed](Testing-Needed.md).
-- [Assist-Upgrades2.md](Assist-Upgrades2.md): tools that a screen defines for agents, first for whiteboards, then sheets,
-  calendars, dashboards and chat; then Dev Assist's commands and specs in a container on the session's worktree, fewer
-  approvals there with landing always asked, and workers at the same time, read-only ones first; a large local model that
-  makes room on the GPU for others; and what the first plan left. Plan of 2026-12-15, revised 2026-12-16, nothing built. The first,
-  [Assist-Upgrades](archive/Assist-Upgrades.md) (plan mode, Auto-approve, tool lines, the watched terminal, image input and
-  Qwen4's vision, the page view, screenshots), is built and archived (2026-12-16).
+- [Assist-Upgrades2](archive/Assist-Upgrades2.md), built and archived 2026-12-18: tools that a screen defines for agents
+  (whiteboards, sheets, calendars, dashboards, chat); Dev Assist's commands, specs and Rust builds in a container on the
+  session's worktree, with landing; workers that explore, review and write, each in its own worktree; a large local model
+  that makes room on the GPU; Auto-approve's judge; AGENTS.md given to Dev's agents. What it leaves is in Remaining-Work,
+  Future-Plans and Testing-Needed. The first, [Assist-Upgrades](archive/Assist-Upgrades.md), is archived (2026-12-16).
 - [agent-code/](agent-code/README.md): the features and UI of T3 Code (a coding-agent workbench) on the agent runtime
   (design, Nov 22, 2026, not built): T3's threads, runs, turn items, projects, worktrees, checkpoints, providers and
   scheduled tasks mapped onto `AgentConversation`, `AgentRun` and the other agent entities; provider adapters for

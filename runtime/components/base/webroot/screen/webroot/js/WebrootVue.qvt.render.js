@@ -2805,11 +2805,12 @@
               ]))
             }
         } },
-        "m-assist-landing": { hash: "f348d623", make: function (Vue) {
+        "m-assist-landing": { hash: "48b143b9", make: function (Vue) {
             const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, createTextVNode: _createTextVNode, createCommentVNode: _createCommentVNode, resolveComponent: _resolveComponent, createVNode: _createVNode, normalizeClass: _normalizeClass, createBlock: _createBlock } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_icon = _resolveComponent("q-icon")
+              const _component_q_spinner = _resolveComponent("q-spinner")
               const _component_q_btn = _resolveComponent("q-btn")
 
               return (_openBlock(), _createElementBlock("div", {
@@ -2869,15 +2870,16 @@
                         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.specs.runs, (run, at) => {
                           return (_openBlock(), _createElementBlock("div", {
                             key: at,
-                            class: _normalizeClass(run.passed ? 'text-positive' : 'text-negative')
+                            class: _normalizeClass(run.passed ? 'text-positive' : 'text-negative'),
+                            "data-assist-landing-run": run.clean ? 'clean' : null
                           }, [
                             _createVNode(_component_q_icon, {
-                              name: run.passed ? 'sym_o_check_circle' : 'sym_o_cancel',
+                              name: run.passed ? (run.clean ? 'sym_o_verified' : 'sym_o_check_circle') : 'sym_o_cancel',
                               size: "xs",
                               "aria-hidden": "true"
                             }, null, 8, ["name"]),
                             _createTextVNode(" " + _toDisplayString(run.line), 1)
-                          ], 2))
+                          ], 10, ["data-assist-landing-run"]))
                         }), 128)),
                         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.specs.notes, (note) => {
                           return (_openBlock(), _createElementBlock("div", {
@@ -2893,9 +2895,119 @@
                           ]))
                         }), 128))
                       ]),
-                      ((_ctx.landing.live || []).length)
+                      (_ctx.landing.cleanBuild && _ctx.clean)
                         ? (_openBlock(), _createElementBlock("div", {
                             key: 0,
+                            class: "q-mt-sm",
+                            "data-assist-landing-clean": ""
+                          }, [
+                            _createElementVNode("div", { class: "text-caption text-weight-medium" }, _toDisplayString(_ctx.labels.landingClean), 1),
+                            (_ctx.clean.state === 'running')
+                              ? (_openBlock(), _createElementBlock("div", {
+                                  key: 0,
+                                  "data-assist-landing-clean-line": ""
+                                }, [
+                                  _createVNode(_component_q_spinner, { size: "1em" }),
+                                  _createTextVNode(" " + _toDisplayString(_ctx.clean.line), 1)
+                                ]))
+                              : (_ctx.cleanState)
+                                ? (_openBlock(), _createElementBlock("div", {
+                                    key: 1,
+                                    class: _normalizeClass(_ctx.clean.state === 'passed' ? 'text-positive' : 'text-warning'),
+                                    "data-assist-landing-clean-state": ""
+                                  }, _toDisplayString(_ctx.cleanState), 3))
+                                : _createCommentVNode("", true),
+                            (_ctx.clean.error)
+                              ? (_openBlock(), _createElementBlock("div", {
+                                  key: 2,
+                                  class: "m-assist-pre text-negative",
+                                  "data-assist-landing-clean-error": ""
+                                }, _toDisplayString(_ctx.clean.error), 1))
+                              : _createCommentVNode("", true),
+                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.clean.ran || [], (run, at) => {
+                              return (_openBlock(), _createElementBlock("div", {
+                                key: 'r' + at,
+                                class: _normalizeClass(run.passed ? 'text-positive' : 'text-negative')
+                              }, [
+                                _createVNode(_component_q_icon, {
+                                  name: run.passed ? 'sym_o_verified' : 'sym_o_cancel',
+                                  size: "xs",
+                                  "aria-hidden": "true"
+                                }, null, 8, ["name"]),
+                                _createTextVNode(" " + _toDisplayString(run.line), 1)
+                              ], 2))
+                            }), 128)),
+                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.clean.notes || [], (note) => {
+                              return (_openBlock(), _createElementBlock("div", {
+                                key: note,
+                                class: "text-warning"
+                              }, [
+                                _createVNode(_component_q_icon, {
+                                  name: "sym_o_warning",
+                                  size: "xs",
+                                  "aria-hidden": "true"
+                                }),
+                                _createTextVNode(" " + _toDisplayString(note), 1)
+                              ]))
+                            }), 128)),
+                            (_ctx.clean.specsError)
+                              ? (_openBlock(), _createElementBlock("div", {
+                                  key: 3,
+                                  class: "text-warning"
+                                }, _toDisplayString(_ctx.clean.specsError), 1))
+                              : _createCommentVNode("", true),
+                            (_ctx.clean.state === 'running')
+                              ? (_openBlock(), _createBlock(_component_q_btn, {
+                                  key: 4,
+                                  flat: "",
+                                  dense: "",
+                                  "no-caps": "",
+                                  size: "sm",
+                                  icon: "sym_o_stop",
+                                  label: _ctx.labels.landingCleanStop,
+                                  "data-assist-action": "landing-clean-stop",
+                                  onClick: _ctx.cleanStop
+                                }, null, 8, ["label", "onClick"]))
+                              : (_openBlock(), _createElementBlock(_Fragment, { key: 5 }, [
+                                  _createVNode(_component_q_btn, {
+                                    flat: "",
+                                    dense: "",
+                                    "no-caps": "",
+                                    size: "sm",
+                                    icon: "sym_o_build",
+                                    label: _ctx.labels.landingCleanBuild,
+                                    disable: _ctx.clean.available === false || !!_ctx.clean.busy,
+                                    "data-assist-action": "landing-clean",
+                                    onClick: _ctx.cleanStart
+                                  }, null, 8, ["label", "disable", "onClick"]),
+                                  (_ctx.clean.available === false)
+                                    ? (_openBlock(), _createElementBlock("div", {
+                                        key: 0,
+                                        class: "text-warning",
+                                        "data-assist-landing-clean-why": ""
+                                      }, _toDisplayString(_ctx.labels.landingCleanNo) + ": " + _toDisplayString(_ctx.clean.reason), 1))
+                                    : (_ctx.clean.busy)
+                                      ? (_openBlock(), _createElementBlock("div", {
+                                          key: 1,
+                                          class: "text-warning"
+                                        }, _toDisplayString(_ctx.clean.busy), 1))
+                                      : (_openBlock(), _createElementBlock("div", {
+                                          key: 2,
+                                          class: "text-caption m-muted"
+                                        }, _toDisplayString(_ctx.labels.landingCleanAbout), 1))
+                                ], 64)),
+                            (_ctx.cleanError)
+                              ? (_openBlock(), _createElementBlock("div", {
+                                  key: 6,
+                                  class: "text-negative",
+                                  "data-assist-landing-clean-fault": ""
+                                }, _toDisplayString(_ctx.cleanError), 1))
+                              : _createCommentVNode("", true)
+                          ]))
+                        : _createCommentVNode("", true),
+                      ((_ctx.landing.live || []).length)
+                        ? (_openBlock(), _createElementBlock("div", {
+                            key: 1,
                             class: "q-mt-sm",
                             "data-assist-landing-live": ""
                           }, [
@@ -10380,8 +10492,8 @@
               }, 8, ["id", "action"]))
             }
         } },
-        "m-form-go-page": { hash: "611ad806", make: function (Vue) {
-            const { resolveComponent: _resolveComponent, createVNode: _createVNode, withCtx: _withCtx, withModifiers: _withModifiers, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode } = Vue
+        "m-form-go-page": { hash: "2607d38b", make: function (Vue) {
+            const { resolveComponent: _resolveComponent, createVNode: _createVNode, withCtx: _withCtx, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_btn = _resolveComponent("q-btn")
@@ -10391,8 +10503,9 @@
               return (!_ctx.formList || (_ctx.formList.paginate && _ctx.formList.paginate.pageMaxIndex > 4))
                 ? (_openBlock(), _createBlock(_component_q_form, {
                     key: 0,
-                    onSubmit: _withModifiers(_ctx.goPage, ["prevent"]),
-                    class: "q-mx-xs"
+                    ref: "pageForm",
+                    onSubmit: _ctx.goPage,
+                    class: "m-form-go-page q-mx-xs"
                   }, {
                     default: _withCtx(() => [
                       _createVNode(_component_q_input, {
@@ -10403,10 +10516,12 @@
                         "onUpdate:modelValue": $event => ((_ctx.pageIndex) = $event),
                         type: "text",
                         name: "pageIndex",
+                        inputmode: "numeric",
                         placeholder: "Page #",
-                        style: {"width":"96px"},
+                        "aria-label": "Page number",
+                        style: {"width":"8em"},
                         "input-class": "text-center",
-                        rules: [val => /^\d*$/.test(val) || 'digits only', val => !val || ((_ctx.formList && +val <= _ctx.formList.paginate.pageMaxIndex + 1) || (_ctx.maxIndex && +val <= _ctx.maxIndex + 1)) || 'higher than max']
+                        rules: [val => /^\d*$/.test(val) || 'digits only', val => !val || +val >= 1 || 'minimum 1', val => !val || +val <= (_ctx.formList ? _ctx.formList.paginate.pageMaxIndex : _ctx.maxIndex) + 1 || 'higher than max']
                       }, {
                         append: _withCtx(() => [
                           _createVNode(_component_q_btn, {
@@ -10414,10 +10529,11 @@
                             round: "",
                             dense: "",
                             size: "sm",
-                            type: "submit",
+                            type: "button",
+                            onClick: $event => (_ctx.$refs.pageForm.submit()),
                             icon: "arrow_forward",
                             "aria-label": "Go to page"
-                          })
+                          }, null, 8, ["onClick"])
                         ]),
                         _: 1
                       }, 8, ["modelValue", "onUpdate:modelValue", "rules"])
@@ -10691,7 +10807,7 @@
               ]))
             }
         } },
-        "m-form-paginate": { hash: "9359f107", make: function (Vue) {
+        "m-form-paginate": { hash: "1c4ad297", make: function (Vue) {
             const { toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementBlock: _createElementBlock } = Vue
 
             return function render(_ctx, _cache) {
@@ -10700,7 +10816,7 @@
               return (_ctx.paginate && _ctx.paginate.count > 1)
                 ? (_openBlock(), _createElementBlock("div", {
                     key: 0,
-                    class: "row no-wrap items-center"
+                    class: "m-form-pager row items-center justify-end"
                   }, [
                     _createElementVNode("span", { class: "text-caption text-grey-7 q-mx-sm" }, _toDisplayString(_ctx.paginate.pageRangeLow) + "-" + _toDisplayString(_ctx.paginate.pageRangeHigh) + " / " + _toDisplayString(_ctx.paginate.count), 1),
                     (_ctx.paginate.pageMaxIndex > 0)
@@ -12333,7 +12449,7 @@
                 : _createCommentVNode("", true)
             }
         } },
-        "m-qapps-root": { hash: "5ac643a1", make: function (Vue) {
+        "m-qapps-root": { hash: "ada5b4c7", make: function (Vue) {
             const { resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, withCtx: _withCtx, createVNode: _createVNode, renderList: _renderList, Fragment: _Fragment, withModifiers: _withModifiers, withKeys: _withKeys, resolveDirective: _resolveDirective, withDirectives: _withDirectives, normalizeClass: _normalizeClass, createElementVNode: _createElementVNode, resolveDynamicComponent: _resolveDynamicComponent, vShow: _vShow } = Vue
 
             return function render(_ctx, _cache) {
@@ -13143,7 +13259,10 @@
                                           ? (_openBlock(), _createBlock(_component_q_separator, { key: 4 }))
                                           : _createCommentVNode("", true),
                                         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.accountPlugins, (accountPlugin, accountIndex) => {
-                                          return (_openBlock(), _createBlock(_component_q_item, { key: accountIndex }, {
+                                          return (_openBlock(), _createBlock(_component_q_item, {
+                                            key: accountIndex,
+                                            class: "m-account-plugin"
+                                          }, {
                                             default: _withCtx(() => [
                                               _createVNode(_component_q_item_section, null, {
                                                 default: _withCtx(() => [
@@ -15039,7 +15158,7 @@
               }, 8, ["model-value", "onUpdate:modelValue", "title", "onOnShow", "onOnHide"]))
             }
         } },
-        "m-shell-tray": { hash: "ee4a4693", make: function (Vue) {
+        "m-shell-tray": { hash: "8e373190", make: function (Vue) {
             const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, resolveComponent: _resolveComponent, withCtx: _withCtx, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createVNode: _createVNode, createElementVNode: _createElementVNode, vShow: _vShow, withDirectives: _withDirectives, Teleport: _Teleport } = Vue
 
             return function render(_ctx, _cache) {
@@ -15075,7 +15194,7 @@
                               "onUpdate:modelValue": $event => (_ctx.$root.openTray($event)),
                               dense: "",
                               "no-caps": "",
-                              "inline-label": "",
+                              "inline-label": _ctx.$root.trayDockedTabs.length < 4,
                               "narrow-indicator": "",
                               align: "left",
                               class: "col text-grey-7",
@@ -15110,7 +15229,7 @@
                                 }), 128))
                               ]),
                               _: 1
-                            }, 8, ["model-value", "onUpdate:modelValue"]),
+                            }, 8, ["model-value", "onUpdate:modelValue", "inline-label"]),
                             (_ctx.canFloat)
                               ? (_openBlock(), _createBlock(_component_q_btn, {
                                   key: 0,

@@ -60,7 +60,7 @@ login key as the password); never the account password. Credentials are taken on
 or loopback (403 otherwise). Without valid credentials the answer is 401 with
 `WWW-Authenticate: Bearer realm="mcp", Basic realm="mcp"` and the JSON-RPC code `-31401`; a user without the
 permissions is 403 (`-31403`). When an `LlmApiClient` row with the `mcp` scope names the credential, one such row of the
-user's must not be disabled and, with `allowedAgents` set, allow the MCP agent, or else exactly one other agent that
+user's must not be disabled and, with `allowedAgents` set (or limited to agents via `limitAgents` / `LlmApiClientAgent`), allow the MCP agent, or else exactly one other agent that
 serves `mcp` and is exposed over MCP (403 otherwise). Such a client is served as that agent, with its tool policy and
 role group: a client of a policy of its own, apart from the other MCP clients (the Workbench's sandbox key, bound by
 `/codexws` to the client `WB_<userId>` with the agent `workbench`). The built tool lists are kept by agent and caller. A
@@ -486,7 +486,7 @@ Servers, where List Tools Now shows what the server lists, with Allow for each; 
 The code is `crates/moqui-llm/src/mcp/client.rs` (the client), `crates/moqui-llm/src/tools/mcp_client.rs`
 (the tools) and `crates/moqui-llm/src/remote.rs` (addresses, credentials, SSRF limits, shared with the A2A client).
 
-- **Which tools**: only those a row allows, of servers whose `allowedAgents` names the agent (`*` for all), and only
+- **Which tools**: only those a row allows, of servers with a row for the agent (`AgentMcpServerAgent`; `allAgents` for all), and only
   when the server lists them. They are in the lazy catalog (`find_tools`, `describe_tools`, `run_tool`); the agent's
   tool policy applies to the names (`mcp__files__*` patterns work).
 - **Names** are the server id and the tool name made plain (letters, digits, `-`, `_`; no `__` inside a part), joined

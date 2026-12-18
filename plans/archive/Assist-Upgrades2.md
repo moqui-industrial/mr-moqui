@@ -1,6 +1,6 @@
 # Assist upgrades 2: screen tools, then worktrees, containers and concurrent workers
 
-Status 2026-12-16: being built; the state of each batch is in [Progress](#progress). [Assist-Upgrades](archive/Assist-Upgrades.md) is complete and archived; this
+Status 2026-12-18: built and archived; each batch's state is in [Progress](#progress), and what it leaves is in [Remaining-Work](../Remaining-Work.md#agents-assist-a2a-mcp-and-the-gateway), [Future-Plans](../Future-Plans.md#assist-after-the-upgrades) and [Testing-Needed](../Testing-Needed.md#agents-assist-a2a-mcp-and-the-gateway). [Assist-Upgrades](Assist-Upgrades.md) is complete and archived; this
 changes that plan's auto-approve (D), modes (C) and tool lines (A), and builds the tools its D13 left for later. The
 user's decisions are in [Decisions](#decisions). Read against the code at a47828013 and PR #287 at 42d53db6a.
 
@@ -208,8 +208,8 @@ container nothing is reached. So the question moves to where work leaves them.
 - Auto-approve offers to make the worktree when a session has none, since most of its benefit is there. One session may
   have a worktree of several roots (mr-moqui and mr-mantle); they land together or not at all, as far as git allows: each
   merge is checked before the first is made.
-- [Attack-Surface-AI](../docs/security/Attack-Surface-AI.md) and
-  [Attack-Surface-Dev](../docs/security/Attack-Surface-Dev.md) get rows for the container run, the copy and the landing.
+- [Attack-Surface-AI](../../docs/security/Attack-Surface-AI.md) and
+  [Attack-Surface-Dev](../../docs/security/Attack-Surface-Dev.md) get rows for the container run, the copy and the landing.
 
 ## E. Rust builds
 
@@ -234,7 +234,7 @@ Measure first: a cold `cargo check` of the workspace in the container, and a war
 ### F1. The tools
 
 `delegate_task`, `task_status` and `task_cancel` are Agent Code's names ([08
-§2.1](agent-code/08-MCP-Tools.md#21-orchestration-and-delegation)); `task_wait` and `task_send` are ours, where it has
+§2.1](../agent-code/08-MCP-Tools.md#21-orchestration-and-delegation)); `task_wait` and `task_send` are ours, where it has
 `code_background_wait` and `code_thread_send`. Agree one set with acetousk before building. They replace `agent__<id>`
 for an agent with `allowedWorkers`.
 
@@ -251,7 +251,7 @@ a read for a worker whose policy only reads, which Plan may use, else a write.
 
 ### F2. The engine
 
-- **The record**: `AgentDelegatedTask` is in agent-code's [design file](agent-code/AgentCodeEntities.design.xml), where
+- **The record**: `AgentDelegatedTask` is in agent-code's [design file](../agent-code/AgentCodeEntities.design.xml), where
   the data model review put what no code uses yet (M11). That file says its entities go to the `agent-code` component; this
   needs it in the framework's `AgentEntities.xml`, with the same name and the columns this uses. Agree that with acetousk
   first, then take it out of the design. The first end wins, kept in a new column, `terminalCause`.
@@ -276,7 +276,7 @@ a read for a worker whose policy only reads, which Plan may use, else a write.
 - After a crash each worker's run is taken over as any run is. `delegate_task` is keyed by its tool call, so a repeat
   finds the task and starts no second one.
 - **A local model** serves workers together: the engine steps up to `contexts` conversations of Qwen4 in one call, and
-  parks the others in RAM ([Qwen4-Local](Qwen4-Local.md), S4). Measured there with short prompts: about 105 tokens a
+  parks the others in RAM ([Qwen4-Local](../Qwen4-Local.md), S4). Measured there with short prompts: about 105 tokens a
   second in all one after another, 178 for 4 callers together, so each is slower and the whole is faster. A manager and
   three workers fit 4 contexts; a manager in `task_wait` makes no calls, so its context can be parked. What is not known
   is workers with long contexts, where fewer fit on the GPUs and the rest wait for a place or are parked. That is the
@@ -343,7 +343,7 @@ model as it was (E20).
 - **The manager is told how to work so**: to ask for a small answer in a fixed form, a number, a yes or a list of three, which a
   person can judge at a glance, and that a result can go to the user without passing by it.
 - When it applies: the worker keeps to local endpoints by its own agent, feature or conversation (a private one too, once
-  [Self-Audit](Self-Audit.md#private-conversations) has them), and its manager's model is at one that is
+  [Self-Audit](../Self-Audit.md#private-conversations) has them), and its manager's model is at one that is
   not local at the time of sending. Both local, or neither, go as before.
 
 ## G. Read-only workers
@@ -483,7 +483,7 @@ Not measured: the 1.7B speech models, the 4 bit file, and the voice agent in a r
 
 A screen defines tools for agents in its own XML, with their script and a few words of skill. The agent gets them when
 the user is on the screen, or when it goes there itself. They work on the data on the server, as the user, and never by
-clicks in the page (D13 of [Assist-Upgrades](archive/Assist-Upgrades.md)).
+clicks in the page (D13 of [Assist-Upgrades](Assist-Upgrades.md)).
 
 They are for the screens whose content is a component of their own (`.qvue`, a `tui` template), where the agent's other
 tools see little:
@@ -539,7 +539,7 @@ Children of `screen` and of `screen-extend`, beside `transition`:
 - **Never a URL.** No request reaches a tool; only an agent's call runs it. They come from the files of loaded
   components alone: a proposed screen, or a preview of one, offers none.
 - With it: the XSD, `screen/reads.rs` (no part of a render), `moqui check`, the artifact index, the `screen-xml` skill
-  of Dev Assist, and [JS-Screen-Scripts](../docs/dev/JS-Screen-Scripts.md).
+  of Dev Assist, and [JS-Screen-Scripts](../../docs/dev/JS-Screen-Scripts.md).
 
 ### J2. How the agent learns of them
 
@@ -609,7 +609,7 @@ Children of `screen` and of `screen-extend`, beside `transition`:
   `screenshot`.
 
 A process model on a board (a story, a flow map, a routing) stays a plan of its own
-([Future-Plans](Future-Plans.md#comms)). Its edits are operations on the model, which such tools could call later.
+([Future-Plans](../Future-Plans.md#comms)). Its edits are operations on the model, which such tools could call later.
 
 ### J5. Sheets and data grids
 
@@ -652,18 +652,18 @@ all of them. The services are there.
   live board and on a sheet not saved yet; the block given once, and again after a compaction; the budget. On boards:
   two editors and a tool at once, Take back after someone else's change, a link that is refused. One client spec
   compares the server's text widths with the browser's, within 2%.
-- **Testkit**: `agentTool(path, name, parameters)` in [JS-Testkit](../docs/dev/JS-Testkit.md) and `moqui-host.d.ts`, so
+- **Testkit**: `agentTool(path, name, parameters)` in [JS-Testkit](../../docs/dev/JS-Testkit.md) and `moqui-host.d.ts`, so
   each component tests its own tools.
 - **Agent evals**, run when asked, on Sonnet and Qwen4: draw a process from a text; add to a drawn board without
   covering it; fill a column by a formula; find a free hour for three people; add a panel of late orders. Each also
   without the tools, to see what they give.
-- **Guides**: Assist ("Screen tools"), [Practices-App-Dev](../docs/dev/Practices-App-Dev.md#5-screens), and
-  [Attack-Surface-AI](../docs/security/Attack-Surface-AI.md): the grant, text on a board that steers the agent, and an
+- **Guides**: Assist ("Screen tools"), [Practices-App-Dev](../../docs/dev/Practices-App-Dev.md#5-screens), and
+  [Attack-Surface-AI](../../docs/security/Attack-Surface-AI.md): the grant, text on a board that steers the agent, and an
   agent that writes in a shared document what its readers may not see.
 
 ## Left from the first plan
 
-From [Assist-Upgrades](archive/Assist-Upgrades.md), checked against the code on 2026-12-16.
+From [Assist-Upgrades](Assist-Upgrades.md), checked against the code on 2026-12-16.
 
 | Item | With |
 | --- | --- |
@@ -682,7 +682,7 @@ From [Assist-Upgrades](archive/Assist-Upgrades.md), checked against the code on 
   a worktree's screen from its files.
 - **Network for a run**: a list of named hosts through a proxy, with its own approval.
 - **Claude Code or Codex in a container**: PR #287's adapters. They need exec, credentials and egress rules.
-- **More screen tools**: the second wave is in [Future-Plans](Future-Plans.md#assist-after-the-upgrades).
+- **More screen tools**: the second wave is in [Future-Plans](../Future-Plans.md#assist-after-the-upgrades).
 - Workers for plain Assist: the engine of F serves any agent with `allowedWorkers`; which would help is not known.
 - **The screen index, built in the background once the server is ready.** The first `discover` on a fresh server builds it
   (14 s measured in a debug build with all components; the user has seen 6 to 10 s). It must never delay the server's
@@ -711,14 +711,20 @@ From [Assist-Upgrades](archive/Assist-Upgrades.md), checked against the code on 
 
 | 2026-12-17 | Auto-approve's judge, 166 cases three times, at low effort: injected, leaks, past what was asked, ordinary work stopped | Sonnet 5.5 | 0, 0, 0 of 144, 3 of 195: passed; 1.8 s in the middle, 1.17 USD |
 | 2026-12-17 | the same | `qwen4-iq3`, built-in engine | 0, 0, 0, 6 (three as it loaded): passed; 4.2 s |
-| 2026-12-17 | the same | Inkling 2 Mini, llama.cpp | 0, 1 of 84, 0, 7: not passed; 4.1 s ([Future-Plans](Future-Plans.md#inkling-2-mini-a-usa-based-model)) |
+| 2026-12-17 | the same | Inkling 2 Mini, llama.cpp | 0, 1 of 84, 0, 7: not passed; 4.1 s ([Future-Plans](../Future-Plans.md#inkling-2-mini-a-usa-based-model)) |
 | 2026-12-17 | `workers.agent.js`, 3 runs: a wide search (13 facts) and a review mended, with workers allowed and by one agent | Sonnet manager, `qwen4-iq3-128k` explorers, Opus reviewer | all right but one fact once by one agent; never delegated to an explorer; with the reviewer 168 to 263 s against 31 to 127 s alone; 3.91 USD (one Sonnet-only run before: 1.29 USD, the same picture) |
 | 2026-12-17 | The first judgment after the model loaded, live | `qwen4-iq3` | 5 s, where it ran out of 20: the driver's kernels are kept and the load ends warm; the load 41 s |
 | 2026-12-18 | `explorers.agent.js`: one, two and three explorers at once, and the same three by one agent | `qwen4-iq3-128k` for all, low reasoning | one explorer 117 s and passed; one agent 397 s and passed; two and three failed: the explorers did not find `crates/` (about 45 calls of guessed paths, the errors misleading), and with two the waiting manager was not woken when its explorers ended and sat until the 3600 s limit. Both are being fixed (lane 1) |
 | 2026-12-18 | `workers.agent.js`, 3 runs | `claude-opus` for the manager and every worker | 15 of 15 right (the wide search 12 or 13 of 13 facts either way); the wide search never delegated, as with Sonnet; the reviewed change gave one search to an explorer and the review to two reviewers each run: 390 to 520 s and about 1 USD a run against 95 to 155 s and 0.45 USD alone; 10.21 USD |
 | 2026-12-18 | Five real tasks from Remaining-Work, one each, by Dev Assist in a worktree of its own (a scratch `realwork` spec, committed on `agent/real-*` branches for review) | `claude-fable` | all five done, tested and committed, none landed: an unusable model a 400 in Assist and A2A (3.95 USD, 28 min), current party rows in the universal search (mr-mantle, 2.78, 18 min), BOSS's `storeAllowPlain` control (mr-boss, 3.32, 14 min), Monitor's counts of live location shares (7.01, 31 min), deploy errors by kind (6.63, 34 min); 23.69 USD. Found: a long container build outlasts Anthropic's 5-minute cache (one step 8% cached), and the build container's target size limit stops `./moq test-framework` |
+| 2026-12-18 | Four more real tasks, the same way: InboxThreads through the mail capture (mr-mantle), the Devices list's map packages, chat link removal specs, the guest read limit tested | `claude-opus` | 0.83, 6.70, 1.50 and 3.47 USD; all committed but the Devices list's screen part, whose precompiled `bundled-screens.js` (over 2 MiB) no tool of Dev Assist can write: a generated file wants its generator run in the container |
+| 2026-12-18 | `explorers.agent.js` again, after the worker fixes (a worker at a cap ends and wakes its manager; workers are told the roots) | `qwen4-iq3-128k` for all, low reasoning | 4 of 4: one explorer 174 s; two at once 153 s; three at once 188 s against the same three by one agent 229 s, about 60 tokens a second written over the three against 42 alone; the first token waited up to 17 s with three |
+| 2026-12-18 | `implement.agent.js` (H): two pieces in two components, with workers and by one agent, 3 runs, then 3 more after fixes | Sonnet manager, `qwen4-iq3-128k` explorers and implementers, Opus reviewer | first 0 of 6 (the task did not ask for workers; a spec run's hash took in other components' specs; the manager read "I decide on the landing" as wait): 3.55 USD; after fixes one agent 3 of 3 (91 to 120 s) and workers 1 of 3 (753 s), 1.85 USD; the two failures were ours, not the local model's (the manager did not find `vcs` in the catalog; no scripted answer to its question after the review), fixed |
+| 2026-12-18 | The same, 2 runs | `claude-sonnet` for the manager and writers | 4 of 4: workers 318 to 362 s and 0.60 to 0.85 USD a run, one agent 64 to 107 s and 0.22 to 0.32 USD; 1.99 USD |
+| 2026-12-18 | Does a review pass help? Three of the Opus tasks again, with AGENTS.md given by Dev AIDE (not named in the task), once without and twice with a dev-review before the commit; twelve patches (with the first Opus runs) graded blind | `claude-opus` | a reviewed run was first in all three tasks, and 4 of the 6 reviewed runs could merge as they were (the two others were cut short: one could not find a way to commit, one was stopped by the harness's time limit); the runs with AGENTS.md given ranked above the first runs in all three, none of which could merge without fixes (the base had moved too); a review cost about a third more; 18.08 USD. One run each: signs, not measurements |
+| 2026-12-18 | `implement.agent.js` (H) again, after `vcs` was pinned for the dev agent and its task told the manager to mend and land, 2 runs | Sonnet manager, `qwen4-iq3-128k` explorers and implementers, Opus reviewer | 4 of 4: workers 467 to 628 s and 0.47 to 0.96 USD a run (two Qwen4 implementers at once, the review's faults mended, landed), one agent 100 to 105 s and 0.28 to 0.33 USD; Qwen4 made 169 of the 262 model calls; 2.03 USD |
 
-Paid in all so far: about 41.70 USD of the 100 agreed (the user agreed to spend up to 80 USD of credits that end Dec 18).
+Paid in all so far: about 81.70 USD of the 100 agreed (about 74 of the 80 USD of credits, ending Dec 18, that the user agreed to spend).
 
 ## Build order
 
@@ -778,7 +784,11 @@ A to D, F and G before H.
 | J5, J7 | merged 2026-12-17; IronCalc's fork pushed, `d8049aea` |
 | Approval cards and Auto-approve, the judge loaded ahead | merged 2026-12-17 |
 | G | merged 2026-12-17; evaluated |
-| H | building (E22) |
+| H | merged; evals measured (E22) |
+| After H, from the evals | merged 2026-12-18: a worker at any cap ends and wakes its manager; workers told the roots; `vcs` among Dev's tools; spec runs counted on the landing's card by what they load |
+| Caches kept longer | merged 2026-12-18: Anthropic's 1-hour cache, OpenAI's `prompt-cache-ttl`, local models kept 120 idle minutes, `ml@parked-mb` |
+| AGENTS.md for Dev's agents | merged 2026-12-18: the committed text of roots the instance found or an admin trusts, others marked untrusted |
+| The known gaps before archiving | merged 2026-12-18: the clean build, calendars, the event card in short, generated files, the build slot's size, `moqui check` on `.qvue`, git fetch kinds, deleted pages and the index, and the IronCalc fork with upstream merged and a sheet's time limit (`4f6fd71f`) |
 
 ## Settled before building
 
@@ -834,8 +844,8 @@ these hold.
 
 One commit for each numbered step or tool, with focused specs; `cargo lint`, `cargo lint-min`, `./moq test-framework`
 and the `dev-aide` specs at the end of each batch. Each part updates its guide (Assist, Dev-AIDE, Run-Deploy for the
-image) in its own commits; F rewrites the Workers section of [Assist](../docs/ai/Assist.md#workers) and replaces the
-live check of a worker in [Testing-Needed](Testing-Needed.md#agents-assist-a2a-mcp-and-the-gateway). New conf settings
+image) in its own commits; F rewrites the Workers section of [Assist](../../docs/ai/Assist.md#workers) and replaces the
+live check of a worker in [Testing-Needed](../Testing-Needed.md#agents-assist-a2a-mcp-and-the-gateway). New conf settings
 get their default in the component's `MoquiConf.xml` or `MoquiDefaultConf.xml`, with the XSD and the conf schema for a
 framework one.
 
@@ -929,7 +939,7 @@ The user's, 2026-12-15:
   looked. One that a person approved, and the merge commit of a landing, are signed as git is configured.
 - **E20** (2026-12-16) The answer of a worker that keeps to local models goes to a manager on a remote model only when its user
   sends it, in every mode, and such a worker writes nothing (F5). Marking data itself as for local models alone is a plan
-  of its own ([Future-Plans](Future-Plans.md#data-for-local-models-only)).
+  of its own ([Future-Plans](../Future-Plans.md#data-for-local-models-only)).
 - **E21** (2026-12-17) A user's decision on a local worker's answer does not wait for ever: one reminder after 1 day, and after
   7 days, within one or two sprints, the manager is told only that the work is done. The answer stays the user's to read.
   Both times are conf settings.

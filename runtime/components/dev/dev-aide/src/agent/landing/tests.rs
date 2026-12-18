@@ -672,10 +672,9 @@ fn a_mark_is_of_what_a_file_does() {
     assert_eq!(mark(".cargo/config.toml"), Some("decides"));
 }
 
-/// A submodule's new commit is a change whatever the repository says to ignore, and so is a file whose name no argument can have.
+/// A submodule's new commit is a change whatever the repository says to ignore.
 #[test]
-fn no_change_is_passed_over() {
-    use std::os::unix::ffi::OsStrExt;
+fn a_submodule_change_is_not_passed_over() {
     let land = Land::new("unseen", &["shop"]);
     let (one, two) = (land.run("shop", &["rev-parse", "HEAD"]), "1".repeat(40));
     let link = |folder: &str, id: &str| {
@@ -700,27 +699,48 @@ fn no_change_is_passed_over() {
     land.run("shop", &["config", "diff.ignoreSubmodules", "all"]);
     land.run("wt-shop", &["merge", "-q", "--no-edit", "master"]);
     link("wt-shop", &two);
-    let odd = land
-        .0
-         .0
-        .join("wt-shop")
-        .join(std::ffi::OsStr::from_bytes(b"odd\xff.txt"));
-    std::fs::write(odd, "text\n").unwrap();
-    land.run("wt-shop", &["add", "--", "."]);
-    land.run("wt-shop", &["commit", "-q", "-m", "Odd"]);
-    let pair = land.pair("shop");
-    let files = super::files::changed(&git(), &pair.into.dir, "master", "agent/x").unwrap();
-    assert_eq!(files.len(), 2, "{files:?}");
     let found = land.look(&["shop"]).remove(0);
-    let odd = &found.files[0];
-    assert!(
-        odd.path.starts_with("odd") && odd.mark.as_ref().unwrap().rank() == "decides",
-        "{:?}",
-        found.files
-    );
-    assert_eq!(odd.cut.as_deref(), Some("could not be read"));
     let library = found.files.iter().find(|file| file.path == "vendor/lib").unwrap();
     assert!(library.diff.contains(&two) && library.mark.is_some(), "{library:?}");
+}
+
+/// Git can store a non-UTF-8 path even on a filesystem that cannot check one out.
+/// Compare the trees in Git's store so the name reaches the landing's review without a checkout.
+#[test]
+fn an_unreadable_name_still_requires_review() {
+    use crate::git::Mode;
+
+    let land = Land::new("odd-name", &["shop"]);
+    let pair = land.pair("shop");
+    let blob = land.run("wt-shop", &["rev-parse", "HEAD:docs/a.md"]);
+    let entry = format!("100644 {blob}\t\"odd\\377.txt\"\n");
+    let staged = git()
+        .run(
+            &pair.from.dir,
+            Mode::QuietWrite,
+            &["update-index", "--index-info"],
+            &[],
+            Some(&entry),
+        )
+        .unwrap();
+    assert!(staged.success(), "{}", staged.stderr);
+    let tree = land.run("wt-shop", &["write-tree"]);
+    let between = super::Between {
+        git: &git(),
+        dir: &pair.into.dir,
+        from: "master",
+        to: &tree,
+    };
+    let mut files = super::files::changed(between.git, between.dir, between.from, between.to).unwrap();
+    super::mark(&pair.into.components, None, &between, &mut files).unwrap();
+    between.show(&mut files, super::files::ALL_CHARS).unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let odd = &files[0];
+    assert!(
+        odd.path.starts_with("odd") && odd.mark.as_ref().unwrap().rank() == "decides",
+        "{odd:?}"
+    );
+    assert_eq!(odd.cut.as_deref(), Some("could not be read"));
 }
 
 /// A run of specs counts for what its tree had of the landing, and what it had not is named.
@@ -793,4 +813,89 @@ fn a_pass_on_the_agents_moqui_is_not_counted() {
         );
     }
     assert_eq!(of(&[(true, true)]).old_moqui(Unbuilt::default()), None);
+}
+
+/// A run on a clean build, which the server built itself from the tree, counts as one on the server's `moqui` does and says so;
+/// it is of the Rust that lands too, so the note on Rust code is of the other runs alone, and none when all are clean.
+#[test]
+fn a_run_on_a_clean_build_counts_with_the_rust() {
+    let run = |agents_moqui, clean, passed| SpecRun {
+        component: "shop".into(),
+        specs: "Cart".into(),
+        result: if passed { "3 passed" } else { "1 failed" }.into(),
+        passed,
+        agents_moqui,
+        clean,
+        ..SpecRun::default()
+    };
+    let of = |runs: Vec<SpecRun>| Specs {
+        runs,
+        notes: Vec::new(),
+    };
+    let card = whole(&[], &of(vec![run(false, true, true), run(true, false, true)]));
+    assert_eq!(card["specs"]["counts"], "1 run, none failed");
+    assert_eq!(
+        card["specs"]["runs"],
+        serde_json::json!([{"line": "shop Cart: 3 passed, on a clean build of the server's own", "passed": true, "ran": "",
+            "clean": true}])
+    );
+    assert_eq!(card["cleanBuild"], "/qapps/dev/Workspace");
+    let rust = Unbuilt { changed: 2, later: 0 };
+    assert_eq!(of(vec![run(false, true, true)]).old_moqui(rust), None);
+    assert_eq!(of(vec![run(false, true, false)]).old_moqui(rust), None);
+    let note = of(vec![run(false, true, true), run(false, false, true)])
+        .old_moqui(rust)
+        .unwrap();
+    assert!(
+        note.contains("the specs that are not on a clean build ran on the server's moqui"),
+        "{note}"
+    );
+    let note = of(vec![run(false, true, true), run(true, false, true)])
+        .old_moqui(rust)
+        .unwrap();
+    assert!(
+        note.contains("the specs that are not on a clean build ran on a moqui the agent built"),
+        "{note}"
+    );
+}
+
+/// A clean build of files that `moqui` is built from that are not as they are now (a run's tree covers only the components its
+/// specs need) counts as a run and says so, and the note on Rust code names it among the runs that say nothing of it.
+#[test]
+fn a_clean_build_of_other_rust_counts_only_as_a_run() {
+    let run = |earlier_clean, agents_moqui| SpecRun {
+        component: "shop".into(),
+        specs: "Cart".into(),
+        result: "3 passed".into(),
+        passed: true,
+        agents_moqui,
+        earlier_clean,
+        ..SpecRun::default()
+    };
+    let of = |runs: Vec<SpecRun>| Specs {
+        runs,
+        notes: Vec::new(),
+    };
+    let card = whole(&[], &of(vec![run(true, false)]));
+    assert_eq!(card["specs"]["counts"], "1 run, none failed");
+    assert_eq!(
+        card["specs"]["runs"][0]["line"],
+        "shop Cart: 3 passed, on a clean build of an earlier state of the Rust code"
+    );
+    assert_eq!(card["specs"]["runs"][0]["clean"], false);
+    let rust = Unbuilt { changed: 2, later: 0 };
+    let note = of(vec![run(true, false)]).old_moqui(rust).unwrap();
+    assert!(
+        note.contains("ran on a clean build of an earlier state of it: the result proves nothing"),
+        "{note}"
+    );
+    let note = of(vec![run(true, false), run(false, false), run(false, true)])
+        .old_moqui(rust)
+        .unwrap();
+    assert!(
+        note.contains(
+            "ran on the server's moqui, built before that, or on a clean build of an earlier state of it, or on a moqui the agent built"
+        ),
+        "{note}"
+    );
 }
