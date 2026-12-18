@@ -43,6 +43,9 @@ pub const DIR: &str = crate::confine::WORKTREES;
 /// An Assist conversation, whose user a session's worktree must be.
 const CONVERSATION: &str = "moqui.agent.AgentConversation";
 
+/// The worktrees that were removed, by their conversation.
+const GONE: &str = "moqui.dev.DevAideWorktreeGone";
+
 /// What the session panel says of every worktree (question 19).
 pub const NOT_LOADED: &str = "A worktree is not loaded: its files are checked and committed here, and merged or \
     proposed from its branch, and run_specs tests it, but the running server keeps the main tree's. A session that needs \
@@ -172,6 +175,104 @@ fn kept_submodules(git: &Git, path: &Path) -> Option<String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => unread(&err.to_string()),
     }
+}
+
+/// Take the root at `location` out of the roots, and keep for the workers of its conversation, when it was a session's worktree,
+/// that it is gone ([`gone_since`]).
+pub(crate) fn forget(context: &Context, location: &Path) -> Result<(), LibError> {
+    let Some(row) = crate::roots::root_row(&context.facade, location) else {
+        return Ok(());
+    };
+    if let Some(conversation) = row.get("conversationId").filter(|id| !moqui_lib::object::is_empty(id)) {
+        // the clock's, as a run's dates are
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let now = moqui_core::user::stamp_value(i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
+        let mut gone = context.facade.make_value(GONE)?;
+        gone.set_sequenced_id_primary(&context.facade)?;
+        gone.set("conversationId", conversation.clone());
+        gone.set("location", Value::string(location.display().to_string()));
+        gone.set("goneDate", now);
+        gone.create(&context.facade)?;
+    }
+    row.delete(&context.facade).map(|_| ())
+}
+
+/// A worktree of the conversation `manager` that was removed since its worker's conversation `worker` began: the tree that the
+/// worker was given its task about, in place of which it would read another.
+///
+/// # Errors
+///
+/// When the rows cannot be read.
+pub(crate) fn gone_since(context: &Context, manager: &str, worker: &str) -> Result<Option<String>, LibError> {
+    let first = context
+        .facade
+        .find("moqui.agent.AgentRun")?
+        .eq("conversationId", Value::string(worker))
+        .order_by("submittedDate", false)
+        .limit(1)
+        .disable_authz()
+        .list()?;
+    let Some(began) = first.iter().next().and_then(|run| run.get("submittedDate").cloned()) else {
+        return Ok(None);
+    };
+    let gone = context
+        .facade
+        .find(GONE)?
+        .eq("conversationId", Value::string(manager))
+        .condition(moqui_core::entity::Condition::greater_equal("goneDate", began))
+        .limit(1)
+        .disable_authz()
+        .list()?;
+    let location = |row: &moqui_core::entity::EntityValue| row.get("location").map(moqui_lib::object::to_plain_string);
+    let found = gone.iter().next().map(|row| location(row).unwrap_or_default());
+    Ok(found)
+}
+
+/// End the worktree `root` of a worker's task: removed, unless it has changes in no commit, which keep it (out: what they are).
+/// With `merged_into`, the worktree its work was merged into, its branch is deleted too, where git checks that it is merged.
+///
+/// # Errors
+///
+/// When it is not under the runtime's worktrees, or git does not remove it.
+pub(crate) fn end_worker_tree(
+    context: &Context,
+    root: &Root,
+    merged_into: Option<&Path>,
+) -> Result<Option<String>, LibError> {
+    let main = context.root(root.worktree_of.as_deref().unwrap_or_default())?;
+    if !in_worktrees(context.factory.runtime_dir(), &root.path) {
+        return Err(LibError::new(format!("{} is not in runtime/{DIR}", root.label)));
+    }
+    if let Some(lost) = losses(context, root) {
+        return Ok(Some(lost));
+    }
+    let branch = context
+        .git()
+        .read(&root.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    let location = root.path.display().to_string();
+    remove(context, main, root)?;
+    forget(context, &root.path)?;
+    let deleted = merged_into
+        .filter(|_| !branch.is_empty() && branch != "HEAD")
+        .map(|dir| {
+            context
+                .git()
+                .run(dir, Mode::QuietWrite, &["branch", "-d", &branch], &[], None)
+                .and_then(|out| out.checked("branch"))
+                .inspect_err(|err| tracing::warn!("Dev AIDE: the branch {branch} of a task was not deleted: {err}"))
+                .is_ok()
+        });
+    audit_git(
+        context,
+        main,
+        "worktree-remove",
+        json!({ "location": location, "branch": branch, "task": true, "branchDeleted": deleted.unwrap_or(false) }),
+    );
+    Ok(None)
 }
 
 /// Remove the worktree `root` of `main`, which holds nothing to keep or is to go all the same. Git is told not to look through
@@ -395,6 +496,20 @@ fn create_worktree(
             main.label
         )));
     }
+    // a worker's begins at its manager's commit, which is in this repository as the manager's worktree is
+    let given = text(parameters, "startPoint");
+    let start = match start_point(&given, exists)? {
+        None => "HEAD".to_string(),
+        Some(start) => {
+            let commit = format!("{start}^{{commit}}");
+            context
+                .git()
+                .read(&main.path, &["rev-parse", "--verify", "--quiet", &commit])
+                .ok()
+                .filter(|found| found.trim() == start)
+                .ok_or_else(|| LibError::new(format!("{} has no commit {start}", main.label)))?
+        }
+    };
     let worktrees = context.factory.runtime_dir().join(DIR);
     std::fs::create_dir_all(&worktrees).map_err(|err| LibError::new(format!("{}: {err}", worktrees.display())))?;
     let dir = worktree_dir(&worktrees, &main.id, &tag);
@@ -405,7 +520,7 @@ fn create_worktree(
     let args: Vec<&str> = if exists {
         vec!["worktree", "add", &dir_text, &branch]
     } else {
-        vec!["worktree", "add", "-b", &branch, &dir_text, "HEAD"]
+        vec!["worktree", "add", "-b", &branch, &dir_text, start.trim()]
     };
     context
         .git()
@@ -444,6 +559,24 @@ fn create_worktree(
     out.insert("branch".into(), Value::string(branch));
     out.insert("note".into(), Value::string(NOT_LOADED));
     Ok(out)
+}
+
+/// The `startPoint` of `create#Worktree`: none, or a commit's whole hash (SHA-1 or SHA-256) for a new branch, never a name or an
+/// option that git would read otherwise.
+///
+/// # Errors
+///
+/// For anything else.
+pub(crate) fn start_point(text: &str, exists: bool) -> Result<Option<&str>, LibError> {
+    let start = text.trim();
+    if start.is_empty() {
+        return Ok(None);
+    }
+    let hex = (start.len() == 40 || start.len() == 64) && start.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if exists || !hex {
+        return Err(LibError::new("startPoint is a commit's whole hash, for a new branch"));
+    }
+    Ok(Some(start))
 }
 
 /// `remove#Worktree`: a worktree root removed (`git worktree remove`) with its row, refused while it has uncommitted
@@ -487,9 +620,7 @@ fn remove_worktree(
         .unwrap_or_default();
     let location = root.path.display().to_string();
     remove(&context, main, root)?;
-    if let Some(row) = crate::roots::root_row(&context.facade, &root.path) {
-        row.delete(&context.facade)?;
-    }
+    forget(&context, &root.path)?;
     audit_git(
         &context,
         main,
@@ -572,12 +703,31 @@ fn sweep_conversation_worktrees(
             tracing::error!("Dev AIDE: the worktrees of conversation {conversation} were not swept: {err}");
         }
     }
+    if let Err(err) = sweep_gone(&context) {
+        tracing::error!("Dev AIDE: the rows of removed worktrees were not swept: {err}");
+    }
     let mut out = Parameters::new();
     out.insert(
         "conversationCount".into(),
         Value::I64(i64::try_from(conversations.len()).unwrap_or(0)),
     );
     Ok(out)
+}
+
+/// Delete what is kept of removed worktrees ([`GONE`]) whose conversation is gone.
+fn sweep_gone(context: &Context) -> Result<(), LibError> {
+    for row in context.facade.find(GONE)?.list()?.iter() {
+        let conversation = row.get("conversationId").cloned().unwrap_or(Value::Null);
+        let there = context
+            .facade
+            .find(CONVERSATION)?
+            .eq("conversationId", conversation)
+            .count()?;
+        if there == 0 {
+            row.delete(&context.facade)?;
+        }
+    }
+    Ok(())
 }
 
 /// The worktrees of `conversation`, when it ended (archived, or deleted): each clean one removed as `remove#Worktree`
@@ -587,6 +737,11 @@ fn sweep_conversation_worktrees(
 /// ended. One worktree that fails is logged, and the others go on.
 fn end_for(context: &Context, conversation: &str) -> Result<Parameters, LibError> {
     let mut out = Parameters::new();
+    // a worker's worktree is ended by its task, and with its manager's conversation
+    if crate::agent::workers::is_worker(context, conversation)? {
+        return Ok(out);
+    }
+    let workers = crate::agent::workers::workers_of(context, conversation)?;
     let ended = context
         .facade
         .find(CONVERSATION)?
@@ -596,7 +751,12 @@ fn end_for(context: &Context, conversation: &str) -> Result<Parameters, LibError
     let worktrees: Vec<&Root> = context
         .roots
         .iter()
-        .filter(|root| root.worktree_of.is_some() && root.conversation_id.as_deref() == Some(conversation))
+        .filter(|root| root.worktree_of.is_some())
+        .filter(|root| {
+            root.conversation_id
+                .as_ref()
+                .is_some_and(|of| of == conversation || workers.contains(of))
+        })
         .collect();
     if !ended {
         // restored: a later end tells its user again
@@ -615,7 +775,11 @@ fn end_for(context: &Context, conversation: &str) -> Result<Parameters, LibError
         return Ok(out);
     }
     // a run still at work in the session keeps its worktree until it ends: the sweep job asks again
-    if !worktrees.is_empty() && run_active(&context.facade, conversation)? {
+    let mut active = false;
+    for of in std::iter::once(conversation).chain(workers.iter().map(String::as_str)) {
+        active = active || run_active(&context.facade, of)?;
+    }
+    if !worktrees.is_empty() && active {
         out.insert("waitingForRun".into(), Value::Bool(true));
         return Ok(out);
     }
@@ -650,7 +814,7 @@ fn told() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
 const ACTIVE_RUN: [&str; 4] = ["AgrSubmitted", "AgrWorking", "AgrInputRequired", "AgrAuthRequired"];
 
 /// Whether a run of `conversation` is still at work.
-fn run_active(facade: &moqui_core::entity::EntityFacade, conversation: &str) -> Result<bool, LibError> {
+pub(crate) fn run_active(facade: &moqui_core::entity::EntityFacade, conversation: &str) -> Result<bool, LibError> {
     let active = facade
         .find("moqui.agent.AgentRun")?
         .eq("conversationId", Value::string(conversation))
@@ -658,6 +822,7 @@ fn run_active(facade: &moqui_core::entity::EntityFacade, conversation: &str) -> 
             "statusId",
             ACTIVE_RUN.iter().map(|status| Value::string(*status)).collect(),
         ))
+        .disable_authz()
         .count()?;
     Ok(active > 0)
 }
@@ -680,9 +845,7 @@ fn end_one(context: &Context, root: &Root) -> Result<bool, LibError> {
         Ending::Remove => {
             let location = root.path.display().to_string();
             remove(context, main, root)?;
-            if let Some(row) = row {
-                row.delete(&context.facade)?;
-            }
+            forget(context, &root.path)?;
             audit_git(
                 context,
                 main,

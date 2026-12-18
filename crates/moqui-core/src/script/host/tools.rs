@@ -1779,6 +1779,8 @@ fn check_tables(call: &mut Call<'_>) -> Result<Ret, HostError> {
 /// `SQL_RUNNER_WEB`, the SQL runner's permission. A screen's actions and widgets, a REST resource or a web script
 /// otherwise reach no row past entity authorization and filters by it (plans/archive/Security-Review-Low.md SEC-AI-102).
 fn sql_allowed() -> Result<(), HostError> {
+    // the database reads files of its host for a statement that asks it
+    super::not_proposed("Raw SQL")?;
     held_or_unchecked("SQL_RUNNER_WEB", "Raw SQL")
 }
 
@@ -2993,6 +2995,7 @@ fn rest_send_held(
         timeout,
         follow_redirects: false,
         deny_internal,
+        connect_timeout: None,
     })
     .map_err(|err| failed(err.message()))?;
     let mut bytes = Vec::new();

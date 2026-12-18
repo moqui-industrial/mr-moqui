@@ -843,6 +843,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `calls/transcript@max-file-mb`, `calls/transcript@workers`, `calls/transcript@file-job-days` | `256`, `1`, `7` | The most of a file or recording segment speech to text reads into memory at once (a larger WAV or Ogg Opus goes through the media helper, cut to fit, else is refused); the recordings transcribed at once, and as many files; and how long a file's transcript, made and not saved, is kept for its requester |
 | `llm-facade/constitution@compact-below-tokens` | `49152` | A model whose context window is under this gets the Constitution's rule titles in its prompt and reads a rule with the `rule` tool ([Constitution](ai/Constitution.md#agent-runs)); `0` always writes the whole text |
 | `llm-facade/limits@max-steps`, `llm-facade/limits@user-max-steps`, `llm-facade/limits@max-run-seconds`, `llm-facade/limits@user-daily-tokens`, `llm-facade/limits@user-daily-cost` | `100`, `400`, `1800`, `10000000`, `20` | An agent run's turns (its steps, and a standard model's tool calls) when its agent sets none; the most a user's Turns allowed may give their drawer and terminal runs (0 none); a run's working seconds; a user's tokens a day and their calls' cost a day at the models' prices, when no `LlmQuota` row applies (0 none). A drawer or terminal run at a limit asks whether to go on ([Assist, Turns and the window](ai/Assist.md#turns-and-the-window)) |
+| `llm-facade/limits@worker-answer-remind-hours`, `llm-facade/limits@worker-answer-days` | `24`, `7` | When a user is reminded of the answer of a local worker that waits for their decision, and when the time to decide is over and its manager is told only that it is done (0: never) ([Assist, Workers](ai/Assist.md#workers)) |
 | `llm-facade/retention@conversation-days`, `llm-facade/retention@run-days` | `365`, `90` | Agent conversations are deleted this long after their last message, and runs with no conversation this long after they ended, with what they wrote (`clean#AgentData`, daily; [Assist](ai/Assist.md#post-archive)); `0` keeps them |
 | `calls/recording@queue-frames`, `calls/recording@segment-mb`, `calls/recording@segment-minutes`, `calls/recording@max-mb` | `4096`, `64`, `30`, `2048` | The recorder's queue, when a file is cut into the next segment, and where a recording stops |
 | `calls/recording@prompt-audio`, `calls/captions@prompt-audio` | empty | WAV files a phone leg hears after the recording and captions tones ([SIP, Notices](interfaces/SIP.md#notices)) |
@@ -927,7 +928,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `ml@enabled`, `ml@device`, `ml@isolation` | `true`, `auto`, `in-process` | The built-in engine ([Built-in models](ai/Built-In-Models.md#the-engine-and-its-settings)), read at boot: `false` answers `notBuiltIn` for every local model; the device is `cpu`, `metal`, `cuda`, `vulkan` or `auto` (the best GPU the helper has, else the CPU); `worker` isolation is later |
 | `ml@models-location`, `ml@model-roots` | `models`, empty | The model store (relative to the runtime: `runtime/models/<id>/`, as `hf download --local-dir` lays it out) and a comma list of other directories a model may be added from by hand. Writable by the server's account alone, as `runtime/db` is, and on no volume another machine or user writes: the weights decide the models' answers, and its `.kernels` holds candle's Vulkan pipelines, which the GPU runs, and the probe record that decides whether an integrated GPU is used ([Built-in models, The store](ai/Built-In-Models.md#the-store)); several servers do not share one |
 | `ml@download` | `ask` | How catalog models arrive: `ask` (an administrator runs `moqui models fetch <id>`), `auto` (fetched in the background at first use; calls answer `notDownloaded` until done) or `never` (air-gapped: copy the files in) |
-| `ml@threads`, `ml@max-concurrent`, `ml@max-memory-mb`, `ml@idle-unload-minutes` | `0`, `4`, `0`, `30` | Compute threads (0: candle's own count, `RAYON_NUM_THREADS` else the physical or performance cores, when that leaves at least two logical cores free, else half the logical cores; a number set here works best at candle's count or a divisor of it; candle's element-wise operations run on threads of its own, sized by `CANDLE_NUM_THREADS` else `RAYON_NUM_THREADS` else the physical cores, so to leave cores free set both in the server's environment), session threads, what loaded models may hold in all (0: no cap beyond the free memory, against which every load is checked) and how long a model with no caller stays loaded |
+| `ml@threads`, `ml@max-concurrent`, `ml@max-memory-mb`, `ml@idle-unload-minutes`, `ml@parked-mb` | `0`, `4`, `0`, `120`, `8192` | Compute threads (0: candle's own count, `RAYON_NUM_THREADS` else the physical or performance cores, when that leaves at least two logical cores free, else half the logical cores; a number set here works best at candle's count or a divisor of it; candle's element-wise operations run on threads of its own, sized by `CANDLE_NUM_THREADS` else `RAYON_NUM_THREADS` else the physical cores, so to leave cores free set both in the server's environment), session threads, what loaded models may hold in all (0: no cap beyond the free memory, against which every load is checked), how long a model with no caller stays loaded, and the RAM in MiB a Qwen4 model may park conversations in when neither its catalog entry nor its Set up page sets one ([Built-in models](ai/Built-In-Models.md#the-engine-and-its-settings)) |
 | `media@enabled`, `media@helper-command` | `true`, `moqui-gpl-helper` | Media processing ([Media-Helper](interfaces/Media-Helper.md#the-servers-side)): video and audio probed, thumbnailed and transcoded by `moqui-gpl-helper media`, a separate GPL-3.0 program that links FFmpeg ([optional services](#optional-services)). Read at each job. The program is found as `chat/mesh@helper-command`'s is: beside the server's own executable, else on the `PATH`; any other value is used as it is (a program alone). With `enabled` on and no helper answering, the readiness check `media.helper` names it under Needs attention; without the `media` build feature (Lite), without a helper, or with `enabled` false, `org.moqui.media.MediaServices` answers `notAvailable` |
 | `media@workers`, `media@threads`, `media@queue` | `2`, `0`, `32` | The helpers (each a long-running process, one job at a time), the threads a job may use (0: FFmpeg's own count), and the jobs that may wait for a helper (past it a job is refused `busy`) |
 | `media@job-timeout-seconds`, `media@memory-limit-mb`, `media@max-input-mb` | `1800`, `4096`, `4096` | A job's time limit (also its longest wait in the queue; a job with no progress for a minute is stuck), a helper's memory limit (set on itself where the system enforces one, Linux; elsewhere the server reads its resident memory and ends it past the limit), and the most a source may be (every source is copied into `runtime/tmp/media/<job>` first, the one directory the helper may reach). Past a limit, or on a crash, the helper is ended, its job failed, and it starts again |
@@ -1224,7 +1225,13 @@ On an external Postgres the content shares the transactional database and its po
 connections, within its default `max_connections` of 100 with a few left for other clients. When
 the content shares an external transactional database, that pool holds the same 71. The embedded cluster makes room for
 both pools. Startup refuses a pool too small for the workers, and warns about one too small for the downloads' reads,
-which then read fewer at once. A cluster of servers shares the content database as it shares the
+which then read fewer at once.
+
+**The agent runs that work at once** on a server are `llm-facade/limits@max-concurrent-runs`, 8, on the shipped pools, the dev
+conf's too: a manager and its three workers, twice. A run holds no connection while its model answers, so the pools keep none for
+each; a smaller pool serves as many as leave one ordinary connection when every request, service and agent worker and every
+download read holds one (`pool-maxsize` less the reserve, less 38 and 5 with the shipped workers: 39), and the log says at the start
+when that is fewer than the conf asks for. A run past them waits in line. A cluster of servers shares the content database as it shares the
 transactional one, so it needs both external.
 
 ### Search
@@ -1963,7 +1970,9 @@ OpenSearch, and `podman/quadlet/` runs the single container as a systemd service
 
 On a dev instance `podman/build.sh --agent-image --chromium` makes the image that Dev Assist's specs run in
 ([Dev-AIDE, The container for agents](tools/Dev-AIDE.md#the-container-for-agents)): make it on the server's own machine, and again
-after an upgrade of its system. Without it the specs run on the machine itself, and those of a worktree with changes ask
+after an upgrade of its system. With `--rust` (1 GB more) agents also [build Rust](tools/Dev-AIDE.md#builds-of-rust) there, which takes up to 16 GB of
+memory for each build and some 20 GB of the container engine's disk for each of two build slots; make it again after a change of
+`rust-toolchain.toml`. Without it the specs run on the machine itself, and those of a worktree with changes ask
 first. On a shared dev server it is used once an administrator sets `dev-aide@agent-container` to `true`.
 
 ### Upgrading
@@ -2001,6 +2010,10 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    without which no repository row is written). New seed data is not
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
+
+   A development instance that had Dev AIDE before its workers (December 2026) loads their rules once, by their file, after that
+   seed load: `./moqui load location=runtime/components/dev/dev-aide/data/DevAideWorkerData.xml`. Until then they have no tool, so
+   Dev Assist's `dev-explore` and `dev-review` find nothing.
 
    The framework's `GIT_REPOSITORY_ADMIN` and `WIKI_ANY_HTML` (Big-Reviews1 2.2) are such seed rows: on a database made
    before them ADMIN holds neither until that seed load, so until then no one makes or repoints a drive's or a wiki
@@ -2104,6 +2117,39 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    DELETE FROM instance_setting WHERE setting_key IN ('instance.defaultLocale', 'instance.defaultTimeZone');
    ```
 
+   Since Big-Reviews1 4.1 (December 2026) the times MR Moqui added to the conf name their unit, with no alias:
+   `web-protection/ban@seconds` is `window-seconds` and `ban@duration` is `duration-seconds`; under `llm-facade`,
+   `endpoint@connect-timeout`, `a2a/push@timeout`, `a2a@blocking-wait`, `mcp@call-timeout`, `mcp@approval-wait` and
+   `gateway@timeout` each end in `-seconds`; and `dev-aide@git-network-timeout` is `git-network-timeout-seconds`. Later
+   in December `dev-aide@git-read-timeout` became `git-read-timeout-seconds` and `git-write-timeout` became
+   `git-write-timeout-seconds` in the same way. The values carry over. A conf file or an environment name
+   (`moqui_conf__llm_facade__mcp__approval_wait`) that still sets an old name is refused at boot, naming the new one:
+   rename it in a component's `MoquiConf.xml`, `runtime/conf` and `.env`.
+
+   Since Big-Reviews1 4.2 (mid December 2026) `AgentConversation.searchText` and `AgentSkill.body` are `text-very-long`,
+   no longer `text-fts`, and a `like` on any field is SQL `LIKE`. On Postgres the generated full-text columns and their
+   GIN indexes stay on a database made before, unread, and the schema compare lists the columns as extra; on MySQL the
+   FULLTEXT indexes stay. Drop them by hand when convenient (each a rewrite of a small table):
+
+   ```sql
+   -- Postgres
+   ALTER TABLE agent_conversation DROP COLUMN search_text_tsv;
+   ALTER TABLE agent_skill DROP COLUMN body_tsv;
+   ```
+
+   On MySQL, `SHOW INDEX FROM agent_conversation` and `agent_skill` name the FULLTEXT indexes to `DROP INDEX`.
+
+   Since Big-Reviews1 4.3 and 4.4 (late December 2026) six form defaults follow what nearly every screen writes, which
+   differs from Moqui Java ([Parity-Diffs](../plans/Parity-Diffs.md#form-defaults-big-reviews1-43-and-44-2026-12-17)).
+   A component's own screens that relied on the old defaults change with no edit: a `form-list` with no `transition`
+   draws no row form (write `skip-form="false"` for one), find fields go in the Find Options dialog (write
+   `header-dialog="false"` for the header row), a `dynamic-options` is a server search from no letters (write
+   `server-search="false"` for options loaded once, or `min-length="1"`), a find field's `drop-down` offers an empty
+   choice, and a column showing a currency or a number format is right-aligned. Opening a server-search picker no
+   longer chooses its first row, and a hand-written `.qvue` `m-drop-down` with `server-search` searches from no letters
+   unless it passes `:server-min-length`. `moqui lint --report-defaults` lists each site of the components where the old
+   answer and the new differ, for writing the old value where it should stay.
+
    The data model review's second batch (late December 2026) renames and moves fields of the framework's own entities
    (the retry, lease, expiry, hash and JSON names, running state moved to companion rows such as `VoiceTrunkState`,
    `MeshRadioState`, `EmailAccountSync` and `UserLoginKeyUse`, and `enabled`/`active` inverted to `disabled`). The
@@ -2113,6 +2159,25 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    its central server, and a mail edge node and the server it reports to, are upgraded in lockstep: the replicated
    `voiceTrunks` and `voiceFallbacks` sets and the full-mailbox mark (`EmailAccountSync.quotaFullDate`) carry the new
    names.
+
+   Since late December 2026 the statuses of an agent evaluation's results (`AgentExperimentResult`) are `AerPending`,
+   `AerRunning`, `AerScored` and `AerFailed`, no longer `Evr*`: Mantle's event registrations have `EvrPending` too, and
+   whichever data loaded last took the row. There is no conversion. On a database made before, the old rows stay; an
+   evaluation's past results keep their old status. To move them, load the seed data first (so the `Aer*` status items
+   exist), then:
+
+   ```sql
+   UPDATE agent_experiment_result SET status_id = 'Aer' || substr(status_id, 4)
+       WHERE status_id IN ('EvrPending', 'EvrRunning', 'EvrScored', 'EvrFailed');
+   DELETE FROM status_flow_transition WHERE status_id IN ('EvrRunning', 'EvrScored', 'EvrFailed')
+       OR to_status_id IN ('EvrRunning', 'EvrScored', 'EvrFailed');
+   DELETE FROM status_item WHERE status_type_id = 'AgentExperimentResult'
+       AND status_id IN ('EvrRunning', 'EvrScored', 'EvrFailed');
+   UPDATE status_item SET status_type_id = 'EventRegistration' WHERE status_id = 'EvrPending';
+   ```
+
+   `EvrPending` is kept, not deleted, since event registrations may refer to it; with Mantle, loading its seed data
+   again gives the row its own description back.
 
 A deploy marker for the dashboards can be posted from the upgrade script ([Monitoring](tools/Monitoring.md#deploy-markers-and-annotations)).
 

@@ -121,16 +121,26 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 #[test]
 fn an_idle_helper_is_stopped_and_started_again_at_the_next_need() {
     let scratch = Scratch::new("idle");
+    // the model stays loaded once its session is let go (at 0 minutes it is unloaded then)
+    let config = EngineConfig {
+        idle_unload_minutes: 15,
+        ..scratch.config()
+    };
     let engine = RemoteEngine::with_spawn(
-        scratch.config(),
-        scratch.conf("auto", Some(Duration::from_millis(300))),
+        config,
+        scratch.conf("auto", Some(Duration::from_secs(1))),
         in_process(EngineHooks::default()),
     );
     assert!(!engine.helper().1, "not started at boot");
     assert_eq!(embed(&engine, &scratch.spec()), vec![vec![3.0, 1.0]]);
     assert!(engine.helper().1, "started at the first open");
     assert_eq!(engine.loaded().len(), 1, "its status: the model loaded");
-    // with no session or call, it is stopped after its idle time
+    // past its idle time it runs on while it holds the model, which stays to its own idle unload
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(engine.helper().1, "a loaded model keeps it");
+    assert_eq!(engine.loaded().len(), 1);
+    // with no model, session or call, it is stopped
+    assert_eq!(engine.unload(&scratch.spec().id), 1);
     until("stopped idle", || !engine.helper().1 && engine.spawns() == 0);
     assert!(engine.loaded().is_empty());
     // and started again at the next need

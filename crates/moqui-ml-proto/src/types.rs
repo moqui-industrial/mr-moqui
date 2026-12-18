@@ -38,6 +38,7 @@ use serde_json::Value;
 pub use moqui_ml_meta::catalog::{CatalogEntry, FileLoad, Mode};
 pub use moqui_ml_meta::device::DeviceKind;
 pub use moqui_ml_meta::hardware::Memory;
+use moqui_ml_meta::store::checked::CheckedFile;
 use moqui_ml_meta::store::need::need_of_files_with;
 pub use moqui_ml_meta::store::need::{HeldOn, Need};
 use moqui_ml_meta::store::{Store, StoreError};
@@ -374,7 +375,7 @@ impl Default for EngineConfig {
             threads: 0,
             max_concurrent: 4,
             max_memory_mb: 0,
-            idle_unload_minutes: 15,
+            idle_unload_minutes: 120,
             engine: EngineName::Candle,
             device: DeviceKind::Auto,
             isolation: Isolation::InProcess,
@@ -568,6 +569,10 @@ pub fn weight_files(store: &Store, entry: &CatalogEntry, present: bool) -> Vec<(
 pub struct OpenBounds {
     pub wait: Option<Duration>,
     pub affinity: Option<String>,
+    /// The files whose hash the server knows: one that still is as it says is not checked again. Absent from a server before
+    /// it, and a helper before it checks every file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked: Vec<CheckedFile>,
 }
 
 /// How a model would fit now (System's mark), from best to worst.

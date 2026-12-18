@@ -62,7 +62,7 @@ impl Here {
                 },
                 Err(why) => {
                     let sources = Sources::of_factory(factory);
-                    let catalog = sources.catalog();
+                    let catalog = sources.catalog(&settings);
                     // the catalog models' own files locations, checked as the engine checks them
                     let store = settings.store();
                     let rows = factory.entity().map(|entity| rows::list(&entity)).transpose();
@@ -1315,6 +1315,32 @@ pub(super) fn load(parameters: &Parameters, facade: &EntityFacade) -> Out {
         add_error(format!("{id}: {}", error.message()));
     }
     Ok(BTreeMap::new())
+}
+
+pub(super) fn check_files(parameters: &Parameters, _facade: &EntityFacade) -> Out {
+    let Some(id) = text(parameters, "localModelId") else {
+        add_error("localModelId is required");
+        return Ok(BTreeMap::new());
+    };
+    let engine = match engine::active() {
+        Ok(engine) => engine,
+        Err(why) => {
+            add_error(format!("The built-in engine is not running: {why}"));
+            return Ok(BTreeMap::new());
+        }
+    };
+    match engine.check_files(&id, &Call::within(ADMIN_CALL)) {
+        Ok(wrong) if wrong.is_empty() => {}
+        Ok(wrong) => add_error(format!(
+            "{id}: not the catalog's, so it does not load: {}. Remove the model and download it again",
+            wrong.join(", ")
+        )),
+        Err(error) => add_error(format!("{id}: {}", error.message())),
+    }
+    Ok(out([(
+        "checkedText",
+        Value::string(super::setup::checked_text(&engine, &id)),
+    )]))
 }
 
 pub(super) fn unload(parameters: &Parameters, _facade: &EntityFacade) -> Out {

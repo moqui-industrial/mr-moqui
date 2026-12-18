@@ -432,7 +432,7 @@ $w("]");
             const $isTransition = !!$made && $made.isTransition();
             if ($isTransition && !$made.isReadOnly()) $link.writes = true;
             ${kind ? `$link.kind = ${jsString(kind)};` : ""}
-            ${attr(node, "btn-type") ? `$link.btnType = ${jsString(attr(node, "btn-type"))};` : ""}${keyOfNode(node) ? `$link.shortcut = ${jsString(keyOfNode(node))};` : ""}
+            ${attr(node, "btn-type") ? `$link.btnType = ${S.attrText(node, "btn-type")};` : ""}${keyOfNode(node) ? `$link.shortcut = ${jsString(keyOfNode(node))};` : ""}
             ${attr(node, "icon") ? `$link.icon = String(${S.expandExpr(attr(node, "icon"))} || "");` : ""}
             ${attr(node, "badge") ? `$link.badge = String(${S.expandNoL10nExpr(attr(node, "badge"))} || "");` : ""}
             ${attr(node, "tooltip") ? `$link.tooltip = String(${S.expandExpr(attr(node, "tooltip"))} || "");` : ""}
@@ -472,9 +472,13 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
         const dynamic = child(widget, "dynamic-options");
         const labelField = attr(dynamic, "label-field") || "label";
         const extra = [];
-        if (attr(dynamic, "server-search") === "true") extra.push("$w.serverSearch = true;");
+        const defaults = S.formDefaults();
+        const serverSearch = defaults.serverSearch(attr(dynamic, "server-search"));
+        if (serverSearch) extra.push("$w.serverSearch = true;");
         if (attr(dynamic, "depends-optional") === "true") extra.push("$w.dependsOptional = true;");
-        if (digits(attr(dynamic, "min-length"))) extra.push(`$w.minLength = ${digits(attr(dynamic, "min-length"))};`);
+        // with the new answers the resolved length, always: the client's own default is 1
+        if (defaults.v2 && serverSearch) extra.push(`$w.minLength = ${defaults.minLength(attr(dynamic, "min-length"))};`);
+        else if (digits(attr(dynamic, "min-length"))) extra.push(`$w.minLength = ${digits(attr(dynamic, "min-length"))};`);
         // the client reads the options by these names (it does not send them)
         const fieldNames = {};
         if (attr(dynamic, "value-field")) fieldNames._valueField = attr(dynamic, "value-field");
@@ -611,13 +615,15 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
         if (widget.name === "drop-down") {
             const base = child(widget, "dynamic-options") ? dynamicOptions(widget) : inlineOptions(widget, "dropDown");
             // a widget-template-include passes its flags as expressions (allow-multiple="${allowMultiple || 'false'}"), tested at run time
-            const flagStmt = (name, stmt) => {
+            // with dflt true (allow-empty in a find field, S.formDefaults) anything but false holds
+            const flagStmt = (name, stmt, dflt) => {
                 const value = attr(widget, name);
-                if (value === "true") return stmt;
-                return String(value).includes("${") ? `if (String(${S.expandNoL10nExpr(value)}) === "true") { ${stmt} }` : "";
+                if (dflt ? value !== "false" && !value.includes("${") : value === "true") return stmt;
+                return String(value).includes("${") ? `if (String(${S.expandNoL10nExpr(value)}) ${dflt ? '!== "false"' : '=== "true"'}) { ${stmt} }` : "";
             };
-            const flags = [["allow-multiple", "multiple"], ["combo-box", "combo"], ["submit-on-select", "submitOnSelect"], ["allow-empty", "allowEmpty"], ["required-manual-select", "requiredManualSelect"]]
-                .map(([name, key]) => flagStmt(name, `$w.${key} = true;`))
+            const emptyDefault = S.formDefaults().allowEmpty("", !!widget.parent && widget.parent.name === "header-field");
+            const flags = [["allow-multiple", "multiple"], ["combo-box", "combo"], ["submit-on-select", "submitOnSelect"], ["allow-empty", "allowEmpty", emptyDefault], ["required-manual-select", "requiredManualSelect"]]
+                .map(([name, key, dflt]) => flagStmt(name, `$w.${key} = true;`, dflt))
                 .concat(flagStmt("show-not", `$w.showNot = true; $w.not = ${findValue(field, "_not", '"N"')} === "Y";`))
                 .filter((stmt) => stmt);
             if (!flags.length) return base;
@@ -665,6 +671,8 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
             const buttonText = attr(widget, "text") ? `String(${S.expandExpr(attr(widget, "text"))} || "")` : emptyTitle ? '""' : `String(${S.localizedTitle(widget.parent)} || "")`;
             return `{kind:${jsString(widget.name)},text:${attr(widget, "icon") ? `(${buttonText}.trim() ? ${buttonText} : $iconLabel(${jsString(attr(widget, "icon"))}, ""))` : buttonText}${widget.name === "submit" && attr(widget, "confirmation") ? `,confirm:String(${titleOf(attr(widget, "confirmation"))} || "")` : ""}${widget.name === "submit" ? shortcutProp(widget) : ""}}`;
         }
+        // a status-chip in a field is a strong label of its text (a form's label has no tone)
+        if (widget.name === "status-chip") return `((c) => ({kind:"label",text:c ? c.text : "",style:"strong"}))(${chipValue(widget)})`;
         if (widget.name === "label") {
             // a label whose condition fails shows nothing
             const text = `String(${S.labelTextExpr(widget)} || "")`;
@@ -824,8 +832,14 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
         return walk(layout);
     };
 
+    // A status-chip's {text, color, statusId} as an expression, null when its condition fails or it has no text (Big-Reviews1 5.1).
+    const chipValue = (widget) => S.statusChipValue(widget);
+    // A status-chip as a text node: strong, its color the tone the terminal draws it in (an older terminal ignores the tone).
+    const chipNode = (widget, idExpr) => `((c) => (c ? {t:"text"${idExpr ? `,id:${idExpr}` : ""},text:c.text,style:"strong",tone:c.color} : ""))(${chipValue(widget)})`;
+
     const cellText = (widget) => {
         if (widget.name === "password") return '""';
+        if (widget.name === "status-chip") return `((c) => (c ? c.text : ""))(${chipValue(widget)})`;
         const field = fieldNodeOf(widget);
         if (field && SECRET.has((attr(field, "name") || "").toLowerCase())) return '""';
         if (widget.name === "link") {
@@ -930,6 +944,8 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
             return body ? `(() => {\n${body}})()` : '""';
         }
         if (widget.name === "editable") return fieldObject(field, sub, widget, rowFieldOpts(field, false)) || '""';
+        // a status-chip is a text in its tone
+        if (widget.name === "status-chip") return chipNode(widget, null);
         // A container-dialog of a row (an Edit per row): the dialog node its statements write, with the row's values,
         // its id made the row's; the client offers it on F10 and Enter.
         if (widget.name === "container-dialog") {
@@ -1286,7 +1302,7 @@ try {
             ? `(${types.map((type, index) => `$set === ${index + 1} ? ${make(sets[index + 1])} : `).join("")}${make(sets[0])})`
             : make(sets[0]));
         // A row form for each row, or one multi form of every row, when the list has a transition.
-        const hasForm = !!attr(node, "transition") && attr(node, "skip-form") !== "true";
+        const hasForm = !!attr(node, "transition") && !S.formDefaults().skipForm(attr(node, "skip-form"), true);
         const multi = hasForm && attr(node, "multi") === "true";
         const list = { hasForm, multi, openField: attr(node, "row-open-field") };
         // the focus-field's row: a first or second add row that draws it, else the list (its rows are edited in their own
@@ -1433,7 +1449,7 @@ try {
             const widthCode = sized ? `,printWidth:${jsString(attr(sized, "print-width"))},printWidthType:${jsString(attr(sized, "print-width-type") || "characters")}` : "";
             // align="right" on a field (a money column), else a column of numbers, is drawn right-aligned; an explicit left or
             // center keeps a numeric column where it is
-            const alignCode = column.some((field) => attr(field, "align") === "right" || (!attr(field, "align") && numeric(field))) ? `,align:"right"` : "";
+            const alignCode = column.some((field) => S.columnAlign(field) === "right" || (!attr(field, "align") && numeric(field))) ? `,align:"right"` : "";
             // the names of the fields the column's cell shows, in its parts' order: the keys of a canvas read's rows
             const names = column.filter((field) => attr(field, "hide") !== "true").map((field) => attr(field, "name")).filter((name) => name);
             const fieldsCode = names.length ? `,fields:${JSON.stringify(names)}` : "";
@@ -1850,7 +1866,7 @@ $closeRender();
             const header = child(node, "box-header");
             const title = header ? attr(header, "title") : "";
             const body = node.children.filter((kid) => kid.name !== "box-toolbar").map((kid) => kid.source || "").join("");
-            const code = `$openChildren({t:"box",id:$uid(${jsString(idOf(node))}),title:${titleOf(title)},type:${jsString(attr(node, "type"))},initial:${jsString(attr(node, "initial"))}${attr(node, "initial") ? ",memory:$screenKey()" : ""}});
+            const code = `$openChildren({t:"box",id:$uid(${jsString(idOf(node))}),title:${titleOf(title)},type:${S.attrText(node, "type")},initial:${jsString(attr(node, "initial"))}${attr(node, "initial") ? ",memory:$screenKey()" : ""}});
 ${regionCode(node, child(node, "box-toolbar"), "toolbar")}${body}$closeChildren();
 `;
             // a condition is the host's, as a section's (sri.checkCondition); one that failed is an error node in the box's place
@@ -1928,6 +1944,8 @@ ${regionCode(node, child(node, "box-toolbar"), "toolbar")}${body}$closeChildren(
         "label": stmt((node) => guarded(node, attr(node, "encode") === "false"
             ? `{\n    const $text = $htmlPlain(${S.labelTextExpr(node)}, false);\n    if (!$blank($text)) $emit({t:"text",id:$uid(${jsString(idOf(node))}),text:$text${attr(node, "type") && attr(node, "type") !== "span" ? `,style:${jsString(attr(node, "type"))}` : ""}});\n}\n`
             : `$emit({t:"text",id:$uid(${jsString(idOf(node))}),text:${S.labelTextExpr(node)}${attr(node, "type") && attr(node, "type") !== "span" ? `,style:${jsString(attr(node, "type"))}` : ""}});\n`)),
+        // a status-chip: a strong text in the chip's color as its tone (Big-Reviews1 5.1)
+        "status-chip": stmt((node) => S.statusChipCode(node, `$emit({t:"text",id:$uid(${jsString(idOf(node))}),text:$chip.text,style:"strong",tone:$chip.color});`)),
         // a click-to-edit text in a container (Task Summary's status, name and description); in a field it is the field's widget
         "editable": stmt((node) => {
             if (fieldNodeOf(node)) return "";

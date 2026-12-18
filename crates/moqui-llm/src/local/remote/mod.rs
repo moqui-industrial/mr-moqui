@@ -30,8 +30,9 @@
 //!   What it may read is fixed at its configure (Landlock only tightens), so a change of the catalog models' own files
 //!   locations ([`RemoteEngine::set_files_locations`]) stops the helper that runs, said in the log, and the next open
 //!   starts one configured with them.
-//!   `ml@helper-idle-exit-minutes` after the last session is let go and the last call answered it is stopped, giving
-//!   its memory back, and started again at the next need; a status, a fit or an unload asked meanwhile holds the stop
+//!   `ml@helper-idle-exit-minutes` after the last session is let go and the last call answered, once it holds no
+//!   loaded model (each goes at its own `ml@idle-unload-minutes`), it is stopped, giving its memory back, and started
+//!   again at the next need; a status, a fit or an unload asked meanwhile holds the stop
 //!   off while it waits but does not start the idle time again. A program that is not found is not started again by
 //!   itself: each open answers why at once, and looks again at most once every [`MISSING_RECHECK`].
 //! - **Supervised** ([`link`]): its standard error is the log (the last lines said with an error when it ends); a
@@ -55,8 +56,9 @@ use moqui_helper::process::{Backoff, CommandSpawn, Spawn, Supervisor};
 use moqui_lib::sync::lock;
 use moqui_ml_meta::catalog::{extension, FileLoad};
 use moqui_ml_meta::hardware::{self, Gpu, GpuVendor, Hardware};
+use moqui_ml_meta::store::checked::CheckedFile;
 use moqui_ml_meta::store::need::{device_class, need_of_files_on, HeldOn, LoadOn, Need};
-use moqui_ml_proto::message::{Body, Configure, DeviceInfo, Envelope, Hello, Status};
+use moqui_ml_proto::message::{Body, Configure, DeviceInfo, Envelope, Hello, Status, CUDA_CACHE_ENV, CUDA_KERNELS};
 use moqui_ml_proto::types::{
     Chunk, DeviceKind, EngineConfig, ErrorKind, Fit, FitReport, LoadedModel, Mode, ModelSpec, Request, Response,
     SessionError,
@@ -116,6 +118,8 @@ pub struct OpenBounds<'a> {
     pub wait: Option<Duration>,
     pub give_up: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub affinity: Option<&'a str>,
+    /// The files whose hash the server found and that did not change since.
+    pub checked: &'a [CheckedFile],
 }
 
 /// What came back on a call: a chunk, then its answer.
@@ -425,6 +429,7 @@ impl RemoteEngine {
                 bounds: moqui_ml_proto::types::OpenBounds {
                     wait: bounds.wait,
                     affinity: bounds.affinity.map(str::to_string),
+                    checked: bounds.checked.to_vec(),
                 },
             },
         );
@@ -672,18 +677,7 @@ impl RemoteEngine {
     /// The running helper's answer to `body` (a session-less call), when one runs and answers within [`ASK_WAIT`].
     /// It holds the idle stop off while it waits, but is not a use that starts the idle time again ([`Asking`]).
     fn ask(&self, body: Body) -> Option<Body> {
-        let _asking = Asking::new(&self.inner);
-        let wire = lock(&self.inner.run).as_ref().map(|run| Arc::clone(&run.wire))?;
-        let call = wire.next_call();
-        // refused unless the helper is ready: never a frame before a new run's welcome
-        let (_, answers) = wire.request(&Envelope::of_call(call, body), None).ok()?;
-        match answers.recv_timeout(ASK_WAIT) {
-            Ok(Reply::Message(envelope)) => Some(envelope.body),
-            _ => {
-                wire.forget(call);
-                None
-            }
-        }
+        ask(&self.inner, body)
     }
 
     /// The helper, started when none runs, once it is ready; or why it is not, within `wait` (sooner when `give_up`).
@@ -783,7 +777,12 @@ impl RemoteEngine {
                 Choice::Chosen(chosen) => {
                     return Ok(Arc::new(CommandSpawn {
                         program: chosen.program.clone(),
-                    }))
+                        // read by CUDA's driver as it starts, before the configure
+                        env: kernel_cache(&inner.config)
+                            .map(|cache| (CUDA_CACHE_ENV.to_string(), cache.join(CUDA_KERNELS)))
+                            .into_iter()
+                            .collect(),
+                    }));
                 }
                 Choice::NotYet => {
                     *choice = choose_in_background(inner);
@@ -821,11 +820,7 @@ impl RemoteEngine {
             engine: inner.config.clone(),
             lib_roots: inner.conf.lib_roots.clone(),
             script_roots: inner.conf.script_roots.clone(),
-            kernel_cache: inner
-                .config
-                .models_location
-                .is_absolute()
-                .then(|| inner.config.models_location.join(".kernels")),
+            kernel_cache: kernel_cache(&inner.config),
             spill: Some(inner.conf.spill.clone()),
             files_locations: checked_again(
                 &lock(&inner.files_locations),
@@ -845,6 +840,12 @@ impl RemoteEngine {
         tracing::info!("starting the ML helper {program}");
         Run { supervisor, wire }
     }
+}
+
+/// Where the helper's GPU backends keep what they compile; none for a models location that is not resolved.
+fn kernel_cache(config: &EngineConfig) -> Option<PathBuf> {
+    let models = &config.models_location;
+    models.is_absolute().then(|| models.join(".kernels"))
 }
 
 /// What [`RemoteEngine::set_files_locations`] did: whether the locations changed, and the helper it took off, stopped
@@ -952,7 +953,26 @@ fn stop_run(run: Run) {
     run.supervisor.close();
 }
 
-/// Stops the helper `ml@helper-idle-exit-minutes` after the engine was last busy, until the engine is let go.
+/// `body` asked of the running helper, its answer within [`ASK_WAIT`]; `None` with no helper, or no answer in time. It
+/// holds the idle stop off while it waits.
+fn ask(inner: &Arc<Inner>, body: Body) -> Option<Body> {
+    let _asking = Asking::new(inner);
+    let wire = lock(&inner.run).as_ref().map(|run| Arc::clone(&run.wire))?;
+    let call = wire.next_call();
+    // refused unless the helper is ready: never a frame before a new run's welcome
+    let (_, answers) = wire.request(&Envelope::of_call(call, body), None).ok()?;
+    match answers.recv_timeout(ASK_WAIT) {
+        Ok(Reply::Message(envelope)) => Some(envelope.body),
+        _ => {
+            wire.forget(call);
+            None
+        }
+    }
+}
+
+/// Stops the helper once it has had no session or call for `idle` (`ml@helper-idle-exit-minutes`) and holds no loaded
+/// model, until the engine is let go: a model stays until its own idle unload (`ml@idle-unload-minutes`), with the
+/// conversations it keeps.
 fn idle_in_background(inner: &Arc<Inner>, idle: Duration) {
     let weak: Weak<Inner> = Arc::downgrade(inner);
     let tick = (idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(30));
@@ -970,6 +990,10 @@ fn idle_in_background(inner: &Arc<Inner>, idle: Duration) {
             if inner.held() || idle_for < idle {
                 continue;
             }
+            // a loaded model keeps it; a helper that does not answer holds none it can serve
+            if matches!(ask(&inner, Body::AskStatus), Some(Body::Status(status)) if !status.loaded.is_empty()) {
+                continue;
+            }
             let run = {
                 let mut run = lock(&inner.run);
                 // looked at again under the lock an open takes to start one
@@ -980,7 +1004,7 @@ fn idle_in_background(inner: &Arc<Inner>, idle: Duration) {
             };
             if let Some(run) = run {
                 tracing::info!(
-                    "the ML helper is stopped after {} minute(s) with no session or call (ml@helper-idle-exit-minutes)",
+                    "the ML helper is stopped after {} minute(s) with no session, call or loaded model (ml@helper-idle-exit-minutes)",
                     idle.as_secs() / 60
                 );
                 stop_run(run);

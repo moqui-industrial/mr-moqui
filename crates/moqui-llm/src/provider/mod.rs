@@ -62,7 +62,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as Json};
 
-use super::conf::{ProtocolId, ReasoningLevel, ReasoningReplay};
+use super::conf::{EndpointConf, ProtocolId, ReasoningLevel, ReasoningReplay};
 use super::images::send::{self, Picture, Pictures, Sight};
 use super::images::tokens::ImageRule;
 use super::images::ImageRef;
@@ -473,14 +473,24 @@ impl ProviderEvent {
             }
             ProviderEvent::ToolArgs { index, delta } => json!({"type": "tool_args", "index": index, "delta": delta}),
             ProviderEvent::ToolEnd { index } => json!({"type": "tool_end", "index": index}),
-            ProviderEvent::Usage(usage) => json!({
-                "type": "usage",
-                "input": usage.input,
-                "cached_input": usage.cached_input,
-                "cache_write": usage.cache_write,
-                "output": usage.output,
-                "reasoning": usage.reasoning,
-            }),
+            ProviderEvent::Usage(usage) => {
+                let mut event = json!({
+                    "type": "usage",
+                    "input": usage.input,
+                    "cached_input": usage.cached_input,
+                    "cache_write": usage.cache_write,
+                    "output": usage.output,
+                    "reasoning": usage.reasoning,
+                });
+                // only Anthropic's 1-hour cache and OpenAI's 12-hour one have them
+                if usage.cache_write_1h > 0 {
+                    event["cache_write_1h"] = json!(usage.cache_write_1h);
+                }
+                if usage.cache_write_12h > 0 {
+                    event["cache_write_12h"] = json!(usage.cache_write_12h);
+                }
+                event
+            }
             ProviderEvent::UsageEstimated => json!({"type": "usage_estimated"}),
             ProviderEvent::Declined(why) => {
                 json!({"type": "declined", "category": why.category, "explanation": why.explanation})
@@ -538,11 +548,11 @@ pub trait Protocol: Send + Sync {
     fn open(
         &self,
         call: &HttpCall,
-        _target: &Target,
+        target: &Target,
         timeout: Duration,
         abort: &pump::Abort,
     ) -> Result<OpenResponse, Error> {
-        open_http(call, timeout, abort)
+        open_http(call, target, timeout, abort)
     }
 }
 
@@ -584,26 +594,28 @@ pub(crate) fn http_headers(target: &Target) -> Vec<(String, String)> {
     headers
 }
 
-fn open_http(call: &HttpCall, timeout: Duration, abort: &pump::Abort) -> Result<OpenResponse, Error> {
+fn open_http(call: &HttpCall, target: &Target, timeout: Duration, abort: &pump::Abort) -> Result<OpenResponse, Error> {
     let body = serde_json::to_vec(&call.body).map_err(|error| Error::new(format!("the request body: {error}")))?;
-    open_post(
+    let request = post_request(
+        &target.endpoint,
         call.url.clone(),
         call.headers.clone(),
         bytes::Bytes::from(body),
         timeout,
-        abort,
-    )
+    );
+    moqui_core::outbound::open_with_abort(request, Some(abort))
 }
 
-/// A POST of `body` to a model endpoint's `url`, abortable.
-fn open_post(
+/// A POST of `body` to `endpoint`'s `url`: the call has `timeout` in all, and its connection the endpoint's
+/// `connect-timeout-seconds` to open.
+fn post_request(
+    endpoint: &EndpointConf,
     url: String,
     headers: Vec<(String, String)>,
     body: bytes::Bytes,
     timeout: Duration,
-    abort: &pump::Abort,
-) -> Result<OpenResponse, Error> {
-    let request = moqui_core::outbound::OpenRequest {
+) -> moqui_core::outbound::OpenRequest {
+    moqui_core::outbound::OpenRequest {
         method: moqui_core::outbound::Method::Post,
         url,
         headers,
@@ -612,8 +624,8 @@ fn open_post(
         follow_redirects: false,
         // a model endpoint is the configuration's, often on this machine (a local model server)
         deny_internal: false,
-    };
-    moqui_core::outbound::open_with_abort(request, Some(abort))
+        connect_timeout: Some(endpoint.connect_duration()),
+    }
 }
 
 /// The keys of a body a patch cannot change.
@@ -1009,6 +1021,52 @@ pub type CompactHook<'a> = &'a mut dyn FnMut(&ModelRequest) -> Option<ModelReque
 /// step it is given, with the engine lent.
 pub type LendHook<'a> = &'a mut dyn FnMut(&mut dyn FnMut());
 
+/// What a call may use of a budget, all its attempts together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Room {
+    pub tokens: Option<u64>,
+    pub cost: Option<rust_decimal::Decimal>,
+}
+
+/// The least output an attempt is made for.
+const LEAST_OUTPUT: u64 = 256;
+
+impl Room {
+    /// The output an attempt of `request` may have with `spent` of the room gone: `None` when its prompt, or the least
+    /// output after it, does not fit.
+    fn output(&self, target: &Target, input: &Usage, output: u64, spent: &Usage) -> Option<u64> {
+        let mut output = output;
+        if let Some(tokens) = self.tokens {
+            let left = tokens
+                .saturating_sub(spent.input + spent.output)
+                .saturating_sub(input.input);
+            output = output.min(left);
+        }
+        if let (Some(cost), Some(before)) = (self.cost, usage::cost(&target.model.prices, spent)) {
+            let prompt = usage::cost(&target.model.prices, input).unwrap_or_default();
+            let left = cost - before - prompt;
+            let each = target.model.prices.output.unwrap_or_default();
+            if left <= rust_decimal::Decimal::ZERO {
+                output = 0;
+            } else if !each.is_zero() {
+                let fits = (left * rust_decimal::Decimal::from(1_000_000) / each).floor();
+                output = output.min(u64::try_from(fits).unwrap_or(u64::MAX));
+            }
+        }
+        (output >= LEAST_OUTPUT).then_some(output)
+    }
+}
+
+/// The start of the message of an attempt there was no [`Room`] for, a `quota` error that is this server's.
+const ROOM_REFUSED: &str = "the budget has no room for the call to model ";
+
+/// Whether the call ended since its [`CallOptions::room`] had no place for another attempt.
+pub fn room_refused(finish: &Finish) -> bool {
+    finish
+        .error()
+        .is_some_and(|error| error.class == ErrorClass::Quota && error.message.starts_with(ROOM_REFUSED))
+}
+
 /// How a call is made, besides the request.
 pub struct CallOptions<'a> {
     pub source: CallSource,
@@ -1040,6 +1098,9 @@ pub struct CallOptions<'a> {
     pub quota: Option<&'static str>,
     /// What the provider's cache should still hold of the prompt, which the quota's reserve counts at the cache's price.
     pub cached: Option<CachedPrompt>,
+    /// What is left of the caller's budget: no attempt is made that may use more, its output cut to what is left, and one
+    /// whose prompt does not fit ends the call ([`room_refused`]). `None` bounds nothing.
+    pub room: Option<Room>,
     /// Make the call though a transaction is open on this thread (the caller's explicit choice, `allowInTransaction`):
     /// it is suspended for the call and the call's deadline is cut to the time the transaction has left. Without it a
     /// call with a transaction open is refused ([`call`]).
@@ -1065,6 +1126,7 @@ impl<'a> CallOptions<'a> {
             max_attempts: classify::MAX_ATTEMPTS,
             quota: None,
             cached: None,
+            room: None,
             allow_in_transaction: false,
         }
     }
@@ -1096,8 +1158,31 @@ impl<'a> CallOptions<'a> {
     }
 }
 
-/// How long after a call a provider's prompt cache is counted on: Anthropic's 5 minutes, less a margin.
+/// How long after a call a provider's prompt cache is counted on where the model sets no lifetime: 5 minutes (the
+/// shortest a provider keeps one), less a margin.
 pub const CACHE_HELD: Duration = Duration::from_secs(240);
+
+/// How long after a call `target`'s prompt cache is counted on, less a margin: an Anthropic model's `cache-ttl` (an hour
+/// gives 55 minutes, 5 minutes 4), an OpenAI model's `prompt-cache-ttl` (30 minutes gives 25, 12 hours 11), else
+/// [`CACHE_HELD`].
+pub fn cache_held(target: &Target) -> Duration {
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    match target.endpoint.protocol {
+        crate::conf::ProtocolId::AnthropicMessages => match target.model.behavior.cache_ttl {
+            crate::conf::CacheTtl::Hour => minutes(55),
+            crate::conf::CacheTtl::FiveMinutes => minutes(4),
+        },
+        protocol @ (crate::conf::ProtocolId::ChatCompletions | crate::conf::ProtocolId::Responses) => {
+            match target.model.behavior.prompt_cache_ttl.as_deref() {
+                Some("30m") => minutes(25),
+                // Chat Completions does not send 12h
+                Some("12h") if protocol == crate::conf::ProtocolId::Responses => minutes(11 * 60),
+                _ => CACHE_HELD,
+            }
+        }
+        _ => CACHE_HELD,
+    }
+}
 
 /// The prompt tokens an earlier call of the same conversation and model left in the provider's cache, and until when
 /// they are counted on.
@@ -1295,7 +1380,14 @@ fn call_unsuspended(target: &Target, request: &ModelRequest, options: &mut CallO
                 reply.finish = Finish::Error(ProviderError::new(ErrorClass::Server, message));
                 reply
             }
-            None => exchange(protocol, target, &request, options, attempts),
+            None => match fit(target, &mut request, options, &usage) {
+                Ok(()) => exchange(protocol, target, &request, options, attempts),
+                Err(refusal) => {
+                    let mut reply = Reply::empty();
+                    reply.finish = Finish::Error(refusal);
+                    reply
+                }
+            },
         };
         usage.add(&reply.usage);
         call_ids.append(&mut reply.call_ids);
@@ -1763,6 +1855,47 @@ impl EventsLog {
     }
 }
 
+/// What an attempt of `request` uses before its first output token: its prompt, estimated from the request's characters,
+/// with the part `options.cached` expects from the provider's cache.
+fn prompt_usage(target: &Target, request: &ModelRequest, options: &CallOptions<'_>) -> Usage {
+    let chars = crate::tokens::RequestChars::sent(request, target).total();
+    let input = crate::tokens::Estimator::for_model(&target.model).tokens_of_chars(chars)
+        + ImageRule::of(target).of_request(request);
+    let cached_input = options
+        .cached
+        .filter(|cached| Instant::now() < cached.until)
+        .map_or(0, |cached| cached.tokens.min(input));
+    Usage {
+        input,
+        cached_input,
+        ..Usage::default()
+    }
+}
+
+/// Cut the output of the next attempt to what `options.room` has left after `spent`, or refuse it.
+fn fit(
+    target: &Target,
+    request: &mut Cow<'_, ModelRequest>,
+    options: &CallOptions<'_>,
+    spent: &Usage,
+) -> Result<(), ProviderError> {
+    let Some(room) = options.room else {
+        return Ok(());
+    };
+    let output = u64::from(request.max_output(target).unwrap_or(crate::tokens::DEFAULT_MAX_OUTPUT));
+    let fits = room.output(target, &prompt_usage(target, request, options), output, spent);
+    let Some(fits) = fits else {
+        return Err(ProviderError::new(
+            ErrorClass::Quota,
+            format!("{ROOM_REFUSED}{}", target.model.id),
+        ));
+    };
+    if fits < output {
+        request.to_mut().max_output = u32::try_from(fits).ok();
+    }
+    Ok(())
+}
+
 /// Admit one attempt in `options.quota`'s scope, for the user and with the recorder's facade: what it may use at most
 /// is its prompt (estimated from the request's characters; the part `options.cached` expects from the provider's cache
 /// as a cache read) and its output limit. With no scope, user or recorder, no
@@ -1777,19 +1910,9 @@ fn admit_attempt(
     else {
         return Ok(None);
     };
-    let chars = crate::tokens::RequestChars::sent(request, target).total();
-    let input = crate::tokens::Estimator::for_model(&target.model).tokens_of_chars(chars)
-        + ImageRule::of(target).of_request(request);
-    let output = u64::from(request.max_output(target).unwrap_or(crate::tokens::DEFAULT_MAX_OUTPUT));
-    let cached_input = options
-        .cached
-        .filter(|cached| Instant::now() < cached.until)
-        .map_or(0, |cached| cached.tokens.min(input));
     let most = Usage {
-        input,
-        cached_input,
-        output,
-        ..Usage::default()
+        output: u64::from(request.max_output(target).unwrap_or(crate::tokens::DEFAULT_MAX_OUTPUT)),
+        ..prompt_usage(target, request, options)
     };
     let ttl = options.deadline.map_or(DEFAULT_CALL_LIMIT, |deadline| {
         deadline.saturating_duration_since(Instant::now())
@@ -1889,9 +2012,9 @@ pub(crate) fn open_body(
     let limit = limits.deadline.map_or(DEFAULT_CALL_LIMIT, |deadline| {
         deadline.saturating_duration_since(Instant::now())
     });
-    let url = url.to_string();
+    let request = post_request(&target.endpoint, url.to_string(), headers, body, limit);
     let opener: pump::Opener = Box::new(move |abort| {
-        open_post(url, headers, body, limit, &abort)
+        moqui_core::outbound::open_with_abort(request, Some(&abort))
             .map(|opened| (opened.status, opened.headers, opened.reader))
             .map_err(|error| error.to_string())
     });

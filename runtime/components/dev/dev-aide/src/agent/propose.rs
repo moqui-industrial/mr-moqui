@@ -42,7 +42,7 @@ use serde_json::{json, Value as Json};
 
 use super::check::{problems_of, upstream_problem};
 use super::{act_place, plan_files};
-use super::{file, session_context, NamedFile};
+use super::{file, owned, session_context, NamedFile};
 use crate::tier::Tier;
 use crate::workspace::{remove_path, save_text, sha256, Context};
 
@@ -477,6 +477,9 @@ pub(super) fn offer(
         return Err(ToolError::new("no_files", "A change set names at least one file."));
     }
     let prepared = prepare(context, &set)?;
+    for file in &prepared {
+        owned(context, file.named.root)?;
+    }
     let plan_allows = mode::planning(ctx)
         .then(|| plan_files::allowed(ctx, context, &prepared))
         .transpose()?;
@@ -540,6 +543,12 @@ pub(super) fn offer(
         0 => summary,
         count => format!("{summary} (deletes {})", title::counted(count, "file")),
     };
+    // a byte order mark that a file has already is nothing to ask for
+    let marked: Vec<&str> = prepared
+        .iter()
+        .filter(|file| file.current.as_deref().is_some_and(|text| text.starts_with('\u{feff}')))
+        .map(|file| file.named.shown.as_str())
+        .collect();
     let place = act_place::of_files(
         context,
         prepared
@@ -559,7 +568,8 @@ pub(super) fn offer(
         summary: summary.clone(),
         changes: rows,
         snapshot: json!({"rows": card["rows"], "files": card["files"], "values": card["values"],
-            "preview": card["preview"], "components": sites, "summary": summary, "deletes": deletes}),
+            "preview": card["preview"], "components": sites, "summary": summary, "deletes": deletes,
+            "byteOrderMarks": marked}),
         record_refs: Json::Null,
         preview: PreviewMode::None,
         always_asks: deletes > 0,
@@ -584,6 +594,7 @@ pub(super) fn offer(
             auto::file_asks(&real, &texts)
                 .or_else(|| auto::file_asks(&file.named.relative, &texts))
                 .or_else(|| auto::file_asks(&file.named.shown, &texts))
+                .or_else(|| auto::rows_added(&file.named.shown, before, &file.new_text).1)
         }),
         facts: if mode::judging(ctx) && place != ActPlace::Worktree {
             json!({"files": prepared.iter().map(|file| fact_of(context, file)).collect::<Vec<_>>(),
@@ -639,6 +650,10 @@ fn fact_of(context: &Context, file: &Prepared<'_>) -> Json {
     {
         fact["replaces"] = told;
     }
+    let before = file.current.as_deref().unwrap_or_default();
+    if let Some(data) = auto::rows_added(&file.named.shown, before, &file.new_text).0 {
+        fact["data"] = data;
+    }
     fact
 }
 
@@ -687,6 +702,9 @@ pub(super) fn write(ctx: &mut TurnContext<'_>, approval_id: &str, args: &Json, b
             };
         }
     };
+    if let Some(error) = prepared.iter().find_map(|file| owned(&context, file.named.root).err()) {
+        return Came::Refused(error.to_text());
+    }
     let stale: Vec<&str> = prepared.iter().filter_map(|file| file.stale.as_deref()).collect();
     if !stale.is_empty() {
         let reasons: Vec<Json> = stale.iter().map(|reason| json!({ "reason": reason })).collect();
@@ -808,6 +826,15 @@ pub(super) fn write(ctx: &mut TurnContext<'_>, approval_id: &str, args: &Json, b
     if let Some(why) = failed {
         said.push_str(" It stopped part way.");
         named = format!("Stopped: {why}. {named}");
+    }
+    // an AGENTS.md of a folder of the files written that the conversation was not told of
+    let kept = prepared.iter().filter(|file| !file.deleted);
+    let files = kept.map(|file| (file.named.root, file.named.relative.as_str()));
+    if let Some(nested) = ctx
+        .run
+        .and_then(|run| super::agents_file::nested_of(&context, &run.conversation_id, files))
+    {
+        named = format!("{named}\n{nested}");
     }
     Came::Told { said, named }
 }

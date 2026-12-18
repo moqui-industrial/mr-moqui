@@ -293,6 +293,7 @@ The rules for renders in the regression suite are in
 `agentTool(path, name, parameters)` runs a [tool a screen defines for agents](JS-Screen-Scripts.md#tools-for-agents) and
 returns its answer: what its script returned, or its service's results. It runs as the current user, as an agent's call
 does once it may run: after the always-actions of the path, authorized as a transition is, and held to what it may change.
+`ec.user.agentId` is `test` in it.
 Nobody is asked to approve it. A refusal or an error throws. It has a transaction of its own and is refused inside another,
 so call it in `parallel` with `transaction: false`. The path is from the webroot, and its query is the page's
 parameters.
@@ -306,6 +307,8 @@ assert.throws(() => agentTool(page, "board_draw", { wikiPageId: "ANOTHER", items
 ```
 
 `{ preview: true }` runs the tool's `preview` instead: what it says the call would change, or null for a tool without one.
+`{ untold: true }` is the names of the values given that those words do not tell whole, for which the card says "more than is
+said above": test that an ordinary call has none.
 `{ inverse: true }` answers `value`, `messages` and `inverse`, what the tool kept to undo the call, and
 `{ takeBack: inverse }` undoes the call of the same parameters with it, by the tool's `take-back`.
 `agentTools(path)` is what the page offers the current user: `location`, `title`, `skill` (`text`, `skill`), `size` (the characters
@@ -520,6 +523,7 @@ when the file loads.
 | `role` | The work the tasks stand for, which the summary reports apart: `nav` (navigation and app use), `dev` (development) or `analysis` (business and data analysis); `dev` for the `dev` agent's, `nav` otherwise |
 | `tasks` | The tasks, at least one, each with its own name |
 | `timeout`, `requires` | Seconds for a task, and build features the file needs |
+| `unread` | `true` writes its transcripts so that no word of them can be searched for (the first letter of each escaped; they play as any), for a spec whose agents read the repository that its recordings are in |
 | `setup()`, `cleanup()` | Around the file's tasks |
 
 | Task field | |
@@ -528,15 +532,15 @@ when the file loads.
 | `start` | The page the user is on: a path, or `{ path, parameters, title }` |
 | `user` | The user this task runs as, over the spec's |
 | `role` | The task's role, over the spec's |
-| `mode` | The mode its conversation starts in: `manual` (the default) or `plan` ([Assist, Modes](../ai/Assist.md#modes)) |
+| `mode` | The mode its conversation starts in: `manual` (the default), `plan` or `auto` ([Assist, Modes](../ai/Assist.md#modes)). In `auto` a write that Auto-approve judges calls the judge's bound model, in a replay too |
 | `say` | One message, or an array of messages, each a turn |
 | `attach` | The files the user attaches to the first message: a resource location (`component://tools/test/agent/images/delivery-note.png`) or a list, stored as the drawer stores them. On a live model not known to see images a task that attaches one is skipped |
 | `turns` | `[{ say, attach, expect }]`, with files and checks per turn, in place of `say` |
 | `approvals` | Scripted answers to the run's approvals, in order: `"approve"`, `{ edit: { field: value } }`, `{ reject: "feedback" }` (or `"reject"`) |
 | `answers` | The answers to the agent's questions, in order |
 | `expect` | The checks over the whole task (below) |
-| `verify(run)` | A function over what the run did (`answer`, `calls`, `held`, `questions`, `screen`, `turns`, each turn with the `calls`, `tokens` and `cost` of each model in `models`, its workers' included; `runs`, the agent's and its workers': `agentId`, `state`, `started` and `ended` in milliseconds, and `steps`, each with its `modelId` and the model it stood in for, `fellBackFrom`); `assert` fails it |
-| `setup()`, `cleanup()` | Around the task: the rows it needs, with `ec` and the spec helpers |
+| `verify(run)` | A function over what the run did (`answer`, `calls`, `held`, `questions`, `screen`, `turns`, each turn with the `calls`, `tokens` and `cost` of each model in `models`, its workers' included; `runs`, the agent's and its workers': `agentId`, `state`, `started` and `ended` in milliseconds, `tokens`, and `steps`, each with its `modelId` and the model it stood in for, `fellBackFrom`; a worker's also with how its `task` begins, its `calls` and its `answer`); `assert` fails it. A text or a list of texts it returns is told with the result, for what a task measures; `{ notes, failures }` tells the notes of a run that fails too |
+| `setup(about)`, `cleanup()` | Around the task: the rows it needs, with `ec` and the spec helpers. `about` is `{conversationId, userId, replay}`: the task's conversation, for what is to be its own (a worktree), and whether a recording is played |
 | `timeout`, `ignore` | Seconds for the task, and a reason not to run it |
 
 Each turn is a run in one conversation, sent with the `<context>` tail the drawer sends (the time and the page). The

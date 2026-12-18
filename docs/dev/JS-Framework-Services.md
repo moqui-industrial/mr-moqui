@@ -154,7 +154,8 @@ Enumerations, statuses, geos and units for drop-downs and checks.
 | `find#StatusItem` | `statusTypeId*` → `statusItemList` |
 | `find#StatusFlowTransitionToDetail` | `statusId*`, `statusFlowId` → `statusDetailList`: the statuses a record may go to |
 | `get#GeoRegionsForDropDown` | `geoId`, `geoAssocTypeEnumId`, `geoTypeEnumId`, `term` → `resultList` |
-| `convert#Uom` | `uomId*`, `toUomId*`, `amount*`, `effectiveDate` → `convertedAmount`, by the `UomConversion` records |
+| `get#UomConversionFactor` | `uomId*`, `toUomId*`, `effectiveDate` → `factor`, `offset`, `uomConversionId`, `reverse`, `fromDate`, `conversion` (the row): the `UomConversion` in effect, the direct row else the inverse one (`reverse`), the latest start and then the greater id; the row's own factor and offset, not inverted; all empty when no row relates the units, a factor of 1 for the same unit. It refuses nothing, so a caller keeps its own refusal and rounding |
+| `convert#Uom` | `uomId*`, `toUomId*`, `amount*`, `effectiveDate` → `convertedAmount`, by `get#UomConversionFactor`; refuses units no row relates |
 | `noop` | Nothing; a job or a transition that needs a service name |
 
 Also `create#` and `update#UomConversion`, and `echo#Data` for tests.
@@ -427,7 +428,7 @@ The trash of `dbresource://` deletes a user asks for ([Revision-Management, Tras
 | `create#WikiSpace` | `wikiSpaceId*`, `rootPageDirectory`, `wikiType`, `repositoryKind`, `memberList` → `wikiSpaceId`, `rootPageLocation` |
 | `move#WikiPage`, `delete#WikiPage` | `wikiPageId`, or `wikiSpaceId` and `pagePath`; `toWikiSpaceId`, `toParentPath`, `toPageName` |
 | `get#WikiSpacePages` | `wikiSpaceId*`, `currentPagePath` → `allChildFileFlatList`, `rootChildResourceList` |
-| `search#WikiPages` | `text*`, `wikiSpaceId`, `limit` → `pageList` |
+| `search#WikiPages` | `text*`, `wikiSpaceId`, `limit`, `retrieval` (`hybrid`: by meaning too where an embedding model is set up) → `pageList`, `usedIndex`, `usedMeaning` |
 | `get#WikiPageHistory`, `get#WikiPageVersionDiff`, `restore#WikiPageVersion` | The page → `versionList`, `currentVersionName`, `publishedVersionName` |
 | `get#WikiPageBacklinks`, `get#WikiPageLinks` | The page → `backlinkList` |
 | `upload#WikiPageAttachment`, `delete#WikiPageAttachment` | The page, `attachmentFile` or `filename` → `attachmentReference`; a deleted file of a `dbresource://` space goes to the trash |
@@ -491,7 +492,7 @@ The trash of `dbresource://` deletes a user asks for ([Revision-Management, Tras
 
 ## User interface: `org.moqui.ui`
 
-What the shell and shared widgets call. `NotificationServices` is inline actions with Rust for push, `StatusServices` is inline, `ShellServices` is Rust, and `UnitServices` runs `UnitPolicy.js`.
+What the shell and shared widgets call. `NotificationServices` is inline actions with Rust for push, `StatusServices` is inline, `ShellServices` is Rust but for `get#ScreenHelp` (a script), and `UnitServices` runs `UnitPolicy.js`.
 
 | Service | |
 |---|---|
@@ -506,6 +507,7 @@ What the shell and shared widgets call. `NotificationServices` is inline actions
 | `ShellServices.get#ShellCounts`, `publish#ShellCounts` | `userId` → `counts`; `userIdList*`: the badge counts of the shell |
 | `ShellServices.get#Providers`, `call#Providers` | `hook*`, `parameters`, `sourceId` → `providerList`; `results`, `failedParts`: the shell providers the apps declare, then those a component's conf registers (`screen-facade/shell-providers`, `sms-consent` only) |
 | `ShellServices.get#Appearance`, `set#UserScreenTheme` | `screenThemeId` → `appearance` ([Themes](../ui/Themes.md)) |
+| `ShellServices.get#ScreenHelp` | `screenPath*` → `found`, `helpList` (`title`, `text`), `truncated`: a screen's help pages for an agent (the `screen_help` tool), for a screen the user may open |
 | `StatusServices.get#StatusBar` | `statusId`, `statusTypeId`, `statusFlowId` → `current`, `stages`, `transitions`, `next` |
 | `StatusServices.get#StatusColors` | `statusIdList` → `colors` |
 | `UnitServices.get#UnitContext`, `store#Unit`, `store#UnitConversion`, `preview#UnitConversion`, `end#UnitConversion` | Units and conversions with revisions: `uomId`, `toUomId`, `conversionFactor`, `amount` → `unitRows`, `conversionRows`, `convertedAmount` |

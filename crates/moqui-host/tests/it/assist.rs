@@ -389,6 +389,41 @@ fn the_drawer_calls_over_http_on_postgres() {
     );
     let (_, list) = john.get("conversations", "search=nothing-like-it");
     assert_eq!(list["conversations"].as_array().unwrap().len(), 0);
+    // Big-Reviews1 4.2: every word must be in the title or the user's text, anywhere and ignoring case, as typed: a part
+    // of a word, a short or common word and a number are found, and a `%` or `_` is that character
+    {
+        let context = factory.new_context();
+        let _entered = context.enter();
+        let _authz = context.disable_authz();
+        let facade = factory.entity().unwrap();
+        let mut row = facade
+            .find("moqui.agent.AgentConversation")
+            .unwrap()
+            .eq("conversationId", Value::string(&conversation_id))
+            .one()
+            .unwrap()
+            .unwrap();
+        row.set(
+            "searchText",
+            Value::string("Say hello\nplease\nthe order 1234 is 50_off"),
+        );
+        row.update(&facade).unwrap();
+    }
+    let found = |search: &str| {
+        let (status, list) = john.get("conversations", &format!("search={}", urlencoding(search)));
+        assert_eq!(status, 200, "{list}");
+        list["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["conversationId"] == conversation_id.as_str())
+    };
+    for search in ["ord", "the", "1234", "LEAS", "please say", "order   HELLO", "50_off"] {
+        assert!(found(search), "{search}");
+    }
+    for search in ["please nothing-like-it", "%", "50%off", "1_34", "hello please!"] {
+        assert!(!found(search), "{search}");
+    }
     let (_, list) = ann.get("conversations", "");
     assert!(!list.to_string().contains(&conversation_id), "{list}");
 
@@ -2345,6 +2380,8 @@ const AST_APP: &str = r#"<screen require-authentication="true" default-menu-titl
     <shell-providers>
         <assist-prompt label="Assist test prompt" text="Do the assist test thing."/>
     </shell-providers>
+    <agent-tool name="ast_note" title="Read the note" authz-action="view"><description>The note of the app.</description>
+        <actions><script>return 'A note'</script></actions></agent-tool>
     <widgets><label text="the test app"/></widgets>
 </screen>"#;
 
@@ -2472,6 +2509,31 @@ fn the_drawer_settings_over_http_on_postgres() {
         let (status, hers) = ann.get("prompts", "path=/qapps/astapp");
         assert_eq!(status, 200, "{hers}");
         assert!(!hers.to_string().contains("Assist test prompt"), "{hers}");
+    }
+
+    // so are the tools of the screens: one of an app she may not open is none of hers, and his is turned off as any other
+    let (_, hers) = ann.get("settings", "");
+    assert!(!hers["tools"].to_string().contains("ast_note"), "{hers}");
+    let (_, his) = john.get("settings", "");
+    let note = find(&his["tools"], "name", "ast_note");
+    assert_eq!(
+        (
+            &note["kind"],
+            &note["classification"],
+            &note["description"],
+            &note["on"]
+        ),
+        (
+            &json!("screen"),
+            &json!("read"),
+            &json!("Assist Test App: Read the note. The note of the app."),
+            &json!(true)
+        )
+    );
+    for on in [false, true] {
+        let (status, changed) = john.post("settings", &json!({"kind": "tool", "id": "ast_note", "on": on}));
+        assert_eq!(status, 200, "{changed}");
+        assert_eq!(find(&changed["tools"], "name", "ast_note")["on"], on, "{changed}");
     }
 
     // a drawer read is narrowed now: the authorization ann turned off no longer reads

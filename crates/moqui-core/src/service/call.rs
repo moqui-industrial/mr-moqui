@@ -579,6 +579,7 @@ fn sync_input(
     let _set_aside = options.ignore_previous_error.then(ErrorsAside::push);
     if has_error() {
         tracing::warn!(service = %label, "Found error(s) before service {label}, so not running service");
+        note_skipped_call();
         return Ok(BTreeMap::new());
     }
     // A transaction marked for rollback runs no more services, unless this one runs in a new transaction.
@@ -586,6 +587,7 @@ fn sync_input(
         if let Some(tx) = facade.as_ref().and_then(|facade| facade.default_transactions().ok()) {
             if tx.is_rollback_only() {
                 tracing::warn!(service = %label, "Transaction marked for rollback, not running service {label}");
+                note_skipped_call();
                 if !options.ignore_previous_error && !has_error() {
                     // With no error recorded, what marked it is not known to be a refusal (a deadline, a statement
                     // error a body caught, a fault taken back): a fault, so a client tries again (MD5-5).
@@ -634,6 +636,8 @@ fn sync_input(
         }
         Err(err) if err.kind() == crate::context::ErrorKind::Validation => {
             tracing::warn!(service = %def.name, "not run, input failed validation: {}", err.message());
+            // not run, so no results: a guard whose input the request controls did not answer (MessageFacade::skipped_calls)
+            note_skipped_call();
             return Ok(BTreeMap::new());
         }
         Err(err) => return Err(err),
@@ -720,6 +724,7 @@ fn sync_input(
         super::seca::run_seca_rules(&def.name, "pre-service", &mut cleaned, None).map_err(script_err)?;
         if has_error() {
             tracing::warn!(service = %def.name, "errors before the service ran, so it was not run");
+            note_skipped_call();
             return Ok(());
         }
         let ran = execute(&def, &cleaned, &facade, options.generic, command);
@@ -1065,6 +1070,12 @@ fn auth_credentials(parameters: &BTreeMap<String, Value>) -> Option<(String, Str
     (!username.is_empty() && !password.is_empty()).then_some((username, password))
 }
 
+/// A call skipped for a held error returns no results: the message facade counts it, so a screen does not show widgets
+/// whose guard did not run (`MessageFacade::skipped_calls`).
+fn note_skipped_call() {
+    crate::context::ExecutionContext::with_current(|ctx| ctx.message().note_skipped_call());
+}
+
 fn add_error(message: &str) {
     let message = message.to_string();
     crate::context::ExecutionContext::with_current(|ctx| ctx.message().add_error(message));
@@ -1284,6 +1295,35 @@ pub(crate) fn canonical(name: &str) -> String {
         }
     }
     name.to_string()
+}
+
+/// The name of the service that a call of `name` runs, written the one way a definition has it: `update-Thing` and
+/// `updateThing` of a defined one as `update#Thing`, and an entity by its short name or alias whole (`update#users` is
+/// `update#moqui.security.UserAccount`). One that is not known is as it is named.
+pub fn whole_name(name: &str) -> String {
+    known_name(name).unwrap_or_else(|| dashed(&canonical(name)))
+}
+
+/// [`whole_name`] of `name` where it is a service that is defined or a write of an entity there is; `None` of any other text.
+pub fn known_name(name: &str) -> Option<String> {
+    let name = canonical(name);
+    let defined = super::define::defined_name;
+    if let Some(known) = defined(&name).or_else(|| defined(&dashed(&name))) {
+        return Some(known);
+    }
+    let (verb, noun) = name.split_once('#').filter(|(verb, _)| !verb.contains('.'))?;
+    let entity = crate::entity::info::entity_full_name(&current_facade()?, noun)?;
+    Some(format!("{verb}#{entity}"))
+}
+
+/// `a.b.run-Thing` as `a.b.run#Thing`, as a data file has it.
+fn dashed(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((path, last)) if !name.contains('#') && last.contains('-') => {
+            format!("{path}.{}", last.replacen('-', "#", 1))
+        }
+        _ => name.to_string(),
+    }
 }
 
 /// The implicit entity-auto definitions made, by service name, kept with the facade whose entities they name. One
@@ -1594,6 +1634,10 @@ fn execute(
     // what it does outside the database is refused whole, before a part of it is done
     if let Some(effect) = def.outside_effect {
         crate::entity::fence::check_effect(effect, &def.name)?;
+    }
+    // a component's own crate's too, which are of another kind
+    if matches!(def.kind, ServiceKind::Rust | ServiceKind::Native) {
+        crate::context::proposed::refuse_service(&def.name, &def.location)?;
     }
     match def.kind {
         ServiceKind::Rust => match def.rust_fn {

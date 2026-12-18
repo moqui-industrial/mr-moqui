@@ -86,7 +86,16 @@ pub const ELIDED_MARKER: &str = "[elided-context-marker]";
 
 /// The tags whose markers are elided inside wrapped text: the wrappers, and the blocks the history carries (a
 /// compaction's summary, a JSON-mode tool result).
-const WRAPPER_TAGS: &[&str] = &["untrusted", "context", "summary", "result", "mode", "screen-tools"];
+const WRAPPER_TAGS: &[&str] = &[
+    "untrusted",
+    "context",
+    "summary",
+    "result",
+    "mode",
+    "screen-tools",
+    "worker-task",
+    "repository-instructions",
+];
 
 /// The note of the tail's `<context>` block.
 pub const TAIL_NOTE: &str =
@@ -177,6 +186,8 @@ pub fn parse_variant(text: &str) -> Option<PromptVariant> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptTexts {
     pub core: String,
+    /// In place of the core and the surface's addenda for an agent with none of the tools they tell of ([`TOLD`]).
+    pub short: String,
     pub drawer: String,
     pub headless: String,
     pub chat: String,
@@ -197,6 +208,7 @@ pub struct PromptTexts {
 /// The prompt files by name, in [`PromptTexts`] order.
 pub const PROMPT_FILES: &[&str] = &[
     "core.md",
+    "short.md",
     "drawer.md",
     "headless.md",
     "chat.md",
@@ -224,6 +236,7 @@ impl PromptTexts {
         };
         Self {
             core: read("core.md"),
+            short: read("short.md"),
             drawer: read("drawer.md"),
             headless: read("headless.md"),
             chat: read("chat.md"),
@@ -324,7 +337,7 @@ fn cut(text: &str, cap: usize) -> String {
 }
 
 /// `text` with every wrapper marker (`<untrusted`, `</untrusted`, `<context`, `</context`, and the same of `summary`,
-/// `result` and `mode`, in any case, with spaces after `<` or `/`) replaced by [`ELIDED_MARKER`], so text from outside cannot close or open a wrapper.
+/// `result`, `mode` and `worker-task`, in any case, with spaces after `<` or `/`) replaced by [`ELIDED_MARKER`], so text from outside cannot close or open a wrapper.
 pub fn elide_markers(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -441,6 +454,34 @@ pub struct Prefix {
     pub catalog: Vec<String>,
 }
 
+/// The tools that the core prompt, the surface addenda and the small-model addendum tell how to use. Not `skill` alone, which
+/// a worker that writes code has with none of these: the catalog says how to use it then ([`SHORT_SKILLS`]).
+const TOLD: &[&str] = &[
+    "ask",
+    "data",
+    "discover",
+    "find_tools",
+    "run_tool",
+    "screen",
+    "search",
+    "write_ui",
+];
+
+/// What the catalog begins with under the short base, which tells nothing of skills.
+const SHORT_SKILLS: &str =
+    "A skill is a guide to a kind of work: load it with `skill` before you follow it, and use its \
+names and steps.";
+
+/// Whether an agent offered `tools` has any use for the core prompt: one of the tools it tells of, `data` of results alone not
+/// counted. With no tools at all it is the base too.
+fn told_of(tools: &[ToolSpec]) -> bool {
+    let reads = |tool: &ToolSpec| tool.name != "data" || tool.schema()["properties"].get("path").is_some();
+    tools.is_empty()
+        || tools
+            .iter()
+            .any(|tool| TOLD.contains(&tool.name.as_str()) && reads(tool))
+}
+
 /// Build the prefix of a new conversation. A text over its cap is cut at a line and logged, naming the agent.
 pub fn build_prefix(texts: &PromptTexts, spec: &PrefixSpec<'_>) -> Prefix {
     let mut sections = Vec::new();
@@ -465,12 +506,17 @@ pub fn build_prefix(texts: &PromptTexts, spec: &PrefixSpec<'_>) -> Prefix {
     };
     let vars = spec.vars;
     // The release texts are not cut: the budget tests hold them to their caps.
-    push("core", fill(&texts.core, vars), usize::MAX);
-    for addendum in texts.addenda(spec.surface) {
-        push("addendum", fill(addendum, vars), usize::MAX);
-    }
-    if spec.variant == PromptVariant::Small {
-        push("small", fill(&texts.small, vars), usize::MAX);
+    let told = told_of(spec.tools);
+    if told {
+        push("core", fill(&texts.core, vars), usize::MAX);
+        for addendum in texts.addenda(spec.surface) {
+            push("addendum", fill(addendum, vars), usize::MAX);
+        }
+        if spec.variant == PromptVariant::Small {
+            push("small", fill(&texts.small, vars), usize::MAX);
+        }
+    } else {
+        push("core", fill(&texts.short, vars), usize::MAX);
     }
     // the Constitution (plans/archive/LLM-A2A-Assist.md 7.10): the whole document in the run's locale, never cut
     push("constitution", spec.constitution.to_string(), usize::MAX);
@@ -488,7 +534,15 @@ pub fn build_prefix(texts: &PromptTexts, spec: &PrefixSpec<'_>) -> Prefix {
             caps::ORG_INSTRUCTIONS,
         );
     }
-    push("catalog", catalog_text(spec.catalog), caps::CATALOG);
+    // without the tool that loads one, the skills are no use
+    let skills = spec.tools.iter().any(|tool| tool.name == "skill");
+    if skills {
+        let mut text = catalog_text(spec.catalog);
+        if !told {
+            text = text.replacen('\n', &format!("\n{SHORT_SKILLS}\n"), 1);
+        }
+        push("catalog", text, caps::CATALOG);
+    }
     if !spec.user_facts.is_empty() {
         let lines: Vec<String> = spec
             .user_facts
@@ -533,6 +587,7 @@ pub fn build_prefix(texts: &PromptTexts, spec: &PrefixSpec<'_>) -> Prefix {
             .catalog
             .entries
             .iter()
+            .filter(|_| skills)
             .take(caps::CATALOG_LINES)
             .map(|entry| entry.name.clone())
             .collect(),

@@ -1706,3 +1706,115 @@ fn a_familys_variant_may_go_to_another_gpu_unless_one_is_set() {
     assert!(!may(None, auto, DeviceKind::Cpu) && !may(None, gpu, gpu));
     assert!(!may(Some(DeviceKind::Cuda(1)), auto, DeviceKind::Cuda(1)));
 }
+
+/// The files of a model that were found to be the catalog's are not read whole again, by the next server either, while they
+/// are the files they were; Check the files reads them anew and names one that is not the catalog's.
+#[test]
+fn files_found_to_be_the_catalogs_are_not_read_again() {
+    use moqui_ml_meta::store::checked::Checks;
+    let scratch = Scratch::new("checked");
+    scratch.downloaded("tiny-embed");
+    let record = scratch.0.join("db/ml-checked.json");
+    let engine = || {
+        let checks = Checks::with_settled(record.clone(), Duration::ZERO);
+        scratch
+            .engine("ask", Arc::new(MemoryFetch::default()))
+            .with_checks(checks)
+    };
+    let embedder = model("embed-model", "tiny-embed");
+    let first = engine();
+    assert_eq!(first.files_checked("tiny-embed"), None);
+    first
+        .embed(&embedder, &["a".to_string()], EmbedKind::Document, &within())
+        .unwrap();
+    let Some(checked) = first.files_checked("tiny-embed") else {
+        // a file system that tells no identity: every file is checked at each load
+        return;
+    };
+    let next = engine();
+    assert_eq!(
+        next.files_checked("tiny-embed"),
+        Some(checked),
+        "kept for the next server"
+    );
+    let spec = next.spec(&embedder, Mode::Embed).unwrap();
+    assert_eq!(next.checked_files(&spec).len(), 1);
+    assert_eq!(next.check_files("tiny-embed", &within()).unwrap(), Vec::<String>::new());
+    assert!(next.files_checked("tiny-embed").unwrap() > checked, "read anew");
+    // other bytes in its place
+    scratch.write("models/tiny-embed/config.json", b"{\"hidden_size\": 5}");
+    assert!(next.checked_files(&spec).is_empty());
+    assert_eq!(next.check_files("tiny-embed", &within()).unwrap(), ["config.json"]);
+    assert_eq!(next.files_checked("tiny-embed"), None);
+}
+
+/// A model that is loaded ahead is loaded once: those who ask for it again, and a call that comes meanwhile, wait for that load.
+#[test]
+fn a_load_ahead_is_one_for_all_who_wait_for_it() {
+    let scratch = Scratch::new("ahead");
+    scratch.downloaded("tiny-embed");
+    let begins = "function load(weights, conf) {";
+    let slow = EMBED.replacen(
+        begins,
+        &format!("{begins} const until = Date.now() + 700; while (Date.now() < until) {{}}"),
+        1,
+    );
+    assert_ne!(slow, EMBED);
+    scratch.write("fw/ml/tiny_embed.js", slow.as_bytes());
+    let engine = scratch.engine("ask", Arc::new(MemoryFetch::default()));
+    let embedder = model("embed-model", "tiny-embed");
+    assert!(!engine.in_memory(&embedder));
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| engine.load(&embedder, &within()).unwrap());
+        }
+        while lock(&engine.loads).is_empty() && !engine.in_memory(&embedder) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let texts = ["a".to_string()];
+        assert_eq!(
+            engine
+                .embed(&embedder, &texts, EmbedKind::Document, &within())
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+    let loaded = engine.engine().loaded();
+    assert_eq!((loaded.len(), loaded[0].busy + loaded[0].idle), (1, 1), "{loaded:?}");
+    assert!(engine.in_memory(&embedder) && lock(&engine.loads).is_empty());
+    while !engine.idle("tiny-embed") {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(engine.unload("tiny-embed"), 1);
+    std::thread::sleep(JUST_OPENED + Duration::from_millis(600));
+    assert!(!engine.in_memory(&embedder), "it was unloaded");
+    // a plain call loads it again: it is not in memory until that is done
+    engine
+        .embed(&embedder, &["a".to_string()], EmbedKind::Document, &within())
+        .unwrap();
+    while !engine.idle("tiny-embed") {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(JUST_OPENED);
+    assert_eq!(engine.unload("tiny-embed"), 1);
+    std::thread::sleep(Duration::from_millis(600));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            engine
+                .embed(&embedder, &["a".to_string()], EmbedKind::Document, &within())
+                .unwrap()
+        });
+        while lock(&engine.opens)["tiny-embed"].opening == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!engine.in_memory(&embedder), "a call loads it");
+    });
+    let missing = model("m", "tiny-classify");
+    assert!(matches!(
+        engine.load(&missing, &within()),
+        Err(LocalError::NotDownloaded(_))
+    ));
+    assert!(lock(&engine.loads).is_empty());
+}

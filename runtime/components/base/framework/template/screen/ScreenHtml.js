@@ -95,8 +95,9 @@
 
     // The runtime. It is source text: the body of this function is run once for each script engine. It
     // reads sri, ec and the context by bare name, so nothing here belongs to one request.
-    // parseOrder is ScreenSupport's, given to the runtime as source (the runtime is run from its own source).
-    const runtimeFunction = function (parseOrder) {
+    // parseOrder is ScreenSupport's, given to the runtime as source (the runtime is run from its own source), and so is $F,
+    // the form defaults in force (S.formDefaults).
+    const runtimeFunction = function (parseOrder, $F) {
         "use strict";
 
         const ENT = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -565,7 +566,8 @@
             const name = fnm(n);
             const multiple = xn(at(n, "allow-multiple")) === "true";
             const dyn = first(n, "dynamic-options");
-            const serverSearch = !!dyn && at(dyn, "server-search") === "true";
+            const serverSearch = !!dyn && $F.serverSearch(at(dyn, "server-search"));
+            const allowEmpty = $F.allowEmpty(xn(at(n, "allow-empty")), !!n.parent && n.parent.name === "header-field");
             const combo = at(n, "combo-box") === "true";
             const options = sri.getFieldOptions(n);
             let current = sri.getFieldValuePlainString(fieldOf(n), "");
@@ -590,9 +592,9 @@
             };
             if (dyn) {
                 attrs = Object.assign(attrs, remote(dyn, at(dyn, "transition")), {
-                    "data-min": serverSearch ? at(dyn, "min-length") || "1" : null, "data-delay": at(dyn, "delay") || null,
+                    "data-min": serverSearch ? String($F.minLength(at(dyn, "min-length"))) : null, "data-delay": at(dyn, "delay") || null,
                     "data-label": at(dyn, "label-field") || null, "data-value": at(dyn, "value-field") || null,
-                    "data-empty": xn(at(n, "allow-empty")) === "true" ? true : null
+                    "data-empty": allowEmpty ? true : null
                 });
             }
             let out = "<select" + A(attrs) + ">";
@@ -602,7 +604,7 @@
                     if (at(n, "current") === "first-in-list") out += option(current, description || current, true) + option(current, "---", false);
                     else if (!optionsHasCurrent) out += option(current, description || current, true);
                 }
-                if (xn(at(n, "allow-empty")) === "true" || options.size === 0) out += '<option value=""></option>';
+                if (allowEmpty || options.size === 0) out += '<option value=""></option>';
             }
             options.forEach((text, key) => {
                 const selected = multiple && currentList.length ? currentList.indexOf(key) >= 0 : current !== "" && current === key;
@@ -1206,8 +1208,10 @@
             const formId = cfg.formId;
             const countValue = ec.context.get(listName + "Count");
             const maxIndex = ec.context.get(listName + "PageMaxIndex");
-            const paginated = at(n, "paginate") !== "false" && countValue !== null && countValue !== undefined && countValue > 0 &&
-                (!at(n, "paginate-always-show") || at(n, "paginate-always-show") === "true" || maxIndex > 0);
+            // paginate and paginate-always-show expanded, as in every renderer (Big-Reviews1 4.5)
+            const alwaysShow = xn(at(n, "paginate-always-show"));
+            const paginated = xn(at(n, "paginate")) !== "false" && countValue !== null && countValue !== undefined && countValue > 0 &&
+                (!alwaysShow || alwaysShow === "true" || maxIndex > 0);
             const savedFinds = cfg.savedFinds;
             const selectColumns = cfg.selectColumns;
             // an export alone is a tool too (COM-UI-006, as ScreenQvt.js nav)
@@ -1470,10 +1474,10 @@
             st.formName = at(n, "name");
             const skipStart = at(n, "skip-start") === "true";
             const skipEnd = at(n, "skip-end") === "true";
-            const skipForm = at(n, "skip-form") === "true";
+            const skipForm = $F.skipForm(at(n, "skip-form"), !!at(n, "transition"));
             const skipHeader = !skipStart && at(n, "skip-header") === "true";
             const needHeaderForm = !skipHeader && cfg.headerForm;
-            cfg.headerDialog = needHeaderForm && at(n, "header-dialog") === "true";
+            cfg.headerDialog = needHeaderForm && $F.headerDialog(at(n, "header-dialog"));
             const multi = !skipForm && at(n, "multi") === "true";
             cfg.savedFinds = at(n, "saved-finds") === "true" && !sri.buildUrl("formSaveFind").getDisableLink();
             cfg.selectColumns = at(n, "select-columns") === "true" && !sri.buildUrl("formSelectColumns").getDisableLink();
@@ -1839,6 +1843,16 @@
                 "</" + tag + ">\n");
         };
 
+        // A status-chip (Big-Reviews1 5.1) as a span.status-chip with its color in data-color (moqui-html.css, the stage chips' look
+        // without a state) and the status id in data-status; c is what S.statusChipFn gave.
+        const statusChip = (n, c) => {
+            const tooltip = at(n, "tooltip") ? x(at(n, "tooltip")) : "";
+            w("<span" + A({
+                id: nodeId(n) || null, class: cls("status-chip", xn(at(n, "style")) || null), "data-color": c.color,
+                "data-status": c.statusId || null, title: tooltip && tooltip !== "null" ? tooltip : null
+            }) + ">" + e(c.text) + "</span>\n");
+        };
+
         // A nav-card as plain markup: the icon, the title (the card's anchor when it has a link) and the text; its child links
         // follow in div.nav-card-links as plain anchors (st.textLinks). False, and nothing, for a false condition.
         const navCardOpen = (n, hasLinks) => {
@@ -1956,13 +1970,13 @@
             accordion: (id, active) => { st.accordion = id; st.accIndex = 0; st.accActive = active; },
             endAccordion: () => { st.accordion = ""; },
             labelCols: (value) => { st.labelCols = value || ""; },
-            numberCard, navCardOpen, navCardClose, chatter, recordFiles, splitOpen, splitMain, htmlView, markdownView, statusBar,
+            numberCard, navCardOpen, navCardClose, chatter, recordFiles, splitOpen, splitMain, htmlView, markdownView, statusBar, statusChip,
             codeView
         };
         Object.defineProperty(globalThis, "$mqHtml", { value: h, configurable: true });
     };
 
-    const runtime = "(" + runtimeFunction.toString() + ")(" + S.parseOrder.toString() + ");";
+    const runtime = "(" + runtimeFunction.toString() + ")(" + S.parseOrder.toString() + ", " + S.formDefaultsSource() + ");";
     // a unit keeps the render state of the unit around it and gives it back when it ends, as ScreenQvt.js
     const prelude = "const $h = globalThis.$mqHtml;\n$h.enter($depth);\ntry {\n";
     const epilogue = "} finally {\n$h.leave($depth);\n}\n";
@@ -2130,7 +2144,7 @@
             const isSubmit = !!child(sub, "submit");
             const isHidden = !!child(sub, "hidden");
             const style = attr(sub, "container-style");
-            const align = attr(field, "align");
+            const align = S.columnAlign(field);
             const inner = isHidden ? subWidgets(sub) : !S.cellNeedsContext(sub) ? js`
                 $h.rowCellOpen(${style ? noL10n(style) : '""'}, ${lit(align)}, $m === 2);
                 ${subWidgets(sub)}
@@ -2211,7 +2225,7 @@
         return js`
             {
                 "name": ${lit(attr(field, "name"))},
-                "align": ${lit(attr(field, "align"))},
+                "align": ${lit(S.columnAlign(field))},
                 "headerStyle": ${noL10n(headerField ? attr(headerField, "container-style") : "")},
                 "orderBy": ${lit(orderBy)},
                 "submit": ${!!(header && child(header, "submit"))},
@@ -2444,7 +2458,7 @@
                     let $icon = ${lit(attr(node, "icon"))};
                     if (!$icon && $text) $icon = sri.getThemeIconClass($text) || "";
                     const $badge = ec.resource.expand(${lit(attr(node, "badge"))}, "");
-                    sri.write("<details class=\\"menu\\"" + $h.A({id: ${attr(node, "id") ? lit(attr(node, "id")) : "null"}}) + "><summary" + $h.A({"data-btn": ${lit(attr(node, "btn-type") || "primary")}, class: ${attr(node, "style") ? noL10n(attr(node, "style")) : "null"}}) + ">" +
+                    sri.write("<details class=\\"menu\\"" + $h.A({id: ${attr(node, "id") ? lit(attr(node, "id")) : "null"}}) + "><summary" + $h.A({"data-btn": ${(attr(node, "btn-type") || "").includes("${") ? `(${S.attrText(node, "btn-type")} || "primary")` : lit(attr(node, "btn-type") || "primary")}, class: ${attr(node, "style") ? noL10n(attr(node, "style")) : "null"}}) + ">" +
                         ($icon ? "<i class=\\"" + $h.e($icon) + "\\"></i> " : "") + $text + ($badge ? " <span class=\\"badge\\">" + $h.e($badge) + "</span>" : "") + "</summary><ul>");
                     ${linkItems.map((kid) => `sri.write("<li>");\n${kid.source}sri.write("</li>");\n`).join("")}
                     sri.write("</ul></details>\\n");
@@ -2523,6 +2537,8 @@
         "dashboard": dashboardMacro,
         "number-card": widget("numberCard", false),
         "nav-card": navCardMacro,
+        // status-chip: the text and color worked out here, the span written by the runtime (a buffered row's writer)
+        "status-chip": stmt((node) => S.statusChipCode(node, `$h.statusChip(${wlit(node, false)}, $chip);`)),
         // status-bar: the node and its labels' code, run when the bar has a status
         "status-bar": stmt((node) => `$h.statusBar(${wlit(node, true)}, ${attr(node, "labels") ? `() => (${S.statusLabelsCode(node)})` : "null"});\n`),
         "chatter": widget("chatter", false),

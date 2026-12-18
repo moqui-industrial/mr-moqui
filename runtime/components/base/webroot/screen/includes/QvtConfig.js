@@ -105,7 +105,7 @@ function build(ec, sri, options) {
             reloadPage: ec.l10n.localize('Reload Page'), terminal: ec.l10n.localize('Terminal UI'),
             // the suite shell: launcher, search and palette, quick create, the tray and its counts, the keys (docs/ui/Qvt-Client.md)
             menu: ec.l10n.localize('Menu'), applications: ec.l10n.localize('Applications'), allApplications: ec.l10n.localize('All applications'), search: ec.l10n.localize('Search'),
-            quickCreate: ec.l10n.localize('Create'), quickCreateFirst: ec.l10n.localize('Create in this app'), today: ec.l10n.localize('Today'),
+            quickCreate: ec.l10n.localize('Create'), paletteCreate: ec.l10n.localize('Create: {label}'), quickCreateFirst: ec.l10n.localize('Create in this app'), today: ec.l10n.localize('Today'),
             chat: ec.l10n.localize('Chat'), mail: ec.l10n.localize('Mail'), messages: ec.l10n.localize('Messages'), notifications: ec.l10n.localize('Notifications'), close: ec.l10n.localize('Close'),
             closeTopmost: ec.l10n.localize('Close the dialog, menu or panel'), keyboardShortcuts: ec.l10n.localize('Keyboard shortcuts'),
             keysEverywhere: ec.l10n.localize('Everywhere'), keysScreen: ec.l10n.localize('This screen'), recent: ec.l10n.localize('Recent'), screens: ec.l10n.localize('Screens'),
@@ -158,6 +158,18 @@ function build(ec, sri, options) {
     }
 }
 
+// Whether the page finds by meaning (js/MoquiFind.js, docs/ui/Semantic-Find.md): a signed-in user on a server with an
+// embedding model; otherwise the script is not loaded and Ctrl+F stays the browser's own find (mr-moqui plans/Big-Reviews1.md
+// B-12). A page that turns it on attaches it to its text (BOSS's Knowledge reader).
+function findByMeaning(ec) {
+    try {
+        return !!(ec.user.userId && ec.search && ec.search.hasEmbedder())
+    } catch (e) {
+        ec.logger.warn('Whether an embedding model is set up was not read: ' + e)
+        return false
+    }
+}
+
 // The Quasar language pack of the user's locale, one of those vendored, else the first of the language, else en-US.
 function quasarLangOf(localeTag) {
     const quasarLangs = ['en-US', 'de', 'es', 'fr', 'it', 'pt-BR', 'ja', 'zh-CN', 'ru', 'nl']
@@ -165,4 +177,4 @@ function quasarLangOf(localeTag) {
     return quasarLangs.includes(localeTag) ? localeTag : quasarLangs.find((tag) => tag.split('-')[0] === language) || 'en-US'
 }
 
-;({ build: build, quasarLangOf: quasarLangOf })
+;({ build: build, quasarLangOf: quasarLangOf, findByMeaning: findByMeaning })

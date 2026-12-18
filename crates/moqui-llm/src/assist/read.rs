@@ -28,7 +28,7 @@ use crate::run::{self, quietly, AgentDef, RunRow, RunState};
 use crate::skills::Skill;
 use crate::tools::PauseKind;
 use crate::{int_of, millis_of, text_of};
-use moqui_core::entity::{EntityFacade, EntityValue};
+use moqui_core::entity::{EntityFacade, EntityFind, EntityValue};
 
 const AGENT: &str = "moqui.agent.AgentDefinition";
 const APPROVAL: &str = "moqui.agent.AgentApproval";
@@ -75,7 +75,7 @@ pub(super) fn pause_code(kind: PauseKind) -> &'static str {
     }
 }
 
-fn surface_code(row: &EntityValue) -> Json {
+pub(super) fn surface_code(row: &EntityValue) -> Json {
     text_of(row, "surfaceEnumId")
         .and_then(|surface| Surface::parse(&surface))
         .map_or(Json::Null, |surface| json!(surface.as_str()))
@@ -417,11 +417,7 @@ pub(super) fn conversations(caller: &Caller, params: &Params) -> Answer {
         find = find.eq("agentId", Value::string(agent_id));
     }
     if let Some(search) = params.text("search") {
-        let pattern = format!("%{}%", search.replace(['%', '_'], " ").trim());
-        find = find.condition(Condition::or(vec![
-            Condition::ignore_case(Condition::like("title", Value::string(&pattern))),
-            Condition::ignore_case(Condition::like("searchText", Value::string(&pattern))),
-        ]));
+        find = search_words(find, &search);
     }
     let rows = quietly(|| {
         find.order_by("lastMessageDate", true)
@@ -456,6 +452,15 @@ pub(super) fn conversations(caller: &Caller, params: &Params) -> Answer {
         })
         .collect();
     Ok(json!({"conversations": list, "pageIndex": page_index, "pageSize": page_size, "hasMore": has_more}))
+}
+
+/// The drawer's search: every word of it in the title or the user's text, each ignoring case and taken as typed (a `%`
+/// or `_` is that character), as `makeContains` searches.
+fn search_words(find: EntityFind, search: &str) -> EntityFind {
+    match Condition::contains_words(&["title", "searchText"], search) {
+        Some(words) => find.condition(words),
+        None => find,
+    }
 }
 
 /// A run as the drawer shows it; the cost only for an admin.
@@ -545,20 +550,12 @@ pub(super) fn question_card(row: &EntityValue, budget: bool) -> Json {
 fn handoff_json(row: &EntityValue, approval: Option<&EntityValue>) -> Json {
     let view = approval.map(ApprovalView::of);
     let target = view.as_ref().and_then(ApprovalView::handoff_target);
-    let values: Vec<Json> = view
-        .as_ref()
-        .map(|view| {
-            view.changes()
-                .iter()
-                .map(|change| json!({"field": change.field, "label": change.label, "value": change.proposed}))
-                .collect()
-        })
-        .unwrap_or_default();
     json!({
         "path": target.as_ref().map(|target| target.path.clone()),
         "parameters": target.as_ref().map(|target| json!(target.parameters)),
         "form": target.as_ref().map(|target| target.form.clone()),
-        "values": values,
+        "values": view.as_ref().map(ApprovalView::handoff_values).unwrap_or_default(),
+        "hidden": view.as_ref().map(ApprovalView::hidden_json),
         "handoffId": text_of(row, "agentHandoffId"),
         "approvalId": text_of(row, "agentApprovalId"),
         "runId": text_of(row, "agentRunId"),
@@ -953,6 +950,8 @@ pub(super) fn conversation(caller: &Caller, params: &Params) -> Answer {
             "summarizeNext": text_of(&row, "summarizeNext").as_deref() == Some("Y"),
             "mode": super::mode::now(caller, &row)?,
             "modes": super::mode::of_conversation(caller, &row),
+            // a worker's: where its user came from, as it is shown to be read
+            "openedFrom": super::workers::opened_from(caller, &row)?,
         },
         "activeRun": active,
         "runs": runs,
@@ -966,6 +965,8 @@ pub(super) fn conversation(caller: &Caller, params: &Params) -> Answer {
         },
         "canvas": super::canvas::conversation_canvas(caller, &conversation_id),
         "plan": crate::tools::plan::of_conversation(facade, &conversation_id),
+        // the tasks its runs gave to workers
+        "tasks": super::workers::cards(caller, &conversation_id, admin)?,
         "openPlans": crate::tools::plan::open_of_conversation(facade, &conversation_id),
         "context": context_meter(caller, &run_ids, text_of(&row, "agentId").as_deref()),
         "memory": memory_gate(caller, &conversation_id),
@@ -1157,7 +1158,7 @@ pub(super) fn tasks(caller: &Caller) -> Answer {
         let view = ApprovalView::of(row);
         waiting.push(json!({
             "kind": "approval", "approvalId": view.approval_id, "runId": view.run_id, "conversationId": conversation_id,
-            "conversationTitle": title, "surface": surface, "summary": view.summary(), "targetName": view.target_name,
+            "conversationTitle": title, "surface": surface, "summary": view.said(), "targetName": view.target_name,
             "createdDate": view.created, "expiresAt": view.expires,
         }));
     }
@@ -1183,6 +1184,7 @@ pub(super) fn tasks(caller: &Caller) -> Answer {
         item["surface"] = surface;
         waiting.push(item);
     }
+    waiting.extend(super::workers::waiting(caller)?);
     let run_items = |rows: &[&EntityValue]| -> Vec<Json> {
         rows.iter()
             .map(|row| {

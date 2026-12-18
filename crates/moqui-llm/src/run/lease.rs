@@ -41,7 +41,7 @@ use moqui_lib::object::Value;
 
 use super::{engine, facade_of, now_millis, quietly, stamp, Change, EventSink, RunRow, RunState, RUN};
 use moqui_core::context::ExecutionContextFactory;
-use moqui_core::entity::EntityFacade;
+use moqui_core::entity::{EntityFacade, EntityFind};
 use moqui_core::transaction::TransactionAttribute;
 
 /// The most runs one [`sweep`] takes over, and the most expired pauses one [`expire_pauses`] ends: the oldest first, the
@@ -141,7 +141,9 @@ pub struct Renewal {
     pub lost: Vec<String>,
 }
 
-/// Renew the leases of every run this node works, in one update, and read back their `cancelRequested` and owners.
+/// Renew the leases of every run this node works and read back their `cancelRequested` and owners. Each is renewed in a
+/// transaction of its own, so that this holds no run while it waits for another: a worker's end holds its own and waits
+/// for its manager's, and two that wait for each other's are a deadlock. One that fails is logged.
 ///
 /// # Errors
 ///
@@ -158,20 +160,22 @@ pub fn renew(factory: &ExecutionContextFactory) -> Result<Renewal, Error> {
     let node = engine.node().to_string();
     let in_ids = || Condition::is_in("agentRunId", ids.iter().map(Value::string).collect());
     let rows = quietly(|| -> Result<Vec<RunRow>, Error> {
-        renewal.renewed = usize::try_from(facade.transactions_for(RUN)?.run(
-            TransactionAttribute::ForceNew,
-            None,
-            || {
+        let runs = facade.transactions_for(RUN)?;
+        for run_id in &ids {
+            let renewed = runs.run(TransactionAttribute::ForceNew, None, || {
                 facade
                     .find(RUN)?
-                    .condition(in_ids())
+                    .eq("agentRunId", Value::string(run_id))
                     .eq("leaseOwner", Value::string(&node))
                     .for_update(true)
                     .disable_authz()
                     .update_all([("leaseExpireDate".to_string(), stamp(now_millis() + lease))])
-            },
-        )?)
-        .unwrap_or(0);
+            });
+            match renewed {
+                Ok(renewed) => renewal.renewed += usize::try_from(renewed).unwrap_or(0),
+                Err(error) => tracing::error!("the lease of agent run {run_id} could not be renewed: {error}"),
+            }
+        }
         Ok(facade
             .find(RUN)?
             .condition(in_ids())
@@ -238,7 +242,37 @@ pub(crate) fn sweep_logged(factory: &Arc<ExecutionContextFactory>) {
         Ok(taken) => tracing::info!("the agent recovery sweep took over {taken} runs"),
         Err(error) => tracing::error!("the agent recovery sweep failed: {error}"),
     }
+    super::workers::sweep(factory);
+    super::answers::sweep(factory);
     super::waits::sweep(factory);
+}
+
+/// Every run `wanted` narrows a find of runs to, read [`SWEEP_MAX`] at a time by their ids: for runs that may stay as they
+/// are for weeks, which the first of them would otherwise hide.
+///
+/// # Errors
+///
+/// Returns an error when the rows cannot be read.
+pub(super) fn every_run(
+    facade: &EntityFacade,
+    wanted: impl Fn(EntityFind) -> EntityFind,
+) -> Result<Vec<RunRow>, Error> {
+    let mut runs: Vec<RunRow> = Vec::new();
+    loop {
+        let mut page = wanted(facade.find(RUN)?);
+        if let Some(last) = runs.last() {
+            page = page.condition(Condition::greater("agentRunId", Value::string(&last.run_id)));
+        }
+        let rows = page
+            .order_by("agentRunId", false)
+            .limit(SWEEP_MAX)
+            .disable_authz()
+            .list()?;
+        runs.extend(rows.values().iter().map(RunRow::of));
+        if i64::try_from(rows.values().len()).unwrap_or(i64::MAX) < SWEEP_MAX {
+            return Ok(runs);
+        }
+    }
 }
 
 /// Take over every Submitted or Working run whose lease lapsed (or that was never leased, a lease's time after it was
@@ -293,6 +327,20 @@ pub fn sweep(factory: &Arc<ExecutionContextFactory>) -> Result<usize, Error> {
     for run in candidates {
         if engine.is_local(&run.run_id) {
             continue;
+        }
+        // a worker's that waits for its tree is handed on by the call that makes it, made again after a crash
+        if !run.cancel_requested {
+            match quietly(|| super::tasks::held_run(&facade, &run.run_id)) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        "whether agent run {} waits for its tree could not be read: {error}",
+                        run.run_id
+                    );
+                    continue;
+                }
+            }
         }
         match quietly(|| take_over(factory, &facade, &run)) {
             Ok(true) => taken += 1,

@@ -71,16 +71,17 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use moqui_lib::sync::{lock, read, write};
+use moqui_lib::sync::{lock, read, wait_timeout, write};
 use serde_json::Value as Json;
 
 use moqui_helper::process::Spawn;
 use moqui_ml_meta::catalog::FileLoad;
 use moqui_ml_meta::catalog::{Catalog, CatalogEntry, Mode};
 use moqui_ml_meta::device::DeviceKind;
+use moqui_ml_meta::store::checked::{CheckedFile, Checks};
 use moqui_ml_meta::store::need::{device_class, need_of_files_with, HeldOn, Need};
 use moqui_ml_meta::store::{mib, Fetch, Progress, Status, Store, StoreError};
 use moqui_ml_proto::types::{
@@ -94,8 +95,8 @@ use super::models::{files_location_for, mount_point, HttpFetch, MlSettings, Sour
 use super::remote::{Event, HelperConf, OpenBounds, RemoteEngine as Engine, RemoteSession as Session};
 use super::rows::LocalModelRow;
 use super::{
-    Call, ChatReply, ChatRequest, Classified, EmbedKind, LocalEngine, LocalError, ModelStatus, Segment, SpeakOptions,
-    Timing, TranscribeOptions, TranscribeStream, Transcript, Voice,
+    Call, ChatReply, ChatRequest, Classified, EmbedKind, LocalEngine, LocalError, ModelStatus, Opened, Segment,
+    SpeakOptions, Timing, TranscribeOptions, TranscribeStream, Transcript, Voice,
 };
 use crate::conf::ModelConf;
 use crate::provider::CancelToken;
@@ -260,6 +261,18 @@ impl LocalEngine for Dispatch {
         Self::engine(model).ok().and_then(|engine| engine.revision(model))
     }
 
+    fn in_memory(&self, model: &ModelConf) -> bool {
+        Self::engine(model).is_ok_and(|engine| engine.in_memory(model))
+    }
+
+    fn load(&self, model: &ModelConf, call: &Call<'_>) -> Result<(), LocalError> {
+        Self::engine(model)?.load(model, call)
+    }
+
+    fn fits_beside(&self, model: &ModelConf) -> bool {
+        Self::engine(model).is_ok_and(|engine| engine.fits_beside(model))
+    }
+
     fn embed(
         &self,
         model: &ModelConf,
@@ -404,6 +417,15 @@ fn retried(error: &StoreError) -> bool {
     )
 }
 
+/// The record of the checked files, in the runtime's `db/`: the server's own, which the helper may not write.
+const CHECKED_FILES: &str = "ml-checked.json";
+/// How often one that waits for a load looks at its own bounds.
+const LOAD_POLL: Duration = Duration::from_millis(50);
+/// The longest a load waits for its model to be free for the next call.
+const FRESH_WAIT: Duration = Duration::from_secs(5);
+/// How long after a session opened its model is in memory, whatever the helper said last.
+const JUST_OPENED: Duration = Duration::from_secs(1);
+
 /// The built-in engine: the components' catalogs, the store and the engine in its helper ([`Engine`]).
 pub struct BuiltIn {
     engine: Engine,
@@ -442,6 +464,45 @@ pub struct BuiltIn {
     /// Each model's last load that was refused or failed, when and why (with an admission refusal's numbers, or its
     /// script's own, as Qwen4's plan says them), until it next opens ([`BuiltIn::refusal`]).
     refusals: Mutex<HashMap<String, Refused>>,
+    /// How each model's sessions open: which are opening, and when one last did ([`BuiltIn::place_of`]).
+    opens: Mutex<HashMap<String, Opens>>,
+    /// The models (by the name asked for) that [`LocalEngine::load`] loads now.
+    loads: Mutex<HashSet<String>>,
+    /// A load of `loads` ended.
+    load_ended: Condvar,
+    /// The models' files found to be the catalog's, so a load reads only those that changed whole.
+    checks: Arc<Checks>,
+}
+
+/// The sessions of a model as they open.
+#[derive(Debug, Default)]
+struct Opens {
+    /// Opening now: the model loads, or they wait for a place.
+    opening: usize,
+    /// When one last opened, while the model is in memory since.
+    opened: Option<Instant>,
+}
+
+/// Where a model is for its next call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    InMemory,
+    /// A call that came before loads it.
+    Opening,
+    Out,
+}
+
+/// A load in [`BuiltIn::loads`], until it is dropped.
+struct Loading<'a> {
+    engine: &'a BuiltIn,
+    name: String,
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        lock(&self.engine.loads).remove(&self.name);
+        self.engine.load_ended.notify_all();
+    }
 }
 
 /// A model's load that was refused or failed: when, and the engine's words with their numbers.
@@ -590,7 +651,7 @@ impl BuiltIn {
         spawn: Option<Arc<dyn Spawn>>,
     ) -> BuiltIn {
         let config = settings.engine_config();
-        let catalog = sources.catalog();
+        let catalog = sources.catalog(settings);
         let lib_roots = sources.lib_roots();
         let conf = HelperConf {
             helper: settings.helper.clone(),
@@ -628,6 +689,10 @@ impl BuiltIn {
             files_taken: Mutex::new(HashMap::new()),
             files_mounts: Mutex::new(HashSet::new()),
             refusals: Mutex::new(HashMap::new()),
+            opens: Mutex::new(HashMap::new()),
+            loads: Mutex::new(HashSet::new()),
+            load_ended: Condvar::new(),
+            checks: Checks::open(settings.runtime.join("db").join(CHECKED_FILES)),
         }
     }
 
@@ -820,6 +885,14 @@ impl BuiltIn {
         let last = last.and_then(|id| members.iter().find(|m| m.id == id).copied());
         last.or_else(|| members.iter().find(|m| m.for_cpu()).copied())
             .or_else(|| members.first().copied())
+    }
+
+    /// The same engine with the record of checked files `checks`, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_checks(mut self, checks: Arc<Checks>) -> BuiltIn {
+        self.checks = checks;
+        self
     }
 
     /// The same engine reading the `LlmLocalModel` rows through `rows` (the server's database; a test's own).
@@ -1033,6 +1106,7 @@ impl BuiltIn {
     /// Stops the sessions and any automatic fetch (what arrived is kept for a resume).
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.checks.shutdown();
         self.engine.shutdown();
         // the rows reader holds the factory's database: a replaced engine reads it no more
         *write(&self.rows) = Arc::new(|_| None);
@@ -1387,6 +1461,143 @@ impl BuiltIn {
         caller_key: Option<&str>,
         affinity: Option<&str>,
     ) -> Result<Session, LocalError> {
+        // one that is being loaded is waited for, never loaded a second time beside it
+        while self.load_runs(&model.name) {
+            call.check()?;
+        }
+        self.session_now(model, mode, extra, call, caller_key, affinity)
+    }
+
+    /// A session of model `id` begins to open: what was opened before counts no more when the model went since.
+    fn begins_to_open(&self, id: &str) {
+        let old = |opens: &Opens| opens.opening == 0 && opens.opened.is_some_and(|at| at.elapsed() >= JUST_OPENED);
+        let asks = lock(&self.opens).get(id).is_some_and(old);
+        let gone = asks && !self.engine.loaded().iter().any(|loaded| loaded.id == id);
+        let mut opens = lock(&self.opens);
+        let opens = opens.entry(id.to_string()).or_default();
+        if gone && old(opens) {
+            opens.opened = None;
+        }
+        opens.opening += 1;
+    }
+
+    /// The files of `spec` that are as they were when they were found to have their hash.
+    fn checked_files(&self, spec: &ModelSpec) -> Vec<CheckedFile> {
+        let known = |(file, sha256): &(String, String)| {
+            let identity = self.checks.unchanged(&spec.dir.join(file), sha256)?;
+            Some(CheckedFile {
+                file: file.clone(),
+                sha256: sha256.clone(),
+                identity,
+            })
+        };
+        spec.file_sha256.iter().filter_map(known).collect()
+    }
+
+    /// Reads the files of catalog model `id` whole, whatever is known of them, within `call`: those that are not the catalog's,
+    /// with why. A file that changed just now, or on a file system that does not tell, is left to its next load's check.
+    ///
+    /// # Errors
+    ///
+    /// It is in no catalog, is not here, or the call's bound.
+    pub fn check_files(&self, id: &str, call: &Call<'_>) -> Result<Vec<String>, LocalError> {
+        let files = self.files_of(id)?;
+        let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+        self.checks.check(&paths, true, &|| call.check().is_ok());
+        call.check()?;
+        let wrong = files.iter().filter(|(path, sha256)| {
+            let has = self.checks.has(path);
+            has.is_some_and(|has| !has.eq_ignore_ascii_case(sha256))
+        });
+        Ok(wrong
+            .map(|(path, _)| path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .collect())
+    }
+
+    /// When the files of catalog model `id` were last all found to be the catalog's, in milliseconds since 1970; `None`
+    /// when one of them changed since, or was not checked here.
+    pub fn files_checked(&self, id: &str) -> Option<i64> {
+        let files = self.files_of(id).ok()?;
+        let each = files.iter().map(|(path, sha256)| self.checks.checked_at(path, sha256));
+        each.collect::<Option<Vec<i64>>>()?.into_iter().min()
+    }
+
+    /// The files of catalog model `id` that are here, with the catalog's hashes.
+    fn files_of(&self, id: &str) -> Result<Vec<(PathBuf, String)>, LocalError> {
+        let unknown = || LocalError::NotBuiltIn(format!("{id} is in no model catalog"));
+        let entry = self.catalog.get(id).ok_or_else(unknown)?;
+        if self.store.status(entry) != Status::Present {
+            return Err(LocalError::NotDownloaded(format!("{id} is not downloaded")));
+        }
+        let dir = self
+            .store
+            .model_dir(id)
+            .map_err(|error| LocalError::Failed(error.to_string()))?;
+        let vision = entry.vision.iter().filter(|_| self.store.has_vision(entry));
+        Ok(entry
+            .files
+            .iter()
+            .chain(vision)
+            .map(|file| (dir.join(&file.path), file.sha256.clone()))
+            .collect())
+    }
+
+    /// Whether a session of model `id` is free for the next call.
+    fn idle(&self, id: &str) -> bool {
+        let loaded = self.engine.loaded();
+        loaded.iter().any(|loaded| loaded.id == id && loaded.idle > 0)
+    }
+
+    /// Where `model` is, by what the helper says of its sessions and what opens here.
+    fn place_of(&self, model: &ModelConf) -> Place {
+        let id = match self.named(&model.name) {
+            None => return Place::Out,
+            Some(Named::Catalog(entry, _)) => entry.id.clone(),
+            Some(Named::Hand(row)) => row.id,
+        };
+        self.place(&id)
+    }
+
+    /// [`BuiltIn::place_of`] the model of id `id`.
+    fn place(&self, id: &str) -> Place {
+        let loaded = self.engine.loaded().into_iter().find(|loaded| loaded.id == id);
+        let mut opens = lock(&self.opens);
+        let opens = opens.entry(id.to_string()).or_default();
+        // what the helper says may be a moment old
+        if opens.opened.is_some_and(|at| at.elapsed() < JUST_OPENED) {
+            return Place::InMemory;
+        }
+        let Some(loaded) = loaded else {
+            opens.opened = None;
+            return if opens.opening > 0 { Place::Opening } else { Place::Out };
+        };
+        // one that loads counts as busy there, as one at work does
+        if loaded.idle > 0 || opens.opened.is_some() || opens.opening == 0 {
+            Place::InMemory
+        } else {
+            Place::Opening
+        }
+    }
+
+    /// Whether [`LocalEngine::load`] loads `name` now, after a short wait for the end of that.
+    fn load_runs(&self, name: &str) -> bool {
+        let loads = lock(&self.loads);
+        if !loads.contains(name) {
+            return false;
+        }
+        wait_timeout(&self.load_ended, loads, LOAD_POLL).0.contains(name)
+    }
+
+    /// [`BuiltIn::session_for`] with no regard to a load that runs, which is this one.
+    fn session_now(
+        &self,
+        model: &ModelConf,
+        mode: Mode,
+        extra: Json,
+        call: &Call<'_>,
+        caller_key: Option<&str>,
+        affinity: Option<&str>,
+    ) -> Result<Session, LocalError> {
         call.check()?;
         if self.catalog.get(&model.name).is_none() && self.catalog.is_family(&model.name) {
             return self.family_session(model, mode, extra, call, caller_key, affinity);
@@ -1535,6 +1746,16 @@ impl BuiltIn {
         if let Json::Object(extra) = extra {
             options.extend(extra.into_iter().filter(|(_, value)| !value.is_null()));
         }
+        let mut checked = self.checked_files(spec);
+        let checks = checked.len() < spec.file_sha256.len() && self.place(&spec.id) != Place::InMemory;
+        self.begins_to_open(&spec.id);
+        if checks {
+            // read here, as the record is the server's; the helper checks what has none
+            let paths: Vec<PathBuf> = spec.file_sha256.iter().map(|(file, _)| spec.dir.join(file)).collect();
+            let go_on = || call.check().is_ok() && !self.stopping.load(Ordering::SeqCst);
+            self.checks.check(&paths, false, &go_on);
+            checked = self.checked_files(spec);
+        }
         // the wait for a thread ends at the call's deadline, or when it is canceled
         let canceled = || call.cancel.is_some_and(CancelToken::is_canceled);
         let bounds = OpenBounds {
@@ -1543,9 +1764,25 @@ impl BuiltIn {
                 .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             give_up: call.cancel.is_some().then_some(&canceled as &(dyn Fn() -> bool + Sync)),
             affinity,
+            checked: &checked,
         };
         let who = caller_key.map_or_else(caller, str::to_string);
-        let opened = self.engine.open_bounded(spec, &who, Json::Object(options), bounds);
+        let opened = if call.check().is_ok() {
+            self.engine.open_bounded(spec, &who, Json::Object(options), bounds)
+        } else {
+            let why = "its files are still being checked".to_string();
+            Err(SessionError {
+                model: spec.id.clone(),
+                mode: spec.mode,
+                kind: ErrorKind::Busy(why),
+            })
+        };
+        if let Some(opens) = lock(&self.opens).get_mut(&spec.id) {
+            opens.opening -= 1;
+            if opened.is_ok() {
+                opens.opened = Some(Instant::now());
+            }
+        }
         match &opened {
             Ok(_) => {
                 lock(&self.refusals).remove(&spec.id);
@@ -1614,6 +1851,58 @@ impl LocalEngine for BuiltIn {
                 settings(Some(&row))
             )),
         }
+    }
+
+    fn in_memory(&self, model: &ModelConf) -> bool {
+        !lock(&self.loads).contains(&model.name) && self.place_of(model) == Place::InMemory
+    }
+
+    fn load(&self, model: &ModelConf, call: &Call<'_>) -> Result<(), LocalError> {
+        let mode = self.mode_of(&model.name).ok_or_else(|| self.unknown(model))?;
+        loop {
+            call.check()?;
+            if self.load_runs(&model.name) {
+                continue;
+            }
+            match self.place_of(model) {
+                Place::InMemory => return Ok(()),
+                // a call loads it
+                Place::Opening => {
+                    std::thread::sleep(LOAD_POLL);
+                    continue;
+                }
+                Place::Out => {}
+            }
+            // a place among the engine's calls first, as one that waits for this load may hold one
+            let led = super::with_permit(call, || {
+                if !lock(&self.loads).insert(model.name.clone()) {
+                    return Ok(false);
+                }
+                let _loading = Loading {
+                    engine: self,
+                    name: model.name.clone(),
+                };
+                let opened = Opened::default();
+                drop(self.session_now(model, mode, Json::Null, &call.noting(&opened), None, None)?);
+                // let go, its model is made fresh for the next call, which would load a second one until then
+                let until = Instant::now() + FRESH_WAIT;
+                while opened.model().is_some_and(|id| !self.idle(&id)) && Instant::now() < until {
+                    std::thread::sleep(LOAD_POLL);
+                }
+                Ok(true)
+            });
+            match led {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                // the load ran to its end all the same
+                Err(LocalError::Timeout(_)) if self.in_memory(model) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn fits_beside(&self, model: &ModelConf) -> bool {
+        self.fit_of(&model.name) == Some(ml::Fit::Fits)
     }
 
     fn status(&self, model: &ModelConf) -> ModelStatus {

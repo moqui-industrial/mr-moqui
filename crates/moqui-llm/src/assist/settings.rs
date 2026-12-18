@@ -16,8 +16,8 @@
 //! off for agents in Assist settings, the user's `moqui.agent.AgentUserWithhold` rows, and what there is to turn off.
 //!
 //! - **Tools**: the built-in tools an agent of the drawer is offered (before the user's set is left out) and the
-//!   catalog's service and remote tools the agent and the user may run. A tool turned off leaves the tool list at the
-//!   next conversation and is refused when called (`tool_off`); a catalog tool is refused from the next step.
+//!   catalog's service and remote tools and the tools of the screens the agent and the user may run. A tool turned off
+//!   leaves the tool list at the next conversation and is refused when called (`tool_off`); a catalog tool is refused from the next step.
 //! - **Permissions** the user holds (`withhold::held_permissions`) and **authorizations** (artifact groups) the user is
 //!   authorized through (`withhold::held_authorizations`). Turned off, they narrow every check of a drawer or terminal
 //!   run ([`crate::run::narrow`]). `AgentUse` is locked, since turning it off would end Assist; a group the user's
@@ -35,7 +35,7 @@ use super::{Answer, Caller, DrawerError, Params};
 use crate::conf::PromptVariant;
 use crate::prompt::Surface;
 use crate::run::{self, quietly, AgentDef};
-use crate::tools::{self, catalog, ClientCaps, ToolPolicy};
+use crate::tools::{self, catalog, Classification, ClientCaps, ToolPolicy};
 use moqui_core::user::withhold::{self, Withheld, AWT_ARTIFACT_GROUP, AWT_PERMISSION, AWT_TOOL, WITHHOLD_ENTITY};
 
 /// The permission that is never turned off: without it there is no Assist to narrow.
@@ -283,15 +283,15 @@ fn holdable(caller: &Caller, kind: Kind, chosen: &Chosen) -> Result<BTreeSet<Str
 /// A tool the user may turn off for agents.
 struct ToolRow {
     name: String,
-    /// `builtin`, `service` or `remote`.
+    /// `builtin`, `service`, `remote` or `screen`.
     kind: &'static str,
     classification: &'static str,
     description: String,
 }
 
 /// The tools of the chosen agent on its surface, by name: the built-in tools it is offered before the user's set is left out, and
-/// the catalog's tools it and the user may run, read as the user on a context of its own (the request's frames and its
-/// disabled authorization would answer every check).
+/// the catalog's tools and those of the screens that it and the user may run, read as the user on a context of its own (the
+/// request's frames and its disabled authorization would answer every check).
 fn tool_rows(caller: &Caller, chosen: &Chosen) -> Result<Vec<ToolRow>, DrawerError> {
     let Some(agent) = &chosen.agent else {
         return Ok(Vec::new());
@@ -306,7 +306,13 @@ fn tool_rows(caller: &Caller, chosen: &Chosen) -> Result<Vec<ToolRow>, DrawerErr
     let user_id = caller.user_id.clone();
     let rows = run::narrow::on_own_context(&caller.factory, &username, None, || {
         let role_groups = agent.role_groups();
-        let mut rows: Vec<ToolRow> = tools::offered(&caps, PromptVariant::Standard, &policy, &role_groups, &[])
+        let own = tools::tasks::of_agent(facade, agent, &policy, false);
+        let caps = if own.is_empty() {
+            caps.clone()
+        } else {
+            caps.clone().with([tools::caps::WORKERS])
+        };
+        let mut rows: Vec<ToolRow> = tools::offered(&caps, PromptVariant::Standard, &policy, &role_groups, &own)
             .iter()
             .map(|offered| {
                 let spec = offered.tool.spec();
@@ -314,8 +320,12 @@ fn tool_rows(caller: &Caller, chosen: &Chosen) -> Result<Vec<ToolRow>, DrawerErr
                     name: spec.name.clone(),
                     kind: "builtin",
                     // a read tool that holds the writes it proposes for the user's approval (the screen tool's saves,
-                    // run_tool's write services) is shown as such, not as a plain read; ask pauses only for a question
-                    classification: if spec.may_pause && spec.name != "ask" {
+                    // run_tool's write services) is shown as such, not as a plain read; ask pauses only for a question, and the
+                    // tools of workers for their end
+                    classification: if spec.may_pause
+                        && spec.name != "ask"
+                        && !spec.needs.iter().any(|need| need == tools::caps::WORKERS)
+                    {
                         "writes after approval"
                     } else {
                         spec.classification.as_str()
@@ -355,6 +365,27 @@ fn tool_rows(caller: &Caller, chosen: &Chosen) -> Result<Vec<ToolRow>, DrawerErr
                 } else {
                     &entry.description
                 }),
+            });
+        }
+        // those that a screen has for the agent, which it is told of where the user is on that screen
+        for (tool, screen) in tools::discover::screen_tools(&caller.factory) {
+            let class = if tool.read_only {
+                Classification::Read
+            } else {
+                Classification::Write
+            };
+            if catalog::policy_refusal(&policy, &tool.name, class).is_some() {
+                continue;
+            }
+            rows.push(ToolRow {
+                name: tool.name,
+                kind: "screen",
+                classification: if tool.read_only {
+                    class.as_str()
+                } else {
+                    "writes after approval"
+                },
+                description: first_line(&format!("{screen}: {}. {}", tool.title, tool.description)),
             });
         }
         rows.sort_by(|left, right| left.name.cmp(&right.name));

@@ -187,6 +187,32 @@ pub enum ReasoningReplay {
     All,
 }
 
+/// How long an Anthropic model's prompt cache keeps a call's prefix (`cache-ttl`): an hour, the default, or five
+/// minutes. A 1-hour write costs twice the input price, a 5-minute one 1.25 times; a read costs the same and starts the
+/// time again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheTtl {
+    #[default]
+    Hour,
+    FiveMinutes,
+}
+
+impl CacheTtl {
+    /// `1h` or `5m`.
+    pub fn parse(text: &str) -> Option<CacheTtl> {
+        match text {
+            "1h" => Some(CacheTtl::Hour),
+            "5m" => Some(CacheTtl::FiveMinutes),
+            _ => None,
+        }
+    }
+}
+
+/// OpenAI's `prompt_cache_options.ttl` as `text` gives it: `30m` or `12h`.
+pub fn prompt_cache_ttl(text: &str) -> Option<String> {
+    matches!(text, "30m" | "12h").then(|| text.to_string())
+}
+
 /// A secret that does not show in `Debug` output.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(pub String);
@@ -222,7 +248,7 @@ pub struct EndpointConf {
     pub auth_header: Option<String>,
     pub auth_scheme: Option<String>,
     pub headers: Vec<(String, String)>,
-    /// Seconds.
+    /// Seconds a connection to the endpoint has to open, within a call's whole time ([`Self::connect_duration`]).
     pub connect_timeout: u64,
     /// Seconds without a byte of the response before a call fails as retryable.
     pub idle_timeout: u64,
@@ -251,6 +277,11 @@ impl EndpointConf {
             local: false,
             disabled: false,
         }
+    }
+
+    /// How long a connection to the endpoint may take to open: `connect_timeout`, at least a second.
+    pub fn connect_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.connect_timeout.max(1))
     }
 
     /// The URL of a request: the base URL and the path (the protocol's own when none is given), with one `/` between.
@@ -369,6 +400,11 @@ pub struct ModelBehavior {
     /// prompt cache by (a `moqui-ml-helper serve`, OpenAI); `None` is the protocol's own: Responses sends it, Chat
     /// Completions does not (some servers of it refuse a field they do not know).
     pub prompt_cache_key: Option<bool>,
+    /// `cache-ttl`: how long the prompt cache of an Anthropic model keeps a call's prefix, an hour unless 5m is set.
+    pub cache_ttl: CacheTtl,
+    /// `prompt-cache-ttl`: OpenAI's `prompt_cache_options.ttl`, `30m` or `12h`, sent by Chat Completions and Responses;
+    /// `None` sends none (a model that does not take it refuses the call).
+    pub prompt_cache_ttl: Option<String>,
     /// `image-max-side`: the long side of an image as sent, in pixels; `None` is 1568 ([`crate::images::DEFAULT_SIDE`]),
     /// and 2576 the most ([`crate::images::STORED_SIDE`]).
     pub image_max_side: Option<u32>,
@@ -468,8 +504,16 @@ pub struct LimitsConf {
     pub lease_seconds: u32,
     pub heartbeat_seconds: u32,
     pub event_text_flush_ms: u32,
-    /// `limits@user-open-runs`: the most runs of one user waiting or working at once (SEC-AI-89); 0 is no limit.
+    /// `limits@user-open-runs`: the most runs of one user waiting or working at once, its workers' not counted
+    /// (SEC-AI-89); 0 is no limit.
     pub user_open_runs: u32,
+    /// `limits@run-workers`: the most workers one run has at work at once ([`crate::run::tasks`]); 0 is no limit.
+    pub run_workers: u32,
+    /// `limits@worker-answer-remind-hours`: when the user is reminded of a decision on a worker's answer, once; 0 never
+    /// ([`crate::run::answers`]).
+    pub worker_answer_remind_hours: u32,
+    /// `limits@worker-answer-days`: when the time for that decision runs out; 0 never.
+    pub worker_answer_days: u32,
     /// `limits@long-wait-seconds`: the longest a run waits for a command to end with no worker held; 0 is not at all.
     pub long_wait_seconds: u32,
 }
@@ -490,6 +534,9 @@ impl Default for LimitsConf {
             heartbeat_seconds: 15,
             event_text_flush_ms: 300,
             user_open_runs: 4,
+            run_workers: 3,
+            worker_answer_remind_hours: 24,
+            worker_answer_days: 7,
             long_wait_seconds: 1800,
         }
     }
@@ -505,6 +552,8 @@ pub struct AutoApproveConf {
     /// Denials in all that end it; 0 is none.
     pub max_denials: u32,
     pub timeout_seconds: u32,
+    /// How long a judgment waits for the model to load first, where it is a built-in one.
+    pub load_timeout_seconds: u32,
     pub environment: Option<String>,
 }
 
@@ -515,6 +564,7 @@ impl Default for AutoApproveConf {
             max_denials_in_row: 3,
             max_denials: 10,
             timeout_seconds: 20,
+            load_timeout_seconds: 120,
             environment: None,
         }
     }
@@ -864,12 +914,23 @@ impl LlmConf {
                     local_only: flag(&element, "local-only", false),
                 });
             }
-            for model in &models {
-                if !endpoints.iter().any(|endpoint| endpoint.id == model.endpoint) {
+            for model in &mut models {
+                let Some(endpoint) = endpoints.iter().find(|endpoint| endpoint.id == model.endpoint) else {
                     problems.push(format!(
                         "llm-facade model {} names endpoint {}, which the conf does not have (a LlmEndpoint row may)",
                         model.id, model.endpoint
                     ));
+                    continue;
+                };
+                if endpoint.protocol == ProtocolId::ChatCompletions
+                    && model.behavior.prompt_cache_ttl.as_deref() == Some("12h")
+                {
+                    problems.push(format!(
+                        "llm-facade model {} prompt-cache-ttl 12h is for Responses: Chat Completions takes 30m; none is \
+                         sent",
+                        model.id
+                    ));
+                    model.behavior.prompt_cache_ttl = None;
                 }
             }
         }
@@ -892,6 +953,10 @@ impl LlmConf {
                 heartbeat_seconds: number(&limits, "heartbeat-seconds").unwrap_or(base.heartbeat_seconds),
                 event_text_flush_ms: number(&limits, "event-text-flush-ms").unwrap_or(base.event_text_flush_ms),
                 user_open_runs: number(&limits, "user-open-runs").unwrap_or(base.user_open_runs),
+                run_workers: number(&limits, "run-workers").unwrap_or(base.run_workers),
+                worker_answer_remind_hours: number(&limits, "worker-answer-remind-hours")
+                    .unwrap_or(base.worker_answer_remind_hours),
+                worker_answer_days: number(&limits, "worker-answer-days").unwrap_or(base.worker_answer_days),
                 long_wait_seconds: number(&limits, "long-wait-seconds").unwrap_or(base.long_wait_seconds),
             }
         });
@@ -902,6 +967,7 @@ impl LlmConf {
                 max_denials_in_row: number(&auto, "max-denials-in-row").unwrap_or(base.max_denials_in_row),
                 max_denials: number(&auto, "max-denials").unwrap_or(base.max_denials),
                 timeout_seconds: number(&auto, "timeout-seconds").unwrap_or(base.timeout_seconds),
+                load_timeout_seconds: number(&auto, "load-timeout-seconds").unwrap_or(base.load_timeout_seconds),
                 environment: attr(&auto, "environment"),
             }
         });
@@ -973,7 +1039,10 @@ impl LlmConf {
                 .as_ref()
                 .and_then(|a2a| attr(a2a, "default-agent"))
                 .unwrap_or_else(|| "assist".to_string()),
-            blocking_wait: a2a.as_ref().and_then(|a2a| number(a2a, "blocking-wait")).unwrap_or(120),
+            blocking_wait: a2a
+                .as_ref()
+                .and_then(|a2a| number(a2a, "blocking-wait-seconds"))
+                .unwrap_or(120),
             max_part_bytes: a2a
                 .as_ref()
                 .and_then(|a2a| number(a2a, "max-part-bytes"))
@@ -985,7 +1054,10 @@ impl LlmConf {
             push: A2aPushConf {
                 allow_http: push.as_ref().is_some_and(|push| flag(push, "allow-http", false)),
                 allow_hosts: push.as_ref().map(|push| list(push, "allow-hosts")).unwrap_or_default(),
-                timeout: push.as_ref().and_then(|push| number(push, "timeout")).unwrap_or(15),
+                timeout: push
+                    .as_ref()
+                    .and_then(|push| number(push, "timeout-seconds"))
+                    .unwrap_or(15),
                 max_attempts: push.as_ref().and_then(|push| number(push, "max-attempts")).unwrap_or(6),
             },
             security: A2aSecurityConf {
@@ -1011,7 +1083,10 @@ impl LlmConf {
                 .as_ref()
                 .and_then(|mcp| number(mcp, "tools-ttl-ms"))
                 .unwrap_or(300_000),
-            call_timeout: mcp.as_ref().and_then(|mcp| number(mcp, "call-timeout")).unwrap_or(60),
+            call_timeout: mcp
+                .as_ref()
+                .and_then(|mcp| number(mcp, "call-timeout-seconds"))
+                .unwrap_or(60),
             client_enabled: mcp.as_ref().is_none_or(|mcp| flag(mcp, "client-enabled", true)),
             max_result_bytes: mcp
                 .as_ref()
@@ -1026,7 +1101,10 @@ impl LlmConf {
                 .as_ref()
                 .is_some_and(|mcp| flag(mcp, "trust-forwarded-headers", false)),
             request_state_key: mcp.as_ref().and_then(|mcp| attr(mcp, "request-state-key")),
-            approval_wait: mcp.as_ref().and_then(|mcp| number(mcp, "approval-wait")).unwrap_or(20),
+            approval_wait: mcp
+                .as_ref()
+                .and_then(|mcp| number(mcp, "approval-wait-seconds"))
+                .unwrap_or(20),
             max_direct_tools: mcp
                 .as_ref()
                 .and_then(|mcp| number(mcp, "max-direct-tools"))
@@ -1064,7 +1142,7 @@ impl LlmConf {
                 .is_none_or(|gateway| flag(gateway, "require-client", true)),
             timeout: gateway
                 .as_ref()
-                .and_then(|gateway| number(gateway, "timeout"))
+                .and_then(|gateway| number(gateway, "timeout-seconds"))
                 .unwrap_or(300),
             aliases,
         };
@@ -1156,7 +1234,7 @@ fn endpoint_from(element: &MNode) -> Result<EndpointConf, String> {
         .iter()
         .filter_map(|header| Some((attr(header, "name")?, attr(header, "value").unwrap_or_default())))
         .collect();
-    endpoint.connect_timeout = number(element, "connect-timeout").unwrap_or(10);
+    endpoint.connect_timeout = number(element, "connect-timeout-seconds").unwrap_or(10);
     endpoint.idle_timeout = number(element, "idle-timeout").unwrap_or(120);
     endpoint.max_concurrent = number(element, "max-concurrent").filter(|max| *max > 0);
     endpoint.allow_private_network = flag(element, "allow-private-network", false);
@@ -1281,6 +1359,23 @@ fn model_from(element: &MNode, problems: &mut Vec<String>) -> Result<ModelConf, 
             None
         }
     };
+    match attr(element, "cache-ttl") {
+        None => {}
+        Some(text) => match CacheTtl::parse(&text) {
+            Some(ttl) => behavior.cache_ttl = ttl,
+            None => problems.push(format!(
+                "llm-facade model {id} cache-ttl {text} is not 1h or 5m; 1h is used"
+            )),
+        },
+    }
+    if let Some(text) = attr(element, "prompt-cache-ttl") {
+        match prompt_cache_ttl(&text) {
+            Some(ttl) => behavior.prompt_cache_ttl = Some(ttl),
+            None => problems.push(format!(
+                "llm-facade model {id} prompt-cache-ttl {text} is not 30m or 12h; none is sent"
+            )),
+        }
+    }
     behavior.image_max_side = number(element, "image-max-side");
     model.chars_per_token = number(element, "chars-per-token");
     model.disabled = flag(element, "disabled", false);

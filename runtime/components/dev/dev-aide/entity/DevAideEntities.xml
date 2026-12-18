@@ -43,11 +43,15 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="userId" type="id"/>
         <field name="conversationId" type="id"/>
         <field name="treeHash" type="text-medium"/>
+        <field name="moquiOf" type="text-short"><description>Whose moqui ran them: server, or agent for one that the agent's
+            commands built for that tree and could change, which is evidence of nothing</description></field>
         <field name="componentName" type="text-medium"/>
         <field name="specNames" type="text-long"><description>Comma separated</description></field>
         <field name="featureText" type="text-medium"><description>Only the features whose name contains this ran</description></field>
         <field name="passed" type="text-indicator"/>
         <field name="resultText" type="text-medium"><description>32 passed; 2 failed, 30 passed</description></field>
+        <field name="workerAgentId" type="id"><description>The worker that ran them, for one; conversationId is its
+            manager's then, whose tree they tested</description></field>
         <field name="ranDate" type="date-time"/>
         <relationship type="one-nofk" related="moqui.security.UserAccount"/>
         <index name="DEV_AIDE_SPEC_RUN_CONV"><index-field name="conversationId"/><index-field name="treeHash"/></index>
@@ -62,6 +66,10 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="developed" type="text-indicator"><description>Y: the app or framework developed on this instance is
             in this root, so its components are changed in place (not extended from a site component) and are not
             upstream</description></field>
+        <field name="instructionsTrusted" type="text-indicator"><description>Y: its AGENTS.md is followed as the
+            repository owner's instructions by the agents of Dev Assist; N: it is information they may read. Empty: Y for a
+            repository of the loaded components, which the instance found itself, and N for a root added here, developed or
+            not. A worktree has its main tree's. Set by an administrator.</description></field>
         <field name="publishBranch" type="text-medium"><description>Publish pushes here: a name or a pattern with {user}
             (question 15).</description></field>
         <field name="publishBranchRequired" type="text-indicator"><description>Y hides the plain Push.</description></field>
@@ -88,6 +96,16 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="gitBranch" type="text-medium"><description>A hosted root's branch: each Save is a commit to it</description></field>
         <field name="hostedByUserId" type="id"><description>Who added the hosted root</description></field>
         <index name="DEV_AIDE_ROOT_LOC" unique="true"><index-field name="location"/></index>
+    </entity>
+    <entity entity-name="DevAideWorktreeGone" package="moqui.dev" use="transactional" cache="never">
+        <description>A session's worktree that was removed, for its workers: one that was given its task before that reads no
+            other tree in its place (src/agent/mod.rs, session_context). Deleted once its conversation is gone (the job
+            sweep_DevAideWorktrees_frequent).</description>
+        <field name="worktreeGoneId" type="id" is-pk="true"/>
+        <field name="conversationId" type="id"/>
+        <field name="location" type="text-medium"/>
+        <field name="goneDate" type="date-time"/>
+        <index name="DEV_AIDE_WT_GONE_CONV"><index-field name="conversationId"/></index>
     </entity>
     <entity entity-name="DevDataLoadBaseline" package="moqui.dev" use="configuration" cache="never">
         <description>A data file's text as Load the changed records last loaded it (plans/archive/design-dev-aide.md 12): the

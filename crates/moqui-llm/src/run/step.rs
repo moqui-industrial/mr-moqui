@@ -39,7 +39,7 @@ use moqui_lib::error::Error;
 use moqui_lib::object::Value;
 use serde_json::{json, Value as Json};
 
-use super::context::{Approvals, Exhausted, RunRef, ScreenHandle, Spill, ToolCallRef, UserRef};
+use super::context::{Approvals, Exhausted, RunLimits, RunRef, ScreenHandle, Spill, ToolCallRef, UserRef};
 use super::{
     engine, held, in_cache_tx, in_tx, lease, load_run, model, narrow, now_millis, pool, quietly, stamp, transition,
     AgentDef, Budget, Change, EventSink, Hold, Holder, LocalRun, RunRow, RunState, TurnContext, INPUT, MESSAGE, PART,
@@ -59,7 +59,7 @@ use crate::window;
 use crate::{int_of, text_of};
 use moqui_core::context::framework_thread;
 use moqui_core::context::{AgentOrigin, ExecutionContext, ExecutionContextFactory};
-use moqui_core::entity::{fence, EntityFacade, EntityValue};
+use moqui_core::entity::{fence, is_transaction_conflict, EntityFacade, EntityValue};
 use moqui_core::user::withhold::Withheld;
 
 /// A tool result over this many characters is cut when the model gives no `result-cap-chars`.
@@ -307,6 +307,28 @@ pub(crate) fn unreachable_fallback(
         .flatten()
 }
 
+/// What a worker at its turns is asked in its last step.
+const CLOSING_NOTE: &str =
+    "You have reached your limit of turns, and no tool is offered now. Answer at once with what you \
+                            found so far, each fact with its place, and say what is left to look at.";
+
+/// The last step of a worker at its turns ([`Turn::closing`]) asks for what it found so far, and offers no tool.
+fn closed(closing: bool, request: &mut ModelRequest) {
+    if closing {
+        request.tools.clear();
+        request.history.push(Message::user(CLOSING_NOTE));
+    }
+}
+
+/// The nudge after an empty reply: a worker's last step at its turns ([`closed`]) offers no tool to call.
+fn nudge(closing: bool) -> &'static str {
+    if closing {
+        CLOSING_NOTE
+    } else {
+        provider::EMPTY_NUDGE
+    }
+}
+
 /// How long a run keeps to the fallback of an endpoint it found down.
 const DOWN_KEEP: Duration = Duration::from_secs(3600);
 
@@ -380,6 +402,16 @@ fn down_endpoints(factory: &ExecutionContextFactory) -> Arc<DownEndpoints> {
     factory.extension(|_| DownEndpoints::default())
 }
 
+/// Where the calls of `run_id` go in place of `target`, whose endpoint this node's steps of it found down.
+pub(super) fn fallen_back(
+    factory: &ExecutionContextFactory,
+    run_id: &str,
+    target: &Target,
+    local_only: bool,
+) -> Option<Target> {
+    down_endpoints(factory).recall(run_id, target, local_only)
+}
+
 /// Input for a run not taken yet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OpenInput {
@@ -447,6 +479,7 @@ pub(crate) fn open_inputs(facade: &EntityFacade, run_id: &str) -> Result<Vec<Ope
                 Some("AgikDecision") => "decision",
                 Some("AgikRemote") => "remote",
                 Some("AgikWait") => "wait",
+                Some("AgikTask") => "task",
                 _ => "message",
             }
             .to_string(),
@@ -674,20 +707,36 @@ pub(super) fn waiting_call(facade: &EntityFacade, run_id: &str) -> Result<Option
 }
 
 /// Close the call a run that ended was waiting in: it ran, and what it waited on goes on without the run.
-pub(super) fn close_waiting_call(facade: &EntityFacade, run: &RunRow, sink: &mut EventSink) -> Result<(), Error> {
+pub(super) fn close_waiting_call(
+    facade: &EntityFacade,
+    run: &RunRow,
+    kind: tools::PauseKind,
+    sink: &mut EventSink,
+) -> Result<(), Error> {
     let Some(call) = last_calls(facade, &run.run_id)?
         .into_iter()
         .find(|call| call.status == "AgtcAwaiting")
     else {
         return Ok(());
     };
+    let (text, brief) = if kind == tools::PauseKind::Worker {
+        (
+            "The run ended while it waited for its tasks, so their workers were stopped.",
+            "stopped",
+        )
+    } else {
+        (
+            "The run ended while it waited. What it waited on may still be running: a command goes on in its terminal \
+             until it ends or the user stops it there. Look before you start it again.",
+            "left running",
+        )
+    };
     store_result_with(
         facade,
         run,
         &call,
-        "The run ended while it waited. What it waited on may still be running: a command goes on in its terminal until \
-         it ends or the user stops it there. Look before you start it again.",
-        Some("left running"),
+        text,
+        Some(brief),
         &[],
         true,
         "AgtcFailed",
@@ -910,6 +959,13 @@ pub(crate) fn run_step(factory: &Arc<ExecutionContextFactory>, run_id: &str) {
             return;
         }
         Ok(Ok(Next::Stop)) => return,
+        // the database ended a transaction of the step for another's, again and again: nothing failed but that, so the
+        // run keeps its state and its lease lapses, and the recovery sweep takes it over and counts the attempt
+        Ok(Err(error)) if is_transaction_conflict(&error) => {
+            tracing::error!("a step of agent run {run_id} was given up, so the recovery sweep takes it over: {error}");
+            engine.forget_if(run_id, &local);
+            return;
+        }
         Ok(Err(error)) => error.to_string(),
         Err(_) => "the step panicked".to_string(),
     };
@@ -998,6 +1054,9 @@ struct Turn {
     model_tool_calls: u32,
     /// What the side calls spent and the run's totals do not have yet.
     side: std::sync::Mutex<SideSpend>,
+    /// A worker at its turns: this step is its last, with no tools, for what it found so far, and then the run fails with
+    /// this text.
+    closing: Option<String>,
 }
 
 fn step(factory: &Arc<ExecutionContextFactory>, run_id: &str, local: &Arc<LocalRun>) -> Result<Next, Error> {
@@ -1090,13 +1149,40 @@ fn step(factory: &Arc<ExecutionContextFactory>, run_id: &str, local: &Arc<LocalR
         Some(snapshot) => snapshot,
         None => withheld.as_ref().map(|held| held.tools.clone()).unwrap_or_default(),
     };
+    let own = if run.caps.has(caps::WORKERS) {
+        tools::tasks::of_agent(&facade, &agent, &policy, local_only)
+    } else {
+        Vec::new()
+    };
     let offered = tools::without(
-        tools::offered(&run.caps, variant, &policy, &agent.role_groups(), &[]),
+        tools::offered(&run.caps, variant, &policy, &agent.role_groups(), &own),
         &tools_off,
     );
+    // one that keeps to local models under a manager elsewhere writes nothing and calls no other system
+    // ([`super::wall`])
+    let offered = if local_only && super::wall::of_run(factory, &facade, &run) == super::wall::Wall::Shut {
+        offered
+            .into_iter()
+            .filter(|offered| offered.tool.spec().classification.is_read() && !offered.tool.spec().goes_out)
+            .collect()
+    } else {
+        offered
+    };
     let per_tool = quietly(|| tool_counts(&facade, run_id))?;
     let mode = quietly(|| crate::approval::mode::of_run(&facade, &run))?;
+    if mode == crate::approval::mode::Mode::Auto {
+        crate::approval::auto::ready::begin(factory, &facade, &llm.registry(&facade), &run, &agent, &target);
+    }
+    let mut bounded = run.parent_run_id.is_some();
+    let (mut aside_tokens, mut aside_cost) = Default::default();
+    if run.caps.has(caps::WORKERS) {
+        (aside_tokens, aside_cost) = quietly(|| super::tasks::aside(&facade, run_id))?;
+        bounded |= quietly(|| super::tasks::any_open(&facade, run_id))?;
+    }
     let budget = Budget {
+        bounded,
+        aside_tokens,
+        aside_cost,
         caps: run.limits.clone(),
         steps: run.step_count,
         tool_calls: run.tool_call_count,
@@ -1162,6 +1248,7 @@ fn step(factory: &Arc<ExecutionContextFactory>, run_id: &str, local: &Arc<LocalR
         local_only,
         model_tool_calls,
         side: std::sync::Mutex::new(SideSpend::default()),
+        closing: None,
     };
     let started = Instant::now();
     let next = turn.work(&target, started);
@@ -1178,7 +1265,7 @@ fn step(factory: &Arc<ExecutionContextFactory>, run_id: &str, local: &Arc<LocalR
     next
 }
 
-/// The record references the conversation's tool results and user messages hold (plan 7.7).
+/// The record references the conversation's tool results, user messages and workers' answers hold (plan 7.7).
 pub(crate) fn seen_references(facade: &EntityFacade, conversation_id: &str) -> Result<tools::format::Seen, Error> {
     // the active window only, as the model reads it (HL-013): its summary stands for the compacted turns
     let conversation = facade
@@ -1196,7 +1283,12 @@ pub(crate) fn seen_references(facade: &EntityFacade, conversation_id: &str) -> R
         .condition(window::active_messages(conversation_id, through))
         .condition(Condition::is_in(
             "role",
-            vec![Value::string("tool"), Value::string("user")],
+            vec![
+                Value::string("tool"),
+                Value::string("user"),
+                // what a worker left
+                Value::string(super::mode_note::ROLE),
+            ],
         ))
         .disable_authz()
         .list()?;
@@ -1344,6 +1436,13 @@ impl Turn {
             }
         }
         let holder = self.sink.holder().clone();
+        // where the next call goes, which decides what it may be told of a worker that keeps to local models
+        let kept = quietly(|| super::wall::kept_to(&facade, &self.run.conversation_id))?;
+        let mut calls = fallen_back(&self.factory, &run_id, target, self.local_only)
+            .filter(|fallback| super::wall::may_read(kept.as_deref(), fallback))
+            .unwrap_or_else(|| target.clone());
+        let (mut held_local, mut goes, mut told_events) = (false, None, Vec::new());
+        let mut moved = false;
         for input in inputs {
             let folded = quietly(|| {
                 in_tx(&facade, || {
@@ -1356,6 +1455,19 @@ impl Turn {
                     if input.kind == "wait" {
                         consume_input(&facade, &input.input_id)?;
                         return Ok(false);
+                    }
+                    if input.kind == "task" {
+                        consume_input(&facade, &input.input_id)?;
+                        let news = input.data.clone().unwrap_or(Json::Null);
+                        let told = super::tasks::tell(&self.factory, &facade, &self.run, &calls, target, &news)?;
+                        let Some(told) = told else {
+                            return Ok(false);
+                        };
+                        held_local |= told.holds_local;
+                        goes = told.goes;
+                        told_events.extend(told.event);
+                        super::mode_note::store_parts(&facade, &self.run, &told.parts, &told.metadata)?;
+                        return Ok(true);
                     }
                     let tail = input.tail();
                     let said = input
@@ -1382,7 +1494,13 @@ impl Turn {
                         metadata.as_ref(),
                         None,
                     )?;
-                    if input.text.contains('@') {
+                    // a user's, and no manager's words nor what the server adds to them
+                    let manager = super::workers::FROM_MANAGER;
+                    let given = input
+                        .client_message_id
+                        .as_ref()
+                        .is_some_and(|id| id.starts_with(manager));
+                    if !given && input.text.contains('@') {
                         let index = crate::skills::SkillIndex::for_audience(
                             &self.factory,
                             &facade,
@@ -1406,13 +1524,42 @@ impl Turn {
                     Ok(true)
                 })
             })?;
+            if let Some(there) = goes.take() {
+                (calls, moved) = (there, true);
+            }
             if folded {
                 self.sink
                     .emit("input.folded", json!({"inputId": input.input_id, "kind": input.kind}));
             }
         }
+        for (event, payload) in told_events {
+            self.sink.emit(event, payload);
+        }
+        // the conversation has a local worker's words from here on, so no call of this step goes elsewhere either
+        let target = if held_local || moved {
+            self.local_only |= held_local;
+            self.target = Some(calls.clone());
+            &calls
+        } else {
+            target
+        };
         if let Some(exhausted) = self.budget.exhausted() {
-            return self.budget_stop(exhausted);
+            // a worker at its turns, and at no other cap, says what it found, in one step more
+            let others = Budget {
+                caps: RunLimits {
+                    max_steps: None,
+                    max_tool_calls: None,
+                    ..self.budget.caps.clone()
+                },
+                turn_tool_calls: None,
+                ..self.budget.clone()
+            }
+            .exhausted();
+            let turns = matches!(exhausted, Exhausted::Steps | Exhausted::ToolCalls);
+            if !(turns && others.is_none() && self.run.parent_run_id.is_some()) {
+                return self.at_cap(others.unwrap_or(exhausted));
+            }
+            self.closing = Some(self.worker_cap(exhausted));
         }
         if let Some(reason) = self.over_quota()? {
             return self.quota_stop(&reason);
@@ -1421,6 +1568,9 @@ impl Turn {
             return self.end_canceled();
         }
         self.tell_mode()?;
+        let holder = self.sink.holder().clone();
+        let window = target.model.context_window;
+        super::conversation_note::tell(&self.factory, &self.facade, &self.run, &holder, window);
         self.call_model(target, started)
     }
 
@@ -1494,24 +1644,65 @@ impl Turn {
         let count = |field: &str| int_of(&row, field).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
         let tokens = count("cachedInputTokens") + count("cacheWriteTokens");
         let age = now_millis().saturating_sub(row.get("endedDate").and_then(crate::millis_of)?);
-        let left = provider::CACHE_HELD.checked_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))?;
+        let left = provider::cache_held(target).checked_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))?;
         (tokens > 0).then(|| provider::CachedPrompt {
             tokens,
             until: Instant::now() + left,
         })
     }
 
-    /// A cap is reached: an interactive run asks whether to go on, a background one fails.
+    /// The run is at a cap. One that is there by what it set aside for its tasks waits for the next to end, which gives
+    /// back what it did not use.
+    fn at_cap(&mut self, exhausted: Exhausted) -> Result<Next, Error> {
+        if self.budget.only_aside() && self.tasks_open()? {
+            return self.wait_for_tasks(&super::tasks::Until::Any);
+        }
+        self.budget_stop(exhausted)
+    }
+
+    fn tasks_open(&self) -> Result<bool, Error> {
+        quietly(|| super::tasks::any_open(&self.facade, &self.run.run_id))
+    }
+
+    /// Pause, in no call, until what `until` names has come of the run's tasks.
+    fn wait_for_tasks(&mut self, until: &super::tasks::Until) -> Result<Next, Error> {
+        match self.pause(super::waits::for_tasks(until, None))? {
+            ToolsEnd::Canceled => self.end_canceled(),
+            _ => Ok(Next::Stop),
+        }
+    }
+
+    /// What the next model call of the step may use ([`Budget::room`]), what the calls beside its own spent taken off.
+    fn room(&self) -> Option<provider::Room> {
+        self.budget_now().room()
+    }
+
+    /// The budget with what the calls beside the step's own spent so far, for a call that a tool makes too (a judge's).
+    fn budget_now(&self) -> Budget {
+        let spent = *moqui_lib::sync::lock(&self.side);
+        Budget {
+            side_tokens: spent.usage.input + spent.usage.output,
+            side_cost: spent.cost,
+            ..self.budget.clone()
+        }
+    }
+
+    /// A cap is reached: an interactive run asks whether to go on, a background one fails, and so does a worker at any
+    /// cap, as its manager waits for its end and may give it more.
     fn budget_stop(&mut self, exhausted: Exhausted) -> Result<Next, Error> {
         let facade = self.facade.clone();
         let run_id = self.run.run_id.clone();
+        // steps, and a standard model's tool calls that follow them, are the user's turns
+        let turns = exhausted == Exhausted::Steps
+            || (exhausted == Exhausted::ToolCalls && self.budget.turn_tool_calls.is_some());
+        if self.run.parent_run_id.is_some() {
+            let text = self.worker_cap(exhausted);
+            return fail(&facade, &mut self.sink, &run_id, "budget_exhausted", &text);
+        }
         if !self.run.caps.interactive() {
             let text = format!("the run reached its {} limit", exhausted.as_str());
             return fail(&facade, &mut self.sink, &run_id, "budget_exhausted", &text);
         }
-        // steps, and a standard model's tool calls that follow them, are the user's turns
-        let turns = exhausted == Exhausted::Steps
-            || (exhausted == Exhausted::ToolCalls && self.budget.turn_tool_calls.is_some());
         let text = match self.budget.caps.max_steps {
             Some(max) if turns => format!("This run reached its limit of {max} turns. Continue?"),
             _ => format!("This run reached its limit of {}. Continue?", exhausted.as_str()),
@@ -1558,6 +1749,38 @@ impl Turn {
         })?;
         super::engine(&self.factory).forget_if(&run_id, &self.local);
         Ok(Next::Stop)
+    }
+
+    /// Why a worker's run ends at the cap `exhausted`: its manager may send it more.
+    fn worker_cap(&self, exhausted: Exhausted) -> String {
+        let turns = exhausted == Exhausted::Steps
+            || (exhausted == Exhausted::ToolCalls && self.budget.turn_tool_calls.is_some());
+        match (exhausted, self.budget.caps.max_steps) {
+            (Exhausted::Tokens | Exhausted::Cost, _) => {
+                format!("the worker used its share of the {}", exhausted.as_str())
+            }
+            (Exhausted::Time, _) => "the worker used the time its manager had left".to_string(),
+            (_, Some(max)) if turns => format!("the worker reached its limit of {max} turns"),
+            _ => format!("the worker reached its limit of {}", exhausted.as_str()),
+        }
+    }
+
+    /// The end of a worker's last step at its turns: its answer is what it found so far, and with none, its manager is told
+    /// that `task_send` lets it go on.
+    fn close(&mut self, closing: &str, answered: bool) -> Result<Next, Error> {
+        let facade = self.facade.clone();
+        let run_id = self.run.run_id.clone();
+        let text = if answered {
+            closing.to_string()
+        } else {
+            format!(
+                "{closing}, and said nothing of what it found: task_send gives it more turns, with all it read so far"
+            )
+        };
+        let ended = fail(&facade, &mut self.sink, &run_id, "budget_exhausted", &text);
+        // the run ends in its model call's step, as on the model's error, and is this node's no more
+        super::engine(&self.factory).forget_if(&run_id, &self.local);
+        ended
     }
 
     fn end_canceled(&mut self) -> Result<Next, Error> {
@@ -1673,7 +1896,9 @@ impl Turn {
                         let domains = crate::constitution::snapshot::kept_domains(facade, &conversation_id)
                             .unwrap_or_else(|| self.agent.constitution_domains.clone());
                         let compact = crate::constitution::snapshot::compact_for(target.model.context_window);
-                        crate::constitution::snapshot::section(facade, picked, &domains, compact)
+                        let has = |name: &str| tools.iter().any(|tool| tool.name == name);
+                        let looks_up = has("find_tools") && has("run_tool");
+                        crate::constitution::snapshot::section(facade, picked, &domains, compact, looks_up)
                     })
                     .unwrap_or_default();
                 let instructions = self
@@ -1793,6 +2018,7 @@ impl Turn {
         options.deadline = Some(Instant::now() + limit);
         options.length_retry = false;
         options.quota = Some("agent");
+        options.room = self.room();
         options.recorder = Some(Recorder {
             llm,
             facade: &self.facade,
@@ -1804,8 +2030,22 @@ impl Turn {
         let facade = self.facade.clone();
         let run_id = self.run.run_id.clone();
         // an endpoint this run found down: its fallback at once, with its window, not the timeouts again
-        let remembered = down_endpoints(&self.factory).recall(&run_id, target, self.local_only);
+        let kept = quietly(|| super::wall::kept_to(&facade, &self.run.conversation_id))?;
+        let may_read = |target: &Target| super::wall::may_read(kept.as_deref(), target);
+        let remembered = fallen_back(&self.factory, &run_id, target, self.local_only).filter(may_read);
         let target = remembered.as_ref().unwrap_or(target);
+        if self.local_only && !target.endpoint.local {
+            let text = format!("this run keeps to local models, and model {} is not", target.model.id);
+            return fail(&facade, &mut self.sink, &run_id, "no_model", &text);
+        }
+        if !may_read(target) {
+            let text = format!(
+                "This conversation has the answer of a local worker that you sent to another provider than the one of model {}, \
+                 so it keeps to that one. Choose the model it had then, or start a new conversation.",
+                target.model.id
+            );
+            return fail(&facade, &mut self.sink, &run_id, "no_model", &text);
+        }
         let (mut request, mut history, frozen) = self.build_request(target)?;
         if target.model.behavior.intent_hint && self.intent_hint(target, &mut history) {
             request = request_from(&frozen, &history, target, &self.run.conversation_id);
@@ -1841,6 +2081,7 @@ impl Turn {
             holder: &holder,
             cancel: &self.local.cancel,
             side: &self.side,
+            room: self.room(),
             notes: super::mode_note::ModeNotes {
                 factory: &self.factory,
                 facade: &self.facade,
@@ -1886,6 +2127,7 @@ impl Turn {
             }
         }
         compactor.settle_images(target, &frozen, &mut history, &mut request)?;
+        closed(self.closing.is_some(), &mut request);
         let mut message = quietly(|| -> Result<EntityValue, Error> {
             let mut row = facade.make_value(MESSAGE)?;
             row.set_sequenced_id_primary(&facade)?;
@@ -1904,6 +2146,7 @@ impl Turn {
             started + Duration::from_millis(u64::try_from(left.max(30_000)).unwrap_or(30_000))
         });
         // a provider's overflow compacts at once, whatever the estimate said
+        let closing = self.closing.is_some();
         let mut overflowed = None;
         let mut compact = |_: &ModelRequest| -> Option<ModelRequest> {
             let outcome = match compactor.run(target, &request, &mut history, &window, How::Overflow) {
@@ -1918,15 +2161,20 @@ impl Turn {
             };
             let smaller = (outcome.changed() && !outcome.full)
                 .then(|| request_from(&frozen, &history, target, compactor.conversation_id))
-                .map(|smaller| ModelRequest {
-                    pictures: request.pictures.clone(),
-                    ..smaller
+                .map(|smaller| {
+                    let mut smaller = ModelRequest {
+                        pictures: request.pictures.clone(),
+                        ..smaller
+                    };
+                    closed(closing, &mut smaller);
+                    smaller
                 });
             overflowed = Some(outcome);
             smaller
         };
         // a compaction of this step rewrote the prompt the cache holds
         let cached = compactions.is_empty().then(|| self.cached_prompt(target)).flatten();
+        let room = self.room();
         let sink = &mut self.sink;
         // the program of a write_ui call as it streams, for the canvas's canvas.delta
         let mut canvases = crate::ui::StreamingPrograms::default();
@@ -1963,10 +2211,11 @@ impl Turn {
         options.step_seq = Some(step_seq);
         options.cancel = self.local.cancel.clone();
         options.deadline = deadline;
-        options.nudge = Some(provider::EMPTY_NUDGE.to_string());
+        options.nudge = Some(nudge(closing).to_string());
         // each attempt (a retry, the larger-output re-ask, the nudge) is admitted with what it may use
         options.quota = Some("agent");
         options.cached = cached;
+        options.room = room;
         options.compact = Some(&mut compact);
         options.recorder = Some(Recorder {
             llm: &llm,
@@ -1983,7 +2232,9 @@ impl Turn {
         // the bound endpoint could not be reached and nothing came back: once more on the binding's fallback or a local
         // endpoint (plans/archive/Chat-Mesh.md §4.5), with no compaction of its own
         let registry = llm.registry(&facade);
-        let fallback = unreachable_fallback(&registry, target, &reply, self.local_only);
+        let fallback = unreachable_fallback(&registry, target, &reply, self.local_only)
+            .filter(may_read)
+            .or_else(|| unreachable_fallback(&registry, target, &reply, true).filter(|_| kept.is_some()));
         if let Some(fallback) = &fallback {
             tracing::warn!(
                 "agent run {run_id} step {step_seq}: model {} could not be reached ({}); trying {}",
@@ -1998,14 +2249,16 @@ impl Turn {
                 again = request_from(&frozen, &history, fallback, &self.run.conversation_id);
             }
             compactor.settle_images(fallback, &frozen, &mut history, &mut again)?;
+            closed(self.closing.is_some(), &mut again);
             let mut options = CallOptions::new(CallSource::Agent);
             options.user_id = Some(self.run.user_id.clone());
             options.run_id = Some(run_id.clone());
             options.step_seq = Some(step_seq);
             options.cancel = self.local.cancel.clone();
             options.deadline = deadline;
-            options.nudge = Some(provider::EMPTY_NUDGE.to_string());
+            options.nudge = Some(nudge(closing).to_string());
             options.quota = Some("agent");
+            options.room = room;
             options.recorder = Some(Recorder {
                 llm: &llm,
                 facade: &facade,
@@ -2144,6 +2397,11 @@ impl Turn {
             }
         }
         let metadata = (!metadata.is_empty()).then_some(Json::Object(metadata));
+        if self.closing.is_some() {
+            // a call of a model that takes tools from the prompt's text, which this step offers none
+            reply.tool_calls.clear();
+            reply.bad_tool_calls.clear();
+        }
         let calls = quietly(|| self.store_reply(target, &reply, &mut message, metadata.as_ref()))?;
         self.budget.steps += 1;
         self.budget.tokens += reply.usage.input + reply.usage.output;
@@ -2177,6 +2435,23 @@ impl Turn {
         // an attempt the quota refused (it may use more than is left): stopped as at a used-up quota
         if let Some(reason) = provider::quota_refused(&reply.finish) {
             return self.quota_stop(reason);
+        }
+        // what is left of its budget does not hold the call
+        if provider::room_refused(&reply.finish) {
+            return if self.run.parent_run_id.is_some() {
+                let tokens = self.budget.caps.max_cost.is_none() || target.model.prices.is_unknown();
+                self.budget_stop(if tokens { Exhausted::Tokens } else { Exhausted::Cost })
+            } else if self.tasks_open()? {
+                self.wait_for_tasks(&super::tasks::Until::Any)
+            } else {
+                // they ended meanwhile, and what they did not use is the run's again
+                Ok(Next::Continue)
+            };
+        }
+        if let Some(closing) = self.closing.clone() {
+            let answered = matches!(reply.finish, Finish::Stop | Finish::ToolCalls | Finish::Length)
+                && !reply.text.trim().is_empty();
+            return self.close(&closing, answered);
         }
         match &reply.finish {
             Finish::Stop | Finish::ToolCalls | Finish::Length => {
@@ -2217,8 +2492,12 @@ impl Turn {
                         },
                     )
                 })?;
-                // a message that came during this step is folded in by the next one, which answers it
                 if quietly(|| load_run(&facade, &run_id))?.is_some_and(|run| run.state == RunState::Working) {
+                    // what came during this step is folded in by the next one, which answers it; else its tasks are
+                    // open: the answer is shown, and the run ends once they did
+                    if quietly(|| open_inputs(&facade, &run_id))?.is_empty() {
+                        return self.wait_for_tasks(&super::tasks::Until::All);
+                    }
                     return Ok(Next::Continue);
                 }
                 super::engine(&self.factory).forget_if(&run_id, &self.local);
@@ -2324,6 +2603,7 @@ impl Turn {
         }
         self.budget.tokens += spent.usage.input + spent.usage.output;
         self.budget.cost += spent.cost;
+        (self.budget.side_tokens, self.budget.side_cost) = Default::default();
         let facade = self.facade.clone();
         let run_id = self.run.run_id.clone();
         let holder = self.sink.holder().clone();
@@ -2588,6 +2868,7 @@ impl Turn {
                 "arguments": call.arguments, "classification": call.classification.map(Classification::as_str)});
             self.sink
                 .emit("tool.call", with_text(payload, "title", title.as_deref()));
+            super::workers::does(&self.factory, &run, title.as_deref().unwrap_or(&call.name));
         }
         for (call, error) in &bad {
             let text = format!(
@@ -3109,6 +3390,7 @@ impl Turn {
         let reference = call.reference();
         let can_ask = self.run.caps.has(caps::APPROVAL_INLINE) || self.run.caps.has(caps::APPROVAL_LINK);
         let approvals = self.approvals(offered, can_ask);
+        self.budget = self.budget_now();
         let ctx = TurnContext {
             run: Some(&self.run_ref),
             user: &self.user,
@@ -3146,7 +3428,7 @@ impl Turn {
                 .iter()
                 .map(|(call, offered, args)| {
                     let mut sink = this.sink.detached();
-                    let mut budget = this.budget.clone();
+                    let mut budget = this.budget_now();
                     let args = args.clone();
                     let mesh_session = mesh_session.clone();
                     scope.spawn(framework_thread(move || {
@@ -3405,6 +3687,8 @@ struct Compactor<'a> {
     holder: &'a Holder,
     cancel: &'a provider::CancelToken,
     side: &'a std::sync::Mutex<SideSpend>,
+    /// What a summary may use ([`Turn::room`]).
+    room: Option<provider::Room>,
     notes: super::mode_note::ModeNotes<'a>,
     screens: super::screen_note::ScreenNotes<'a>,
 }
@@ -3555,6 +3839,7 @@ impl Compactor<'_> {
         options.deadline = Some(Instant::now() + Duration::from_secs(120));
         options.length_retry = false;
         options.quota = Some("agent");
+        options.room = self.room;
         options.recorder = Some(Recorder {
             llm: &llm,
             facade: self.facade,
@@ -3586,6 +3871,11 @@ pub(crate) fn invoke(
     let name = tool.spec().name.clone();
     let fenced = tool.spec().classification.is_read();
     let guard = fenced.then(|| fence::enter(format!("tool {name}")));
+    // whatever the tool runs: a remote call of its own, a service's, a screen's
+    let _kept_in = super::wall::shut(&ctx).then(fence::keep_in);
+    if let Some(refused) = super::wall::refuse_out(&mut ctx, tool, input) {
+        return refused;
+    }
     let outcome = catch_unwind(AssertUnwindSafe(|| match input {
         Some(input) => tool.resume(&mut ctx, args, input),
         None => {

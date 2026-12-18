@@ -25,7 +25,7 @@ The server is off by default; while it is off `/mcp` and its documents answer 40
 <llm-facade>
     <mcp server-enabled="false" protocol-version="2026-07-28" tools-ttl-ms="300000" agent="mcp"
             public-url="" trust-forwarded-headers="false" request-state-key=""
-            approval-wait="20" max-direct-tools="40" turn-minutes="30" turn-replies="3"/>
+            approval-wait-seconds="20" max-direct-tools="40" turn-minutes="30" turn-replies="3"/>
 </llm-facade>
 ```
 
@@ -45,11 +45,11 @@ The server is off by default; while it is off `/mcp` and its documents answer 40
   single node without either a random key of the process (a waiting write must then be retried before a restart).
 - `public-url` is the base URL of the approval links and the documents; without it the request's scheme and `Host`, and
   a believed proxy's forwarded headers only with `trust-forwarded-headers="true"`, as A2A takes them.
-- `approval-wait` is how long a retry of a call whose approval is still pending waits for the decision (seconds); a
+- `approval-wait-seconds` is how long a retry of a call whose approval is still pending waits for the decision; a
   write handed off with Edit in screen counts as pending until the user's own save (or its abandonment).
 - `tools-ttl-ms` is the freshness hint of `tools/list` and `server/discover`, and how long the server keeps a caller's
   built tool list (what a call runs is checked again as it runs).
-- `call-timeout` and `client-enabled` are the MCP client's (13.12).
+- `call-timeout-seconds` and `client-enabled` are the MCP client's (13.12).
 - `turn-minutes` and `turn-replies` bound a remote chat member's turn ([Remote chat members](#remote-chat-members)), read
   on each call.
 
@@ -208,6 +208,11 @@ Every result has `resultType` and `_meta["io.modelcontextprotocol/serverInfo"]`.
   `describe_tools` and `run_tool` are listed instead, as the drawer has them;
 - `annotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`) from the class, and `_meta["org.moqui/classification"]`.
 
+The framework seeds one such service for both surfaces, `screen_help` (`org.moqui.ui.ShellServices.get#ScreenHelp`): the help
+pages people read on a screen, by its path, as this server's own text, for a screen the caller may open. Each page is rendered
+through the screen's own `screenDoc` transition as the caller, fenced, and its grant does not pass on to that render, so a screen
+the caller may not open answers `found` false.
+
 `artifact` and `check` take a `project`: the absolute directory, on the server's machine, of another Moqui project,
 whose artifacts they answer about instead of the server's own runtime (the same parameter is on the `DevToolsServices`
 artifact services, and `moqui check`, `refs` and `lsp` send it with `--server URL --project DIR`). Its layout is told
@@ -365,7 +370,8 @@ panel beside a tool's answer: an HTML page it frames in a sandbox and talks to o
   `{ok, tool, result}` with `tool` its MCP name, when it is within `max-result-bytes`; `screen`'s page, below). Every
   result keeps its text, for the model and for every other client.
 - Which tool has a panel is its exposure's `uiResourceUri` (System › LLM › Tools, **MCP App Panel**). The seed gives
-  `report_run_query` the report chart. A panel goes only on a tool that reads (its Refresh calls the tool again), and
+  `report_run_query` the report chart, and BOSS its `insights_operations_query`, whose answer carries its rows again as one
+  frame. A panel goes only on a tool that reads (its Refresh calls the tool again), and
   only one this server serves: either refused when saved, and a row that names one anyway is listed without it.
   `screen` has the record card of its own.
 - A panel is a `ui://moqui/<name>` resource of `text/html;profile=mcp-app`, read by `resources/read` (`ttlMs` of
@@ -521,10 +527,10 @@ The code is `crates/moqui-llm/src/mcp/client.rs` (the client), `crates/moqui-llm
   link: the remote's owner approves there, then Done here runs the call once.
 - **Addresses and credentials**: as for remote agents in [A2A](A2A.md#delegating-to-remote-agents): admin URLs only,
   https and no internal address unless `allowPrivateNetwork` (and http only to an internal host), internal addresses refused at connect time, no redirects,
-  the row's `timeoutSeconds` (else `call-timeout`); `authJson` encrypted and never shown. With `perUserAuth` each user
+  the row's `timeoutSeconds` (else `call-timeout-seconds`); `authJson` encrypted and never shown. With `perUserAuth` each user
   calls with their own token (`AgentMcpUserToken.tokenJson`, the same shapes), and a user without one gets no tools of
   that server.
-- **Conf**: `<mcp client-enabled="true" call-timeout="60" tools-ttl-ms="300000" max-result-bytes="1000000"/>`.
+- **Conf**: `<mcp client-enabled="true" call-timeout-seconds="60" tools-ttl-ms="300000" max-result-bytes="1000000"/>`.
 
 Tested in `crates/moqui-llm/src/tools/remote_tests.rs` against fixture servers on loopback (a 2026-07-28 server, a
 legacy one with sessions and event streams, the fence and sim refusals, the SSRF limits) and in

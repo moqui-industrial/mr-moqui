@@ -39,7 +39,8 @@
 // - **Sampling.** `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty` and `repetition_penalty`, each a call
 //   option or a setting; the defaults are the model card's: thinking 1.0, 20, 0.95, 0, 0, 1; without thinking 0.7,
 //   20, 0.8, 0, 1.5, 1. With the block, the drafts are kept by speculative sampling, so the reply follows the main
-//   model's distribution. While a tool call's or a schema's grammar holds the reply, a token at a time, no drafts.
+//   model's distribution. While a tool call's or a schema's grammar holds the reply, and in the thought before
+//   a schema's, a token at a time, no drafts.
 // - **The cache between turns.** A call's conversation (its key, `cache`) is kept after it: the whole of it, with a
 //   snapshot where the messages end (before the generation prompt), where a next turn's prompt starts when the template
 //   renders the reply otherwise (Qwen's drops the reasoning of earlier turns). A call of the same key goes on from the
@@ -73,9 +74,10 @@
 //   one call. A call runs on a context of its own: one running is not parked for another.
 // - **Several conversations.** `contexts` conversations stay on the device (each context's caches are allocated at
 //   load); a call for another takes the place of the one used longest ago, which is parked in RAM (its states, and its
-//   caches as far as it goes) and resumed into a free place when its key comes again. `parked_mb` (8192) bounds the
-//   RAM the parked ones take; past it the one used longest ago goes (its next call starts from the beginning). 0 parks
-//   none, and no opening.
+//   caches as far as it goes) and resumed into a free place when its key comes again. `parked_mb` (the engine gives
+//   a catalog model the server's `ml@parked-mb`, 8192, unless its entry sets one) bounds the RAM the parked ones
+//   take; past it the one used longest ago goes (its next call starts from the beginning). 0 parks none, and no
+//   opening.
 //
 // The result has chat.js's fields, and `mtp`: `{steps, drafted, accepted}` of the block over the call; its timings
 // add `park_ms` and `resume_ms` where it parked another conversation or resumed its own (or an opening), and `prefix_ms`
@@ -274,6 +276,7 @@ function park(model, conv, t) {
         free(conv.base)
     }
     t.park_ms = (t.park_ms || 0) + Date.now() - started
+    ec.logger.debug(`qwen4: parked a conversation of ${ran(live)} tokens in ${Date.now() - started} ms`)
     const shared = base && base.shares_caches(live)
     const bytes = live.bytes + live.cache_bytes + (base ? base.bytes + (shared ? 0 : base.cache_bytes) : 0)
     conv.slot = -1
@@ -484,6 +487,7 @@ function take_context(model, job, scope, ids, images, t) {
         const started = Date.now()
         ctx = ctx.resume(model.slots[slot].root)
         t.resume_ms = Date.now() - started
+        ec.logger.debug(`qwen4: resumed a conversation of ${ran(ctx)} tokens in ${t.resume_ms} ms`)
     } else if (ctx === conv.base) {
         free(conv.live)
     }
@@ -701,6 +705,9 @@ function step(model, jobs) {
     }
 }
 
+// Whether a call is taken a token at a time: a grammar holds its reply, or will once its thought ends.
+const one_by_one = j => !!j.r.grammar || j.r.schema_waits
+
 function stepped(model, jobs) {
     if (jobs.length > 1) for (const j of jobs) j.together = true
     const outs = new Map()
@@ -728,7 +735,7 @@ function stepped(model, jobs) {
     }
     see(model, jobs)
     // the calls in their prompts go with the free ones: the model's step runs a piece of theirs with the others' tokens
-    const free_ones = jobs.filter(j => !j.done && j.ctx && !j.next && (j.prompting || !j.r.grammar))
+    const free_ones = jobs.filter(j => !j.done && j.ctx && !j.next && (j.prompting || !one_by_one(j)))
     if (free_ones.length) {
         const got = model.q.step(
             free_ones.map(j => j.ctx),
@@ -737,11 +744,11 @@ function stepped(model, jobs) {
         free_ones.forEach((j, i) => outs.set(j, got[i]))
     }
     for (const j of jobs) {
-        if (j.done || j.prompting || !j.r.grammar) continue
+        if (j.done || j.prompting || !one_by_one(j)) continue
         if (!j.sampler) j.sampler = new ec.ml.Sampler(j.seed)
         const id = ec.ml.scope(() => {
             const logits = j.ctx.logits()
-            return j.sampler.sample(j.r.grammar.mask(logits), Object.assign({history: j.r.generated}, j.sampling))
+            return j.sampler.sample(j.r.grammar ? j.r.grammar.mask(logits) : logits, Object.assign({history: j.r.generated}, j.sampling))
         })
         j.ctx.accept(id)
         outs.set(j, [id])

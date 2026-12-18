@@ -35,6 +35,7 @@ pub mod docker;
 pub mod env;
 pub mod error;
 pub mod etl;
+pub mod form_defaults;
 pub mod format;
 pub mod fs_link;
 pub mod geo;
@@ -54,6 +55,7 @@ pub mod object;
 pub mod pim;
 pub mod pmtiles;
 pub mod private_fs;
+pub mod proposal;
 pub mod reconnect;
 pub mod remote_login;
 pub mod resource;
@@ -72,6 +74,7 @@ pub mod test_budget;
 #[cfg(feature = "pin")]
 pub mod tls_pin;
 pub mod vfs;
+pub mod visible;
 pub mod write_root;
 pub mod xml_edit;
 

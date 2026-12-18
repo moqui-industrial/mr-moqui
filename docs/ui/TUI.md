@@ -406,9 +406,10 @@ picker the arrows move a day or a week, PgUp and PgDn a month, Home is today and
 
 A drop-down with no value takes its first choice as the browser's does: one that may not be empty (no `allow-empty`), is
 not multiple and whose first choice has a value, from its own options as the screen comes, and a dynamic one from the
-options it loads (a `required-manual-select` takes it only when it has one choice, and does not submit on select). The
-value is where the screen starts, not an edit. A dynamic drop-down that depends on another field loads its options as the
-screen comes, as the browser's `options-load-init` does: one with no value, so it takes its first, and one whose value the
+options it loads (a `required-manual-select` takes it only when it has one choice, and does not submit on select). A
+search drop-down (`server-search`) takes none: opening it, or typing and leaving, chooses nothing, as in the browser
+(Big-Reviews1 4.4). The value is where the screen starts, not an edit. A dynamic drop-down that depends on another
+field loads its options as the screen comes, as the browser's `options-load-init` does: one with no value, so it takes its first, and one whose value the
 render could not label (a search asking for the value as its term), so the label shows before anything is searched.
 
 A `date-period` field is a period choice, then from and thru. The choice lists the common periods by the range each
@@ -464,6 +465,10 @@ on open and its moves are not in the terminal yet). `v` goes to the next view.
 A `status-bar` is a row of its stages and a link per transition the user may take, each posting the new status after a
 confirmation; the stages, the current status's text, the links and their confirmations take the bar's `labels` (an
 app's titles by status id, as a board's `column-labels` are) where it names the status, else its description.
+
+A `status-chip` is its text in bold, drawn in its color: a text node's `tone` (`positive`, `warning`, `negative`, `info`,
+`primary`) in that role of the theme, a grey one muted, a color the theme has no role for as plain text; in a list cell
+it is not bold. A terminal older than the `tone` draws the text plain.
 
 An `editor-type="md"` text area shows its Markdown source styled as it is typed: headings and links in the primary
 color, bold and italic, code in the info color, and the markers (`#`, `**`, backticks, a link's brackets and url, list
@@ -864,9 +869,18 @@ confirmation holds. A paste goes into the composer (and the F4 prompt) and is to
 **A screen's tools** (docs/ai/Assist.md "Screen tools"; `assist/tool.rs`). The card says which document the agent asks to change
 in the conversation, who sees it, whether the page is another than the one shown, each value and where it comes from, the page, and what the tool
 says it would change. Enter opens it in a box; when it has no room for all, PgUp, PgDn and the arrows scroll it (Tab goes to
-the next button), and nothing is approved before all of it was shown. Under a step that can be
+the next button), and nothing is approved before all of it was shown. An Enter that is held or pressed twice decides
+nothing, on any approval, and Details opens on Reject. Under a step that can be
 undone is `/back takes it back`: on a Yes it undoes the last such call, as a decision. `/grants` lists the documents that
 change without asking and, on a Yes, ends that for all of them.
+
+**The workers of an agent** (docs/ai/Assist.md "Workers"; `assist/workers.rs`). One at work, or with an answer that waits for the
+user, is a card: its title and state, the agent, time, tokens and model, and what it does now. On it `o` opens its thread, `s` stops
+it and Enter asks which. Its approval or question is the card under it, and a finished one is a line of the thread. Enter on an answer that
+waits opens it whole in a box, with where it would go, on **Say only that it is done**. **Send it** and **Edit and send** are taken
+only when all of it was shown, and an Enter that is held decides nothing. The edit is a box of several lines begun from the answer,
+with the cursor keys, PgUp and PgDn; Alt+Enter sends it once it was changed. **Open** shows the thread. In a worker's thread,
+which is there to read, Enter in the composer goes back to the conversation it was opened from.
 
 A plan that waits is in the thread as written, with its card under it. Enter reviews it: **Approve, ask for each change** (for
 Assist **Approve, show me each step**), **Approve, auto-approve** where the server offers it, or **Keep planning**, which asks

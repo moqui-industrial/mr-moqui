@@ -15,6 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::card::{rows, whole, SpecRun, Specs};
 use super::{look, Landing, Pair, Tree};
+use crate::container_run::session::Unbuilt;
 use crate::container_run::tree::tests::{git, git_in, Scratch};
 use crate::roots::RootComponent;
 
@@ -135,7 +136,7 @@ fn two_worktrees_land_with_the_trees_that_were_shown() {
     );
     for one in &found {
         let name = &one.pair.into.label;
-        let made = one.make(&git(), &[], "Land it\n\nAll of it").unwrap();
+        let made = one.make(&git(), &[], "Land it\n\nAll of it", true).unwrap();
         assert_eq!(
             land.run(name, &["log", "-1", "--format=%H %P %T %s"]),
             format!("{made} {} {} {} Land it", one.head, one.branch_head, one.tree)
@@ -227,7 +228,7 @@ fn the_users_files_are_never_in_the_way_unseen() {
     assert_eq!(shown.files.len(), 6);
     // the same file made once the landing was worked out, which git finds in its way then
     let late = |path: &str, text: &str| {
-        let not = shown.make(&git(), &[], "Land").unwrap_err();
+        let not = shown.make(&git(), &[], "Land", true).unwrap_err();
         assert!(not.why.contains(path), "{not:?}");
         assert_eq!(land.read(&format!("shop/{path}")), text);
         assert_eq!(land.run("shop", &["rev-parse", "HEAD"]), shown.head);
@@ -262,7 +263,7 @@ fn the_users_files_are_never_in_the_way_unseen() {
     land.write("shop/component.xml", "mine\n");
     let found = land.look(&["shop"]).remove(0);
     assert_eq!(found.others, ["component.xml", "docs/b.md", "docs/new.md"]);
-    found.make(&git(), &[], "Land").unwrap();
+    found.make(&git(), &[], "Land", true).unwrap();
     assert_eq!(
         land.run("shop", &["status", "--porcelain"]),
         "M component.xml\nM  docs/b.md\nA  docs/new.md"
@@ -307,7 +308,7 @@ fn a_merge_is_the_one_that_was_shown_or_none() {
         signed: true,
         ..found.clone()
     };
-    let not = signed.make(&git(), &[], "Land").unwrap_err();
+    let not = signed.make(&git(), &[], "Land", true).unwrap_err();
     assert!(not.why.contains("sign") && not.left == Some(Vec::new()), "{not:?}");
     assert_eq!(land.read("shop/seen.txt"), "one\ntwo\nthree\n");
     assert_eq!(head(), start);
@@ -325,7 +326,7 @@ fn a_merge_is_the_one_that_was_shown_or_none() {
         &["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Theirs"],
     );
     let theirs = head();
-    assert!(found.make(&git(), &[], "Land").is_err());
+    assert!(found.make(&git(), &[], "Land", true).is_err());
     assert_eq!(
         (head(), land.read("shop/docs/a.md")),
         (theirs, "one\ntwo\nthree\n".to_string())
@@ -333,15 +334,35 @@ fn a_merge_is_the_one_that_was_shown_or_none() {
     let found = land.look(&["shop"]).remove(0);
     // a commit that the person takes back meanwhile does not come again with the landing
     land.run("shop", &["reset", "-q", "--hard", &start]);
-    let not = found.make(&git(), &[], "Land").unwrap_err();
+    let not = found.make(&git(), &[], "Land", true).unwrap_err();
     assert!(
         not.why.contains("at the commit that was shown") && head() == start,
         "{not:?}"
     );
     let found = land.look(&["shop"]).remove(0);
-    let made = found.make(&git(), &[], "Land").unwrap();
+    let made = found.make(&git(), &[], "Land", true).unwrap();
     assert_eq!((head(), land.read("shop/docs/a.md")), (made, "new\n".to_string()));
     assert!(land.0 .0.join("shop/ran.txt").is_file());
+}
+
+/// What is hidden is counted in all that lands: a part of a change that the card has no room for, and the message too.
+#[test]
+fn the_card_counts_what_is_hidden_where_it_shows_nothing_too() {
+    let land = Land::new("hidden", &["shop"]);
+    land.write(
+        "wt-shop/docs/long.md",
+        &format!("{}end\u{202e}\n", "a line\n".repeat(5000)),
+    );
+    land.commit("wt-shop", "Long");
+    let found = land.look(&["shop"]);
+    let card = |message: &str| whole(&[(&found[0], message)], &Specs::default());
+    let shown = card("Land\u{200b} it");
+    let file = &shown["files"][0];
+    assert!(!file["diff"].as_str().unwrap().contains("U+202E") && file["cut"].is_string());
+    assert_eq!(shown["hidden"]["count"], 2, "{}", shown["hidden"]);
+    let named = shown["hidden"]["names"].as_str().unwrap();
+    assert!(named.contains("U+202E") && named.contains("U+200B"), "{named}");
+    assert_eq!(card("Land it")["hidden"]["count"], 1);
 }
 
 /// The files that decide security come first and then those that run here, each with why, whatever its repository; what cannot
@@ -501,7 +522,7 @@ fn a_long_change_says_what_is_cut() {
     assert!(of("q\t\"\u{fc} b.md").diff.contains("+odd"));
     assert!(of("service").diff.contains("+a file now") && of("service/Things.xml").after.is_none());
     assert!(
-        found.make(&git(), &[], "Land").is_ok(),
+        found.make(&git(), &[], "Land", true).is_ok(),
         "a folder that a file takes the place of"
     );
 }
@@ -518,7 +539,7 @@ fn files_that_git_has_left_are_named() {
     let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
     mode(0o555);
     let written = std::fs::write(folder.join("as-root"), "").is_ok();
-    let made = found.make(&git(), &[], "Land");
+    let made = found.make(&git(), &[], "Land", true);
     mode(0o755);
     if written {
         return; // a user whom no permission holds
@@ -620,6 +641,8 @@ fn a_mark_is_of_what_a_file_does() {
     land.write("wt-shop/data/Mixed.xml", &words.replace("\"1\"", "\"2\""));
     land.write("wt-shop/data/Rows.xml", &words.replace("\"A\"", "\"B\""));
     land.write("wt-shop/.npmrc", "registry=http://example.com\n");
+    // what cargo runs, for the user too once it is in the main tree
+    land.write("wt-shop/.cargo/config.toml", "[build]\nrustc-wrapper = \"./x\"\n");
     let grants = [
         "data/test/Grant.xml",
         "runtime/components/test/x/data/Grant.xml",
@@ -646,6 +669,7 @@ fn a_mark_is_of_what_a_file_does() {
         (mark("data/Rows.xml"), mark(".npmrc")),
         (Some("decides"), Some("decides"))
     );
+    assert_eq!(mark(".cargo/config.toml"), Some("decides"));
 }
 
 /// A submodule's new commit is a change whatever the repository says to ignore, and so is a file whose name no argument can have.
@@ -721,4 +745,52 @@ fn a_run_is_of_what_its_tree_had() {
         super::held_in(&found, &[]),
         (false, vec!["shop".to_string(), "stock".to_string()])
     );
+}
+
+/// A pass on a `moqui` that the agent built is its word, as its commands could put anything there: it is no run that the card
+/// counts or shows as passed, and the note on Rust code stays. A failure counts whatever ran it.
+#[test]
+fn a_pass_on_the_agents_moqui_is_not_counted() {
+    let run = |agents_moqui, passed| SpecRun {
+        component: "shop".into(),
+        specs: "Cart".into(),
+        result: if passed { "3 passed" } else { "1 failed" }.into(),
+        passed,
+        agents_moqui,
+        ..SpecRun::default()
+    };
+    let of = |runs: &[(bool, bool)]| Specs {
+        runs: runs.iter().map(|(agents, passed)| run(*agents, *passed)).collect(),
+        notes: vec!["One thing".into()],
+    };
+    let claim = "Not counted: shop Cart: 3 passed, on a moqui the agent built, which its commands could change";
+    let card = whole(&[], &of(&[(true, true)]));
+    assert_eq!(card["specs"]["counts"], "none");
+    assert_eq!(card["specs"]["runs"], serde_json::json!([]));
+    assert_eq!(card["specs"]["notes"], serde_json::json!([claim, "One thing"]));
+    let told = rows(&[], &of(&[(true, true)]));
+    assert!(
+        told.iter().all(|row| !row.proposed.contains("passed: shop")),
+        "{told:?}"
+    );
+    assert!(told.iter().any(|row| row.proposed.contains(claim)), "{told:?}");
+    let mut reviewed = of(&[(false, true)]);
+    reviewed.runs[0].worker = "dev-review".into();
+    let line = whole(&[], &reviewed)["specs"]["runs"][0]["line"].to_string();
+    assert_eq!(line, "\"shop Cart: 3 passed, run by the worker dev-review\"");
+    let card = whole(&[], &of(&[(true, false), (false, true), (true, true)]));
+    assert_eq!(card["specs"]["counts"], "2 runs, 1 FAILED");
+    assert_eq!(card["specs"]["runs"].as_array().unwrap().len(), 2);
+
+    let rust = Unbuilt { changed: 2, later: 0 };
+    let note = |runs: &[(bool, bool)]| of(runs).old_moqui(rust).unwrap();
+    assert!(note(&[(false, true)]).contains("ran on the server's moqui, built before that"));
+    for runs in [&[(true, true)][..], &[(true, true), (false, true)]] {
+        let note = note(runs);
+        assert!(
+            note.contains("changes 2 files") && note.contains("proves nothing"),
+            "{note}"
+        );
+    }
+    assert_eq!(of(&[(true, true)]).old_moqui(Unbuilt::default()), None);
 }

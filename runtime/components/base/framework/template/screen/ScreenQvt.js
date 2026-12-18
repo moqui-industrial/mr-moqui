@@ -65,6 +65,12 @@
         names.forEach((name) => { if (attrs && attrs[name] !== undefined) out[name] = attrs[name]; });
         return out;
     };
+    // A field's attributes for the runtime, with its column's alignment as the macros resolve it (S.columnAlign), so a widget
+    // reads the same align as the column's head and cells; with the old answers that is the written one.
+    const fieldAttrs = (field) => {
+        const align = S.columnAlign(field);
+        return align && align !== attr(field, "align") ? Object.assign({}, field.attrs, { align }) : field.attrs || {};
+    };
     // A widget literal is made once for its unit (S.hoist), so a form-list row passes the same object to every call.
     const wlit = (node, withChildren) => S.hoist(wlitText(node, withChildren));
     const wlitText = (node, withChildren) => {
@@ -79,7 +85,7 @@
             // the field's require-when and visible-when, which a widget's required prop reads
             const whens = (sub.children || []).filter((kid) => kid.name === "require-when" || kid.name === "visible-when");
             const whenLit = whens.some((kid) => kid.name === "require-when") ? `,"children":[${whens.map(childLit).join(",")}]` : "";
-            parts.push(`"parent":{"name":${lit(sub.name)},"attrs":${JSON.stringify(sub.attrs || {})}${whenLit},"parent":{"name":"field","attrs":${JSON.stringify(field.attrs || {})}${formLit}}}`);
+            parts.push(`"parent":{"name":${lit(sub.name)},"attrs":${JSON.stringify(sub.attrs || {})}${whenLit},"parent":{"name":"field","attrs":${JSON.stringify(fieldAttrs(field))}${formLit}}}`);
         }
         return `{${parts.join(",")}}`;
     };
@@ -87,7 +93,7 @@
     const fieldLitOf = (field) => {
         const form = field.parent;
         const formLit = form ? `,"parent":{"name":${lit(form.name)},"attrs":${JSON.stringify(pick(form.attrs, ["name", "map"]))}}` : "";
-        return S.hoist(`{"name":"field","attrs":${JSON.stringify(field.attrs || {})}${formLit}}`);
+        return S.hoist(`{"name":"field","attrs":${JSON.stringify(fieldAttrs(field))}${formLit}}`);
     };
 
     const titleCode = (sub) => {
@@ -104,8 +110,9 @@
     };
 
     // The runtime. Its source is run once for each script engine, and every unit reads it as $v.
-    // parseOrder is ScreenSupport's, given to the runtime as source (the runtime is run from its own source).
-    const runtimeFunction = function (parseOrder) {
+    // parseOrder is ScreenSupport's, given to the runtime as source (the runtime is run from its own source), and so is $F,
+    // the form defaults in force (S.formDefaults).
+    const runtimeFunction = function (parseOrder, $F) {
         "use strict";
 
         const ENT = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
@@ -633,7 +640,8 @@
                     : (sri.getFieldTransitionValue(at(n, "ac-transition"), n, value, "label", false) || value);
                 w("<m-drop-down" + A(Object.assign({
                     name, id, label: label(n), form: owner(), disable: st.disabled || null, "allow-empty": true, "server-search": true,
-                    "server-min-length": at(n, "ac-min-length") || null, "server-delay": at(n, "ac-delay") || null, combo: at(n, "ac-use-actual") === "true" ? true : null,
+                    // ac-min-length unset is 1, as the XSD, html and tui have it; the browser's own default is the dynamic-options rule
+                    ":server-min-length": /^\s*\d+\s*$/.test(at(n, "ac-min-length")) ? at(n, "ac-min-length").trim() : "1", "server-delay": at(n, "ac-delay") || null, combo: at(n, "ac-use-actual") === "true" ? true : null,
                     "options-url": remoteInfo.url, "options-method": remoteInfo.method, ":options-parameters": js_(remoteInfo.params), ":depends-on": js_(remoteInfo.dependsOn),
                     "depends-optional": at(n, "depends-optional") === "true" ? true : null, tooltip: tip(n),
                     ":options": value ? js_([{ value, label: initialText || value }]) : "[]", "options-load-init": value ? true : null
@@ -850,7 +858,7 @@
             const id = fid(n);
             const name = fnm(n);
             const multiple = xn(at(n, "allow-multiple")) === "true";
-            const allowEmpty = xn(at(n, "allow-empty")) === "true";
+            const allowEmpty = $F.allowEmpty(xn(at(n, "allow-empty")), !!n.parent && n.parent.name === "header-field");
             const dyn = first(n, "dynamic-options");
             const options = sri.getFieldOptions(n);
             let current = sri.getFieldValuePlainString(fieldOf(n), "");
@@ -881,11 +889,14 @@
             };
             if (dyn) {
                 const remoteInfo = remote(dyn, at(dyn, "transition"));
+                const serverSearch = $F.serverSearch(at(dyn, "server-search"));
                 Object.assign(attrs, {
                     "options-url": remoteInfo.url, "options-method": remoteInfo.method, "value-field": at(dyn, "value-field") || "value", "label-field": at(dyn, "label-field") || "label",
                     "depends-optional": at(dyn, "depends-optional") === "true" ? true : null, ":depends-on": js_(remoteInfo.dependsOn),
-                    ":options-parameters": js_(remoteInfo.params), "server-search": at(dyn, "server-search") === "true" ? true : null,
-                    ":server-delay": at(dyn, "delay") || null, ":server-min-length": at(dyn, "min-length") || null,
+                    ":options-parameters": js_(remoteInfo.params), "server-search": serverSearch || null,
+                    ":server-delay": at(dyn, "delay") || null,
+                    // with the new answers the resolved length, always (min-length unset is 0, as the browser's own default); with the old, as written
+                    ":server-min-length": $F.v2 && serverSearch ? String($F.minLength(at(dyn, "min-length"))) : at(dyn, "min-length") || null,
                     // A single dependency still needs its initial options before form validation.
                     "options-load-init": remoteInfo.hasDepends || (dyn.children || []).length > 1 || undefined
                 });
@@ -950,6 +961,7 @@
                 const field = fieldOf(n);
                 const sub = n.parent;
                 const alsoHidden = at(n, "also-hidden");
+                // the column's, which the field literal carries (fieldAttrs)
                 const align = at(field, "align");
                 const titled = [sub, first(field, "header-field"), first(field, "default-field")]
                     .some((holder) => holder && holder.attrs && String(holder.attrs.title ?? "").indexOf("${") >= 0);
@@ -1536,8 +1548,9 @@
             const listName = at(n, "list");
             const count = ctx(listName + "Count");
             const maxIndex = ctx(listName + "PageMaxIndex");
-            return at(n, "paginate") !== "false" && count !== "" && count > 0 &&
-                (!at(n, "paginate-always-show") || at(n, "paginate-always-show") === "true" || maxIndex > 0);
+            // paginate and paginate-always-show expanded, as in every renderer (Big-Reviews1 4.5)
+            const alwaysShow = xn(at(n, "paginate-always-show"));
+            return xn(at(n, "paginate")) !== "false" && count !== "" && count > 0 && (!alwaysShow || alwaysShow === "true" || maxIndex > 0);
         };
 
         // The page tools of a list, right-aligned in a row: the page size menu, the jump to a page and the page buttons. The nav row above
@@ -1832,10 +1845,10 @@
             st.formName = at(n, "name");
             const skipStart = at(n, "skip-start") === "true";
             const skipEnd = at(n, "skip-end") === "true";
-            const skipForm = at(n, "skip-form") === "true";
+            const skipForm = $F.skipForm(at(n, "skip-form"), !!at(n, "transition"));
             const skipHeader = !skipStart && at(n, "skip-header") === "true";
             const needHeaderForm = !skipHeader && cfg.headerForm;
-            cfg.headerDialog = needHeaderForm && at(n, "header-dialog") === "true";
+            cfg.headerDialog = needHeaderForm && $F.headerDialog(at(n, "header-dialog"));
             const multi = !skipForm && at(n, "multi") === "true";
             cfg.savedFinds = at(n, "saved-finds") === "true" && !sri.buildUrl("formSaveFind").getDisableLink();
             cfg.selectColumns = at(n, "select-columns") === "true" && !sri.buildUrl("formSelectColumns").getDisableLink();
@@ -2111,7 +2124,7 @@
             const type = n.name;
             const name = fnm(n);
             // Java's widgetTextValue took display and display-entity out of this list, so the summary shows their values.
-            if (["hidden", "ignored", "password", "reset", "submit", "text-area", "link", "label"].indexOf(type) >= 0) return "";
+            if (["hidden", "ignored", "password", "reset", "submit", "text-area", "link", "label", "status-chip"].indexOf(type) >= 0) return "";
             if (type === "display") {
                 // the field's value (not the display's text), or the label a dynamic-transition gives it
                 const value = sri.getFieldValueString(n);
@@ -2559,6 +2572,18 @@
             w("</m-nav-card>\n");
         };
 
+        // A status-chip (Big-Reviews1 5.1): a q-chip, tonal in its color, dense unless its size is md, with the status id as
+        // data-status, the icon (an icon name, never an img: or svguse: url) and the tooltip; c is what S.statusChipFn gave, its text encoded here and its color a checked name.
+        const statusChip = (n, c) => {
+            const icon = xn(at(n, "icon"));
+            const tooltip = at(n, "tooltip") ? x(at(n, "tooltip")) : "";
+            w("<q-chip" + A({
+                id: nodeId(n) || null, dense: at(n, "size") !== "md" || null, square: true,
+                class: cls("q-ma-none m-tonal text-" + c.color, xn(at(n, "style")) || null), "data-status": c.statusId || null,
+                icon: /^[a-z0-9_-]+$/.test(icon || "") ? icon : null
+            }) + ">" + t(c.text) + tooltipTag(tooltip && tooltip !== "null" ? tooltip : "") + "</q-chip>");
+        };
+
         // The key a box's open or closed state is remembered by in the browser (moqui.boxMemory): the screen that holds the box,
         // the one rendering now and not the leaf, so a record header's box is remembered across the record's subscreens; a short
         // hash of its location, which the page need not see.
@@ -2579,13 +2604,13 @@
             accordion: (id, active) => { st.accordion = id; st.accIndex = 0; st.accActive = active; },
             endAccordion: () => { st.accordion = ""; },
             quasarColor, icon, iconTag, tooltipTag, tonal, btnKind, js: js_, screenContext, numberCard, navCardOpen, navCardClose, chatter, recordFiles, splitOpen, htmlView, statusBar,
-            markdownView,
+            statusChip, markdownView,
             codeView
         };
         Object.defineProperty(globalThis, "$mqQvt", { value: h, configurable: true });
     };
 
-    const runtime = "(" + runtimeFunction.toString() + ")(" + S.parseOrder.toString() + ");";
+    const runtime = "(" + runtimeFunction.toString() + ")(" + S.parseOrder.toString() + ", " + S.formDefaultsSource() + ");";
     // a unit keeps the render state of the unit around it and gives it back when it ends (enter and leave above)
     const prelude = "const $v = globalThis.$mqQvt;\n$v.enter($depth);\ntry {\n";
     const epilogue = "} finally {\n$v.leave($depth);\n}\n";
@@ -2777,7 +2802,7 @@
         const isSubmit = !!child(sub, "submit");
         const isHidden = !!child(sub, "hidden");
         const style = attr(sub, "container-style");
-        const align = attr(field, "align");
+        const align = S.columnAlign(field);
         // the list's row-open-field: its cell is marked, so Enter on the row follows its link (moqui.listKeys)
         const list = field.parent;
         const openArg = list && list.name === "form-list" && attr(list, "row-open-field") && attr(list, "row-open-field") === attr(field, "name")
@@ -2811,7 +2836,7 @@
         if (child(sub, "hidden") || child(sub, "ignored")) return null;
         const hide = attr(field, "hide");
         const body = js`
-            $v.rowCellOpen("", ${lit(attr(field, "align"))}, false);
+            $v.rowCellOpen("", ${lit(S.columnAlign(field))}, false);
             sri.pushContext();
             try {
                 ${setCode(sub)}
@@ -2864,7 +2889,7 @@
         return js`
             {
                 "name": ${lit(attr(field, "name"))},
-                "align": ${lit(attr(field, "align"))},
+                "align": ${lit(S.columnAlign(field))},
                 "headerStyle": ${noL10n(headerField ? attr(headerField, "container-style") : "")},
                 "orderBy": ${lit(orderBy)},
                 "sub": ${attr(field, "aggregate") === "sub-list"},
@@ -3199,15 +3224,17 @@
     const sectionIterateMacro = stmt((node) => {
         const name = attr(node, "name");
         const code = aiOffWrap(node, "section", `sri.renderSection(${lit(name)});\n`);
-        if (attr(node, "paginate") !== "true") return code;
-        return `$v.sectionPaginate(${lit(attr(node, "list"))});\n${code}`;
+        const paginate = S.attrFlag(node, "paginate", false);
+        if (paginate === "false") return code;
+        const bar = `$v.sectionPaginate(${lit(attr(node, "list"))});\n`;
+        return (paginate === "true" ? bar : `if (${paginate}) ${bar}`) + code;
     });
     const sectionMacro = stmt((node) => aiOffWrap(node, "section", `sri.renderSection(${lit(attr(node, "name"))});`));
 
     const sectionIncludeMacro = stmt((node) => js`
         {
             const $included = sri.getSectionIncludedNode(${bareLit(node)});
-            if ($included.attrs.paginate === "true") $v.sectionPaginate($included.attrs.list);
+            if (String(ec.resource.expandNoL10n($included.attrs.paginate || "")) === "true") $v.sectionPaginate($included.attrs.list);
             sri.renderSectionInclude(${bareLit(node)});
         }
     `);
@@ -3261,6 +3288,8 @@
         "dashboard": dashboardMacro,
         "number-card": widget("numberCard", false),
         "nav-card": navCardMacro,
+        // status-chip: the chip's text and color worked out here, the q-chip written by the runtime (a buffered row's writer)
+        "status-chip": stmt((node) => S.statusChipCode(node, `$v.statusChip(${wlit(node, false)}, $chip);`)),
         "chatter": widget("chatter", false),
         "record-files": widget("recordFiles", false),
         "html-view": widget("htmlView", false),

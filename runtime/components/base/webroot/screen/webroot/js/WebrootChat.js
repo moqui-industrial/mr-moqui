@@ -23,7 +23,7 @@
     "use strict";
 
     const moqui = root.moqui;
-    const L = (text) => (moqui.l10n && moqui.l10n.localize ? moqui.l10n.localize(text) : text);
+    const L = (text) => moqui.t(text);
     const reactive = (obj) => (root.Vue && root.Vue.reactive ? root.Vue.reactive(obj) : obj);
 
     // A presence as the dot draws it: online, away, dnd or offline; invisible is offline (to others and on one's own dot).
@@ -154,7 +154,7 @@
             assistApprove: "Approve", assistReject: "Reject", assistFeedback: "What should the agent do instead?", assistViewRun: "View run",
             assistSendAnswer: "Send", assistAnswerInAssist: "This question picks a record: answer it in Assist.",
             assistWaitingFor: "Waiting for {0}", assistAskedBy: "Asked by {0}", assistDecidedBy: "{0} by {1}", assistNoDecide: "This could not be decided",
-            assistApproveInAssist: "The whole of it, and Approve, are in Assist.", assistApprovesInAssist: "{0} approves this in Assist", assistOpen: "Open in Assist",
+            assistApproveInAssist: "The whole of it, and Approve, are in Assist.", assistApprovesInAssist: "{0} approves this in Assist", assistOpen: "Open in Assist", hiddenOne: "1 hidden character in this", hiddenMany: "{0} hidden characters in this",
             assistModeratorsDecide: "A moderator of the room decides this", assistPictures: "Pictures it was given: {0}", assistSharedScreen: "{0}'s shared screen",
             assistStates: { pending: "Waiting", approved: "Approved", rejected: "Rejected", executed: "Done", executing: "Running", failed: "Failed",
                 expired: "Expired", conflict: "Changed meanwhile", handedOff: "Handed to the screen", answered: "Answered", done: "Done" } },
@@ -319,8 +319,10 @@
             const formHere = card.kind === "question" && !!card.hasFields && fields.length > 0 && !fields.some((field) => field.type === "record");
             return {
                 kind: card.kind, state, pending, stateLabel, mine,
-                itemId: card.itemId || null, runId: card.runId || null, conversationId: card.conversationId || null,
+                itemId: card.itemId || null, taskId: card.taskId || null, runId: card.runId || null, conversationId: card.conversationId || null,
                 title: card.title || "", summary: card.summary || "",
+                // how many characters nobody sees are in what is approved, and which (the server puts a mark in the place of each)
+                hidden: card.hidden ? fill(card.hidden.count === 1 ? text.hiddenOne : text.hiddenMany, card.hidden.count) + ": " + card.hidden.names : "",
                 rows: Array.isArray(card.rows) ? card.rows.map((row) => Object.assign({ label: row.label || row.field || "", current: row.current ?? "", proposed: row.proposed ?? "" },
                     row.origin === "failed" ? { failed: true } : null)) : [],
                 options: Array.isArray(card.options) ? card.options.map((option) => (moqui.isPlainObject(option) ? option.label : String(option))).filter((label) => label) : [],
@@ -338,7 +340,9 @@
                 // the room's pictures the agent was given for this answer, for everyone in the room
                 pictures: Array.isArray(card.pictures) && card.pictures.length ? fill(text.assistPictures,
                     card.pictures.map((one) => (one.screen ? fill(text.assistSharedScreen, one.name) : String(one.name || ""))).join(", ")) : "",
-                waiting: card.kind === "question" && pending && !mine && requester ? fill(text.assistWaitingFor, requester) : "",
+                // what an agent's worker waits for the requester with: what it is, and the decision, are in Assist alone
+                openInAssist: card.kind === "waiting" && pending && mine && !!card.conversationId,
+                waiting: (card.kind === "question" || card.kind === "waiting") && pending && !mine && requester ? fill(text.assistWaitingFor, requester) : "",
                 decided: !pending && card.kind !== "reply" ? (decidedBy ? fill(text.assistDecidedBy, stateLabel, decidedBy) : stateLabel) : ""
             };
         },
@@ -891,7 +895,7 @@
             const shown = chat.notification(done.event, done.chatRoomId, { me: chat.me, levels: chat.state.levels, quiet: chat.quiet(), seen,
                 defaultLevel: chat.levelOf(prefs.CHAT_NOTIFY_DEFAULT, false), roomNames: chat.state.roomNames,
                 preview: prefs.CHAT_NOTIFY_PREVIEW !== "N" && done.event.expireDate == null, appRoot: moqui.call && moqui.call.appRoot ? moqui.call.appRoot() : null,
-                localize: (text) => (moqui.l10n && moqui.l10n.localize ? moqui.l10n.localize(text) : text) });
+                localize: (text) => moqui.t(text) });
             if (!shown) return;
             chat.notifiedRooms[done.chatRoomId] = true;
             // the catch-up after a restart counts this one as shown
@@ -909,7 +913,7 @@
             const host = chat.notifyHost();
             if (!host || host.pushDelivers || chat.quiet()) return;
             const shown = chat.readShown(host);
-            const tr = (text) => (moqui.l10n && moqui.l10n.localize ? moqui.l10n.localize(text) : text);
+            const tr = (text) => moqui.t(text);
             const appRoot = moqui.call && moqui.call.appRoot ? moqui.call.appRoot() : "/qapps/BasicComms";
             const missed = chat.missed(roomCounts, shown);
             const names = chat.state.roomNames || {};
@@ -1492,7 +1496,7 @@
     // Dates are in the user's zone and language (moqui.l10n, read when called: a test runs this file without it), and
     // compare calendar days, so the boundaries hold through daylight saving changes (COM-UI-007; Comms-Messaging §2.2).
     const l10n = () => moqui.l10n;
-    const tr = (text) => (moqui.l10n && moqui.l10n.localize ? moqui.l10n.localize(text) : text);
+    const tr = (text) => moqui.t(text);
     const fillIn = (text, values) => String(text).replace(/\{(\w+)\}/g, (match, key) => (values[key] == null ? "" : String(values[key])));
     Object.assign(chat, {
         // a room's type icon (people for a private room: a lock means end-to-end encrypted only, COM-UI-001); a record room
@@ -3360,6 +3364,8 @@
             viewRun() {
                 const assist = root.moqui && root.moqui.assist;
                 if (!assist || !this.card || !this.card.conversationId) return;
+                // what an agent's worker waits with: at the card of its task
+                if (this.card.taskId && assist.workers) { assist.workers.openAt(this.card.conversationId, this.card.taskId); return; }
                 assist.openDrawer();
                 assist.load(this.card.conversationId);
             }
@@ -3368,6 +3374,7 @@
             '<div v-if="card && card.kind !== \'reply\'" class="m-assist-card" :class="\'m-assist-\' + card.kind + \' m-assist-state-\' + card.state">' +
                 '<div class="m-assist-card-title text-weight-medium">{{card.title}} <span class="m-assist-card-state text-caption">{{card.stateLabel}}</span></div>' +
                 '<div v-if="card.summary" class="m-assist-card-summary">{{card.summary}}</div>' +
+                '<div v-if="card.hidden" class="text-caption text-warning" data-assist-hidden>{{card.hidden}}</div>' +
                 '<table v-if="card.rows.length" class="m-assist-card-rows"><tr v-for="row in card.rows" :key="row.label" :class="row.failed ? \'text-negative\' : null">' +
                     '<th>{{row.label}}</th><td class="m-assist-current">{{row.current}}</td><td><template v-if="row.current !== \'\'">→</template></td><td class="m-assist-proposed">{{row.proposed}}</td></tr></table>' +
                 '<div v-if="card.askedBy" class="m-assist-card-asked text-caption">{{card.askedBy}}</div>' +
@@ -3379,6 +3386,8 @@
                     '<q-btn v-else-if="card.canViewRun" unelevated no-caps dense color="primary" :label="labels.assistOpen" class="m-assist-open" @click="viewRun"></q-btn>' +
                     '<q-btn flat no-caps dense :label="labels.assistReject" :disable="busy" class="m-assist-reject" @click="reject"></q-btn>' +
                 '</div>' +
+                '<div v-if="card.openInAssist" class="m-assist-card-actions">' +
+                    '<q-btn unelevated no-caps dense color="primary" :label="labels.assistOpen" class="m-assist-open" @click="viewRun"></q-btn></div>' +
                 '<div v-if="card.canAnswer" class="m-assist-card-actions">' +
                     '<q-btn v-for="option in card.options" :key="option" outline no-caps dense :label="option" :disable="busy" class="m-assist-option" @click="answer(option)"></q-btn>' +
                 '</div>' +

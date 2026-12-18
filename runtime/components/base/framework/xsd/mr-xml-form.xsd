@@ -487,16 +487,19 @@ along with this software (see the LICENSE.md file). If not, see
         </xs:attribute>
         <xs:attribute name="skip-start" type="boolean" default="false"/>
         <xs:attribute name="skip-end" type="boolean" default="false"/>
-        <xs:attribute name="skip-form" type="boolean" default="false">
+        <xs:attribute name="skip-form" type="boolean">
             <xs:annotation><xs:documentation>Make the output a plain table, not submittable (in HTML don't generate
-                'form' elements). Useful for view-only list forms to minimize output.</xs:documentation></xs:annotation>
+                'form' elements). Useful for view-only list forms to minimize output. Unset, a list with no transition
+                skips the form (its rows would post nowhere) and a list with one draws it; write false for a row form on
+                a list with no transition, and true for none on one with a transition. Moqui Java's unset is false.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="skip-header" type="boolean" default="false">
             <xs:annotation><xs:documentation>Skip the table header element.</xs:documentation></xs:annotation>
         </xs:attribute>
-        <xs:attribute name="header-dialog" type="boolean" default="false">
+        <xs:attribute name="header-dialog" type="boolean" default="true">
             <xs:annotation><xs:documentation>Put header-field widgets in a dialog instead of the table header.
-                Includes all fields with header widgets, not just those displayed.</xs:documentation></xs:annotation>
+                Includes all fields with header widgets, not just those displayed. Write false for the widgets in the
+                header row. Moqui Java's default is false.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="select-columns" type="boolean" default="false">
             <xs:annotation><xs:documentation>Enable per-user selection of which columns to display.</xs:documentation></xs:annotation>
@@ -716,7 +719,7 @@ along with this software (see the LICENSE.md file). If not, see
             </xs:simpleType>
         </xs:attribute>
         <xs:attribute name="url" type="xs:string" use="required"/>
-        <xs:attribute name="url-type" type="url-type" default="transition"><xs:annotation><xs:documentation>
+        <xs:attribute name="url-type" type="url-type-expandable" default="transition"><xs:annotation><xs:documentation>
             The type for the url attribute. Defaults to transition (on this screen).
         </xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="url-noparam" type="boolean" default="false">
@@ -758,7 +761,7 @@ along with this software (see the LICENSE.md file). If not, see
                 default-response points to instead of a URL to this transition.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="style" type="xs:string"/>
-        <xs:attribute name="btn-type" type="color-context" default="primary"><xs:annotation><xs:documentation>
+        <xs:attribute name="btn-type" type="color-context-expandable" default="primary"><xs:annotation><xs:documentation>
             The color of a button link. Without this attribute the button is the tonal (soft tinted) secondary kind; with
             success, info, warning or danger it is tonal in that color; with primary written explicitly it is the filled
             primary button, for the one main action of a title row. A text link (link-type anchor, or a screen link in a
@@ -862,6 +865,38 @@ along with this software (see the LICENSE.md file). If not, see
             If specified and evaluates to false label is not rendered.
         </xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="tooltip" type="xs:string"/>
+    </xs:complexType></xs:element>
+
+    <xs:element name="status-chip" substitutionGroup="StandaloneFields"><xs:annotation><xs:documentation>
+        A state shown as a chip: a text in a color, or a status whose description and color are read. In a
+        field (a form-list cell) or among the widgets. In qvt a q-chip dense square, tonal in its color, with the status id as
+        data-status; in a server-static screen the same with the attributes bound over the scope; in html a span.status-chip with
+        the color in data-color; in tui a strong text with the color as its tone; in html-print, text, csv, xml and xlsx the text
+        alone (csv, xml and xlsx write it only in a field). Nothing when there is no text, or the condition is false.
+    </xs:documentation></xs:annotation><xs:complexType>
+        <xs:attribute name="id" type="xs:string"><xs:annotation><xs:documentation>The chip's id in qvt and html, and the
+            terminal node's id.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="text" type="xs:string"><xs:annotation><xs:documentation>The words, expanded and localized as a
+            label's (${statusText}, Overdue). With a status-id and no text, the StatusItem's description, localized.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="color" type="xs:string"><xs:annotation><xs:documentation>A Quasar color name: grey-7, primary, info,
+            positive, warning or negative as a rule (style-guide §5.2), or a ${} expression of one; anything that is not a color
+            name is grey-7. With a status-id and no color, org.moqui.ui.StatusServices.get#StatusColors: the StatusItem's
+            statusColor, else the framework's guess from its words. A status that means something else in an app keeps a color
+            of its own here.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="status-id" type="xs:string"><xs:annotation><xs:documentation>The StatusItem the chip shows (written
+            as data-status), from which a missing text or color is read. In a server-static screen an expression with no text
+            shows the id and with no color is grey-7, as the browser holds no StatusItem.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="icon" type="xs:string"><xs:annotation><xs:documentation>A Quasar icon name before the text (qvt
+            only): letters, digits, _ and - (sym_o_link), never an img: or svguse: url, which is left out.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="tooltip" type="xs:string"/>
+        <xs:attribute name="size" default="sm"><xs:annotation><xs:documentation>sm, a dense chip (the list's), or md, the
+            chip of a record header.</xs:documentation></xs:annotation>
+            <xs:simpleType><xs:restriction base="xs:token"><xs:enumeration value="sm"/><xs:enumeration value="md"/></xs:restriction></xs:simpleType>
+        </xs:attribute>
+        <xs:attribute name="style" type="xs:string"><xs:annotation><xs:documentation>CSS classes for the chip.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="condition" type="xs:string"><xs:annotation><xs:documentation>
+            If specified and evaluates to false the chip is not rendered; one that fails to evaluate is logged and leaves
+            the chip out.</xs:documentation></xs:annotation></xs:attribute>
     </xs:complexType></xs:element>
 
     <xs:element name="editable" substitutionGroup="StandaloneFields"><xs:complexType>
@@ -998,7 +1033,10 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:enumeration value="characters"/>
             </xs:restriction></xs:simpleType>
         </xs:attribute>
-        <xs:attribute name="align" default="left">
+        <xs:attribute name="align"><xs:annotation><xs:documentation>The alignment of the column, its head and its
+            cells. Unset, a column whose default-field shows a number (a display with a currency-unit-field, or with a
+            number format such as #,##0.00) is right-aligned, and any other column is left; a number shown only in a
+            conditional-field takes no rule, so write right there. Moqui Java's default is left.</xs:documentation></xs:annotation>
             <xs:simpleType><xs:restriction base="xs:token">
                 <xs:enumeration value="left"/>
                 <xs:enumeration value="center"/>
@@ -1349,7 +1387,9 @@ along with this software (see the LICENSE.md file). If not, see
             </xs:choice>
             <xs:element minOccurs="0" ref="dynamic-options"/>
         </xs:sequence>
-        <xs:attribute name="allow-empty" type="boolean-expandable" default="false"/>
+        <xs:attribute name="allow-empty" type="boolean-expandable"><xs:annotation><xs:documentation>Offer an empty
+            choice. Unset, a drop-down in a header-field (a find field) offers one and any other does not. Moqui Java's
+            default is false everywhere.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="allow-multiple" type="boolean-expandable" default="false"/>
         <xs:attribute name="size" type="xs:integer" default="1"/>
         <xs:attribute name="current" default="selected"><xs:simpleType><xs:restriction base="xs:token">
@@ -1427,7 +1467,7 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:attribute name="confirmation" type="xs:string"><xs:annotation><xs:documentation>
             If there is a message here it will show in a confirmation box when the button is clicked on.
         </xs:documentation></xs:annotation></xs:attribute>
-        <xs:attribute name="type" type="color-context" default="primary"/>
+        <xs:attribute name="type" type="color-context-expandable" default="primary"/>
         <xs:attribute name="icon" type="xs:string"><xs:annotation><xs:documentation>
             An icon before the text: a Material Icons name (check, arrow_forward) or, with a space or an fa prefix (fa fa-check),
             CSS classes for an 'i' element.</xs:documentation></xs:annotation></xs:attribute>
@@ -1444,7 +1484,8 @@ along with this software (see the LICENSE.md file). If not, see
                     changes the value in the autocomplete text-line will be cleared.</xs:documentation></xs:annotation>
             </xs:element>
         </xs:sequence>
-        <xs:attribute name="size" type="xs:positiveInteger" default="30"/>
+        <xs:attribute name="size" type="xs:positiveInteger"><xs:annotation><xs:documentation>The width of the box in
+            characters. Unset, the box fills the field.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="maxlength" type="xs:positiveInteger"/>
         <xs:attribute name="default-value" type="xs:string"/>
         <xs:attribute name="disabled" default="false" type="boolean"/>
@@ -1689,15 +1730,19 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:attribute name="depends-optional" type="boolean" default="false">
             <xs:annotation><xs:documentation>Set to true to get options even if a depends-on field is empty.</xs:documentation></xs:annotation>
         </xs:attribute>
-        <xs:attribute name="server-search" type="boolean" default="false">
-            <xs:annotation><xs:documentation>For drop-down if true pass search term to server to filter results.
+        <xs:attribute name="server-search" type="boolean" default="true">
+            <xs:annotation><xs:documentation>For drop-down if true pass search term to server to filter results; write
+                false to load the options once and filter them in the client. Moqui Java's default is false. Opening a
+                server search chooses nothing: an answer's first row becomes the value only when it is the one row for
+                no term.
                 Transition that processes results should limit options. Sort of like an autocomplete and supports the same
                 transitions as text-line with @ac-transition unless pagination (infinite scroll) is needed then transition must
                 return object with options, pageSize, and count properties.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="delay" type="xs:positiveInteger" default="300"><xs:annotation><xs:documentation>
             Key press debounce delay for server-search.</xs:documentation></xs:annotation></xs:attribute>
-        <xs:attribute name="min-length" type="xs:nonNegativeInteger" default="1"><xs:annotation><xs:documentation>
-            Min term length to search for server-search, can be zero to populate immediately.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="min-length" type="xs:nonNegativeInteger" default="0"><xs:annotation><xs:documentation>
+            Min term length to search for server-search; zero (the default) populates on opening. Moqui Java's default
+            is 1.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="parameter-map" type="xs:string">
             <xs:annotation><xs:documentation>A Map to get parameter names and values from for search and dynamic default requests.
                 This is named to follow the pattern for parameters used elsewhere.</xs:documentation></xs:annotation>

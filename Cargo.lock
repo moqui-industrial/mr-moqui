@@ -4508,7 +4508,7 @@ dependencies = [
 [[package]]
 name = "ironcalc"
 version = "0.9.1"
-source = "git+https://github.com/moqui/IronCalc?rev=3a593862f7b9005ad8859aa6d6d47ccda2d80e69#3a593862f7b9005ad8859aa6d6d47ccda2d80e69"
+source = "git+https://github.com/moqui/IronCalc?rev=d8049aea496fb4eecfef81f35aa8e60740f8b6c2#d8049aea496fb4eecfef81f35aa8e60740f8b6c2"
 dependencies = [
  "bitcode",
  "chrono",
@@ -4523,7 +4523,7 @@ dependencies = [
 [[package]]
 name = "ironcalc_base"
 version = "0.9.1"
-source = "git+https://github.com/moqui/IronCalc?rev=3a593862f7b9005ad8859aa6d6d47ccda2d80e69#3a593862f7b9005ad8859aa6d6d47ccda2d80e69"
+source = "git+https://github.com/moqui/IronCalc?rev=d8049aea496fb4eecfef81f35aa8e60740f8b6c2#d8049aea496fb4eecfef81f35aa8e60740f8b6c2"
 dependencies = [
  "bitcode",
  "chrono",
@@ -5348,11 +5348,14 @@ dependencies = [
  "indexmap",
  "jiff",
  "moqui-core",
+ "moqui-helper",
  "moqui-lib",
  "moqui-tools",
  "regex",
+ "rustix",
  "serde_json",
  "sha2 0.11.3",
+ "sysinfo",
  "tracing",
  "unicode-normalization",
  "zip",
@@ -5399,6 +5402,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-platform-verifier",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5482,6 +5486,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "prost",
  "pulldown-cmark",
+ "quick-xml",
  "quickjs-oxide",
  "rcgen",
  "regex",
@@ -5815,6 +5820,7 @@ dependencies = [
  "tar",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
  "zeroize",
  "zip",
@@ -5994,6 +6000,7 @@ dependencies = [
  "sha2 0.11.3",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

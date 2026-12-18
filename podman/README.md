@@ -6,7 +6,7 @@ There is no nginx-proxy container. Nothing here publishes port 80 or 443. The se
 
 ## Image
 
-The image is the Maximal package: embedded Postgres and the MySQL driver, no dev tools. Debian 13 supplies glibc (the binary needs 2.38 or newer, and no newer than Debian's 2.41: on a newer host, Ubuntu 26.04 for one, `podman/build.sh --in-build-image` builds it in the build image, and `build.sh` refuses a binary the base cannot start) and the libraries embedded Postgres loads, including `libxml2.so.2`. Chromium is not in the image. PDF stays unavailable until `screen-facade/pdf@chromium-path` points at one. The built-in engine's CPU helper, `moqui-ml-helper`, is beside the binary (both images), checked to start on the base as the binary is; the GPU helpers are not in the image ([Built-in models, The helper process](../docs/ai/Built-In-Models.md#the-helper-process)).
+The image is the Maximal package: embedded Postgres and the MySQL driver, no dev tools. Debian 13 supplies glibc (the binary needs 2.39 or newer, and no newer than Debian's 2.41: on a newer host, Ubuntu 26.04 for one, `podman/build.sh --in-build-image` builds it in the build image, and `build.sh` refuses a binary the base cannot start) and the libraries embedded Postgres loads, including `libxml2.so.2`. Chromium is not in the image. PDF stays unavailable until `screen-facade/pdf@chromium-path` points at one. The built-in engine's CPU helper, `moqui-ml-helper`, is beside the binary (both images), checked to start on the base as the binary is; the GPU helpers are not in the image ([Built-in models, The helper process](../docs/ai/Built-In-Models.md#the-helper-process)).
 
 ```sh
 podman/build.sh            # ./moq build --release, then the image localhost/moqui:latest
@@ -26,18 +26,21 @@ podman/build.sh --build-image            # both images
 podman/build.sh --only-build-image --nobuild --chromium --java
 ```
 
-`--chromium` adds Chromium (PDF and the browser tests) and `--java` a Java runtime (for an OpenSearch that `./moq opensearch-download` gets in the job). The image is tagged `localhost/moqui-build:latest` and with the binary's version. A job's container runs as uid 1000 with a read-only root, a volume at `/workspace` and a tmpfs at `/tmp`, so the image sets `HOME` and `CARGO_HOME` under `/workspace`.
+`--chromium` adds Chromium (PDF and the browser tests) and `--java` a Java runtime (for an OpenSearch that `./moq opensearch-download` gets in the job). `--desktop` adds what `./moq desktop build` needs on Linux (GTK 4's headers, patchelf and the Tauri CLI), so `./moq release-archives` makes the desktop .deb in it ([Build-Test, Release archives](../docs/Build-Test.md#release-archives)). `podman/build.sh --run-in-build-image CMD...` runs a command in the image on this tree, with `target/build-image` as its target directory and the host's cargo registry, Postgres archives, CEF and embed caches shared, as `--in-build-image` builds. The image is tagged `localhost/moqui-build:latest` and with the binary's version. A job's container runs as uid 1000 with a read-only root, a volume at `/workspace` and a tmpfs at `/tmp`, so the image sets `HOME` and `CARGO_HOME` under `/workspace`.
 
 ### The image for agents
 
 `moqui-agent` (`Containerfile.agent`) is what the Dev AIDE runs an agent's specs and commands in on a developer's machine
 ([Dev-AIDE, The container for agents](../docs/tools/Dev-AIDE.md#the-container-for-agents)): the host's own release with
 the libraries embedded Postgres loads, the time zones with their old names, git, bash, ripgrep, jq and Node, and with
-`--chromium` a Chromium. It holds no `moqui`: the server's own is mounted.
+`--chromium` a Chromium. `--rust` adds what a build of the workspace with no network needs: a C and C++ toolchain, cmake, the
+toolchain of `rust-toolchain.toml` with clippy and rustfmt, and the Postgres archive that a `moqui` embeds. Its labels `moqui.agent.chromium` and
+`moqui.agent.rust` say what is in it. It holds no `moqui`: the server's own is mounted.
 
 ```sh
 podman/build.sh --agent-image --chromium                    # with podman when it is on PATH, else docker
 podman/build.sh --agent-image --chromium --engine docker
+podman/build.sh --agent-image --chromium --rust             # agents build Rust too
 ```
 
 ## The server's container

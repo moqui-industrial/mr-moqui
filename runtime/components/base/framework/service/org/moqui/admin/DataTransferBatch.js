@@ -3,8 +3,10 @@
 // kept in TransferBatch and TransferItem and answering the same contract an owner's five steps answer (operationKey,
 // mappingRevision, inputFingerprint (the batch's inputHash), importRows and the counts), so one wizard serves both.
 //
-// What a file may hold. Delimited UTF-8 text within the target's bounds (bytes, rows; 50 columns, 2000 characters a cell):
-// anything else is refused before it is kept. A file with a column named like a secret (a password, a token, a factor, a
+// What a file may hold. Delimited UTF-8 text within the target's bounds (bytes, rows; 50 columns, 2000 characters a cell),
+// or a workbook (xlsx, xlsm, xlsb, ods; an xls is refused) whose sheet is read as that text would be (each cell its saved
+// value, a formula never calculated, a date ISO; ec.resource.readSheet): anything else is refused before it is kept. A
+// file with a column named like a secret (a password, a token, a factor, a
 // hash) or like one the target refuses is refused whole, with the column named: such a column is never read, mapped or
 // stored. A row carries only the target's registered fields, by a mapping from the file's headers; nothing else of a row is
 // given to the owner's services.
@@ -229,23 +231,36 @@ function stage(target, p) {
     const bounds = boundsOf(target)
     const file = p.importFile
     let source
+    let sheet = null
     if (file && Number(file.size) > 0) {
         if (Number(file.size) > bounds.maxBytes)
             return refusal("FILE_TOO_LARGE", "The file is larger than " + Math.floor(bounds.maxBytes / 1024) + " KiB")
         const stream = file.getInputStream()
-        let ok
+        let bytes
         try {
-            ok = lib.validUtf8(stream.readAllBytes())
+            bytes = stream.readAllBytes()
         } finally {
             stream.close()
         }
-        // by its content, whatever its name or declared type says
-        if (!ok) return refusal("FILE_NOT_TEXT", ec.l10n.localize("The file is not UTF-8 text: save it as CSV (UTF-8)"))
-        source = file.getString("UTF-8")
+        // by its content, whatever its name or declared type says: UTF-8 text, else a workbook (xlsx, xlsm, xlsb, ods)
+        if (lib.validUtf8(bytes)) source = file.getString("UTF-8")
+        else {
+            try {
+                sheet = lib.workbookSheet(bytes, p.sheetName, bounds)
+            } catch (error) {
+                return refusal("FILE_UNREADABLE", String(error?.message ?? error))
+            }
+            if (!sheet)
+                return refusal(
+                    "FILE_NOT_TEXT",
+                    ec.l10n.localize("The file is not UTF-8 text or a spreadsheet: save it as CSV (UTF-8), xlsx or ods")
+                )
+            source = sheet.source
+        }
     } else source = String(p.sourceText || "")
     if (source.length > bounds.maxBytes)
         return refusal("FILE_TOO_LARGE", "The file is larger than " + Math.floor(bounds.maxBytes / 1024) + " KiB")
-    const delimiter = p.delimiter === "tab" ? "\t" : text(p.delimiter) || ","
+    const delimiter = sheet ? "," : p.delimiter === "tab" ? "\t" : text(p.delimiter) || ","
     if (![",", ";", "\t"].includes(delimiter)) throw new Error(ec.l10n.localize("Choose comma, semicolon or tab"))
     let parsed
     try {
@@ -253,6 +268,8 @@ function stage(target, p) {
     } catch (error) {
         return refusal("FILE_UNREADABLE", String(error?.message ?? error))
     }
+    // a row of a workbook is named by its row in the sheet, not its line in the text made of it
+    if (sheet) parsed.rows.forEach((row, index) => (row.rowNumber = sheet.rowNumbers[index + 1] ?? row.rowNumber))
     const secret = refusedColumn(target, parsed.headers)
     if (secret)
         return refusal(
@@ -308,6 +325,7 @@ function stage(target, p) {
         if (name) taken.add(name)
     }
     const request = {headers: parsed.headers, delimiter, mapping, defaults: {}, valueMappings: {}, batchOptions}
+    if (sheet) Object.assign(request, {sheetName: sheet.sheetName, sheetNames: sheet.sheetNames})
     lib.write(
         BATCH,
         {
@@ -827,6 +845,9 @@ function get(target, p) {
             lastError: batch.row.lastError || null,
             filename: batch.row.filename,
             fileHash: batch.row.fileHash,
+            sheetName: batch.request.sheetName || null,
+            sheetNames: batch.request.sheetNames || null,
+            sourceNote: lib.sourceNote(batch.request),
             headers: batch.request.headers || [],
             mapping: plain(batch.request.mapping),
             defaults: masked(plain(batch.request.defaults), hidden),

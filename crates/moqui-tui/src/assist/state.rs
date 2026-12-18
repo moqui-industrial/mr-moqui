@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use super::plan::{self, Plan, PlanCard};
 use super::tool;
+use super::workers::Task;
 
 const PAUSED: [&str; 2] = ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"];
 const ENDED: [&str; 4] = [
@@ -95,9 +96,10 @@ pub struct Run {
 }
 
 impl Run {
-    /// Paused for its user; one that waits for a command, or for a page in the browser, goes on by itself.
+    /// Paused for its user; one that waits for a command, its workers, or a page in the browser, goes on by itself.
     pub fn waits_for_user(&self) -> bool {
-        is_paused(&self.state) && !matches!(self.pause_kind.as_str(), "wait" | "AgpsWait" | "page" | "AgpsPage")
+        let alone = ["wait", "AgpsWait", "page", "AgpsPage", "worker", "AgpsWorker"];
+        is_paused(&self.state) && !alone.contains(&self.pause_kind.as_str())
     }
 }
 
@@ -111,6 +113,10 @@ pub struct Change {
     pub given: bool,
     /// Where such a value comes from when the call does not give it.
     pub origin: String,
+    /// It is told under Details.
+    pub folded: bool,
+    /// Of such a one: the tool's words do not say it whole.
+    pub more: bool,
 }
 
 impl Change {
@@ -141,6 +147,8 @@ pub struct Approval {
     pub plan: Option<PlanCard>,
     /// Why Auto-approve asks for it, or empty.
     pub auto: String,
+    /// How many hidden characters are in what is approved, and which, or empty.
+    pub hidden: String,
     /// The card of a screen's tool or of a landing, for [`super::tool::card_lines`].
     pub tool: Option<Value>,
 }
@@ -274,6 +282,8 @@ pub struct Thread {
     pub context_version: u64,
     /// The tool the active run calls now, for the status line.
     pub tool: Option<String>,
+    /// The model that judges in Auto-approve loads, which the call waits for.
+    pub judge_loading: bool,
     /// The agent the conversation is with, once the server said it.
     pub agent_id: String,
     /// The mode chosen; empty is Manual.
@@ -285,6 +295,10 @@ pub struct Thread {
     pub plan: Option<Plan>,
     /// The call Auto-approve denied last: its approval's id, and the call's line with the reason, until it is allowed once.
     pub denied: Option<(String, String)>,
+    /// The tasks its runs gave to workers, oldest first.
+    pub tasks: Vec<Task>,
+    /// For a worker's own thread: the conversation it was opened from, and that one's title.
+    pub opened_from: Option<(String, String)>,
     /// The last call of a screen's tool that can be taken back: its id and its line.
     pub undo: Option<(String, String)>,
 }
@@ -310,7 +324,7 @@ pub(super) fn text(value: &Value, name: &str) -> String {
     }
 }
 
-fn number(value: &Value, name: &str) -> u64 {
+pub(super) fn number(value: &Value, name: &str) -> u64 {
     match value.get(name) {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
         Some(Value::String(text)) => text.parse().unwrap_or(0),
@@ -375,6 +389,8 @@ fn approval_of(card: &Value, run_id: &str) -> Approval {
                 proposed: text(change, "proposed"),
                 given: text(card, "targetKind") == "screen-tool",
                 origin: text(change, "origin"),
+                folded: change["folded"] == true,
+                more: change["more"] == true,
             })
             .collect(),
         status: Some(text(card, "status"))
@@ -383,6 +399,11 @@ fn approval_of(card: &Value, run_id: &str) -> Approval {
         can_edit: card.get("canEdit").and_then(Value::as_bool).unwrap_or(false),
         plan: PlanCard::of(card),
         auto: card.get("auto").map(|auto| text(auto, "reason")).unwrap_or_default(),
+        hidden: match number(&card["hidden"], "count") {
+            0 => String::new(),
+            1 => format!("1 hidden character in this: {}", text(&card["hidden"], "names")),
+            count => format!("{count} hidden characters in this: {}", text(&card["hidden"], "names")),
+        },
         tool: matches!(text(card, "targetKind").as_str(), "screen-tool" | "landing").then(|| card.clone()),
     }
 }
@@ -420,7 +441,12 @@ fn handoff_of(card: &Value) -> Handoff {
         values: list(card, "values")
             .map(|value| {
                 let label = Some(text(value, "label")).filter(|l| !l.is_empty());
-                (label.unwrap_or_else(|| text(value, "field")), text(value, "value"))
+                // with marks for what is hidden in it
+                let shown = Some(text(value, "shown")).filter(|shown| !shown.is_empty());
+                (
+                    label.unwrap_or_else(|| text(value, "field")),
+                    shown.unwrap_or_else(|| text(value, "value")),
+                )
             })
             .collect(),
         status: "watching".into(),
@@ -583,6 +609,11 @@ impl Thread {
         self.approvals = list(&pending, "approvals").map(|card| approval_of(card, "")).collect();
         self.questions = list(&pending, "questions").map(|card| question_of(card, "")).collect();
         self.handoffs = list(&pending, "handoffs").map(handoff_of).collect();
+        self.take_tasks(json);
+        let from = &conversation["openedFrom"];
+        self.opened_from = from
+            .is_object()
+            .then(|| (text(from, "conversationId"), text(from, "title")));
         self.canvas = json
             .get("canvas")
             .filter(|canvas| canvas.is_object() && !canvas.get("closed").and_then(Value::as_bool).unwrap_or(false))
@@ -590,6 +621,24 @@ impl Thread {
         if let Some(follow) = json.get("follow").filter(|follow| follow.is_object()) {
             self.take_follow(follow, client_id);
         }
+    }
+
+    /// The tasks `tasks` of an answer names, as they stand now: those of `GET conversation`, or the open ones of `GET events`.
+    pub fn take_tasks(&mut self, json: &Value) {
+        for card in list(json, "tasks") {
+            let task = Task::of(card);
+            match self.tasks.iter_mut().find(|known| known.task_id == task.task_id) {
+                Some(known) => *known = task,
+                None => self.tasks.push(task),
+            }
+        }
+    }
+
+    /// The worker's task that the run works on.
+    pub fn worker_of(&self, run_id: &str) -> Option<&Task> {
+        self.tasks
+            .iter()
+            .find(|task| !run_id.is_empty() && task.run_id == run_id)
     }
 
     /// The follow owner a call answered (turn, follow, context, decide): this client's version is at least its.
@@ -708,6 +757,11 @@ impl Thread {
                 Part::Step(step) if step.tool_call_id == tool_call_id => Some(step),
                 _ => None,
             })
+    }
+
+    /// Whether the call gave a task to a worker.
+    fn gave(&self, tool_call_id: &str) -> bool {
+        !tool_call_id.is_empty() && self.tasks.iter().any(|task| task.tool_call_id == tool_call_id)
     }
 
     /// A line of the pane's own in the thread.
@@ -865,7 +919,9 @@ impl Thread {
                     step.brief = brief_of(&p);
                 }
                 self.tool = None;
+                self.judge_loading = false;
             }
+            "auto.loading" => self.judge_loading = p["loading"] == true,
             "input.folded" => {
                 let input = text(&p, "inputId");
                 match self.queued.iter().position(|entry| entry.input_id == input) {
@@ -991,6 +1047,10 @@ impl Thread {
                     format!("Hand-off {outcome}")
                 });
             }
+            // its card is read with the conversation
+            "worker.started" | "worker.ended" | "worker.waiting" | "worker.working" | "worker.sent" => {
+                effects.push(Effect::Refresh);
+            }
             "canvas.open" => self.canvas = Some(text(&p, "title")),
             "ui.navigate" | "ui.fill" | "ui.dialog" | "ui.focus" => {
                 if self.follows(run_id, seq, &p, ctx) {
@@ -1064,6 +1124,7 @@ impl Thread {
             self.active_run = None;
         }
         self.tool = None;
+        self.judge_loading = false;
     }
 
     /// The active run.
@@ -1081,11 +1142,16 @@ impl Thread {
                 "approval" | "AgpsApproval" => "Waiting for your approval",
                 "handoff" | "AgpsHandoff" => "Waiting for your save",
                 "wait" | "AgpsWait" => "Waiting for the command to end",
+                "worker" | "AgpsWorker" if self.tasks.iter().any(|task| task.asks) => "A worker waits for you",
+                "worker" | "AgpsWorker" => "Waiting for its workers",
                 "page" | "AgpsPage" => "Working",
                 _ if run.state == "TASK_STATE_AUTH_REQUIRED" => "Waiting for your approval",
                 _ => "Waiting for your answer",
             }
             .to_string();
+        }
+        if self.judge_loading {
+            return "Loading the model that judges".to_string();
         }
         match &self.tool {
             Some(tool) if !tool.is_empty() => format!("Working: {tool}"),
@@ -1099,6 +1165,12 @@ impl Thread {
         let mut rows = Vec::new();
         let mut last_run: Option<&str> = None;
         let done_line = |rows: &mut Vec<Row>, run_id: Option<&str>| {
+            // what its workers came to, before it is done
+            let finished = self
+                .tasks
+                .iter()
+                .filter(|task| !task.is_open() && Some(task.manager_run.as_str()) == run_id);
+            rows.extend(finished.map(|task| row(RowKind::Note, task.done_line())));
             if let Some(run) = run_id.and_then(|id| self.runs.get(id)).filter(|run| run.done) {
                 rows.push(done_row(run));
             }
@@ -1123,6 +1195,8 @@ impl Thread {
                         rows.push(row(RowKind::Assistant, text.clone()));
                     }
                     (Part::Text(text), Role::Note) => rows.push(row(RowKind::Note, text.clone())),
+                    // the call that gave a task is said by the task's card
+                    (Part::Step(step), _) if self.gave(&step.tool_call_id) => {}
                     (Part::Step(step), _) => {
                         let failed = matches!(step.status.as_str(), "failed" | "denied" | "AgtcFailed");
                         let kind = if failed { RowKind::StepFailed } else { RowKind::Step };
