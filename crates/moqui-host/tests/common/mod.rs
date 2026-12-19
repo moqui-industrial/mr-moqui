@@ -26,6 +26,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// The built-in runtime files, as crates/moqui links them.
+use moqui_embedded_data as _;
 use moqui_host::{start_server, LoadFlags};
 
 #[cfg(feature = "test-client")]
@@ -41,6 +43,22 @@ pub fn load_data(runtime: &Path, framework: &Path, cluster_dir: &Path, flags: &L
         report.failed_files
     );
     report
+}
+
+/// Drive an app service under its caller's real screen grant. Nested services and queued jobs must
+/// be able to check that grant too, even when the fixture uses a disabled guard to prepare its rows.
+pub fn through_screen<T>(screen: &str, body: impl FnOnce() -> T) -> T {
+    use moqui_core::context::{Authz, ExecutionContext, Tarpit};
+    ExecutionContext::with_current(|context| {
+        let _checked = context.require_authz();
+        context
+            .push_checked("AT_XML_SCREEN", screen, "view", Authz::Required, Tarpit::Skip, None)
+            .unwrap_or_else(|err| panic!("could not open {screen}: {err}"));
+        let result = body();
+        context.pop().unwrap();
+        result
+    })
+    .expect("a screen needs an entered test context")
 }
 
 /// The fixture screen under the plain `html` root.

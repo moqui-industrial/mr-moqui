@@ -23,6 +23,9 @@ along with this software (see the LICENSE.md file). If not, see
     <entity entity-name="ArtifactGroup" package="moqui.security" use="configuration" short-alias="artifactGroups">
         <field name="artifactGroupId" type="id" is-pk="true"/>
         <field name="description" type="text-medium"/>
+        <field name="authorizationArea" type="id">
+            <description>Application area governed by this root. The value is independent of the application's group names.</description>
+        </field>
         <relationship type="many" related="moqui.security.ArtifactGroupMember" short-alias="artifacts">
             <key-map field-name="artifactGroupId"/></relationship>
         <relationship type="many" related="moqui.security.ArtifactAuthz" short-alias="authz">
@@ -45,9 +48,9 @@ along with this software (see the LICENSE.md file). If not, see
                 Defaults to Y.
             </description>
         </field>
-        <field name="filterMap" type="text-long"><description>A Groovy expression that evaluates to a Map that
-            will be used to constrain if the member is part of the group based on fields/parameters for Entity
-            operations and Service calls.</description></field>
+        <field name="filterMap" type="text-long"><description>A JavaScript object expression. Every key and value
+            must match an entity field or service parameter. Missing parameters do not match a nonempty map,
+            including on permission probes. An empty map adds no condition.</description></field>
         <relationship type="one" related="moqui.security.ArtifactGroup"/>
         <relationship type="one" title="ArtifactType" related="moqui.basic.Enumeration">
             <key-map field-name="artifactTypeEnumId"/></relationship>
@@ -130,9 +133,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="userId" type="id"/>
         <field name="failureDate" type="date-time"/>
         <field name="isDeny" type="text-indicator"/>
-        <relationship type="one" title="ArtifactType" related="moqui.basic.Enumeration">
+        <relationship type="one-nofk" title="ArtifactType" related="moqui.basic.Enumeration">
             <key-map field-name="artifactTypeEnumId"/></relationship>
-        <relationship type="one" title="AuthzAction" related="moqui.basic.Enumeration">
+        <relationship type="one-nofk" title="AuthzAction" related="moqui.basic.Enumeration">
             <key-map field-name="authzActionEnumId"/></relationship>
         <relationship type="one-nofk" related="moqui.security.UserAccount">
             <description>No FK in order to allow externally authenticated users.</description></relationship>
@@ -161,11 +164,31 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="moqui.security.ArtifactAuthz" short-alias="authz"/>
         <relationship type="one" related="moqui.security.EntityFilterSet" short-alias="filterSet"/>
     </entity>
+    <view-entity entity-name="ArtifactGrantScope" package="moqui.security">
+        <member-entity entity-alias="G" entity-name="moqui.security.ArtifactAuthz"/>
+        <member-relationship entity-alias="F" join-from-alias="G" relationship="filters"/>
+        <member-relationship entity-alias="S" join-from-alias="F" relationship="filterSet"/>
+        <member-relationship entity-alias="A" join-from-alias="G" relationship="moqui.security.ArtifactGroup"/>
+        <alias entity-alias="G" name="artifactAuthzId"/>
+        <alias entity-alias="G" name="artifactGroupId"/>
+        <alias entity-alias="G" name="userGroupId"/>
+        <alias entity-alias="G" name="authzTypeEnumId"/>
+        <alias entity-alias="G" name="authzActionEnumId"/>
+        <alias entity-alias="G" name="authzServiceName"/>
+        <alias entity-alias="F" name="applyCond"/>
+        <alias entity-alias="S" name="organizationScope"/>
+        <alias entity-alias="S" name="setApplyCond" field="applyCond"/>
+        <alias entity-alias="A" name="authorizationArea"/>
+    </view-entity>
     <entity entity-name="EntityFilterSet" package="moqui.security" use="configuration">
         <field name="entityFilterSetId" type="id" is-pk="true"/>
         <field name="description" type="text-medium"/>
         <field name="applyCond" type="text-medium">
             <description>Groovy boolean (if) expression, if specified checked before applying filters in the set</description></field>
+        <field name="organizationScope" type="id">
+            <description>Active narrows an administrator to a selection. Member restricts to the user's organizations.
+                An Active binding without a Member binding is a protected grant.</description>
+        </field>
         <field name="allowMissingAlias" type="text-indicator">
             <description>By default if a filterMap refers to a field not aliased in a view-entity there will be an error, set this to Y to do the query anyway</description></field>
         <relationship type="many" related="moqui.security.EntityFilter" short-alias="filters">
@@ -309,6 +332,8 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="userId"/></relationship>
         <relationship type="many" related="moqui.security.user.NotificationTopicUser" short-alias="notificationTopics">
             <key-map field-name="userId"/></relationship>
+        <relationship type="one-nofk" title="External" related="moqui.security.sso.AuthFlow">
+            <key-map field-name="externalAuthFlowId" related="authFlowId"/></relationship>
 
         <!-- NOTE: both username and emailAddress must be unique -->
         <index name="USERACCT_USERNAME" unique="true"><index-field name="username"/></index>
@@ -348,6 +373,8 @@ along with this software (see the LICENSE.md file). If not, see
             <description>No FK in order to allow externally authenticated users.</description></relationship>
         <relationship type="one" title="UserAuthcFactorType" related="moqui.basic.Enumeration" short-alias="factorTypeEnum">
             <key-map field-name="factorTypeEnumId"/></relationship>
+        <relationship type="one-nofk" title="From" related="moqui.security.UserAuthcFactor">
+            <key-map field-name="fromFactorId" related="factorId"/></relationship>
         <seed-data>
             <moqui.basic.EnumerationType description="User Authentication Factor Type" enumTypeId="UserAuthcFactorType"/>
             <moqui.basic.Enumeration description="Authenticator App (TOTP)" enumId="UafTotp" enumTypeId="UserAuthcFactorType"/>
@@ -611,6 +638,10 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one-nofk" related="moqui.security.DeviceRouteGroup" short-alias="routeGroup"/>
         <relationship type="one-nofk" title="Display" related="moqui.security.UserAccount" short-alias="displayUser">
             <key-map field-name="displayUserId" related="userId"/></relationship>
+        <relationship type="one-nofk" title="RegisteredBy" related="moqui.security.UserAccount">
+            <key-map field-name="registeredByUserId" related="userId"/></relationship>
+        <relationship type="one-nofk" title="RevokedBy" related="moqui.security.UserAccount">
+            <key-map field-name="revokedByUserId" related="userId"/></relationship>
         <index name="DEVICE_CRED_CODE" unique="true"><index-field name="registrationCodeHash"/></index>
         <index name="DEVICE_CRED_USER"><index-field name="displayUserId"/></index>
         <!-- unique: two registrations at once under one key cannot both make a device (plans/archive/Data-Model-Review.md, fault T5) -->
@@ -648,7 +679,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one-nofk" related="moqui.security.UserAccount" short-alias="user">
             <description>No FK in order to allow externally authenticated users.</description></relationship>
         <relationship type="one" related="moqui.server.Visit" short-alias="visit"/>
-        <relationship type="one" title="LoginMadeFor" related="moqui.basic.Enumeration" short-alias="madeForEnum">
+        <relationship type="one-nofk" title="LoginMadeFor" related="moqui.basic.Enumeration" short-alias="madeForEnum">
             <key-map field-name="madeForEnumId"/></relationship>
         <index name="USER_LOGIN_HIST_USER"><index-field name="userId"/><index-field name="fromDate"/></index>
         <seed-data>
@@ -770,6 +801,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="userGroupId" type="id" is-pk="true"/>
         <field name="artifactGroupId" type="id" is-pk="true"/>
         <field name="entityFilterSetId" type="id" is-pk="true"/>
+        <field name="applyCond" type="text-medium">
+            <description>Copy the registered binding condition together with the filter set.</description>
+        </field>
         <relationship type="one" related="moqui.security.CapabilityBundleArtifact" short-alias="artifact"/>
         <relationship type="one-nofk" related="moqui.security.EntityFilterSet" short-alias="filterSet">
             <description>No FK: a component seeds a bundle's binding before or after the filter set it names. A binding naming
@@ -1043,6 +1077,8 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="many" related="moqui.security.sso.AuthFlowRoleMap" short-alias="roleMaps">
             <key-map field-name="authFlowId"/>
         </relationship>
+        <relationship type="one-nofk" title="TestedBy" related="moqui.security.UserAccount">
+            <key-map field-name="testedByUserId" related="userId"/></relationship>
 
         <seed-data>
             <moqui.basic.EnumerationType enumTypeId="AuthFlowType" description="Auth Flow Type"/>
@@ -1274,6 +1310,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="valueHmac" type="text-short"/>
         <field name="accessCount" type="number-integer"/>
         <field name="periodStart" type="date-time"/>
+        <relationship type="one-nofk" related="moqui.security.UserAccount"/>
         <index name="SECRET_ACCESS_DATE"><index-field name="accessDate"/></index>
         <index name="SECRET_ACCESS_FIELD"><index-field name="entityName"/><index-field name="fieldName"/></index>
     </entity>
@@ -1295,6 +1332,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="changedByUserId" type="id"/>
         <field name="oldJson" type="text-very-long"/>
         <field name="newJson" type="text-very-long"/>
+        <relationship type="one-nofk" title="ChangedBy" related="moqui.security.UserAccount">
+            <key-map field-name="changedByUserId" related="userId"/></relationship>
         <index name="AUTHZ_HISTORY_ENTITY"><index-field name="entityName"/><index-field name="changeDate"/></index>
     </entity>
 </entities>

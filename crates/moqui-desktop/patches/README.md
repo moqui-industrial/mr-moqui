@@ -3,7 +3,11 @@
 `[patch.crates-io]` in `../Cargo.toml` replaces these crates for the desktop app only (its own workspace). Each is the
 crate's published source, less its tests, with the changes below marked `MR Moqui patch` in the code.
 
-## tauri-runtime-cef 3.0.0-alpha.7
+## tauri-runtime-cef 3.0.0-alpha.8
+
+`sandbox_enabled` reports the sandbox setting and command line after CEF starts. The app uses it to decide whether
+to offer web tabs. On Linux the runtime checks whether this AppImage can use a user namespace, including when it
+has an AppArmor exception. On Windows the runtime lacks a sandbox broker.
 
 On Linux under X11 (seen with KDE's KWin), GTK can leave the keyboard focus on its one-pixel focus proxy when a window
 opens or is activated again, so what the person types reaches no page (the installed AppImage on KDE X11,
@@ -12,6 +16,13 @@ from the toplevel; any other focus (another window, a GTK control, one view of s
 
 - `src/platform/linux/window.rs`: `AppWindow::focus_browser_from_proxy`.
 - `src/runtime.rs` (a window's `Focused(true)`) and `src/webview.rs` (a browser added to a window): its calls.
+
+On Linux the event loop never slept and took a whole CPU (CEF 156, 2026-12-19). With CEF's external message pump nothing
+runs Chromium's own GLib pump, whose work source then asks GLib for a wait of 0 at every pass and has nothing to dispatch.
+
+- `src/external_message_pump/linux.rs`: `remove_idle_chromium_source`, for the sources `cef::initialize` added, and only
+  one that does just that.
+- `src/runtime.rs`: its call after `cef::initialize`.
 
 On macOS every webview is CEF's Alloy style, which has no screen picker and refuses desktop capture
 (docs/ui/Desktop-Client.md "Screen share"). The app shows its own list of displays and windows (`src/capture.rs`), and

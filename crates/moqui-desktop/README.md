@@ -6,13 +6,15 @@ configuration 1 (the `moqui` binary as a sidecar, MD1) and configuration 2 (the 
 MD2) in [Mobile-Desktop](../../plans/archive/Mobile-Desktop.md), in one app with a switch at run time, or with no node a client of
 a remote server (configuration 3, MD3 and MD4).
 
-- The node in process has no port: the window reaches it through the app scheme `moqui-node`
-  ([The node in process](#the-node-in-process)). The sidecar listens on 127.0.0.1 only, on a port kept in `node-port`
-  in the app's config directory, so the origin, and the pages' local storage, stay the same from run to run. The
-  HTTPS listener is off, and search runs on Postgres.
+- The node in process has no port until a person turns a listener on: the window reaches it through the app scheme
+  `moqui-node` ([The node in process](#the-node-in-process)). The sidecar listens on 127.0.0.1 only, on a port kept in `node-port`
+  in the app's config directory, so the origin, and the pages' local storage, stay the same from run to run. HTTPS
+  and SSH are off at first in both, and search runs on Postgres.
 - The window shows a splash page, then the node's `/qapps`. Links to other sites, and `mailto:`, `tel:` and `sip:`
   links, open in the system browser or handler.
-- Closing the window hides it to the tray. Quit (tray menu or ⌘Q) stops the node and its Postgres.
+- Closing the window hides it to the tray, which a notification says the first time (`closed-told` in the config
+  directory); a left click on the tray icon (on macOS the menu's Show MR Moqui) brings it back. Quit (tray menu or ⌘Q)
+  stops the node and its Postgres.
 
 The `client` mode is configuration 3, a client of a remote server with no node here that keeps each account's data for
 offline use ([Client of a server](#client-of-a-server)). The checks on installed apps that close MD1 to MD4 are in
@@ -34,20 +36,22 @@ process.
 - **Start:** `MOQUI_RUNTIME` and the listen properties as `-D` arguments; started at its `Listening on` line once
   `/health` answers ready. Its output goes to the app's log. It runs in a process group of its own, so a ctrl-c to the
   app's group reaches only the app.
-- **Seal:** the app opens the node's seal in both modes (`src/node/unlock.rs`, `moqui_host::parent_seal`). A production
-  node's first start makes a passphrase seal with a passphrase the app generates and keeps in the OS wallet (Keychain,
-  Credential Manager, Secret Service; a development run only with `MOQUI_DESKTOP_KEY_STORE=os`), and the splash page
-  shows the recovery shares once, until the person says they are saved; they open the node where the wallet no longer
-  holds the passphrase (another computer, a reset). Later starts answer from the wallet. With no wallet, or an entry
-  that does not open the seal, the splash page asks: for a passphrase to choose at the first start, else for the
-  passphrase or the recovery shares; a typed passphrase that opens it goes into the wallet when there is one. Opened by
-  its recovery shares, the seal gets a new passphrase at once (`rekey`, authorized by those shares), from the wallet or
-  chosen, so the shares are not asked for again. A dev node's seal is the dev seal, which opens by itself; when the
-  Developer tools go off, the production start replaces it as at a first run (`rekey` off the dev seal: a new root key,
-  the recovery shares shown once), unless the wallet already keeps a production passphrase for this node, when the
-  person is asked first, since the seal file may have been swapped. The sidecar gets the answers over its stdin, a
-  Unix socket (`moqui --parent-seal`), on Linux and macOS; a Windows sidecar, and one `MOQUI_DESKTOP_MOQUI` names,
-  starts as a plain server, which needs a seal that opens with no operator.
+- **Seal:** the app opens the node's seal in both modes (`src/node/unlock.rs`, `moqui_host::parent_seal`). A
+  production node's first start makes a passphrase seal with a passphrase the app generates and keeps in the OS wallet
+  (Keychain, Credential Manager, Secret Service; a development run only with `MOQUI_DESKTOP_KEY_STORE=os`), and the
+  splash page shows the recovery shares once, until the person says they are saved, while the node goes on behind it
+  and makes its database. Quit before that, the next start makes a new set in their place and shows it
+  (`db/recovery-shares-unsaved` in the runtime says they are not saved yet). The shares open the node where the wallet
+  no longer holds the passphrase (another computer, a reset). Later starts answer from the wallet. With no wallet, or
+  an entry that does not open the seal, the splash page asks: for a passphrase to choose at the first start, else for
+  the passphrase or the recovery shares; a typed passphrase that opens it goes into the wallet when there is one.
+  Opened by its recovery shares, the seal gets a new passphrase at once (`rekey`, authorized by those shares), from
+  the wallet or chosen, so the shares are not asked for again. A dev node's seal is the dev seal, which opens by
+  itself; when the Developer tools go off, the production start replaces it as at a first run (`rekey` off the dev
+  seal: a new root key, the recovery shares shown once), unless the wallet already keeps a production passphrase for
+  this node, when the person is asked first, since the seal file may have been swapped. The sidecar gets the answers
+  over its stdin, a Unix socket (`moqui --parent-seal`), on Linux and macOS; a Windows sidecar, and one
+  `MOQUI_DESKTOP_MOQUI` names, starts as a plain server, which needs a seal that opens with no operator.
 - **A Windows sidecar and the seal:** the app has no channel to a Windows sidecar's seal: Rust's standard library makes
   no `socketpair` there, and the protocol (`moqui_host::parent_seal`, length-prefixed JSON frames) would need a named
   pipe the app creates for the child, with an ACL of the user's own (not built). Such a sidecar runs as the `moqui`
@@ -86,8 +90,11 @@ the node's router in this process (`moqui_host::in_process`), on worker threads 
   `moqui_client::bridge::Sockets` as a client's) and opened in process with the window's cookies; the terminal's binary
   frames cross the page bridge in base64.
 - **Event streams** cannot pass a scheme that answers whole bodies: 503, so the Assist drawer polls its `events.json`.
-- **Ports:** the tray's "Open ports for other devices" (`node-ports` in the config directory) restarts the node with its
-  ports, as `moqui tui --serve` does, for a browser or another device; the window stays on the scheme.
+- **Ports:** the tray's "Services and ports…" opens System › Conf › Services and ports, where HTTP, HTTPS and SSH are turned
+  on while the node runs, for a browser or another device; the window stays on the scheme. They are off, and on this
+  computer alone (127.0.0.1) until their address is changed there: `0.0.0.0` takes the network. The app gives these as its
+  defaults (`listen_defaults`, the `moqui_conf_default__` names), so a choice, kept in `runtime/.env`, holds at the next
+  start. HTTP and HTTPS share their address. HTTPS serves a self-signed certificate until one is installed.
 - **Developer tools:** the tray's "Developer tools (Dev AIDE)" (`node-purpose` in the config directory, `dev`; or
   `MOQUI_DESKTOP_PURPOSE=dev` for a run) restarts the node as a dev instance (`instance_purpose=dev`, in process or the
   sidecar): the Dev AIDE (`/qapps/dev`) and the example component load from the bundle's `components/dev`, and the
@@ -265,9 +272,10 @@ The acceptance walk `acceptance/tools-walk.mjs` drives a running `./moq desktop 
   `comms@app-root` (default `/qapps/BasicComms`); a client's under its server's (`calls.appRoot` of the client
   config), both in the shell. "Make default for email and calls" makes the app the default:
   LaunchServices on macOS (the installed app only), `xdg-mime default` on Linux.
-- **First run:** once the initial admin is signed in on a node that is not paired and not an edge or all-in-one node,
-  the window opens the attach wizard (`/qapps/system/EdgeNode/Pair`) once, kept by a marker file; the wizard can be
-  left.
+- **First run:** the splash page says that the database is being set up, the first time only (a runtime with no
+  `db/instance_id`). The initial admin signs in to the apps as at any later start. While the node is not paired, the
+  System home's Needs attention suggests an edge node, linked to the pairing wizard (`/qapps/system/EdgeNode/Pair`):
+  the app sets `instance@host-app` to `desktop` for its node.
 - **macOS:** `Info.plist` has the microphone and camera prompts, and `entitlements.plist` the entitlements calls need
   under the hardened runtime. The app asks macOS for the camera and microphone from its own process before a page has
   them (the runtime patch's `media_access.rs`). macOS charges a process's devices to the app responsible for it: a dev
@@ -331,7 +339,7 @@ bundles are unsigned and the app has no updater.
 The Tauri CLI comes from cargo, so no Node is needed:
 
 ```sh
-cargo install tauri-cli --version 3.0.0-alpha.6 --locked
+cargo install tauri-cli --version 3.0.0-alpha.7 --locked
 ./moq desktop                              # cargo tauri dev, on this repository's runtime (MOQUI_RUNTIME for another)
 MOQUI_DESKTOP_NODE=sidecar ./moq desktop   # the node as target/release/moqui (./moq build first)
 MOQUI_DESKTOP_NODE=client ./moq desktop    # a client of a remote server: sign in to one (./moq run for a local one)
@@ -340,15 +348,12 @@ MOQUI_DESKTOP_NODE=client ./moq desktop    # a client of a remote server: sign i
 
 - **Prerequisites:** on Windows and macOS CMake and Ninja, which build CEF's C++ wrapper there (the Linux build has
   none), and on Linux the GTK 4 development packages and `patchelf`; the list, the bundle's sidecar, signing and the
-  Linux bundling workarounds are in [Build-Test](../../docs/Build-Test.md#desktop-app). On Windows, `./moq desktop`
+  Linux packaging details are in [Build-Test](../../docs/Build-Test.md#desktop-app). On Windows, `./moq desktop`
   downloads them when they are not on `PATH`.
 - **CEF download:** the first build fetches the CEF binary distribution, about 1 GB, into the `tauri-cef` cache
   (`~/Library/Caches/tauri-cef` on macOS, `~/.cache/tauri-cef` on Linux, `%LOCALAPPDATA%\tauri-cef` on Windows). Set
-  `CEF_PATH` to use another. Where Cargo's build directory layout makes cef-dll-sys copy the runtime files into
-  `target/<profile>/build/`, the crate's build script copies them from the distribution beside the executable instead
-  (`libcef.dll` on Windows, `libcef.so` on Linux, the `.pak`, `.dat` and `.bin` files, and `locales/`) and deletes those
-  copies. It leaves a file in place that has the source's size and time, so a running app does not stop a rebuild on
-  Windows.
+  `CEF_PATH` to use another. On Linux and Windows cef-dll-sys places the runtime files beside the executable.
+  On Linux the app's build script removes an unusable copy of `chrome-sandbox` so Chromium can use an installed helper.
 - **Driving the window:** in a development run, `MOQUI_DESKTOP_DEVTOOLS_PORT=9339 ./moq desktop` opens the Chromium
   DevTools protocol on that loopback port, for `chrome://inspect` or a CDP client. It takes effect from the second start
   after it is first set: the earlier start leaves Chromium's `devtools.remote_debugging.allowed` off in the profile, and
@@ -369,11 +374,10 @@ macOS, `~/.local/share/org.moqui.desktop/runtime` on Linux):
 - The Postgres socket is in `moqui-pg-<hash>` under the temp directory. The data directory's path has a space, and the
   embedded Postgres cannot take one for its socket (`socket_dir_for` in `crates/moqui-drivers/src/embedded.rs`).
 
-Chromium's process sandbox: the `.deb` installs `chrome-sandbox` setuid root, so it has one. An AppImage cannot (its
-image is mounted `nosuid`), and where AppArmor restricts unprivileged user namespaces (Ubuntu 23.10 and later),
-tauri-runtime-cef starts it with `--no-sandbox` ([Build-Test](../../docs/Build-Test.md#desktop-app)). The app then
-says so once, in a dialog that names the `.deb` as the way to keep it (`src/os/sandbox.rs`, the file `sandbox-warned`
-in the config directory), and logs it at every start.
+The Linux `.deb` installs `chrome-sandbox` setuid root. An AppImage needs a usable user namespace or an external
+sandbox helper ([Build-Test](../../docs/Build-Test.md#desktop-app)). On Windows this runtime lacks a sandbox broker.
+When Chromium starts without its process sandbox, the app disables web tabs, shows a warning once per config directory
+(`src/os/sandbox.rs`, the file `sandbox-warned`) and logs it at every start.
 
 ## Test
 

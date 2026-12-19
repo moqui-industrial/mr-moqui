@@ -9,11 +9,13 @@
         ec.factory.getConfValue('instance@purpose')); set it by moqui_conf__instance__purpose or the runtime conf, as a
         component's conf merges after the components are chosen for it. id: this server's id, else a cluster member
         keeps its own in runtime/db/instance_id. node-role: empty for a normal node, else front, front_edge, edge or
-        all-in-one (plans/archive/Edge-Node2.md §4.3). default-locale and default-time-zone: the system's defaults, the only
+        all-in-one (plans/archive/Edge-Node2.md §4.3). host-app: the app that hosts this node and shows it in its own
+        window, desktop for the desktop app, which sets it, or empty: the window is a way in whatever the listeners do, so
+        the lockout guard and the System home ask for no other, and the System home suggests an edge node. default-locale and default-time-zone: the system's defaults, the only
         ones (no instance preference holds them): the locale of a person who has chosen none and whose browser names none, the
         zone of a person who has chosen none, and both of the server's own work with no person, ServiceJob crons included,
         never the machine's zone (the entity facade's database-time-zone is the zone times are stored in). -->
-    <instance purpose="production" id="" node-role="" default-locale="en_US" default-time-zone="UTC"/>
+    <instance purpose="production" id="" node-role="" host-app="" default-locale="en_US" default-time-zone="UTC"/>
 
     <!-- The sealed start (plans/archive/Sealed-Secrets.md §3.3, docs/Run-Deploy.md "Sealed start"): the server opens its
         listeners only once unsealed; while sealed it answers only on the operator socket (moqui operator). method: the
@@ -713,7 +715,8 @@
                 plans/archive/design-dev-aide.md 15).
             allowed-hosts: the Host names (with the port, as the header gives it: 127.0.0.1:8080) a request straight to a
                 listener must name, comma separated, or it is answered 421; empty takes any. The Desktop app's node sets
-                its own loopback names, against DNS rebinding.
+                loopback: a plain HTTP request from this machine names localhost, 127.0.0.1 or [::1], at any port, and any
+                other is taken, against DNS rebinding.
             http2: HTTP/2 on the HTTPS listener, chosen by ALPN with HTTP/1.1 beside it: true, or false for HTTP/1.1 only.
                 Over HTTP/2 WebSockets use extended CONNECT, and the OTLP receiver's and PASS authority's gRPC, when they
                 are on, are served on this port too. The plain HTTP listener is HTTP/1.1.
@@ -962,13 +965,14 @@
         <login max-failures="3" disable-minutes="5" history-store="true" initial-admin-enabled="false"
                initial-admin-local="loopback" initial-admin-secret="" reauth-email-codes-per-hour="5"/>
         <!-- privileged-groups: UserGroupMember create/update/delete for these groups is allowed only if the caller is
-            already a member (seed/install and disableAuthz skip the check). SYSMSG_RECEIVE is one: its members may call
+            already a member, except during trusted setup. Disabling artifact authorization leaves membership
+            and sealed permission checks in force. Members of SYSMSG_RECEIVE may call
             receive#IncomingSystemMessage (SystemMessageServices) as a remote system. sealed-permissions: UserGroupPermission
             create/update/delete for these IDs is allowed only if the caller already has that permission (LISTENER_CONTROL
             among them: turning the listeners on and off can close every way in). A component adds
             to either list with authz child elements, privileged-group and sealed-permission, never by repeating the
             attribute, which would replace these defaults. -->
-        <authz privileged-groups="ADMIN,ADMIN_ADV,SYSMSG_RECEIVE"
+        <authz queued-context-service="" privileged-groups="ADMIN,ADMIN_ADV,SYSMSG_RECEIVE"
                 sealed-permissions="GROOVY_SHELL_WEB,SQL_RUNNER_WEB,SSH_SHELL,TERMINAL_HOST,LOAD_RUNNER,INSTANCE_ADMIN,ADMIN_LOGIN_AS,ADMIN_PASSWORD,SearchRemote,DashboardRemote,REST_SCHEMA,LlmGatewayUse,COMPONENT_DEPLOY,CONF_EDIT,LISTENER_CONTROL,DATABASE_ADMIN,DATABASE_EXTERNAL,ADMIN_CONSTITUTION_GLOBAL,ADMIN_IDENTITY_GLOBAL,ADMIN_ACCESS_MANAGE,ADMIN_BACKUP_DOWNLOAD,GIT_CI_ADMIN,GIT_REPOSITORY_ADMIN,REPORT_SAVE_LOCATION,ENCRYPTION_REWRAP,KEY_ROTATE,VAULT_ADMIN,VAULT_RECOVERY,AgentCodeHost,AgentCodeAdmin,MESH_ADMIN,MESH_ADMIN_TRUST,MESH_RADIO_KEY,ML_MODEL_ADMIN,WIKI_ANY_HTML"/>
     </user-facade>
 
@@ -1361,6 +1365,32 @@
             <reasoning level="low">{"chat_template_kwargs":{"enable_thinking":false}}</reasoning>
         </model>
         -->
+        <!-- Muse Glimmer 1.5 30B on a llama.cpp server, or another of this protocol (docs/ai/Assist.md, "Models on a llama.cpp
+            server"). It always thinks: it takes low, medium, high and xhigh, refuses max, and llama.cpp runs its none as
+            xhigh. local is for a server of your own: false for a hosted one.
+        <endpoint id="muse-glimmer" protocol="chat-completions" url="http://127.0.0.1:8080" api-key="" local="true"/>
+        <model id="muse-glimmer" endpoint="muse-glimmer" name="muse-glimmer-1.5-30b" tier="balanced" context-window="131072"
+                max-output="16000" temperature="1.0">
+            <api-config>{"top_p":0.95,"top_k":64,"min_p":0}</api-config>
+            <reasoning level="none">{"reasoning_effort":"low"}</reasoning>
+            <reasoning level="low">{"reasoning_effort":"low"}</reasoning>
+            <reasoning level="medium">{"reasoning_effort":"medium"}</reasoning>
+            <reasoning level="high">{"reasoning_effort":"high"}</reasoning>
+            <reasoning level="max">{"reasoning_effort":"xhigh"}</reasoning>
+        </model>
+        -->
+        <!-- Inkling 2 Mini, the same way, on an endpoint of its own: a llama.cpp server answers with the model it has
+            loaded whatever name is asked for. Its none thinks too, only less.
+        <endpoint id="inkling" protocol="chat-completions" url="http://127.0.0.1:8081" api-key="" local="true"/>
+        <model id="inkling-mini" endpoint="inkling" name="inkling-2-mini" tier="balanced" context-window="131072"
+                max-output="16000" temperature="1.0">
+            <reasoning level="none">{"reasoning_effort":"none"}</reasoning>
+            <reasoning level="low">{"reasoning_effort":"low"}</reasoning>
+            <reasoning level="medium">{"reasoning_effort":"medium"}</reasoning>
+            <reasoning level="high">{"reasoning_effort":"high"}</reasoning>
+            <reasoning level="max">{"reasoning_effort":"max"}</reasoning>
+        </model>
+        -->
         <!-- GLM: glm-5.2 can turn thinking off, glm-5.3 cannot. High is max.
         <endpoint id="glm" protocol="chat-completions" url="https://api.z.ai/api/paas/v4" path="/chat/completions"
                 api-key=""/>
@@ -1557,7 +1587,7 @@
         sessions recorded), forced on every host session (always) or off; recordings are kept recording-days and stop
         at recording-max-mb. Host sessions run as the server's OS user (run-as="server"), or as each user's own OS
         account (person: a TerminalOsAccount, through run-as-sudo and the root-owned /etc/moqui/run-as.conf, Linux only;
-        moqui term-exec --print-setup prints the setup). sudo runs run-as-exec as root (empty: this binary), which only
+        the print-setup option of moqui term-exec prints the setup). sudo runs run-as-exec as root (empty: this binary), which only
         root may be able to change, its directories too, else term-exec refuses: a copy at /usr/local/libexec/moqui/moqui
         when this binary's directory is the server user's. On a dev instance (command-line and host-sessions: dev by default, false off, true on
         for any purpose; any other value off, logged) the browser terminal offers the moqui> command line to a user with

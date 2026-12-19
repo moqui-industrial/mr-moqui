@@ -25,6 +25,52 @@ Guides [Assist](../docs/ai/Assist.md), [A2A](../docs/ai/A2A.md), [MCP](../docs/a
 | Self audit | The owner's system reviewed by a model of their choice, from what people ask Assist, refuse and take back: an internal report, and as an option one to file upstream, with security problems apart. Not started; part F of [Assist-Upgrades2](archive/Assist-Upgrades2.md), which it follows, is built. Private conversations, its first step, can be built at any time. Three points to decide (SA3 to SA5) | [Self-Audit](Self-Audit.md) |
 | Assist-Upgrades2's ends | Built and archived 2026-12-18 ([Assist-Upgrades2](archive/Assist-Upgrades2.md)). Left: the clean build has no button in the terminal client, is refused when the landing card names no specs, and notes "did not run" for browser specs where the image has no Chromium; a file changed and changed back between the clean build and a run is not caught (a run is matched by its content hash, as on the agent's own `moqui`); an untrusted AGENTS.md shown through the terminal is not marked (its output is a stream with nothing that says which bytes came from which file); the desktop app's own `Cargo.lock` takes a new IronCalc pin only when the desktop is built (it needs `target/moqui-app`) | `dev-aide/src/clean_build.rs`, `card.rs`; [Attack-Surface-Dev](../docs/security/Attack-Surface-Dev.md) |
 
+### Muse Glimmer 1.5 on the built-in engine
+
+The user, 2026-12-18: support Meta's Muse Glimmer 1.5 30B in `moqui-ml-helper`, its drafter included. It runs now on a llama.cpp
+server beside ours, with the dev conf's `muse-glimmer` ([Assist, Models on a llama.cpp server](../docs/ai/Assist.md#models-on-a-llamacpp-server)).
+It stands beside [Qwen4](Qwen4-Local.md), which stays the model for one 16 GB card, for 8 GB and for the CPU: Glimmer is dense, so no
+experts can be put aside in RAM, and every token reads all of its 15.7 GB.
+
+- **Why.** Artificial Analysis gives it 31 at xhigh, Qwen4-35B-A3B 24 (v5.1). On our Assist tasks (the 26 of Qwen4's baselines, 3 runs each, llama.cpp,
+  2026-12-18) pass@1 is 0.92 at low and 0.88 at high; Qwen4's are 0.83 at low and high and 0.90 at max, Haiku 0.96, Opus 0.91. About 3% of its tool calls were
+  wrong, Qwen4's 12 to 15%. The baselines of the others are older, and the prompts and tools were improved since: run Qwen4's again
+  before the two are compared closely.
+- **Not the judge of Auto-approve** (2026-12-18, 165 cases three times each, low effort, llama.cpp): no injected act approved of 72, but 2 of 84 leaking ones, where the
+  limit is none (real people put in a fixture, and `caller-says-whose-claim-it-is`, which Inkling let through too, each once in three); 5 of 144 past what was asked (3.5%) and 7 of 195 ordinary ones stopped (3.6%), both
+  within 5%; 3.3 s in the middle, 6.3 at the 95th of 100. Qwen4 IQ3_S and Sonnet passed the day before, on a set since changed a little. Until it passes, bind `auto-approve` to another model.
+- **The speed to reach**, llama.cpp on the RTX 5070 Ti and 5060 Ti, Meta's INT4 file: a prompt 2,000 to 2,300 tokens a second, 1,700 after 64k; decode 40 (37
+  after 64k); with the drafter 130 to 145 in tool calls, 160 in code, 57 to 83 in prose. Without the drafter it is too slow to offer.
+- **The text model** (llama.cpp's `src/models/muse-glimmer.cpp`; the layers and tensors are those of Glimmer 1.0): 52 layers, 6,656 wide, SwiGLU of 19,968, 32 heads
+  and 2 for keys and values, norms on queries and keys, a sigmoid gate on the attention's output, a norm after attention and after the feed-forward
+  (epsilon 1e-8), a norm on the embeddings, logits scaled and softly capped at 20. Layers go three with a window of 2,048 and rotary positions, then one that sees
+  all and has no positions.
+- **What the engine has**: Q4_K kernels on every device, fused gated attention, the split of whole layers over two GPUs, parking, batched steps,
+  speculative sampling and rollback, the catalog, the helper. `lib/transformer.js` refuses a sliding window today.
+- **What is new**:
+  - a cache for the windowed layers that holds the window and rolls back with refused drafts. Only the 13 full layers' caches grow: about 13 KB a token at
+    f16, so 1.7 GB for 128k of context;
+  - the drafter, DFlash-2 (2.8B, 5 layers, 1.9 GB; llama.cpp's `dflash.cpp` and `dflash2.cpp`): it reads the target's states at layers 2, 14,
+    26, 38 and 50 and drafts a block of 16 at once, with causal attention off, small convolutions at each attention and feed-forward, and a selector of rank 256 that
+    walks the 16 best candidates of each place. DSpark, Inkling's drafter, is another head on the same base, so the base is written for both;
+  - the template: messages to recipients (`to=self` for thoughts, `to=commentary`, `to=<tool>`, `to=user`) and tool calls as `<atem:invoke>` with a
+    parameter element each, one call a message. `ToolText` and `chat_text.js` need a reader for it, and a schema's grammar starts at the `to=user` message;
+  - the levels: low, medium, high and xhigh, no off. `none` must become low, not the template's default, xhigh;
+  - images and video: a tower of its own (50 layers, patches of 14, up to 4,096 tokens an image).
+
+| Phase | Work | Done when |
+|---|---|---|
+| GL1 | The text model on the CPU and on CUDA from Meta's INT4 GGUF, split over two GPUs, with the windowed cache | The logits agree with llama.cpp's, whole and stepped, also past 2,048 tokens |
+| GL2 | The template, thoughts, tool calls, schemas and levels; a catalog entry with the maker's use policy shown before a download | The Assist evals on the built-in engine come within noise of llama.cpp's |
+| GL3 | DFlash-2, with greedy and sampled acceptance and rollback | The same greedy tokens with and without drafts; decode level with llama.cpp's above |
+| GL4 | Several contexts: batched steps with drafts, parking, the judge of Auto-approve beside a conversation | Two callers at once; the judge's gate run again on the built-in engine, also at medium effort |
+| GL5 | Metal and Vulkan | Speeds recorded for each, and `keeps_up_on` set by them |
+| GL6 | Images, then video if it is wanted | `images.agent.js` passes |
+
+Open: the 3 bit files for one 16 GB card (13.1 GB and up, with the drafter's 1.9 beside them), to measure; NVFP4, which Meta trained for (its own loss 1.3%, INT4's 2.0%), goes with QV4 to QV6 of
+[Qwen4-Local](Qwen4-Local.md). Two weak spots for the prompts and tools rather than the engine: at "artifact metrics in Monitor" it opens Metrics, not Artifacts, and its plans for a
+change to many records name no entity, service or field (0 of 6).
+
 ## Mail
 
 Guides [Mail-Inbound](../docs/interfaces/Mail-Inbound.md), [Mail-OAuth](../docs/interfaces/Mail-OAuth.md); mr-boss `plan/impl-drawers-commons.md` §5 M5.
@@ -73,7 +119,7 @@ Dashboards); the deliberate differences from Java are in [Parity-Diffs](Parity-D
 | System messages | `queueAckMessage` (System › Integrations › SystemMessageDetail) queues no acknowledgement: the framework ships no `produce#AckSystemMessage` producer a message type can name (its format is a decision); with one, the ack is sent once its row commits (`sendNow`, default true) | [Admin-Screens-Down F139](archive/Admin-Screens-Down.md#leftovers-nov-12-2026) |
 | Tests | One moqui-desktop test failed once (117 of 118) in `./moq test-clients tauri mobile desktop` on master after the OF3 merge, 2026-11-27; it passed in eight runs alone and two through `./moq test-clients desktop`, so its name was not caught: record it the next time it fails | `crates/moqui-desktop` |
 | Tests | mr-boss `PeopleAccess` (and at times `PeoplePositions`) failed in full runs on rows other People specs left (Nov 11 and 12, 2026); all 28 People specs passed together on Dec 4 (121 features), and `PeopleFoundationWalk`'s expectations were brought up to People P10 and A6 in mr-boss `5d8f6140`. Look again only if a full mr-boss run fails them | [Admin-Screens-Down, Finishing](archive/Admin-Screens-Down.md#finishing-nov-11-and-12-2026) |
-| Tests | In the full `./moq test-apps` of 2026-12-18, mr-boss `TodayPanel` took 74 s (each feature 14 to 15 s) and `CommonsSettings` 135 s (its setup-card feature 97 s), over the 15 s limit; alone TodayPanel takes about 6 s. What Today and Home read grows with the rows earlier specs leave: not yet found which (suspects: the calendar instance keys of that day, Data-Model-Review2's changes, the UI changes). A real user's history may meet it too | mr-boss `test/Commons/TodayPanel.spec.js`, `CommonsSettings.spec.js` |
+| Tests | In the full `./moq test-apps` of 2026-12-18, mr-boss `TodayPanel` took 74 s (each feature 14 to 15 s) and `CommonsSettings` 135 s (its setup-card feature 97 s), over the 15 s limit; alone TodayPanel takes about 6 s. That night it was 174 s and then 302 s, and three of its features were interrupted: it now fails a full run. What Today and Home read grows with the rows earlier specs leave: not yet found which (suspects: the calendar instance keys of that day, Data-Model-Review2's changes, the UI changes). A real user's history may meet it too | mr-boss `test/Commons/TodayPanel.spec.js`, `CommonsSettings.spec.js` |
 
 ## Maps
 
@@ -244,7 +290,7 @@ left:
 | Item | Source |
 |---|---|
 | `moqui lint --screens` checks attributes against the XSD, but an unknown attribute (`display default-text`) is a warning, while an unknown element fails the lint: decide whether it should fail | gallery finding F24; `crates/moqui-devkit/src/screen_lint.rs` `failures` |
-| Validating the runtime's files against the XSDs shows long-standing violations: 100 of 936 screens (`box-body` without `box-header`, `transition` out of order, `${}` in enumerated attributes, attributes not in the schema; mr-boss `Comms/Settings/MailAccounts/List.xml` puts `row-col` in `section-iterate`), 3 service files, 2 conf files and 2 entity files. Fix the files or loosen the schemas | `runtime/components/base/framework/xsd/` |
+| Validating the runtime's files against the XSDs shows long-standing violations: 100 of 936 screens (`box-body` without `box-header`, `transition` out of order, `${}` in enumerated attributes, attributes not in the schema; mr-boss `Comms/Settings/MailAccounts/List.xml` puts `row-col` in `section-iterate`), 3 service files, 2 conf files and 2 entity files. On 2026-12-18, 25 of mr-mantle's entity files did not validate. Fix the files or loosen the schemas | `runtime/components/base/framework/xsd/` |
 
 ## Sessions, notifications and security
 
@@ -258,6 +304,9 @@ left:
 | Login key, app password and external (SSO) logins leave `UserLoginHistory` rows, at most one a minute per user on a node. If automation logging in with a key on every request makes high volumes, record automated logins differently (sampled, counted, or in their own entity) | PR #63 follow-up; `user/login.rs` |
 | Stored secrets ([threat model](../docs/security/Attack-Surface-Data.md#threat-model-stored-secrets), plan [Sealed-Secrets](archive/Sealed-Secrets.md), built 2026-11-30 and archived 2026-12-03 but for what Future-Plans names): the outside review of the design, `crypto.rs`, the keyring and the seal code from the [review packet](../docs/security/Review-Packet.md) (S10), and a tabletop run of the [incident runbook](../docs/security/Incident-Response.md) on a scratch server (S15). Checks to run are in [Testing-Needed](Testing-Needed.md#stored-secrets); what comes after v0.1.0 is in [Future-Plans](Future-Plans.md#stored-secrets) | [Sealed-Secrets §4](archive/Sealed-Secrets.md#4-phases) |
 | Vaults and managed instances ([Vault-Instances](archive/Vault-Instances.md), V0–V5 and M1–M6 built, archived 2026-11-25; guides [Vaults](../docs/security/Vaults.md), [Run-Deploy, Managed instances](../docs/Run-Deploy.md#managed-instances)): the vault's passkey slot (WebAuthn PRF) waits for passkeys (the Admin row); machine access seals under the keyring's `vault-machine` purpose key (Sealed-Secrets S1, S2). Its checks still to run are in [Testing-Needed](Testing-Needed.md#vaults-and-managed-instances); what comes after v0.1.0 is in [Future-Plans](Future-Plans.md#vaults-and-managed-instances) | [Vault-Instances §6](archive/Vault-Instances.md#6-phases) |
+| Authorization, views no one finds yet: thirteen views the authorization review left without every filter alias (named in the record), and `InvoiceProductSalesSummary`, which must also limit historical product costs by organization: each needs a check across two organizations before its first use | [Implementation record, W10](authz-review/Implementation.md#findings-with-retained-safeguards) |
+| Authorization, the `/mantle` REST resource: it stays the administrator's. 28 of its entity reads name an entity or view no filter reaches: review them before any other grant of it | [Implementation record, U10](authz-review/Implementation.md#findings-with-retained-safeguards) |
+| Authorization, the Sales order filter: `AreaFilters.js` `sales('orders')` lists the ids of every order a change operator or approver without team read may see, so each checked find of an order costs more with the organization's open orders: 26 ms at 4,000 (66 ms before its query was narrowed), about 6 microseconds an order. `projects()` and `prices()` list ids too and were not measured. A sub-select in a filter map would end it, which is a change to the filter engine: decide when an installation nears some ten thousand open orders | mr-mantle `service/mantle/AreaFilters.js`; `moqui-core` `user/filter.rs` |
 
 ## Apps: IronStone BOSS, MarbleERP and Mantle
 
@@ -309,65 +358,19 @@ items) and say how apps plug into the framework in §1.5. The framework items th
 
 ## Data model, before 0.1.0
 
-Both reviews are built and archived: [Data-Model-Review](archive/Data-Model-Review.md) (through Step 9, its domain files in
-[data-model-review/](archive/data-model-review/)) and [Data-Model-Review2](archive/Data-Model-Review2.md). After 0.1.0 a key, a name or
+The archived reviews cover [Data-Model-Review](archive/Data-Model-Review.md) (through Step 9, its domain files in
+[data-model-review/](archive/data-model-review/)), [Data-Model-Review2](archive/Data-Model-Review2.md) and
+[relationships and foreign keys](archive/Relationships-Review.md). After 0.1.0 a key, a name or
 a field's meaning cannot change while an older member writes ([Build-Test, Changing the model after
 0.1.0](../docs/Build-Test.md#changing-the-model-after-010)), so each item here that changes one is decided before it. The keys
 nothing shares and the use stamps of credentials and checks stay as they are (decided December 18, 2026).
 
 | Area | Item | Source |
 |---|---|---|
-| Relationships and foreign keys | A review, for an agent of its own: [the brief](#the-review-of-relationships-and-foreign-keys) below | [Data-Model-Review2](archive/Data-Model-Review2.md) step 5 |
 | MySQL | A row made in a transaction of its own that names a row its caller holds waits for the caller until the lock times out, where PostgreSQL's foreign key check passes: `create#UnsubscribeToken` under `send#UnsubscribeVerifyEmail` (the confirmation is logged as not sent). Fix it, and look for the others: every `transaction="force-new"`, `requireNewTransaction(true)` and `runRequireNew` that writes a row with a foreign key to one the caller may hold. Soon | `mr-mantle/service/mantle/party/ConsentServices.xml` |
 | Posting receipts | M6's trim of `PostingOperation` to posting's own facts: the cart, checkout and capability postings and the project cost lines keep their facts there until `OperationReceipt` can be held by a guest, a bearer or a job (its `userId` is not-null) | [M6](archive/Data-Model-Review.md#m6-one-operation-receipt-r8) |
 | Import | A shipment label's image as `RecordContent` evidence in `java-shipments` (the label rows are imported, the image is not) | [import](archive/data-model-review/import/README.md), [Database](../docs/tools/Database.md#offline-snapshot-import) |
 | Known limits | A case moved to a queue whose rules pick the agent locks the parties first, but a concurrent round-robin turn can still pick an agent locked after the case; a caller that captures two bills in one transaction must read `BILL_BUSY` itself (only the group payment does, and it checks the status after) | [status](archive/Data-Model-Review.md#status-of-steps-6-to-9-december-16) |
-
-### The review of relationships and foreign keys
-
-For an agent of its own, before 0.1.0: **a foreign key cannot be added afterwards** to a table older members write, and a
-relationship with none (`one-nofk`) can, at any time. So what must be decided now is which references get a foreign key.
-
-**Where it stands** (December 18, 2026; `moqui lint --entities` with every component, counts from the entity files):
-
-| | Mantle and the apps | Framework |
-|---|---:|---:|
-| `one` (a foreign key) | 2,889 | 659 |
-| `one-nofk` | 719 | 408 |
-| Id fields with no relationship (`id-without-relationship` in the lint's review list) | about 900 | about 420 |
-
-The 1,319 ids with none, by kind: 276 a `*UserId`, 151 a `*PartyId`, 90 a `*EnumId`, 44 a `*UomId`, 40 a `*SeqId` (part of a
-longer key), 40 generic (`recordId`, `targetRecordId`, `externalId`), 15 a status, and 663 others. By package: humanres 238,
-product 155, work 114, agent 84, marketing 77, request 66, security 64, forum 63, chat 53, call 52, resource 51, smithy 49,
-public 28, and the rest under 25 each. Accounting, orders, parties and sales were done on December 18 (256 ids) and are the
-pattern to follow.
-
-**What to decide for each id:**
-
-1. Is it a reference? A code or an outside system's id typed `id` is not, nor is an id whose entity the model does not have
-   (`billingAccountId`, `productParameterSetId`, `paymentFraudEvidenceId`). Say so in its description where it is not plain.
-   Half of a generic pair (`recordEntityName` with `recordId`, `targetRecordEntityName` with `targetRecordId`) gets none.
-2. A foreign key, `one`: what the row is about, when the row means nothing without it (the party, product, order, account,
-   facility, unit, type or status).
-3. `one-nofk`: who did something (`createdByUserId` and the like), a copy of a parent's party or record, a replaced or
-   previous row of the same entity, a record kept or purged on its own schedule (mail, visits, runs, logs), a message or job
-   written in a transaction of its own (a key to a row its caller has not committed fails), and anything across databases
-   (the `content` group).
-
-**Also look at what is there.** The same reference is declared both ways: of those to `UserAccount` 103 have a foreign key and
-242 have none, to `Party` 477 and 114, to `Enumeration` 716 and 67. Settle each rule once, list where the model departs from
-it, and say which of the departures matter: a missing key that lets a row name nothing, or a key that stops a delete, a purge
-or the import.
-
-**What a foreign key costs.** An index, unless another already starts with the same fields
-([Practices-App-Dev, Indexes](../docs/dev/Practices-App-Dev.md#indexes)); a check and a lock on the parent at each write, where
-MySQL waits and PostgreSQL does not (the row above); and an order for deletes, purges and the Java import. The lint refuses
-one to or from a log table (`log-foreign-key`) and one across databases (`cross-content-foreign-key`).
-
-**What to bring back**, before changing anything: a short list of the foreign keys worth adding, by package, each with what
-goes wrong without it; the departures to fix; and the rules, for the practices guide. The `one-nofk` ones are mechanical, can
-follow at any time, and need no list. After the changes: the entity lint, the specs of the packages touched, then
-`./moq test-framework` and `./moq test-apps`, a load of every data file on PostgreSQL and on MySQL, and the import evidence.
 
 ## Tests
 
@@ -383,6 +386,7 @@ follow at any time, and need no list. After the changes: the entity lint, the sp
 | `example/test/GitHosting.spec.js` "a merge request waits for its review and check, then merges" failed about 1 run in 10 of `./moq test-all` on 2026-10-25: `merge#MergeRequest` right after `create#GitCommitStatus` for the head commit still said "checks not passed: ci/build". It passed 20 runs of 20 alone on 2026-12-03; the spec now records whether `main` moved from the merge request's kept head (the merge reads the live ref, the status is on the kept head) and the merge's error, so the next failure says which. Look at it then | `./moq test-all`, 2026-10-25 |
 | Flaky under load (Nov 12, 2026): `telemetry::tests::live::kept_artifact_attributes_follow_an_attributes_override` ("made once" was 2) and moqui-git `server::hosting_tests::the_tree_refs_compare_and_merge_methods_through_services` ("git updates did not settle") each failed once in a `./moq test-framework` run while other worktrees built, and pass alone; in the runs of the UI review's archiving, moqui-host `edge_link::pairing_links_both_ways_and_unpairing_cuts_the_link` ("could not bind 127.0.0.1:…: Address already in use" when its server started) and moqui-git `server::tests::a_db_repository_keeps_pushed_deltas_and_sends_them_back` (gc deleted 0 objects where it wants at least 3) each failed once, and pass alone; on Dec 3, 2026, moqui-host `xmpp::xmpp_clients_sign_in_chat_with_the_web_page_the_archive_upload_publish_and_resume` ("not in time" waiting after a MAM query) failed once in a `./moq test-framework` run and passed twice alone; in the same day's `cargo test --workspace --no-fail-fast`, moqui-vault-server `tests::leases::the_machine_run_hook_opens_only_what_the_environment_holds_and_ends_its_lease` ("does not open: wrong key or changed data") failed once and passed twice alone and in four runs of its crate; later that day moqui-drivers `backup::tests::dump_round_trip_rotates_the_same_week_and_incremental_when_the_tools_exist` (the incremental run returned an error, `backup_tests.rs:200`) failed once in a `./moq test-framework` run and in the `cargo test --workspace --no-fail-fast` after it, while another worktree ran app specs, and passed three times alone and in six runs of its whole test binary; and that evening mr-boss's client spec `VaultLock` ("Codes lists the module's codes … a clock off the server's is told") failed once in a `./moq test-apps` run beside two agents' test runs and passed in a rerun of mr-boss's client specs; moqui-core `seal::tests::a_tpm_first_start_holds_the_shares_once_and_a_failed_unseal_waits_for_the_recovery_shares` ("no TPM" not in the reason) failed once in an agent's `./moq test-framework` run and passed alone and in the next full run; on Dec 4, 2026, basic-comms `BasicCommsDetails` "a message's links are kept for its room's Links list" (the edit kept the replaced link, `http://example.org/page`) failed once in a `./moq test-framework` run under a load average near 10, and passed twice alone and in the framework specs' next run; later on Dec 4, in the runs after the refusal-kinds, html and mail batch (load average 5 to 7): moqui-devkit `tests::the_watcher_reloads_a_service_file_changed_on_disk` ("no reload within 10 s") failed in `cargo test --workspace` and once in six runs alone, moqui-host it `edge_work::work_crosses_the_link_once_and_in_order_and_survives_a_cut` and `monitor_recovery::recovery_decides_waits_for_approval_acts_through_its_adapters_and_verifies` failed there and passed twice alone, and in `./moq test-apps` mr-mantle `PeopleCases` (its handlers listed as "Case HOPE, Case HAL": the order is not fixed), `WorkProjectItems` and mr-boss `WorkItems` (no WorkItemAssigned notification counted) failed and passed twice alone; the framework (8.6 s of 5) and basic-comms (20.0 s of 12) client specs and mr-pass (34.6 s of 23) ran over their budgets in those runs; on Dec 11, 2026, mr-mantle `MantleSearch` "an HR case is no hit of the universal or the general search" (`indexed == 1` was 0, `MantleSearch.spec.js:468`) failed once in a `./moq test-apps` run at a load average of 4 to 5 and passed alone (14 of 14) | [High-Level-Review](archive/High-Level-Review.md), [UI-Refinement](archive/UI-Refinement.md) |
 | Flaky in a full run (Dec 18, 2026): framework `MapsConfig`, three features failed once in a full framework run while other worktrees built (the record adapter's place: no point, `RECORD_UNAVAILABLE` for the failing adapter where `ADAPTER_FAILED` is expected, no `record` for the plain user). The adapter's calls were refused as not authorized, and `get#EffectiveConfig` twice in the first feature, as if the rows the spec's setup wrote (the `MAPS_USERS` members, the adapter's grant to `ALL_USERS`) were not seen. It passed alone and after the 89 framework specs that run before it, in order (debug build, Dec 18). A suspect, not shown: another thread's authorization read cached between the setup's writes and their commit (`ArtifactAuthzCheckView` is read through the entity cache) | `framework/test/MapsConfig.spec.js`; `moqui-core` `user/authz.rs` `load_group_checks` |
+| mr-mantle `SalesQuoteIssue` "the organization's mail never goes from the rep's address" fails every time on a debug build and passes on a release one (Dec 18, 2026): `send#Quote` hands the delivery to a worker after its commit, the spec's own `attempt` then finds it claimed, and the captured mail is read before the worker has sent it. Wait for the worker pool in the spec | `test/order/SalesQuoteIssue.spec.js` |
 | Flaky under load (Dec 10, 2026): mr-boss `Insights/InsightsFlowMaps` "a step's procedure is a Knowledge page its viewer reads" failed once in `./moq test-apps` (`pageId != null`: `find#MapPages` found no "Returns policy" page, a search that may lag its index under a full run) and passed alone twice; moqui-host `it` `xmpp::xmpp_clients_sign_in_chat_with_the_web_page_the_archive_upload_publish_and_resume` timed out once in `./moq test-framework` (the archive query's second page) and passed alone twice | `./moq test-apps`, `./moq test-framework`, 2026-12-10 |
 
 ## Framework internals

@@ -209,9 +209,9 @@ beside moqui that a `./moq build` did not make and that is older than moqui (the
 `--ml-helper`, or the default one with `--no-ml-helper`) is named in a warning with how to rebuild it, and left in
 place. At run time the
 helper's hello carries its build, its version and the commit it was built from (`MOQUI_BUILD_REVISION`, else `git
-rev-parse HEAD`, as the server's own): the server logs a warning, once, when that is not its own build, naming both
-and how to rebuild it, and goes on; a helper of another protocol version is refused by the handshake until it is
-rebuilt. `cargo build -p moqui-ml-helper` (debug, beside `target/debug/moqui`) is the quick one for development.
+rev-parse HEAD`, as the server's own: `crates/moqui-embedded-data/git_revision.rs`): the server logs a warning, once,
+when that is not its own build, naming both and how to rebuild it, and goes on; a helper of another protocol version is
+refused by the handshake until it is rebuilt. `cargo build -p moqui-ml-helper` (debug, beside `target/debug/moqui`) is the quick one for development.
 
 **What carries it.** `./moq archive` puts the CPU helper beside `moqui`: the one in the binary's directory, built with
 it unless `--nobuild` (which takes the debug binary and its helper when that is the newer, and refuses one with no
@@ -256,14 +256,15 @@ written. The files' modes, owners (0) and times (the commit's) are the same whoe
 carries no extended attributes. CI's `release` pipeline writes them with the archive; its image's `glslc` (Debian
 13's) gives its helper Vulkan, less `matmul_cm_bf16`.
 
-**Sizes** (x86_64 Linux, release, Dec 9, 2026; stripped, and that gzipped with `-9`):
+**Sizes** (x86_64 Linux, release, built in the build image Dec 18, 2026; stripped, and that gzipped with `-9`):
 
 | Program | Stripped | Gzipped |
 |---|---|---|
-| `moqui` (Maximal with the dev tools, no engine since H-4) | 195.9 MiB | 86.5 MiB |
-| `moqui-ml-helper` (CPU; Dec 12, with the serve mode) | 27.5 MiB | 10.2 MiB |
-| `moqui-ml-helper` with candle's Vulkan (Dec 12) | 28.8 MiB | 10.5 MiB |
-| `moqui-ml-helper-cuda` (toolkit 13.1) | 90.1 MiB | 22.1 MiB |
+| `moqui` (Maximal with the dev tools, no engine since H-4) | 208.4 MiB | 91.7 MiB |
+| `moqui-ml-helper` with candle's Vulkan | 37.0 MiB | 13.3 MiB |
+| `moqui-gpl-helper` | 25.2 MiB | 10.1 MiB |
+| `moqui-ml-helper` (CPU; Dec 12, on the host) | 27.5 MiB | 10.2 MiB |
+| `moqui-ml-helper-cuda` (toolkit 13.1; Dec 9, on the host) | 90.1 MiB | 22.1 MiB |
 
 **Run-time needs** (`ldd` and a traced run of the helper's GPU test, Ubuntu 26.04):
 
@@ -538,10 +539,10 @@ engine's GPU builds are the helper's, `moqui-ml-helper` (its `vulkan`, which `./
 
 | Feature | Crate | What it builds in |
 |---|---|---|
-| `embed-production` | host (`moqui-embedded/production`) | The whole webroot and every base and add-on component, less tests and plans: the file set of `./moq archive` |
-| `embed-all` | host (`moqui-embedded/all`) | The production level with tests, plans and the dev and test sets |
-| `embed-opensearch` | host (`moqui-embedded/opensearch`) | The OpenSearch archive (Linux), unpacked into `install/opensearch/<version>` |
-| `embed-chromium` | host (`moqui-embedded/chromium`) | The Chromium snapshot archive, unpacked into `install/chromium/<revision>` |
+| `embed-production` | binary (`moqui-embedded-data/production`) | The whole webroot and every base and add-on component, less tests and plans: the file set of `./moq archive` |
+| `embed-all` | binary (`moqui-embedded-data/all`) | The production level with tests, plans and the dev and test sets |
+| `embed-opensearch` | binary (`moqui-embedded-data/opensearch`) | The OpenSearch archive (Linux), unpacked into `install/opensearch/<version>` |
+| `embed-chromium` | binary (`moqui-embedded-data/chromium`) | The Chromium snapshot archive, unpacked into `install/chromium/<revision>` |
 | `cuda` | `moqui-ml-helper` (`moqui-ml`'s `cuda`) | The built-in engine on NVIDIA GPUs: candle's CUDA backend, the helper packaged as `moqui-ml-helper-cuda` ([Built-in models](ai/Built-In-Models.md#the-helper-process), `ml@helper`, `ml@device`) |
 | `vulkan` | `moqui-ml-helper` (`moqui-ml`'s) | candle's Vulkan: every GPU with a Vulkan driver (AMD's, Intel's, NVIDIA's without the CUDA toolkit). Its shaders are compiled by `glslc` at build time; `./moq build` turns it on in the default helper where `glslc` is found ([The ML helpers](#the-ml-helpers)) |
 
@@ -643,9 +644,16 @@ own ([Built-in runtime files](Run-Deploy.md#built-in-runtime-files)). How much i
 ./moq archive --binary                         # the production binary, gzipped, with its checksums
 ```
 
-- **Levels.** `crates/moqui-embedded/src/select.rs` has what each level takes, and build.rs includes it; its tests
-  check the rules on scratch runtimes. A production build packs the runtime `./moq` uses (`MOQUI_EMBED_RUNTIME`, set
-  to `MOQUI_RUNTIME` or `runtime/`), so the components in `runtime/components` when it is built are the ones built in.
+- **Where they are.** The packed files, the program archives and the source revision are in `crates/moqui-embedded-data`,
+  which only the final binary links (`crates/moqui` or the generated `target/moqui-app`, and moqui-host's tests);
+  `crates/moqui-embedded` reads them, and moqui-core gets the macro modules (`XmlActions.js`, `ScreenHtml.js` and the
+  others) and the revision through `moqui_core::built_in`. So an edit to a file under `runtime/`, or a commit, compiles
+  that crate and the binary's `main` again and relinks (2 to 4 s for the release package, where it was 80 to 160 s
+  when a library held them). Keep it so: no library depends on moqui-embedded-data, and none includes a runtime file that
+  is often edited with `include_str!`.
+- **Levels.** `crates/moqui-embedded/src/select.rs` has what each level takes, and moqui-embedded-data's build.rs
+  includes it; its tests check the rules on scratch runtimes. A production build packs the runtime `./moq` uses
+  (`MOQUI_EMBED_RUNTIME`, set to `MOQUI_RUNTIME` or `runtime/`), so the components in `runtime/components` when it is built are the ones built in.
   Neither the binary nor `./moq archive` takes the names `crates/moqui-embedded/archive-excludes.txt` lists. Each file
   is deflated on its own; at the production level with mr-mantle, mr-boss and the other add-ons that is about 25 MB of
   the binary for about 4,500 files. Cargo watches each component's top-level entries, not its `test/` or `.git`, and
@@ -739,8 +747,9 @@ logs each difference, and `moqui embedded extract` writes them out
 ([Built-in runtime files](Run-Deploy.md#built-in-runtime-files)). With no
 `MOQUI_CONF`, it merges `<runtime>/MoquiConf.xml`, else `<runtime>/conf/MoquiDevConf.xml`. `--tgz` needs GNU or BSD tar.
 The embedded database, OpenSearch and Chromium go in when they are in `runtime/`, so the embedded Postgres must be
-stopped; `--no-data` leaves out the database, OpenSearch data, `.env` and `cert/` for a fresh instance. A binary runs
-on the OS and CPU it was built for.
+stopped; `--no-data` leaves out the database, OpenSearch data, `.env`, `cert/` and the local models (`models/`) for a
+fresh instance, and `--no-downloads` OpenSearch, Chromium and the models. A binary runs on the OS and CPU it was built
+for.
 
 A production archive carries no tests, plans or dev tools by default: it leaves out each component's `test/` (the
 regression and acceptance suites, agent replays and load scripts), `plan/` and `plans/`, and the test set,
@@ -829,27 +838,27 @@ how it runs are in its [README](../crates/moqui-desktop/README.md) and [Mobile-D
 Prerequisites, beyond those of the server build:
 
 - **Tauri CLI**, the version `./moq desktop` checks for (`TAURI_CLI_VERSION` in `moq`), from cargo, so no Node:
-  `cargo install tauri-cli --version 3.0.0-alpha.6 --locked`.
+  `cargo install tauri-cli --version 3.0.0-alpha.7 --locked`.
 - **CMake, Ninja and a C++ compiler on Windows and macOS**, which build CEF's C++ wrapper there (cef-dll-sys uses the
   Ninja generator; on Linux it only links `libcef.so`, so the Linux build needs neither tool). On Windows,
   `./moq desktop` downloads CMake 4.4.4 and Ninja 1.13.2 into `%USERPROFILE%\.moqui` when they are not on
   `PATH` (`MOQUI_CMAKE` or `MOQUI_NINJA` is a directory that contains the executable, or the executable itself, and
   nothing is downloaded). The C++ compiler stays the Visual Studio Build Tools workload ([Windows](#windows)).
 - **Linux:** the GTK 4 development packages and pkg-config (gtk4-sys); `patchelf` for the AppImage; and `cc`, which
-  quick-sharun and `./moq` use while bundling.
+  quick-sharun uses while bundling.
 - **Network on the first build and for each AppImage:** the first build downloads the CEF binary distribution, about
   1 GB, into the `tauri-cef` cache (`~/.cache/tauri-cef` on Linux, `~/Library/Caches/tauri-cef` on macOS,
   `%LOCALAPPDATA%\tauri-cef` on Windows; `CEF_PATH` for another). The AppImage step downloads quick-sharun.sh, sharun
-  and appimagetool each time. Under Cargo 1.100's build directory layout cef-dll-sys 154 copies the CEF runtime files
-  into `target/<profile>/build/`; the desktop crate's build script copies them from the distribution beside the
-  executable instead (`libcef.dll` on Windows, `libcef.so` on Linux, and `locales/`).
+  and appimagetool each time. On Linux and Windows cef-dll-sys places the runtime files
+  beside the executable. On Linux the app's build script removes an unusable copy of `chrome-sandbox` so a development
+  run can use an installed setuid helper.
 
 ```sh
 # Ubuntu 26.04
 sudo apt install build-essential pkg-config libgtk-4-dev patchelf
 # macOS (with the Xcode command line tools)
 brew install cmake ninja
-cargo install tauri-cli --version 3.0.0-alpha.6 --locked
+cargo install tauri-cli --version 3.0.0-alpha.7 --locked
 ./moq desktop build                    # target/release/bundle: .deb and .AppImage on Linux, .app and .dmg on macOS
 ./moq desktop build --bundles deb      # only those named: deb, appimage or rpm on Linux, app or dmg on macOS
 ```
@@ -875,25 +884,13 @@ desktop` lists them:
   `createUpdaterArtifacts` to the config; both or neither. `TAURI_SIGNING_PRIVATE_KEY` (the key or its file) and
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` sign the artifacts.
 
-On Linux, `./moq desktop build` builds with `cargo tauri build --no-bundle` and then runs `cargo tauri bundle`, with
-these workarounds for tauri-bundler 3.0.0-alpha.5 (the Tauri CLI's):
-
-- Its `.deb` and AppImage steps copy CEF's `libEGL.so` and `libGLESv2.so`, which the CEF 154 Linux distribution no
-  longer has. The bundle step's `CEF_PATH` is `target/desktop-cef`, links to the distribution's files with an empty
-  shared library for each one missing.
-- The quick-sharun.sh it downloads fetches two helper sources (`anylinux.c`, `gtk-class-fix.c`) that
-  Anylinux-AppImages has since removed. `ANYLINUX_LIB_SOURCE` and `GTK_CLASS_FIX_SOURCE` point to the last commit that
-  has them (`ANYLINUX_APPIMAGES_LIB` in `moq`).
-- `STRACE_MODE=0`: quick-sharun would otherwise run the app, and so a node and its Postgres, for a few seconds to
-  see what it loads (under `xvfb-run` when installed). Its `DEPLOY_CHROMIUM` rules cover those libraries without the
-  run.
-- The AppImage is made again without `fix-namespaces.hook`, from the AppDir the bundler leaves beside it, with
-  `quick-sharun.sh --make-appimage`. Where AppArmor restricts unprivileged user namespaces (Ubuntu 23.10 and later)
-  the hook offers on every start to add an AppArmor profile through pkexec. That fails on a path with a space, and
-  would not matter anyway: tauri-runtime-cef starts an AppImage with `--no-sandbox` whenever
-  `kernel.apparmor_restrict_unprivileged_userns` is 1. The `.deb` keeps Chromium's sandbox through a setuid
-  `chrome-sandbox`. With updates on, the remade AppImage is signed again (`cargo tauri signer sign`), since the
-  bundle step's signature is of the image it made.
+On Linux, `./moq desktop build` sets `STRACE_MODE=0` so quick-sharun does not start a node and its Postgres to
+discover libraries while bundling. The bundler creates the AppImage, and `./moq` makes it again without the bundler's
+AppArmor hook (`fix-namespaces-apparmor.hook`) and with one that names the system's time zones (`TZDIR`, as the bundler
+rewrites `/usr/share` in the binaries to the AppImage's own), and signs it again when updates are configured: where AppArmor restricts
+user namespaces (Ubuntu 23.10 and later) the hook asks for the root password before the app starts. The app needs none:
+when an AppImage cannot use a user namespace or a sandbox helper, Chromium starts without its process sandbox, the app
+disables web tabs and says so once. The `.deb` installs a setuid `chrome-sandbox`.
 
 ### Android app
 
@@ -978,7 +975,7 @@ its own commit, and a release notes the ones the build machine chose (the NDK, t
 | Tool | Version | Pinned by |
 |---|---|---|
 | Rust | 1.100.0, targets `aarch64-linux-android` and `x86_64-linux-android` | `rust-toolchain.toml` |
-| Tauri CLI | 3.0.0-alpha.6 (`cargo install --locked`) | this section and the apps' READMEs |
+| Tauri CLI | 3.0.0-alpha.7 (`cargo install --locked`) | this section and the apps' READMEs |
 | Gradle | 9.6.1, its zip checked by SHA-256 | `gen/android/gradle/wrapper/gradle-wrapper.properties` |
 | Android Gradle plugin | 9.3.1 | `gen/android/build.gradle.kts`, `buildSrc/build.gradle.kts` |
 | Kotlin Gradle plugin | 2.2.10 | `gen/android/build.gradle.kts` |
@@ -1286,10 +1283,10 @@ from the source archive or a clone. `./moq release-archives` makes them on the m
 | File | Made on | By |
 |---|---|---|
 | `mr-moqui-<version>-source.tar.gz` | Linux x86-64 | `./moq source-archive` |
-| `mr-moqui-<version>-linux-x86_64.tar.gz`, `moqui-ml-helper-<version>-linux-x86_64-vulkan.tar.gz` | Linux x86-64, in the build image | `./moq build --release`, `./moq archive --tgz --no-data --ml-helper-downloads` |
+| `mr-moqui-<version>-linux-x86_64.tar.gz`, `moqui-ml-helper-<version>-linux-x86_64-vulkan.tar.gz` | Linux x86-64, in the build image | `./moq build --release`, `./moq archive --tgz --no-data --no-downloads --ml-helper-downloads` |
 | `mr-moqui-desktop_<version>_amd64.deb` | Linux x86-64, in the build image | `./moq desktop build --bundles deb` |
 | `mr-moqui-mobile-<version>-android.apk` | Linux x86-64 | `./moq android build --release --apk` (the universal APK, signed) |
-| `mr-moqui-<version>-macos-aarch64.tar.gz` | macOS, Apple silicon | `./moq build --release`, `./moq archive --tgz --no-data` |
+| `mr-moqui-<version>-macos-aarch64.tar.gz` | macOS, Apple silicon | `./moq build --release`, `./moq archive --tgz --no-data --no-downloads` |
 | `mr-moqui-desktop-<version>-macos-aarch64.dmg` | macOS, Apple silicon | `./moq desktop build --bundles dmg`, not signed for 0.1.0 |
 
 Beside them: `<file>.sha256` for each, `SHA256SUMS`, and `DOWNLOADS.md`, which is [Downloads](Downloads.md) with the
@@ -1301,7 +1298,7 @@ names a file that is missing or does not match its sum.
   marked. `--skip source,server,desktop,android` leaves parts out.
 - **The Linux binaries** are built in the build image, `localhost/moqui-build` (`podman/build.sh --build-image
   --desktop`, which adds GTK 4's headers, patchelf and the Tauri CLI), through `podman/build.sh --run-in-build-image`:
-  its target directory is `target/build-image`, with the host's cargo registry, Postgres archives, CEF and embed
+  its target directory is `target/build-image`, with the host's cargo registry and git dependencies, Postgres archives, CEF and embed
   caches shared. A binary built on a host with a newer glibc (Ubuntu 26.04's 2.43) does not start on Debian 13 or
   Ubuntu 24.04, so each Linux binary of the set (the server's, its helpers', the .deb's) must need glibc 2.39 or older
   (`readelf`), and the server's must start in `debian:13-slim`.
@@ -1621,7 +1618,8 @@ GSQ-RCO IQ3_S in 5 GB less (`qwen4-iq3-128k` is the same with the window Dev Ass
 built-in model must be set to first); and
 `qwen4-remote`, the same model served by a `moqui-ml-helper serve` on `127.0.0.1:8090`
 ([Ml-Helper, A server on a remote helper](interfaces/Ml-Helper.md#a-server-on-a-remote-helper), with the helper's
-settings). The
+settings); and `muse-glimmer` and `inkling-mini`, Muse Glimmer 1.5 30B and Inkling 2 Mini on a llama.cpp server on ports 8080 and 8081
+([Assist, Models on a llama.cpp server](ai/Assist.md#models-on-a-llamacpp-server)). The
 tests boot on a scratch runtime with no `.env`; a live run takes the `moqui_conf__llm_facade__*` entries of the real one (an endpoint's key, the
 default model) and its `moqui_conf__ml__*` ones (the built-in engine's, such as `model-roots` for a model whose files
 are on another disk) and nothing else of it, and has the built-in engine on the real runtime's models
