@@ -11,6 +11,9 @@ set -o pipefail
 # live workspace, and its worker override changes the defaults these checks exercise. Explicit env overrides on
 # individual checks still work; unsetting these here affects only this self-test process and its children.
 unset MOQUI_RUNTIME MOQ_TEST_WORKERS VAULT_WASM_ENSURED MOQ_GPL_HELPER_URL
+# Nor the offline mode a source release's ./moq sets for what it runs, where a build clones no GPL helper: the checks of
+# an offline build set it themselves.
+unset CARGO_NET_OFFLINE npm_config_offline
 # A build here never clones the GPL helper from GitHub: the checks that build it set MOQ_GPL_HELPER= (the default rule)
 # and give it a local repository or a dry run.
 export MOQ_GPL_HELPER=0
@@ -187,6 +190,7 @@ if [ "$pkg" = moqui-ml-helper ]; then
 fi
 if [ "${t##*/}" = gpl-helper ]; then
     # the GPL helper's build, in its clone: the moqui-mesh patch rewrites its lock, and the binary lands in target/gpl-helper
+    cp Cargo.lock "$(dirname "$0")/../gpl-lock.seen"
     echo patched >>Cargo.lock
     [ -z "${CARGO_STUB_HELPER_FAIL:-}" ] || exit 1
     # an interrupted build: the signal (INT or TERM) to the subshell that started cargo and to cargo, as a Ctrl-C to
@@ -558,6 +562,40 @@ check "the desktop bundle refuses a missing ML helper" 1 'no ML helper beside ta
     env PATH="$FIX/rustc-win:$PATH" bash "$FIX/moq-fn.sh" "$R" stage_desktop_ml_helper "$FIX/desktop-bin"
 mv "$FIX/mlh.keep" "$R/target/release/moqui-ml-helper"
 rm -rf "$FIX/desktop-bin"
+# the macOS bundle, with a uname and tools of its own: the .app kept beside a dmg, ad hoc signing, Finder asked first
+mkdir -p "$FIX/mac-bin" "$FIX/mac-bundle/MR-Moqui.app"
+printf '#!/bin/sh\necho Darwin\n' >"$FIX/mac-bin/uname"
+printf '#!/bin/sh\necho "osascript: $*" >&2\nexit "${OSASCRIPT_STUB_STATUS:-0}"\n' >"$FIX/mac-bin/osascript"
+printf '#!/bin/sh\nexit "${CODESIGN_STUB_STATUS:-0}"\n' >"$FIX/mac-bin/codesign"
+chmod +x "$FIX"/mac-bin/*
+mac_fn() {
+    env -u CI -u APPLE_SIGNING_IDENTITY -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD PATH="$FIX/mac-bin:$PATH" \
+        ${MAC_ENV:+"$MAC_ENV"} bash "$FIX/moq-fn.sh" "$R" "$@"
+}
+check "a dmg keeps its app on macOS" 0 '^app,dmg$' -- mac_fn desktop_bundles dmg
+check "bundles with the app stay as they are" 0 '^dmg,app$' -- mac_fn desktop_bundles dmg,app
+check "no bundles named stay none" 0 '^$' -- mac_fn desktop_bundles ''
+check "a deb is no macOS bundle" 0 '^deb$' -- mac_fn desktop_bundles deb
+check "the macOS app is signed ad hoc by default" 0 '"signingIdentity":"-"' -- mac_fn desktop_adhoc_config
+MAC_ENV=APPLE_SIGNING_IDENTITY=me
+lacks "an identity given is the one that signs" 'signingIdentity' -- mac_fn desktop_adhoc_config
+MAC_ENV=APPLE_CERTIFICATE=x
+check "a certificate needs its password" 1 'needs APPLE_CERTIFICATE_PASSWORD' -- mac_fn desktop_signing_info
+MAC_ENV=
+check "a dmg asks for Finder first" 0 'osascript: .*application "Finder"' -- mac_fn ask_finder_for_dmg dmg
+check "the config's bundles have a dmg" 0 'osascript: ' -- mac_fn ask_finder_for_dmg ''
+lacks "an app alone needs no Finder" 'osascript' -- mac_fn ask_finder_for_dmg app
+MAC_ENV=CI=true
+lacks "CI=true asks for no Finder" 'osascript' -- mac_fn ask_finder_for_dmg dmg
+MAC_ENV=OSASCRIPT_STUB_STATUS=1
+check "no permission for Finder stops the build" 1 'Privacy & Security > Automation' -- mac_fn ask_finder_for_dmg dmg
+MAC_ENV=
+check "the app's signature is checked" 0 '' -- mac_fn check_desktop_signature "$FIX/mac-bundle"
+MAC_ENV=CODESIGN_STUB_STATUS=1
+check "a signature that does not verify stops the build" 1 'does not verify' -- mac_fn check_desktop_signature "$FIX/mac-bundle"
+MAC_ENV=
+check "a build that left no app stops" 1 'no app bundle' -- mac_fn check_desktop_signature "$FIX/mac-bin"
+rm -rf "$FIX/mac-bin" "$FIX/mac-bundle"
 check "run --enterprise" 0 'target/enterprise/moqui$' -- dry "$M" run --enterprise
 check "build --embed" 0 'features maximal\\?,devtools\\?,embed-production -p moqui$' -- dry "$M" build --embed production
 check "build --embed=all with the programs" 0 'features lite\\?,embed-all\\?,embed-opensearch\\?,embed-chromium -p moqui$' -- \
@@ -1416,6 +1454,11 @@ check "release-version passes its arguments" 0 'moqui-release -- version --root 
 check "release-tag pushes only when asked" 0 'moqui-release -- tag --root .* --push$' -- dry "$M" release-tag --push
 # entity compatibility (plans/archive/Data-Model-Review.md §7 F2) and the old writers: no snapshot passes until 0.1.0's is frozen
 check "compat-check passes with no snapshot yet" 0 'no snapshot yet' -- dry "$M" compat-check
+printf '[workspace.package]\nversion = "0.1.0-rc1"\n' >"$R/Cargo.toml"
+check "compat-check passes for a prerelease of the first release" 0 'no snapshot yet' -- dry "$M" compat-check
+printf '[workspace.package]\nversion = "0.1.1-rc1"\n' >"$R/Cargo.toml"
+check "compat-check needs a snapshot for a prerelease past the first release" 1 'past 0.1.0' -- dry "$M" compat-check
+rm -f "$R/Cargo.toml"
 check "compat-check refuses an unknown set" 1 'no set mobile' -- dry "$M" compat-check --set mobile
 check "release-audit reports entity compatibility" 0 'no snapshot yet' -- dry "$M" release-audit --version 9.9.9
 check "release-test checks entity compatibility" 0 'moq compat-check --nobuild$' -- \
@@ -1644,7 +1687,12 @@ EOF
     # build builds (the cargo stub) with its tracked lock put back.
     mkdir -p "$FIX/src/mr-gpl-helper"
     printf '[package]\nname = "mr-gpl-helper"\n' >"$FIX/src/mr-gpl-helper/Cargo.toml"
-    printf '# tracked lock\n' >"$FIX/src/mr-gpl-helper/Cargo.lock"
+    {
+        printf '# tracked lock\n'
+        printf '[[package]]\nname = "%s"\nversion = "0.1.0"\nsource = "git+https://github.com/moqui/mr-moqui?rev=1#1"\n\n' \
+            moqui-media moqui-mesh
+        printf '[[package]]\nname = "other"\nversion = "0.1.0"\nsource = "registry+x"\n'
+    } >"$FIX/src/mr-gpl-helper/Cargo.lock"
     (cd "$FIX/src/mr-gpl-helper" && git init -q && git add . && git commit -qm init) || exit 1
     git clone -q --bare "$FIX/src/mr-gpl-helper" "$FIX/repos/mr-gpl-helper.git"
     git clone -q "$FIX/repos/mr-gpl-helper.git" "$R/helpers/mr-gpl-helper"
@@ -1657,6 +1705,15 @@ EOF
         "cargo: build --profile dev --target-dir [^ ]*gpl-helper --config patch.\"https://github.com/moqui/mr-moqui\".moqui-mesh.path=\"$R/crates/moqui-mesh\"" -- \
         cat "$R/cargo.log"
     check "the GPL helper's lock is put back" 0 '^$' -- git -C "$R/helpers/mr-gpl-helper" status --porcelain
+    # with this checkout at another version than the lock's, cargo would leave the patches unused
+    rm -f "$R/target/debug/moqui-gpl-helper"
+    printf '[workspace.package]\nversion = "0.1.1-rc1"\n' >"$R/Cargo.toml"
+    check "the GPL helper builds at another version of this checkout" 0 'The GPL helper is at target/debug/moqui-gpl-helper' -- \
+        env MOQ_GPL_HELPER= "$M" build --debug
+    check "its lock has the patched crates at this checkout's version, the others as they were" 0 '^0.1.1-rc1 0.1.1-rc1 0.1.0 1$' -- \
+        awk '/^version/ { gsub(/"/, "", $3); printf "%s ", $3 } /^source/ { n++ } END { print n }' "$R/gpl-lock.seen"
+    check "and is put back" 0 '^$' -- git -C "$R/helpers/mr-gpl-helper" status --porcelain
+    rm -f "$R/Cargo.toml" "$R/gpl-lock.seen"
     rm -f "$R/target/debug/moqui-gpl-helper"
     check "a GPL helper that does not build is a warning" 0 'cargo build of the GPL helper .* failed' -- \
         env MOQ_GPL_HELPER= CARGO_STUB_HELPER_FAIL=1 "$M" build --debug
@@ -1836,6 +1893,46 @@ fi
 
 # ========== archive ==========
 
+# PGXS reports physical paths. A symlink in TMPDIR must not become part of the embedded extension's paths.
+if have tar && have make && have rustc && [[ $(uname -s) = Darwin || $(uname -s) = Linux ]]; then
+    pg=$FIX/pg-payload
+    mkdir -p "$pg/postgres/bin" "$pg/src" "$pg/temp"
+    ln -s "$pg/temp" "$pg/link"
+    cat >"$pg/postgres/bin/pg_config" <<'EOF'
+#!/bin/sh
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+case "$1" in
+    --pkglibdir) echo "$root/lib" ;;
+    --sharedir) echo "$root/share" ;;
+esac
+EOF
+    chmod +x "$pg/postgres/bin/pg_config"
+    tar -czf "$pg/postgres.tar.gz" -C "$pg" postgres
+    sed -n "s/^PGVECTOR_VERSION = { value = \"\([0-9.]*\)\".*/default_version = '\1'/p" "$SRC/.cargo/config.toml" >"$pg/src/vector.control"
+    touch "$pg/src/LICENSE"
+    cat >"$pg/src/Makefile" <<'EOF'
+root = $(dir $(PG_CONFIG))..
+all:
+	@if [ "$$(uname -s)" = Darwin ]; then test -d "$(PG_SYSROOT)"; fi
+install:
+	mkdir -p "$(root)/lib" "$(root)/share/extension"
+	touch "$(root)/lib/vector.so"
+	cp vector.control "$(root)/share/extension/"
+EOF
+    check "pgvector uses the local SDK and installation-relative paths" 0 '^  lib/vector.so$' -- \
+        env TMPDIR="$pg/link" MOQUI_PGVECTOR_SRC="$pg/src" MOQUI_PGVECTOR_ARCHIVE="$pg/out.tar.gz" \
+        bash "$SRC/scripts/pg-payload.sh" pgvector "$pg/postgres.tar.gz"
+    # macOS tar hides AppleDouble entries when listing as well as when unpacking.
+    if have python3; then
+        check "pgvector embeds only extension files" 0 '' -- python3 -c '
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    assert sorted(m.name for m in archive if not m.isdir()) == [
+        "lib/vector.so", "share/doc/pgvector/LICENSE", "share/extension/vector.control"]
+' "$pg/out.tar.gz"
+    fi
+fi
+
 if have zip && have unzip && have tar && have gzip; then
     O=$FIX/out
     mkdir -p "$O"
@@ -1934,6 +2031,8 @@ if have zip && have unzip && have tar && have gzip; then
         check "$kind conf is the production conf, not the runtime's" 0 '' -- \
             cmp "$O/x/$top/MoquiConf.xml" "$R/runtime/conf/MoquiProductionConf.xml"
         check "$kind readme" 0 'keep this archive private' -- cat "$O/x/$top/README.txt"
+        check "$kind readme has the steps of a first start, with no database in it" 0 'initial_admin_enabled=true' -- \
+            cat "$O/x/$top/README.txt"
         check "$kind readme says the tests are left out" 0 'each component.s test/, plan/ and plans/' -- \
             cat "$O/x/$top/README.txt"
         check "$kind readme says the seal is left out" 0 'the seal \(db/seal.json: no database goes in with it\)' -- \
@@ -1945,6 +2044,10 @@ if have zip && have unzip && have tar && have gzip; then
     check "archive name gets .zip" 0 "Created $O/one.zip" -- "$M" archive "$O/one"
     check "archive name top dir" 0 ' one/moqui' -- unzip -l "$O/one.zip"
     if [ "$kinds" != zip ]; then
+        mkdir -p "$FIX/darwin-bin" && printf '#!/bin/sh\n[ "$1" = -sm ] && echo Darwin arm64 || echo Darwin\n' >"$FIX/darwin-bin/uname"
+        chmod +x "$FIX/darwin-bin/uname"
+        check "archive --tgz on macOS leaves out the extended attributes" 0 'tar -czf .* --no-xattrs -C ' -- \
+            env PATH="$FIX/darwin-bin:$PATH" MOQ_DRY_RUN=1 "$M" archive --nobuild --tgz "$O/mac"
         check "archive --tgz name gets .tgz" 0 "Created $O/two.tgz" -- "$M" archive --tgz "$O/two"
         check "archive .tar.gz name is a tgz" 0 ' three/moqui' -- \
             sh -c "'$M' archive '$O/three.tar.gz' && tar -tzf '$O/three.tar.gz' | sed 's/^/ /'"
@@ -2148,6 +2251,8 @@ if have zip && have unzip && have tar && have gzip; then
     check "archive with the database keeps the seal" 0 ' withdb/db/seal.json' -- \
         sh -c "'$M' archive '$O/withdb.zip' && unzip -l '$O/withdb.zip'"
     check "archive with the database keeps its data" 0 ' withdb/db/embedded/data/PG_VERSION' -- unzip -l "$O/withdb.zip"
+    check "its readme says to unseal it" 0 'asks for the passphrase of its seal' -- unzip -p "$O/withdb.zip" withdb/README.txt
+    lacks "its readme has no first start" 'initial_admin_enabled' -- unzip -p "$O/withdb.zip" withdb/README.txt
     lacks "archive --no-data still leaves out the seal" 'db/seal.json' -- \
         sh -c "'$M' archive --no-data '$O/nodata.zip' && unzip -l '$O/nodata.zip'"
     rm -rf "$R/runtime/db/embedded" "$R/runtime/db/seal.json" "$R/runtime/db/seal.json.lock"

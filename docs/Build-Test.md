@@ -631,6 +631,11 @@ psql; `./moq build` runs it the first time. curl uses `https_proxy` when it is s
 A plain `cargo build` of a package with embedded Postgres asks for it.
 `scripts/pg-payload.sh check` checks an archive, and every one staged under `target/`, for psql and readline.
 
+`pgvector` for the embedded Postgres is a second, small archive beside it. `scripts/pg-payload.sh pgvector` builds
+the pinned version against the Postgres archive with the C compiler and `make`, and `./moq build` runs it the first
+time; `MOQUI_PGVECTOR=0` builds without it, and a build that cannot make it goes on with a warning and no vector
+search on the embedded database ([Vector-Search.md](data/Vector-Search.md#pgvector)).
+
 ### Embedded runtime and programs
 
 Every binary carries part of the runtime (`crates/moqui-embedded`), which a runtime reads where it has no file of its
@@ -871,12 +876,16 @@ load only when the tray's Developer tools makes the node a dev instance. The bun
 `tauri-cef` cache, as `notices/chromium-credits.html` (`target/desktop-notices`). The checks on installed bundles are in
 [Mobile-Desktop-Exit-Checks](../plans/Mobile-Desktop-Exit-Checks.md).
 
-Signing and updates are on when their variables are set, else the bundles are unsigned with no updater; `./moq help
-desktop` lists them:
+Signing and updates are on when their variables are set, else the bundles are unsigned (the macOS app signed ad hoc)
+with no updater; `./moq help desktop` lists them:
 
 - **macOS signing:** `APPLE_SIGNING_IDENTITY`, or `APPLE_CERTIFICATE` and `APPLE_CERTIFICATE_PASSWORD` (a base64
   .p12). The Tauri CLI signs the app, the sidecar and the CEF helpers with the hardened runtime and
-  `entitlements.plist`.
+  `entitlements.plist`. With neither, they are signed ad hoc, without the hardened runtime: an app with no signature of
+  its own does not verify, and macOS calls a downloaded one damaged. The build checks that the signature verifies.
+- **The dmg on macOS:** Finder lays out its window, so the build (and `./moq release-archives`, at its start) asks for the
+  terminal's permission to control Finder; `CI=true` makes a dmg with a plain window and does not ask. The `.app` stays
+  in `target/release/bundle/macos` with `--bundles dmg` too, for the build's checks.
 - **Notarization:** `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`, or `APPLE_API_KEY` and
   `APPLE_API_ISSUER` (and `APPLE_API_KEY_PATH`). `./moq` checks that each set is complete.
 - **Updates:** `MOQUI_DESKTOP_UPDATER_PUBKEY` (the public key of `cargo tauri signer generate`, or its file) and
@@ -957,7 +966,14 @@ does not install, and Play takes only a signed AAB):
   `MOQUI_ANDROID_KEY_PASSWORD_FILE`). `./moq` checks that the set is complete.
 
 A release build runs Gradle with no daemon (`-Dorg.gradle.daemon=false`), so no process is left with the passwords
-in its environment, and refuses a prerelease version (`0.2.0-beta.1`), whose version code would be the release's.
+in its environment. A prerelease version (`0.2.0-rc1`) has its release's version code, so it is built only as an APK
+(`--release --apk`), never as a bundle for Play.
+
+**A test release's APK** is signed with a throwaway key and has an id of its own, `MOQUI_ANDROID_APP_ID=org.moqui.mobile.rc`
+with `MOQUI_ANDROID_APP_LABEL="MR Moqui Test"`, so it installs beside the real app (not `org.moqui.mobile.test`, which is
+the instrumented tests' package). Android installs no update signed by
+another key: under the default id, the real release would not install until the test one is removed, with its data. Keep
+the key until the last test release, so each one updates the one before.
 
 ```sh
 keytool -genkeypair -keystore ~/keys/moqui-upload.jks -alias upload -keyalg RSA -keysize 4096 -validity 10000
@@ -1187,7 +1203,7 @@ entities they extend).
   a new required field, a new unique index, or a new foreign key on an existing table, and lists a new plain index for
   review: on a very large table its release notes give it as SQL to run beforehand with `CONCURRENTLY`. With no snapshot it
   says `no snapshot yet` and passes until a release is made: once a `v*` tag exists, or the version is past 0.1.0, it
-  fails. It runs in `./moq release-test` and `./moq release-audit`, and in CI: the `check` pipeline's framework job for
+  fails (a prerelease and its tag do not count). It runs in `./moq release-test` and `./moq release-audit`, and in CI: the `check` pipeline's framework job for
   the framework set and the `main` pipeline, which gets the add-ons, for both (`ci.xml`). A version's directory stays
   while its members may still write beside a newer one; removing it ends that support.
 - **The freeze.** At the release, in the release tree after `./moq component-get` and before the tags
@@ -1262,13 +1278,16 @@ Addendum 2), with the commands for each step:
    strong copyleft) and the version numbers, and each repository's Moderators write its `ReleaseNotes.md` section
    (`## Release <version>`), every incompatible change with its migration notes first.
 2. **The versions**, once it is approved: `./moq release-version <version>` (`--check` first) sets the framework's, the
-   app crates', each component's, their `depends-on` and `addons.xml`'s; `./moq release-version <version> <component>`
-   a component released on its own. `./moq compat-check --freeze <version>` freezes the release's model
+   app crates', the helpers', each component's that `addons.xml` lists, their `depends-on` and `addons.xml`'s;
+   `./moq release-version <version> <component>` a component released on its own. An add-on checked out beside them
+   that `addons.xml` does not list is not in the release. `./moq compat-check --freeze <version>` freezes the release's model
    ([Entity compatibility](#entity-compatibility)). Commit them in each repository just before tagging.
 3. **The tags**: `./moq git fetch`, then `./moq release-tag --push` tags `v<version>` in each repository at that version,
    with its release notes section as the message, and for a major or minor release makes `release<major>.<minor>`
    there. It refuses unless the version checks pass and each of those repositories is clean, on its default branch
-   and even with its upstream.
+   and even with its upstream. A prerelease (`0.1.0-rc1`) is tagged the same way, with no branch and no freeze: go back to
+   the plain version in a commit after the tags. Use `rc` from the first one on: the apps' release check orders them as
+   semantic versions do (`rc1` before `test1`, and `rc10` before `rc2`).
 4. **The builds**: a `v*` tag starts CI's `release` pipeline (`ci.xml`): the source archive, the release build and
    archive with the ML helper's download, and the offline source check. The release's downloads are made with
    `./moq release-archives` on a Linux x86-64 machine and a Mac ([Release archives](#release-archives)) and published
@@ -1287,7 +1306,7 @@ from the source archive or a clone. `./moq release-archives` makes them on the m
 | `mr-moqui-desktop_<version>_amd64.deb` | Linux x86-64, in the build image | `./moq desktop build --bundles deb` |
 | `mr-moqui-mobile-<version>-android.apk` | Linux x86-64 | `./moq android build --release --apk` (the universal APK, signed) |
 | `mr-moqui-<version>-macos-aarch64.tar.gz` | macOS, Apple silicon | `./moq build --release`, `./moq archive --tgz --no-data --no-downloads` |
-| `mr-moqui-desktop-<version>-macos-aarch64.dmg` | macOS, Apple silicon | `./moq desktop build --bundles dmg`, not signed for 0.1.0 |
+| `mr-moqui-desktop-<version>-macos-aarch64.dmg` | macOS, Apple silicon | `./moq desktop build --bundles dmg`, signed ad hoc for 0.1.0 |
 
 Beside them: `<file>.sha256` for each, `SHA256SUMS`, and `DOWNLOADS.md`, which is [Downloads](Downloads.md) with the
 version and the commit. Copy the Mac's files beside the Linux ones and run `./moq release-archives --check <dir>`, which
