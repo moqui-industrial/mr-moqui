@@ -21,10 +21,9 @@ an unchanged one kept; a file loaded later ships with the client and changes its
 | `WebrootPublic.qvt.js` | the public shell of the anonymous token routes (`/s/<token>`; `docs/data/Revision-Management.md`, Token routes): on the page `webroot/PublicShell.xml` makes, with its own settings block `moqui-public-config` (`route {name, basePath, title, renderModes}`, `context`, the locale and the theme's Quasar configuration), it mounts the route's screen (loaded as `basePath.qvt`, `.qvue` or `.qjs`) with the `m-*` components of `WebrootVue.qvt.js`, which loads before it and starts nothing there. Its page and island roots are render functions, so it mounts on the runtime build of Vue too, where a `.qvue` loads as its bundle (Bundled qvue, below). The root offers the parts of `m-qapps-root` the components call; a link under the route stays on the page, any other leaves it. |
 | `WebrootChat.js` | `moqui.chat`: the chat store and presence of the shell (below, Chat store and presence), and the account menu's status components, in `moqui.qvtComponents`, which `WebrootVue.qvt.js` registers. Loads before it. `test/client/pages/WebrootChat.page.js` runs the store. |
 | `WebrootAssist.js` | `moqui.assist`: the Assist drawer (`m-assist-button`, `m-shell-assist` and its parts, in `moqui.qvtComponents`), its store, transport and follow; the contract with the server is `docs/ai/Assist.md`. Loads after `WebrootChat.js` and before `WebrootVue.qvt.js`; `qvt.registerLate` takes components that load after it. `test/client/pages/WebrootAssist.page.js` runs the store. |
-| `MoquiQzComponent.js` | QZ Tray 2.3 printing, loaded after `/libs/qz-tray/qz-tray.js` and only when the user preference `qz.print.enabled` is `true`. |
 | `../css/WebrootVue.qvt.css` | the styles of the shell, the div tables and the widgets |
 
-Page specs under `test/client/` (offline, `moqui test-client webroot --offline`; the regression suite) cover MoquiLib, MoquiL10n, the split and wizard, the record components, m-html-view, the form-list views, m-markdown, m-code, m-map's configuration and URL checks, its feature selection and its package mode (a package's map drawn from its files alone), the code editor, the html client's pure functions and the public shell, the suite shell (the palette, the key map, the screen context's forms and the root's shell data), and m-coedit's provider on the vendored bundle's Yjs (a fake notification client and server: the join, batching, acks, peers, read-only, errors, a join again after a reconnect, two editors converging), and the chat store (presence, typing, read markers, unread counts, a pushed event merged into a timeline, do not disturb, the status components, an agent's room cards), and Assist (the reducer, follow, safePath, commands, chips, the thread's Markdown, the shell hooks), and the Assist canvas (the library spec golden, lang-core parses, state reconciliation, and the Vue SFC frame's message validator, watchdog and submit gate), and the qvt components (every template compiles, the macros, the render goldens, loadComponent, the QZ component), and the server-static qvt (the script and package the server answers for `crates/moqui-core` `testdata/Static/Items` run on the real Vue runtime over a fake DOM, and `loadComponent` is checked with a stub for the request). Dev AIDE's pure parts are `runtime/components/dev/dev-aide/test/client/DevAide.spec.js`. What needs a
+Page specs under `test/client/` (offline, `moqui test-client webroot --offline`; the regression suite) cover MoquiLib, MoquiL10n, the split and wizard, the record components, m-html-view, the form-list views, m-markdown, m-code, m-map's configuration and URL checks, its feature selection and its package mode (a package's map drawn from its files alone), the code editor, the html client's pure functions and the public shell, the suite shell (the palette, the key map, the screen context's forms and the root's shell data), and m-coedit's provider on the vendored bundle's Yjs (a fake notification client and server: the join, batching, acks, peers, read-only, errors, a join again after a reconnect, two editors converging), and the chat store (presence, typing, read markers, unread counts, a pushed event merged into a timeline, do not disturb, the status components, an agent's room cards), and Assist (the reducer, follow, safePath, commands, chips, the thread's Markdown, the shell hooks), and the Assist canvas (the library spec golden, lang-core parses, state reconciliation, and the Vue SFC frame's message validator, watchdog and submit gate), and the qvt components (every template compiles, the macros, the render goldens, loadComponent), and the server-static qvt (the script and package the server answers for `crates/moqui-core` `testdata/Static/Items` run on the real Vue runtime over a fake DOM, and `loadComponent` is checked with a stub for the request). Dev AIDE's pure parts are `runtime/components/dev/dev-aide/test/client/DevAide.spec.js`. What needs a
 browser (mounting, Quasar menus and popups, dialogs, posts, the lazy libraries, static lists) is the Chromium smoke of Gate 3
 (`crates/moqui-host/tests/gate3_browser.rs`), an acceptance test that `./moq accept-all` runs
 ([the two suites](../Build-Test.md#the-two-suites)); downloads and the notification WebSocket are not driven there yet.
@@ -49,11 +48,9 @@ inline script and no inline event handler, and the settings are a data block:
 | `locale`, `timeZone`, `quasarLang` | `en-US` style tag, zone name, and the key of the language pack in `Quasar.Lang` (`enUS`, `ptBR`, `zhCN`, `de`, ...) |
 | `darkMode`, `leftOpen`, `leftMini`, `leftWidth` | the preferences `QUASAR_DARK` (`true`, `false` or `"auto"`, which follows the system), `QUASAR_LEFT_OPEN`, `QUASAR_LEFT_MINI` (the drawer as a rail of icons) and `QUASAR_LEFT_WIDTH` (the drawer's width in px; `0` for the default) |
 | `appearance` | what `org.moqui.ui.ShellServices.get#Appearance` builds (see Appearance): the theme's color schemes (`{id, description, light, dark, custom, version, fonts}`), the fonts (`{id, description, kind, family, stylesheet}`), the themes the user may choose (`themes`, `{id, description}`; see Themes), `screenThemeId` (the theme shown), `defaultSchemeId`, `schemeId` (the scheme shown), `policy`, the user's `THEME_*` values the policy allows, `keys`, `tokens` and the style sheets the page links (`links`) |
-| `devMarker` | the `webapp-list/webapp[webroot]@dev-marker-color` conf property: the color of the small square a dev or test instance shows in the corner of the window; empty for none |
 | `density`, `startApp` | `SHELL_DENSITY` (`comfortable` or `compact`) and `SHELL_START_APP`, the app the user may open that `/qapps` with no path opens (empty for the app list) |
 | `notificationEndpoint` | the path of the notification WebSocket, from `webapp_notification_endpoint`. Empty means no socket is opened. |
 | `navPlugins`, `accountPlugins` | theme values `STRT_HEADER_NAVBAR_COMP` and `STRT_HEADER_ACCOUNT_COMP`: URLs of components for the header |
-| `qz` | `{enabled}`: print through QZ Tray |
 | `assist` | whether Assist is on for the user (the `llm` feature built and enabled, and `AgentUse`); without it the drawer makes no request |
 | `qvt` | `{build, handles}`: the Vue build this page loaded (`compiler`, or `runtime` with `moqui_conf__webapp_list__webapp__WEBROOT__qvt_static_only=true`) and the `X-Moqui-Qvt` responses it handles (`merged-fragment`, `static-template`, and `bundled-qvue`: a `.qvue` loaded compiled, below) |
 | `userAccount`, `preferences` | the snapshot of the user for the `ec` of a server-static screen: `{partyId, emailAddress, userFullName}` (no password column) and the user's preferences by key |
@@ -322,8 +319,12 @@ macros write the rows themselves; this component is for the screens that fetch.
 
 The shell is a `q-layout` with a `q-header` (menu button, the launcher, the current app's title, which in an app opens the menu of the app root's subscreens, the screen path as `q-breadcrumbs`, Search,
 the `+` menu, the Today, Chat, Inbox and Notifications buttons, the documentation, the notify history when there is no Notifications tab, and
-the account menu: see Shell data and providers), a `q-drawer` with the screen menu (`m-menu-drawer`, below; `QUASAR_LEFT_OPEN`; an overlay below 1024px), the page, and a `q-footer` with the
-theme's footer items. The `LoadingBar` plugin runs while the root's `loading` count is above zero. `config.quasar` (brand, notify, loadingBar) is the
+the account menu: see Shell data and providers), a `q-drawer` with the screen menu (`m-menu-drawer`, below; `QUASAR_LEFT_OPEN`; an overlay below 1024px), and the page.
+The account menu ends with Logout and a small, centered Built on MR Moqui link showing the version.
+A full-height screen marks its wrapper `m-page-fill` to remove the page's bottom padding.
+`moqui.contentHeight(element, minimum)` measures from the element to the bottom of its page or floating window.
+`moqui.observeContent(element, measure)` watches the header and containing frame for resizes. Disconnect the observer
+when the screen unmounts. The `LoadingBar` plugin runs while the root's `loading` count is above zero. `config.quasar` (brand, notify, loadingBar) is the
 JSON of the theme's `STRT_QUASAR_CONFIG` resource, merged over the defaults. Quasar's `Notify`, `LoadingBar` and `Dialog` plugins are installed in
 the `/qapps` shell and in the public shell (`qvt.quasarPlugins`), so a `.qvue` screen confirms with
 `this.$q.dialog({title, message, cancel: true, persistent: true}).onOk(() => ...)` rather than `window.confirm` (`data-confirm` on a button stays
@@ -556,7 +557,7 @@ the tab's content until the new one is there (`m-dynamic-container.reload`). Whi
 minutes (`/shellCounts`) and the open tab reloaded. **A tab's screen that refreshes itself**: when the component the tab loaded has a
 `shellRefresh()` method, the tray calls it instead of mounting the screen again (`m-dynamic-container.shellRefresh`), so what it shows stays (an
 open chat room, a half-typed text); a `.qvue` tray screen that listens to the chat store refreshes its lists there. A tab's screen loads in its
-best client mode, so a `STRT_TRAY_*` value names a `.qvue` screen without the extension. **Undock** (`#m-tray-undock`, in
+best client mode, so a `STRT_TRAY_*` value names a `.qvue` screen without the extension. **Undock this tab** (`#m-tray-undock`, in
 the strip; not below 600 px nor on a handheld screen) makes the current tab a float of kind `tray` (400 by 560, its label
 and count badge) and takes it out of the strip; each tab floats on its own, and the root's `trayFloating` and
 `trayDockedTabs` say which. The tab's body is held in a teleport, so its screen is the same instance (a chat's draft stays)
@@ -565,7 +566,11 @@ the drop), puts it back and opens the tray on it; Close puts it back in the stri
 as it was. The header's Today, Chat and Notifications buttons show, raise or hide a floated tab's window in place of the
 tray; with every tab floated the tray has nothing to open. A floated tab reloads as a docked one (`shellCounts`, its
 topics, `reloadTrayTab`); Esc still closes the tray and never a float; its links still open in the page. Which tabs float
-is kept with the float places and comes back at a load; the tray's open state stays in `sessionStorage`.
+is kept with the float places and comes back at a load. The tray's open state stays in `sessionStorage`.
+
+**Undock drawer** (`#m-tray-undock-group`) floats all remaining tabs together as `trayGroup`. The header buttons
+raise the window containing the requested tab. Dock a separate tab to return it to the group wherever it is.
+Dock the group to move it back to the right edge. When the last tab leaves, the empty group hides until a tab returns.
 
 **Palette** (`m-shell-palette`, id `m-palette`): a `q-dialog` at the top, Ctrl+K or Cmd+K anywhere but in a rich-text editor (which keeps
 Ctrl+K). Groups (`moqui.shellPalette.groups`): Recent before any text; then Screens (the
@@ -728,9 +733,26 @@ desktop shell, so its components are precompiled; its tests are `test/client/Web
   selector only once the body is mounted, so the teleport never names an element that is not there. Content that is an
   element of its own (a terminal) takes `await floats.whenReady(kind, key)`, the body element or null. A moved element
   loses its scroll position; the owner puts it back.
-- **Kept**: places, sizes, the order, minimized, maximized, hidden, a window's title and data, and which (kind, key) float, in `localStorage` under
-  `moqui.scopedKey("moqui.floats")`, per device (D13), with the last place of a docked one. At a load a kind asks
-  `wasFloated(kind, key)` and opens itself with `{restore: true}`.
+- **Aligning free windows.** A free window within 16 CSS pixels of the bottom follows that edge when the
+  viewport grows taller. Drag its left or right grip within 16 CSS pixels of the center line or either
+  third to align the edge. The top grip can align with the start of the bottom reserved area, and the
+  bottom grip with the end of the top area. Corner grips combine both adjustments. Keep dragging past
+  the line to release it. Moving a window or resizing with the keyboard stays independent of these guides.
+- **Reserved space.** Drag the center handle under the header or at the bottom of the window to leave room
+  above or below the page. A focused handle responds to the up and down arrows. Double-click it or press
+  Enter or Space to collapse or restore the area. Drag a window's title bar to the open edge for full width
+  or to a corner for half. The outline appears when the window fits.
+- **Resizing a row.** When you start dragging a handle, it picks up snapped windows and free windows
+  whose facing edge is within 16 CSS pixels of the boundary. Their widths and outer edges stay put.
+  Move a free window's edge farther away to leave it out of the next drag. The handle holds at the
+  smallest height that fits the whole row, allowing 200 pixels per window or more if a tool needs it
+  (320 for Assist), plus each window's outer gap. Drag more than 16 pixels past that stop to close
+  the space and minimize the row. Double-click the handle to toggle between closed and the last open
+  height. Only windows minimized by the handle return. An empty area has no 200-pixel stop.
+- **Live arrangement.** Each tab or window has an account-scoped `sessionStorage` entry for its tool windows,
+  their positions and visibility, the reserved areas and snap targets. Only free positions are read from
+  the older shared `localStorage` entry. On reload a kind asks `wasFloated(kind, key)` and opens itself with
+  `{restore: true}`.
 - **Small screens**: below 600 px, and on a `density="handheld"` screen, nothing floats: `open` answers false,
   `canFloat()` is false (an owner hides its Undock button), and what floats docks, closed.
 - **Assist's reach** (§10.7): `floats.reach()` is the ids of the shown bodies of a kind with `inReach`, which the root adds
@@ -750,6 +772,23 @@ desktop shell, so its components are precompiled; its tests are `test/client/Web
     where windows float; below 600 px the small card stays. Close minimizes and the call goes on; Leave is on the title bar;
     Dock opens the side panel where the page is wide, else the Call screen. Never in Assist's reach. Its media are made in
     the window, and a video in it is played again after a move.
+
+### Named layouts
+
+Use **Arrange windows › Saved layouts…** to save, apply, rename, replace or delete an arrangement.
+The button at the lower left is available even with no floating windows. **Include current screen**
+also records the main screen. Leave it unchecked to keep the main screen you are using when you apply
+the layout. Applying or adjusting a layout affects only this window. Save again to update the named copy.
+
+`js/WebrootLayouts.js` projects `moqui.floats.snapshot()` to a versioned definition of the tools, positions,
+drawer grouping and optional screen path. It omits drafts, terminal session IDs and active calls. On
+restore it reuses open tools, offers a choice of idle terminals when needed, reports unavailable tools and
+uses `applyGeometry` to fit the windows. The bundled home supplies its own navigation and account store
+([Desktop client](Desktop-Client.md)).
+
+The signed-in user's layouts are listed by `/apps/windowLayouts`. A browser fetches a definition by
+`layoutId` when needed. A write to `/apps/saveWindowLayout` carries a unique `clientRef` for retries and
+the previous revision for changes. Concurrent replacements create a conflict copy so both edits survive.
 
 ## The terminal store
 

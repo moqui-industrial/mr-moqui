@@ -16,7 +16,6 @@ along with this software (see the LICENSE.md file). If not, see
         require-authentication="false" screen-theme-type-enum-id="STT_INTERNAL" default-menu-title="Applications">
     <!-- NOTE: require-authentication=false is required to allow sub-screens to decide. -->
 
-    <transition name="ScreenTree"><default-response url="../ScreenTree"/></transition>
     <transition name="setPreference">
         <parameter name="preferenceKey"/><parameter name="preferenceValue"/>
         <actions><script><![CDATA[
@@ -101,6 +100,14 @@ along with this software (see the LICENSE.md file). If not, see
             ]]></script></actions>
         <default-response type="screen-last"/>
     </transition>
+    <transition name="windowLayouts" read-only="true">
+        <service-call name="org.moqui.ui.LayoutServices.get#WindowLayouts" in-map="context" web-send-json-response="true"/>
+        <default-response type="none"/>
+    </transition>
+    <transition name="saveWindowLayout" method="post">
+        <service-call name="org.moqui.ui.LayoutServices.save#WindowLayout" in-map="context" web-send-json-response="true"/>
+        <default-response type="none"/>
+    </transition>
     <transition name="getPreferences" read-only="true">
         <parameter name="keyRegexp"/>
         <actions><script><![CDATA[
@@ -141,15 +148,6 @@ along with this software (see the LICENSE.md file). If not, see
             ]]></script></actions>
         <default-response type="none"/>
     </transition>
-    <transition name="qzSign" read-only="true">
-        <parameter name="message"/>
-        <actions><script><![CDATA[
-            if (!ec.user.userId) { ec.web.sendJsonError(401, ec.l10n.localize('Authentication required')) } else {
-                ec.web.sendQzSignedResponse(message)
-            }
-            ]]></script></actions>
-        <default-response type="none"/>
-    </transition>
 
     <subscreens default-item="AppList"/>
 
@@ -173,16 +171,5 @@ along with this software (see the LICENSE.md file). If not, see
 
             <subscreens-active/>
         </container></container>
-
-        <section name="BottomNavSection" condition="hideNav != 'true'"><widgets>
-            <container id="footer"><render-mode><text type="html"><![CDATA[
-                <#assign footerItemList = sri.getThemeValues("STRT_FOOTER_ITEM")>
-                <div id="apps-footer-content">
-                    <#list footerItemList as footerItem>
-                        ${raw(sri.renderInlineText(footerItem))}
-                    </#list>
-                </div>
-            ]]></text></render-mode></container>
-        </widgets></section>
     </widgets>
 </screen>

@@ -1,6 +1,5 @@
 // The qvt components, in the page. Was js/WebrootVue.qvt.test.js.
 // WebrootVue.qvt.js starts the Vue app only when the page has #moqui-config plus Vue and Quasar. This page has none of those.
-// MoquiQzComponent.js is fetched inside its test, after qz is set. Loaded earlier, the file returns without the component.
 const compiler = globalThis.VueCompilerDOM;
 const qvt = moqui.qvt;
 
@@ -287,10 +286,10 @@ test("the shell mounts: links, dark mode, and the latest page address", async ()
 
 });
 
-test("theme footer columns have a full-width row as their immediate parent", () => {
-    // Quasar's .row > .col-md-6 selector needs a DOM parent, not display:contents.
-    assert.match(qvt.components["m-qapps-root"].template,
-        /<div v-html="shell.footerHtml" class="row full-width"><\/div>/);
+test("the version link follows Logout in the account menu and takes no page space", () => {
+    const shell = qvt.components["m-qapps-root"].template;
+    assert.match(shell, /shell\.logoutUrl[\s\S]*?<q-separator><\/q-separator>\s*<a [^>]*id="m-built-on"[^>]*>{{shell\.builtOn}}<\/a>\s*<\/q-list><\/q-menu>/);
+    assert.equal(shell.includes("<q-footer"), false);
 });
 
 test("the router stand-in resolves what Quasar asks and pushes through setUrl", async () => {
@@ -513,17 +512,6 @@ test("a message info with a link notifies with a button that follows it: an app 
         delete moqui.webrootVue;
         globalThis.open = savedOpen;
     }
-});
-
-test("the QZ Tray component compiles and defines the print functions", async () => {
-    globalThis.qz = { websocket: { isActive: () => false }, security: {}, printers: {}, api: {}, configs: {}, print() {} };
-    // The file returns without the component when qz is missing, so it is evaluated here, after qz is set.
-    eval(await (await fetch("/js/MoquiQzComponent.js")).text());
-    const errors = [];
-    compiler.compile(moqui.qzComponent.template, { mode: "function", onError: (err) => errors.push(err.message) });
-    assert.deepEqual(errors, []);
-    ["printUrlMain", "printUrlLabel", "printUrlFile", "getQzConfig", "isQzActive"].forEach((name) => assert.equal(typeof moqui[name], "function", name));
-    delete globalThis.qz;
 });
 
 test("an m-form keeps its own field errors and leaves the rest to notify", () => {
