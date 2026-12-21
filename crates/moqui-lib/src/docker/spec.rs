@@ -247,7 +247,6 @@ impl Gpu {
             }
         }
     }
->>>>>>> upstream/master
 }
 
 /// A container that stays: made by [`super::DockerHost::create_spec`], started, stopped and removed by its id.
