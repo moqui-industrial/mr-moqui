@@ -285,7 +285,44 @@ GGUF's load, time to the first token of a 500-token prompt, prefill and decode t
 Speed is measured in a release build (`--release`):
 the dev profile builds gemm with debug assertions, which make its matmul about eight times slower.
 
+### Muse Glimmer 1.5 30B
+
+Read the [Muse Glimmer usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md)
+before downloading. The catalog ID is `muse-glimmer-1.5-30b-int4`. The target and DFlash2 GGUFs
+belong together. To use existing files select their directory with **Use in place**. The optional
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` adds still-image input. Keep a text-only installation
+when no matching projector is available. The helper accepts neither video nor audio for this model.
+
+The 52 layers share a pattern. Thirteen attend to the full context and 39 keep the most recent
+2,048 tokens. The `kv_cache` choice concerns only the global layers. The default `auto` uses FP16
+on a GPU and FP32 on the CPU. On compatible GPUs, `fp8` uses E4M3 for both keys and values.
+`int4` stores groups of 32 with per-group quantization parameters. Either option can change
+the generated words. The GGUF weights stay the same. Compare the per-device estimates including temporary
+memory before increasing `contexts`. Set `drafts` to zero for target-only decoding or up to 15 for
+DFlash2. Check the effective device split, context size and cache precision in the placement plan.
+
+On two GPUs, select the faster card first. The catalog's `layer_split` setting defaults to
+`primary`, keeping as many layers there as fit after reserving working memory and cache space.
+Choose `balanced` to distribute estimated memory use evenly. The two DFlash2 selector tables
+take about 395 MiB in host RAM. Sampling reads the chosen rows directly from those tables.
+
+At 1,048,576 tokens the 13 global layers alone need 13 GiB per context in FP16, 6.5 GiB
+in FP8 or about 4.06 GiB of sealed INT4 blocks. Allow additional space for the INT4 active tail,
+sliding windows, weights and temporary buffers. INT4 unpacking and CUDA's FP8 tensor-core
+attention can each need up to 1 GiB of FP16 scratch per GPU at that length. A successful placement estimate does not establish
+that a full prompt can finish within the request time or input limits.
+
+The chat script renders the GGUF template and keeps reasoning, ATEM tool calls and final text
+separate. An output schema applies to the final channel. The model always reasons, so `none`
+selects low effort. See [Assist](Assist.md#choosing-a-model) for the independent judge decision.
+
 ## Images
+
+Glimmer reserves space for its optional projector when loading. If it cannot load the projector,
+text remains available and requests with images are refused. Each image uses up to 1,024 tokens.
+Turns with images are encoded again, including images from earlier messages in the prompt.
+
+### Qwen4 images
 
 A chat model sees images with a vision tower, a second, smaller model that turns an image into tokens of the prompt. The
 Qwen4 entries have one (`vision`: Unsloth's `mmproj-F16.gguf`, 0.9 GB, 0.84 GiB loaded). It is optional:
@@ -495,6 +532,14 @@ any pickles, which are never loaded. A script from the model's directory is show
 the model is pinned to that hash, and a changed file is refused until it is confirmed again. Its files are the admin's,
 so the store makes none of them read-only: replace a loaded model's weight file by writing beside it and renaming, or
 unload it first, never by copying over it ([Replacing a model's file](#the-store)).
+
+### Unique files and read-only directories
+
+For an existing collection, add its parent to the configured model roots and choose **Use in place**
+under file access. Verify the files there. **Detach** removes the association and leaves the contents
+alone. Choose writable storage only for a directory the engine may change. In the managed store,
+catalog files with identical SHA-256 digests can share the verified download across variants. Removing
+one variant leaves the others usable. A missing or mismatched digest cannot justify reusing a file.
 
 ## Sessions
 
@@ -1103,6 +1148,28 @@ System › LLM and Agents › Models › Built-in (`tools/screen/System/Llm/Mode
   (`LlmLocalModelSpeed`) and shown in Installed. A model named `fake` or `fake:<mode>` is tried on the fake engine.
 - **Bind** writes the `LlmFeatureBinding` the Models page edits, to the `LlmModel` on the local endpoint that names the
   model, made with the model's id (else `local-<id>`) when there is none.
+
+### Choosing a helper
+
+**Built-in** manages the local child. **Manage remote helpers** opens the machine list. Viewing it
+reads cached status. A scheduled check refreshes health and offered models each minute. **Refresh**
+also retrieves the catalog. Management requires AgentAdmin, ML_MODEL_ADMIN and INSTANCE_ADMIN, plus
+the environment's approver group when one is set. Actions are recorded as instance actions.
+
+1. [Pair a helper](../interfaces/Ml-Helper.md#pairing-with-a-managing-server) or provision it in
+   [Instances](../Run-Deploy.md#managed-instances). Select its name.
+2. Open **Set up** on the model. **Check placement** previews the proposed settings. **Compare
+   variants and helpers** uses the same context on each saved device. It reports download size,
+   memory, current load and the output rate of the last successful test, including queue and prefill
+   time. For copies of the same size with a confirmed fit it prefers spare capacity, lower load and
+   more free memory. It does not start a load.
+3. Save settings for that machine. Choose Download, Copy from an approved source, or an existing
+   **Use in place** directory on that machine. Check the catalog's usage notice before downloading.
+4. Verify, load and **Try** the chat model. Try uses just the selected helper. Bind a feature to the
+   discovered model. Configure other copies under the same catalog name for [failover](Gateway.md#serving-one-model-from-several-helpers).
+   Disable one pool member to take that copy out of service, or the helper to stop all new routing to it.
+
+A hand-configured inference endpoint can still serve models without giving the manager control of its files.
 
 ### Setting up a model
 

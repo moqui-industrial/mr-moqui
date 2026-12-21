@@ -673,6 +673,9 @@ fn pull_downloads_hash_checked_resumes_and_refuses_a_mismatch() {
     assert_eq!(server.seen.lock().unwrap().len(), 2);
     assert!(pull::line(&standalone, standalone.catalog.get("tiny-embed").unwrap(), true).contains("present, verified"));
 
+    // All three entries have the same expected hash. Leave no verified local copy that could
+    // satisfy either of the following fetches without contacting the test server.
+    std::fs::remove_file(got.join("model.safetensors")).unwrap();
     // bytes that are not the catalog's are refused and never put in place
     let refused = pull::pull(&standalone, "tiny-bad", false, &fetch, &mut Vec::new()).unwrap_err();
     assert!(refused.contains("SHA-256"), "{refused}");
@@ -751,6 +754,7 @@ fn serve_runs_from_its_settings_with_a_model_in_a_files_location_of_its_own() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let setup = Setup {
+        admin: None,
         config,
         keys: None,
         tls: None,
