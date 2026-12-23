@@ -40,6 +40,8 @@ const viewOnlyAuthz = [
     "GitRepositoriesADMIN", "REPORT_GIT_SYNC_ADMIN", "REPORT_CONTACT_ADMIN", "TOOLS_DATABASE_LOAD_ADMIN", "AIDE_PROJECTS_ADMIN",
     "MAPS_ADMIN_ADMIN", "AdminListenerServicesADMIN",
 ]
+// turned into a Deny for ADMIN: what a visitor would read of the others
+const deniedAuthz = ["SELF_AUDIT_ADMIN"]
 // ended for ADMIN (data/DemoSecurityData.xml)
 const endedPermissions = [
     "SearchRemote", "DashboardRemote", "ADMIN_PASSWORD", "SSH_SFTP", "SSH_GIT", "MONITOR_INGEST", "REPORT_SAVE_LOCATION",
@@ -47,7 +49,7 @@ const endedPermissions = [
     "ADMIN_ACCESS_MANAGE", "ADMIN_IDENTITY_MANAGE", "ADMIN_IDENTITY_GLOBAL", "ADMIN_BACKUP_RUN", "ADMIN_BACKUP_DOWNLOAD",
     "ADMIN_CONNECTION_MANAGE", "ADMIN_TRANSFER_RUN", "ADMIN_SETTINGS_MANAGE", "ADMIN_OPERATION_MANAGE", "ADMIN_CONSTITUTION_GLOBAL",
     "AgentAdmin", "AgentSkillAuthor", "ChatBridgeAdmin", "CHAT_COMMAND", "ChatStickerAdmin", "VoiceAdmin", "PushHealthAdmin", "GIT_CI_ADMIN", "GIT_REPOSITORY_ADMIN", "WIKI_ANY_HTML", "MONITOR_EVAL_RUN",
-    "MONITOR_REPLAY", "EMAIL_ACCOUNT_HOSTED", "DRIVE_OWNER_CHANGE", "EMAIL_ACCOUNT_OWNER_CHANGE", "REPORT_OWNER_CHANGE",
+    "MONITOR_REPLAY", "ImageGenerate", "VideoGenerate", "EMAIL_ACCOUNT_HOSTED", "DRIVE_OWNER_CHANGE", "EMAIL_ACCOUNT_OWNER_CHANGE", "REPORT_OWNER_CHANGE",
 ]
 // what ADMIN keeps on a demo server, as the base seed grants it: the apps a visitor browses and changes (Comms, CalcGrid,
 // Dashboards, reports), the Admin app's views and the Assist drawer. A grant the base
@@ -159,12 +161,18 @@ feature("the security rows are the demo's", {
     expect() {
         const authz = ec.entity.find("moqui.security.ArtifactAuthz").condition("artifactAuthzId", "in", viewOnlyAuthz)
             .disableAuthz().list()
+        const denied = ec.entity.find("moqui.security.ArtifactAuthz").condition("artifactAuthzId", "in", deniedAuthz)
+            .disableAuthz().list()
         const permissions = ec.entity.find("moqui.security.UserGroupPermission").condition("userGroupId", "ADMIN")
             .condition("userPermissionId", "in", endedPermissions).disableAuthz().list()
         const advanced = ec.entity.find("moqui.security.UserGroupMember").condition("userGroupId", "ADMIN_ADV")
             .condition("userId", JOHN).disableAuthz().list()
         authz.length == viewOnlyAuthz.length
         authz.every((row) => row.authzActionEnumId == "AUTHZA_VIEW")
+        denied.length == deniedAuthz.length
+        denied.every((row) => row.authzTypeEnumId == "AUTHZT_DENY" && row.authzActionEnumId == "AUTHZA_ALL")
+        !ec.artifactExecution.isPermittedOwn("component://tools/screen/System/SelfAudit.xml", "AT_XML_SCREEN", "view")
+        !ec.artifactExecution.isPermittedOwn("org.moqui.agent.SelfAuditServices.start#SelfAudit", "AT_SERVICE", "all")
         permissions.length == endedPermissions.length
         permissions.every((row) => row.thruDate != null)
         advanced.length == 1
@@ -178,7 +186,7 @@ feature("the base seed's ADMIN grants are each ended or allowed", {
         // the files were read
         authz.includes("TOOLS_APP_ADMIN")
         permissions.includes("ADMIN_PASSWORD")
-        authz.filter((id) => !viewOnlyAuthz.includes(id) && !allowedAuthz.includes(id)).join(", ") == ""
+        authz.filter((id) => !viewOnlyAuthz.includes(id) && !deniedAuthz.includes(id) && !allowedAuthz.includes(id)).join(", ") == ""
         permissions.filter((id) => !endedPermissions.includes(id) && !allowedPermissions.includes(id)).join(", ") == ""
     },
 })
@@ -292,17 +300,17 @@ feature("another user still changes their own password", {
     when() {
         ec.artifactExecution.disableAuthz()
         try {
-            call(USER_SERVICES + "create#UserAccount", { username: "demo.spec.other", newPassword: "Other-pass-1",
-                newPasswordVerify: "Other-pass-1", emailAddress: "demo.spec.other@example.com" })
+            call(USER_SERVICES + "create#UserAccount", { username: "demo.spec.other", newPassword: "Lantern-quartz-41!",
+                newPasswordVerify: "Lantern-quartz-41!", emailAddress: "demo.spec.other@example.com" })
         } finally {
             ec.artifactExecution.enableAuthz()
         }
         logout()
-        login("demo.spec.other", "Other-pass-1")
-        const errors = errorsOf(USER_SERVICES + "update#Password", { oldPassword: "Other-pass-1",
-            newPassword: "Other-pass-2", newPasswordVerify: "Other-pass-2" })
+        login("demo.spec.other", "Lantern-quartz-41!")
+        const errors = errorsOf(USER_SERVICES + "update#Password", { oldPassword: "Lantern-quartz-41!",
+            newPassword: "Harbour-quartz-49!", newPasswordVerify: "Harbour-quartz-49!" })
         logout()
-        login("demo.spec.other", "Other-pass-2")
+        login("demo.spec.other", "Harbour-quartz-49!")
         const userId = ec.user.userId
         logout()
         login("john.doe")
@@ -341,34 +349,43 @@ feature("the demo's conf turns on the Login screen's Test Login", {
     },
 })
 
-// Every visitor is John Doe, who reads every entity: a visit is stored without its visitor's address, when it is made and
-// when the address is written again, and no request trace, which has the address, is stored.
+// Every visitor is John Doe, who reads every entity: a record that has its visitor's address is stored without it, when it
+// is made and when the address is written again; no request trace, which has the address, is stored, and the log has none.
 feature("no visitor's address is kept", {
     when() {
+        const records = [
+            ["moqui.server.Visit", "visitId", ["clientIpAddress", "clientHostName"], { initialLocale: "en" }],
+            ["moqui.security.ArtifactAuthzFailure", "failureId", ["clientIpAddress"], { artifactName: "DemoSpec" }],
+            ["moqui.terminal.TerminalSession", "terminalSessionId", ["clientIp"], { username: "demo.spec" }],
+            ["moqui.resource.GitUpdate", "updateId", ["remoteAddress"], { source: "push" }],
+        ]
         ec.artifactExecution.disableAuthz()
         try {
-            const visit = ec.entity.makeValue("moqui.server.Visit")
-            visit.setFields({ clientIpAddress: "203.0.113.77", clientHostName: "203.0.113.77", initialLocale: "en" }, true, null, null)
-            visit.setSequencedIdPrimary()
-            visit.create()
-            const stored = () => ec.entity.find("moqui.server.Visit").condition("visitId", visit.visitId).useCache(false).one()
-            const created = stored()
-            const again = stored()
-            again.clientIpAddress = "203.0.113.78"
-            again.update()
-            const updated = stored()
-            stored().delete()
-            return { created, updated }
+            const wrong = records.filter(([entityName, key, fields, others]) => {
+                const row = ec.entity.makeValue(entityName)
+                row.setFields(Object.assign({}, others, ...fields.map((name) => ({ [name]: "203.0.113.77" }))), true, null, null)
+                row.setSequencedIdPrimary()
+                row.create()
+                const stored = () => ec.entity.find(entityName).condition(key, row[key]).useCache(false).one()
+                const created = stored()
+                const again = stored()
+                for (const name of fields) again[name] = "203.0.113.78"
+                again.update()
+                const updated = stored()
+                stored().delete()
+                const hidden = fields.every((name) => created[name] == "hidden" && updated[name] == "hidden")
+                const kept = Object.keys(others).every((name) => created[name] == others[name])
+                return !hidden || !kept
+            })
+            return { wrong: wrong.map(([entityName]) => entityName).join(", ") }
         } finally {
             ec.artifactExecution.enableAuthz()
         }
     },
-    then({ created, updated }) {
-        created.clientIpAddress == "hidden"
-        created.clientHostName == "hidden"
-        created.initialLocale == "en"
-        updated.clientIpAddress == "hidden"
+    then({ wrong }) {
+        wrong == ""
         ec.factory.getConfValue("telemetry@enabled") == "false"
+        ec.factory.getConfValue("logging@client-address") == "false"
     },
 })
 

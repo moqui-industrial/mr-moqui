@@ -47,6 +47,23 @@ function clientRegistered(clientId, clientSecret, siteId, verified) {
         (siteId == null || sites.includes(siteId))
     )
 }
+/* What a limit counts a client's address by, as the host's web protection does (its `client-ipv6-prefix`): an IPv6 address
+   by its network, since one client holds the whole of it, any other text as it is. */
+function clientNetwork(address) {
+    const text = String(address || '').trim().toLowerCase()
+    if (!/^[0-9a-f:]+$/.test(text) || !text.includes(':')) return text
+    const [head, tail] = text.split('::').map((half) => half.split(':').filter(Boolean))
+    const zeros = 8 - head.length - (tail?.length || 0)
+    if (zeros < 0) return text
+    const set = ec.factory.getConfValue('webapp-list/webapp[webroot]/web-protection@client-ipv6-prefix')
+    const prefix = /^\d+$/.test(set || '') ? Number(set) : 64
+    return [...head, ...Array(zeros).fill('0'), ...(tail || [])]
+        .map((group, at) => {
+            const cut = 16 - Math.min(16, Math.max(0, prefix - at * 16))
+            return ((parseInt(group, 16) >> cut) << cut).toString(16)
+        })
+        .join(':')
+}
 /* A registered PASS deployment forwards its browser's address; everyone else is limited by their own. Mantle's
    PassAuthority sets the key (passRequester) for a call of a client it has verified, over REST or gRPC, only for the
    length of that call. The headers a request names a client by are not read here: PassApi counts wrong secrets. */
@@ -55,14 +72,16 @@ function requesterKey() {
     if (preset) return String(preset)
     const request = ec.web?.request
     if (!request) return 'service'
-    return request.remoteAddr || 'service'
+    return clientNetwork(request.remoteAddr) || 'service'
 }
 /* Each action's limits: attempts per requester in ten minutes, and per address (an email or a user name) in its window.
    A sign-in ('session': startSession and completeSession) counts per requester, so one client cannot try one password
    on many accounts, and per user name, so many clients cannot try many passwords on one (SEC-PSA-01); a person's few
-   sign-ins and second-factor steps stay well inside both. */
+   sign-ins and second-factor steps stay well inside both. A code asked for ('code') counts per requester here; what one
+   account may have sent is send#ExternalAuthcCode's own limit. */
 const THROTTLE = {
     verification: { requester: 20 },
+    code: { requester: 20, message: 'Wait before asking for another code' },
     session: {
         requester: 20,
         address: 10,
@@ -115,15 +134,12 @@ function unusablePassword() {
         '!'.repeat(Number(rules.minOthers) || 0)
     )
 }
-function passwordAllowed(password) {
-    const rules = ec.user.passwordRules
-    return !(
-        password.length < Number(rules.minLength) ||
-        (password.match(/\p{Nd}/gu) || []).length < Number(rules.minDigits) ||
-        (password.match(/[^\p{Nd}\p{L}]/gu) || []).length <
-            Number(rules.minOthers)
-    )
+/* What update#PasswordInternal found wrong with a password, which the visitor can put right: the public messages after
+   the first `told`. */
+function passwordIssues(told) {
+    return ec.message.getPublicMessages().slice(told).join('. ') || ec.l10n.localize('Password does not satisfy account policy')
 }
+
 /* The account a registration's address names, by its email address or its user name, either ignoring case, as
    create#UserAccount refuses one (SEC-PSA-06). */
 function accountNamed(field, email) {
@@ -284,8 +300,7 @@ function verifyRegistration(p) {
         })
     if (c.newAccount === 'Y') {
         const password = String(p.newPassword || '')
-        if (!passwordAllowed(password))
-            fail('Unprocessable', ec.l10n.localize('Password does not satisfy account policy'))
+        const told = ec.message.getPublicMessages().length
         const out = ec.service
             .sync()
             .name('org.moqui.impl.UserServices.update#PasswordInternal')
@@ -298,12 +313,56 @@ function verifyRegistration(p) {
             .call()
         if (ec.message.hasError() || !out.updateSuccessful) {
             ec.message.clearErrors()
-            fail('Unprocessable', ec.l10n.localize('Password does not satisfy account policy'))
+            fail('Unprocessable', passwordIssues(told))
         }
     }
     c.set('usedDate', ec.user.nowTimestamp)
     c.update()
     return { verified: true }
+}
+/* An address or a number as a page may show it before the second factor: enough for its owner to know it by. */
+function masked(address) {
+    const text = String(address || ''),
+        at = text.lastIndexOf('@')
+    return at > 0 ? text.slice(0, 1) + '•••' + text.slice(at) : '•••' + text.slice(-2)
+}
+/* What the sign-in that waits for a code takes: the kinds of factor, and those a code can be sent to
+   (sendSessionCode). */
+function factorsOffered() {
+    const info = ec.service
+        .sync()
+        .name('org.moqui.impl.UserServices.get#ExternalUserAuthcFactorInfo')
+        .call()
+    ec.message.clearErrors()
+    return {
+        factorTypeEnumIds: Array.from(info?.factorTypeEnumIds || []),
+        sendableFactors: Array.from(info?.sendableFactors || []).map((factor) => ({
+            factorId: factor.factorId,
+            factorTypeEnumId: factor.factorTypeEnumId,
+            address: masked(factor.factorOption),
+        })),
+    }
+}
+/* A code for the sign-in or the password change whose password this session proved, or for a form of a signed-in account
+   that asks for its password and a code, and good there alone (UserAuthcFactor.attemptHash). Nothing waiting, a factor that
+   is not offered and a mail that fails answer alike; a limit is told, which only who gave the right password or is signed
+   in reaches. */
+function sendSessionCode(p) {
+    if (ec.user.userId || ec.user.preAuthenticated('passwordChange')) {
+        const out = ec.service
+            .sync()
+            .name('org.moqui.impl.UserServices.send#ExternalAuthcCode')
+            .parameters({ factorId: p.factorId })
+            // of its own, so a refusal that is not told does not roll back the caller's either
+            .requireNewTransaction(true)
+            .call()
+        const refusal = ec.message.hasError() ? ec.message.errors[0] : null
+        // the messages too: they name the whole address
+        ec.message.clearAll()
+        if (refusal && out?.limited) fail('Tarpit', refusal)
+        if (refusal) ec.logger.warn('No code was sent for a public sign-in: ' + refusal)
+    }
+    return { message: ec.l10n.localize('If a sign-in waits for a code, it was sent. It is good for a few minutes, in this sign-in only.') }
 }
 function startSession(p) {
     const out = ec.service
@@ -322,7 +381,7 @@ function startSession(p) {
         }
         if (ec.web.sessionAttributes.moquiAuthcFactorRequired) {
             ec.message.clearErrors()
-            return { authenticated: false, secondFactorRequired: true }
+            return { authenticated: false, secondFactorRequired: true, ...factorsOffered() }
         }
         ec.message.clearErrors()
         fail('AuthenticationRequired', 'Sign-in failed')
@@ -344,6 +403,16 @@ function registeredClient(p) {
     )
         fail('Unauthorized', ec.l10n.localize('Unregistered deployment or site'))
 }
+/* How long a delegation lasts from its sign-in however much it is used: twelve hours, or the server's absolute session
+   limit (session-config absolute-hours) when that is less. */
+function delegationMillis() {
+    const hours = Number(
+        ec.factory.getConfValue(
+            'webapp-list/webapp[webroot]/session-config@absolute-hours',
+        ) || 0,
+    )
+    return (hours > 0 && hours < 12 ? hours : 12) * 3600000
+}
 function issueDelegation(p) {
     const ua = ec.user.userId
         ? ec.entity
@@ -355,7 +424,7 @@ function issueDelegation(p) {
     if (!ua) fail('AuthenticationRequired', ec.l10n.localize('Complete authentication first'))
     registeredClient(p)
     const token = ec.user.randomString(64),
-        expiresAt = now() + 15 * 60000
+        expiresAt = now() + Math.min(15 * 60000, delegationMillis())
     create('DelegatedSession', {
         delegatedSessionId: ec.user.randomString(32),
         userId: ua.userId,
@@ -383,7 +452,16 @@ function authenticateDelegation(token, clientId, siteId) {
         clientId,
         siteId,
     }).one()
-    if (!v || v.revokedDate || ec.user.timestampMillis(v.expireDate) <= now())
+    // from its issue, which is the sign-in: every sign-in on a frontend gets one of its own
+    const cap = v?.createdDate
+        ? ec.user.timestampMillis(v.createdDate) + delegationMillis()
+        : 0
+    if (
+        !v ||
+        v.revokedDate ||
+        ec.user.timestampMillis(v.expireDate) <= now() ||
+        cap <= now()
+    )
         fail('AuthenticationRequired', ec.l10n.localize('Session expired'))
     const ua = ec.entity
         .find('moqui.security.UserAccount')
@@ -416,11 +494,8 @@ function authenticateDelegation(token, clientId, siteId) {
             fail('AuthenticationRequired', ec.l10n.localize('Session expired'))
         }
     }
-    // Activity in the last third of the lifetime slides the expiry, never past twelve hours from issue.
-    const expires = ec.user.timestampMillis(v.expireDate),
-        cap = v.createdDate
-            ? ec.user.timestampMillis(v.createdDate) + 12 * 3600000
-            : expires
+    // Activity in the last third of the lifetime slides the expiry, never past the cap.
+    const expires = ec.user.timestampMillis(v.expireDate)
     if (expires - now() < 5 * 60000 && expires < cap) {
         const renewed = ec.entity
             .find(prefix + 'DelegatedSession')
@@ -503,14 +578,15 @@ function startSso(p) {
     ec.service
         .sync()
         .name('org.moqui.sso.AuthServices.login#User')
-        .parameters({ authFlowId: row.authFlowId, returnTo })
+        // the site's page is another site to this server, and so is any that has a handoff of its own: the user is asked
+        .parameters({ authFlowId: row.authFlowId, returnTo, askFirst: true })
         .call()
     return { started: true }
 }
 function completeSso(p) {
     const row = ssoHandoff(p, true)
     if (
-        ec.web.sessionAttributes.passSsoHandoffId !== row.ssoHandoffId ||
+        !System.secretEquals(ec.web.sessionAttributes.passSsoHandoffId, row.ssoHandoffId) ||
         row.codeHash
     )
         fail('NotFound', ec.l10n.localize('Sign-in handoff expired'))
@@ -541,9 +617,8 @@ function exchangeSso(p) {
     const row = ssoHandoff(p, true)
     if (
         row.clientId !== p.clientId ||
-        !row.codeHash ||
-        row.codeHash !== digest(p.code || '') ||
-        row.verifierHash !== digest(p.verifier || '') ||
+        !System.secretEquals(digest(p.code || ''), row.codeHash) ||
+        !System.secretEquals(digest(p.verifier || ''), row.verifierHash) ||
         ec.user.timestampMillis(row.codeExpireDate) <= now()
     )
         fail('AuthenticationRequired', ec.l10n.localize('Sign-in handoff expired'))
@@ -583,6 +658,10 @@ function execute(op, p) {
             )
             return startSession(p)
         }
+        if (op === 'sendSessionCode') {
+            throttle('code')
+            return sendSessionCode(p)
+        }
         if (op === 'issueDelegation') return issueDelegation(p)
         if (op === 'requestRecovery') {
             throttle('recovery', p.emailAddress)
@@ -599,8 +678,9 @@ function execute(op, p) {
         if (op === 'manageAccount') {
             const ua = ec.user.userAccount
             if (!ua) fail('AuthenticationRequired', ec.l10n.localize('Sign in to continue'))
-            if (p.action === 'password')
-                return ec.service
+            if (p.action === 'password') {
+                const told = ec.message.getPublicMessages().length
+                const out = ec.service
                     .sync()
                     .name('org.moqui.impl.UserServices.update#Password')
                     .parameters({
@@ -613,6 +693,21 @@ function execute(op, p) {
                         endCredentials: p.endCredentials === true || p.endCredentials === 'true',
                     })
                     .call()
+                if (out?.passwordIssues && ec.message.hasError()) {
+                    ec.message.clearErrors()
+                    fail('Unprocessable', passwordIssues(told))
+                }
+                return out
+            }
+            // the addresses and phones a page can have a code sent to beside a form that asks for one
+            if (p.action === 'factors') {
+                const required = ec.service
+                    .sync()
+                    .name('org.moqui.impl.UserServices.get#UserAuthcFactorRequired')
+                    .parameters({ userId: ua.userId })
+                    .call()?.secondFactorRequired
+                return { sendableFactors: required ? factorsOffered().sendableFactors : [] }
+            }
             if (p.action === 'endVisit')
                 return ec.service
                     .sync()
@@ -630,4 +725,4 @@ function execute(op, p) {
         if (!was) ec.artifactExecution.enableAuthz()
     }
 }
-;({ execute, authenticateDelegation, clientRegistered, requesterKey })
+;({ execute, authenticateDelegation, clientRegistered, clientNetwork, requesterKey })

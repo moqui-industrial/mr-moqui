@@ -84,10 +84,15 @@ The kinds of repository behave as they do for `git://` locations:
   pack holds them; a clone copies them into its pack as they are ([Storage](#storage-of-db-repositories)). Large files
   are best kept in [Git LFS](#large-files-git-lfs).
 - **`remote`**: a read-only mirror; it can be cloned and fetched, a push is refused. A fetch of the mirror takes every
-  branch and tag and drops the ones the remote dropped.
+  branch and tag and drops the ones the remote dropped. It follows no redirect: the error says where the `remoteUrl`
+  redirects to, to store that one. An ssh remote is read as a component's is
+  ([Component-Deploy](../tools/Component-Deploy.md#deploying-from-git)).
 
 A repository is created on the Git Repositories tools screen (System, Resources), by
 `mantle.work.GitServices.create#ProjectRepository` from a project's Repositories tab, or as a `GitRepository` row.
+A project's members get rights in the repositories linked to it, so an existing repository is linked to a project
+(`add#ProjectRepository`) by a person who manages the project and may also change the repository's settings (its delete
+right), or who administers repositories (`GIT_REPOSITORY_ADMIN`).
 An empty repository can be cloned; the first push to one whose row names no branch makes `main` (or `master`, or the
 first branch pushed) its default branch.
 
@@ -233,7 +238,8 @@ repository is looked at: it is checked as no user, against the same records.
 - **Caps, in all.** Requests with no credentials run at most `git-server` `anonymous-max-concurrent` git jobs at once
   (half of `max-concurrent` when it is empty, at least 1: 2 of the default 4), so they cannot hold the whole git pool
   and signed-in users always have workers left. One more is `503` with `Retry-After: 5`. Only a request that is about
-  to be served counts: one that is answered 401, as every signed-in client's first request is, takes no slot.
+  to be served counts: one that is answered 401, as every signed-in client's first request is, takes no slot. The same
+  number of comparisons run at once for an application's visitors ([Refs, compare and merge](#refs-compare-and-merge)).
 - SSH always has a user: the SSH server logs one in before git runs.
 
 The default branch cannot be deleted. Only `refs/heads/`, `refs/tags/` and `refs/for/` can be pushed. Branch rules
@@ -598,9 +604,12 @@ the merge base to head with their line counts, and with `withDiffs` each file's 
 file's hunks hold only that many lines from `diffLineOffset` (counted without the hunks' headers; past the end, the last
 such window), a hunk cut at its start has `skippedLines`, and the file has `diffLineCount` and `diffLineOffset`: a page
 of a large file asks for its part, and the rest of the file's lines are never made into values (`get#GitCommitDiff`
-takes the same two, and gives such a file its hunks in place of `unifiedDiff` and `html`). With `withFiles` false it
+takes the same two, and gives such a file its hunks in place of `unifiedDiff` and `html`; with `withHtml` false it
+gives no `html`, and with `maxDiffBytes` no more `unifiedDiff` text than that in all, the files past it `diffOmitted`). With `withFiles` false it
 answers the commits, ahead and behind alone, which costs neither the trees nor the files' lines: what a list of branches
-needs.
+needs. With `forVisitor` true the comparison is counted as one for a visitor who is not signed in: at most
+`git-server` `anonymous-max-concurrent` of them run at once on a node (counted apart from the clones), and one that finds
+no place within 2 seconds is refused with `GitBusy`, so a page shows without it. `get#MergeRequestDiff` takes it too.
 
 #### Limits of comparisons and the path index
 
@@ -708,6 +717,7 @@ merge request`). Match the start of the error; the text after it may change.
 | `GitHasForks` | `delete#GitRepository` | other repositories were forked from it |
 | `GitRepositoryExists` | `fork#GitRepository` | the new id is in use |
 | `GitNotInNetwork` | `create#MergeRequest`, `get#GitCompare` | the two repositories are not forks of one |
+| `GitBusy` | `get#GitCompare`, `get#MergeRequestDiff` (`forVisitor`) | as many comparisons for visitors as `anonymous-max-concurrent` are running |
 | `GitMergeRequestExists`, `GitNumberTaken` | `create#MergeRequest` | one is open for the source and target; the number given is in use |
 | `GitReviewPushTooLarge`, `GitReviewQuota` | a push to `refs/for/`, `commit#GitFiles` (`asProposal`) | over the caps for a user with no push right |
 | `GitReviewRefusals` | a push to `refs/for/`, `commit#GitFiles` (`asProposal`) | too many of the account's pushes for review and proposals were refused this hour (`review-max-refused`) |
@@ -856,7 +866,7 @@ leaves the rest for the next run. A repository has at most `max-webhooks` (20) w
 more. `find#GitWebhookDeliveries` is the delivery log, each attempt's error kept
 (`SystemMessageError`); `test#GitWebhook` sends a `ping` now. A webhook URL that names, or resolves to, a loopback,
 private or link-local address is refused unless `git-server` `webhook-private-network="true"` (a CI server on the same
-network). A webhook URL is https, plain http only with that setting, and has no user or password in it: `store#GitWebhook`
+network), which still refuses a link-local one and a host off `resource-facade@outbound-hosts`. A webhook URL is https, plain http only with that setting, and has no user or password in it: `store#GitWebhook`
 (through `check#GitWebhookUrl`) and each delivery refuse one, as a push mirror's URL is refused. Pushes and tags are queued by the framework's post-receive rule (`framework/service/Git.gitecas.xml`), merge
 request events by the review services. An event is signed with the webhook's secret, so who may queue one is who may
 change the repository: `queue#GitWebhookEvent` and `queue#MergeRequestEvent` need the update right on the repository,

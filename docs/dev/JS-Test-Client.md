@@ -250,7 +250,7 @@ skips when its fixtures are missing:
 spec({
     setupSpec() {
         try {
-            login("test.load", params.loadPassword ?? "TestLoad1!!")
+            login("test.load", params.loadPassword ?? "Iris-ridge-84!")
         } catch (e) {
             skip(`test.load is not on this server (${e.message}): ` +
                 "run moqui test framework --spec ClientFixtures --db existing")
@@ -684,7 +684,7 @@ feature("mixed reads and writes", {
     when() {
         return load({
             users: Number(params.users ?? 4), duration: Number(params.duration ?? 10), rampUp: 2, think: [50, 200],
-            args: { user: "test.load", password: params.loadPassword ?? "TestLoad1!!" },
+            args: { user: "test.load", password: params.loadPassword ?? "Iris-ridge-84!" },
             setup(user, args) { login(args.user, args.password) },          // once per user, not timed
             scenario(user, args) {                                           // repeated until the duration ends
                 http.get("/rest/s1/moqui/basic/enums", { params: { enumTypeId: "UserPreferenceKey" },
@@ -756,7 +756,9 @@ that a builder or a certifier runs against their own deployment. What a proof is
 - **Configuration rows.** A requirement the deployment meets by a setting is proved against the deployment: such a
   proof skips when the run cannot show it (`server.secure` false for a TLS proof, `server.insecure` for a certificate
   proof, the fixtures profile for a limit loopback is exempt from), and one that changes the client's standing (a rate
-  limit, a ban) is opt-in by a param (`--param bruteForce=yes`). Each says in its comment what it needs.
+  limit, a ban) is opt-in by a param (`--param bruteForce=yes`). Each says in its comment what it needs. The proofs of
+  the per-client limits run in the project too, by `./moq test-limits`, in the deployment profile against a server that
+  is not on loopback ([Build-Test](../Build-Test.md#the-limits-on-one-client)); a new one is added to its list.
 - **The summary.** After the run, `proofs.json` and `proofs.md` in the output directory list, for each component, the
   rows of its matrix (the requirement, its level, topic and status) with the run's proofs of each requirement and a
   result: `passed`, `partial` (some passed, the rest skipped), `failed`, `skipped` or `none`. A row marked `Inherited`

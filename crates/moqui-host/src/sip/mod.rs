@@ -135,6 +135,8 @@ pub(crate) struct SipSettings {
     /// `sip-server/limits@max-connections-per-source`, `sip-server/limits@max-connections-per-unknown-source`,
     /// `sip-server/limits@unauthenticated-seconds`, `sip-server/limits@max-unknown-connections`.
     pub limits: RequestLimits,
+    /// `sip-server@md5-digest`: whether phones and trunks that know no other digest are taken (true unless set).
+    pub md5_digest: bool,
     /// The realm of the digest challenges and the domain phones register to: `sip-server@domain`, else the public address,
     /// else `moqui`.
     pub domain: String,
@@ -267,6 +269,7 @@ pub(crate) fn settings_from(property: &dyn Fn(&str) -> String) -> Result<Option<
         public,
         ca_file,
         limits: limits_from(property),
+        md5_digest: moqui_core::context::conf_env::switch_on(&or("sip-server@md5-digest", "true")),
         domain,
         registrar: phones::registrar_from(property),
     }))
@@ -449,6 +452,8 @@ enum Command {
         from: moqui_core::comms::JingleFrom,
         stanza: Box<moqui_xmpp::minidom::Element>,
     },
+    /// Domains an administrator blocked: their Jingle calls end.
+    JingleBlocked(Arc<moqui_xmpp::s2s::limits::Blocks>),
     /// An outbound Jingle proposal rang its time.
     JingleRingTimeout {
         leg: String,
@@ -470,6 +475,13 @@ fn bridge_jingle(from: &moqui_core::comms::JingleFrom, stanza_xml: &str) -> bool
     stanza_xml
         .parse::<moqui_xmpp::minidom::Element>()
         .is_ok_and(|stanza| to_engine(from, &stanza))
+}
+
+/// End the calls this process's engine has with a domain of `blocks`, when one runs.
+pub(crate) fn end_blocked_calls(blocks: &Arc<moqui_xmpp::s2s::limits::Blocks>) {
+    if let Some((_, engine)) = lock(engine()).as_ref() {
+        let _ = engine.send(Command::JingleBlocked(Arc::clone(blocks)));
+    }
 }
 
 fn to_engine(from: &moqui_core::comms::JingleFrom, stanza: &moqui_xmpp::minidom::Element) -> bool {
@@ -971,6 +983,7 @@ impl SipNode {
             realm: settings.domain.clone(),
             guard: GuardPolicy::default(),
             limits: settings.limits,
+            refuse_md5: !settings.md5_digest,
             user_agent: "Moqui".to_string(),
             registrar: settings.registrar.map(|limits| {
                 phones::registrar_config(factory, limits, &settings.domain, dedicated, Arc::clone(&paired))
@@ -2145,6 +2158,7 @@ impl Engine {
             }
             Command::ReadPairings => {}
             Command::Jingle { from, stanza } => self.jingle(&from, *stanza).await,
+            Command::JingleBlocked(blocks) => self.jingle_blocked(&blocks),
             Command::JingleRingTimeout { leg } => self.jingle_ring_timeout(&leg),
             Command::EndCalls { done } => {
                 self.end_calls().await;

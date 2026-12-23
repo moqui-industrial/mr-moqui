@@ -248,8 +248,20 @@ fn login_method_parameter_and_csrf_misses() {
     otp.set_header("content-type", "application/x-www-form-urlencoded");
     otp.body = b"factorId=EMAIL".to_vec();
     otp.session_cookie = Some(session);
-    let response = serve_at(&world.factory, otp, &root);
+    otp.peer_ip = "192.0.2.78".to_string();
+    // v5.0.0-16.3.3: the refusal is a log line with who sent it and what it asked for
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let response = tracing::subscriber::with_default(crate::testing::LogSubscriber(lines.clone()), || {
+        serve_at(&world.factory, otp, &root)
+    });
     assert_eq!(response.status, 401, "{}", response.body_text());
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Request refused (csrf) from 192.0.2.78: POST /rest/sendOtp")),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -332,6 +344,7 @@ fn explicit_keys_revalidate_with_a_cookie_without_using_ambient_authority() {
         let mut row = world.facade.make_value("moqui.security.UserLoginKey").unwrap();
         row.set("loginKey", Value::string(crate::user::hash_login_key(key).unwrap()));
         row.set("userId", Value::string(user));
+        row.set("scope", Value::string(crate::user::ACCOUNT_KEY_SCOPE));
         row.set("fromDate", stamp());
         if expired {
             row.set("thruDate", stamp());
@@ -461,6 +474,60 @@ fn anonymous_entity_rest_is_401_and_a_user_without_an_allow_is_403() {
     denied.set_header("authorization", basic("plain"));
     let response = serve_at(&world.factory, denied, &root);
     assert_eq!(response.status, 403, "{}", response.body_text());
+}
+
+/// ASVS 16.3.1: a refused sign-in is one line of the log, by the REST login, Basic and a script's `ec.user.loginUser` alike,
+/// and the client still gets the refusal.
+#[test]
+fn a_refused_sign_in_is_one_line_of_the_log() {
+    let world = World::open(authz_conf());
+    world.user("admin", Some("ADMIN"));
+    let root = webroot().to_string_lossy().into_owned();
+    let form = |path: &str| {
+        let mut form = request("POST", path);
+        form.set_header("content-type", "application/x-www-form-urlencoded");
+        form.body = b"username=admin&password=wrong".to_vec();
+        form
+    };
+    let mut basic = request("GET", "/rest/e1/moqui.basic.Enumeration");
+    basic.set_header("authorization", "Basic YWRtaW46d3Jvbmc=");
+    for (asked, wanted) in [(form("/rest/login"), 401), (basic, 401), (form("/Login/login"), 302)] {
+        let what = format!("{} {}", asked.method, asked.path);
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let response = tracing::subscriber::with_default(crate::testing::LogSubscriber(lines.clone()), || {
+            serve_at(&world.factory, asked, &root)
+        });
+        assert_eq!(response.status, wanted, "{what}: {}", response.body_text());
+        let lines = lines.lock().unwrap();
+        let of_it: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("Sign-in ") || line.contains(crate::user::signin_core::REFUSAL))
+            .collect();
+        assert_eq!(of_it.len(), 1, "{what}: {of_it:?}");
+        assert!(
+            of_it[0].contains("Sign-in refused: method password"),
+            "{what}: {of_it:?}"
+        );
+    }
+}
+
+/// A page that asks to sign out for JSON is told that the session ended and where to go, with no redirect to follow: what
+/// the shell waits for before it removes the user's drafts.
+#[test]
+fn a_sign_out_asked_for_json_says_where_to_go() {
+    let world = World::open(authz_conf());
+    let root = webroot().to_string_lossy().into_owned();
+    let mut out = request("GET", "/Login/logout");
+    out.set_header("accept", "application/json");
+    let response = serve_at(&world.factory, out, &root);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert!(
+        header_value(&response, "Content-Type").is_some_and(|kind| kind.starts_with("application/json")),
+        "{:?}",
+        response.headers
+    );
+    let answer: serde_json::Value = serde_json::from_str(&response.body_text()).unwrap();
+    assert_eq!(answer["screenUrl"], "/", "{answer}");
 }
 
 /// `authUsername` and `authPassword` sign in the request whose body carries them, a form's or a JSON one.
@@ -1518,9 +1585,11 @@ mod modules;
 mod print;
 mod qvt;
 mod render;
+mod renewed_ids;
 mod saved_finds;
 mod scan;
 mod servlets;
+mod session_limits;
 mod shell;
 mod statics;
 mod stream;
@@ -1563,6 +1632,65 @@ fn a_parameter_named_context_reaches_a_rest_service() {
     get.set_header("authorization", basic("admin"));
     let response = serve_at(&world.factory, get, &root);
     assert_eq!(response.status, 200, "{}", response.body_text());
+}
+
+/// ASVS 7.2.4: once a re-authentication's new session cookie is used, a request that was on its way with the old one is
+/// sent round again to the same address of this server, with no cookie that would take the new one's place and nothing
+/// of the page. The browser sends it with the cookie it has by then.
+#[test]
+fn a_request_with_the_id_before_a_reauthentication_is_sent_round_again() {
+    let world = World::open("");
+    world.user("admin", None);
+    let root = webroot().to_string_lossy().into_owned();
+    let cookie_of = |response: &crate::web::WebResponse| {
+        header_value(response, "Set-Cookie").map(|cookie| {
+            let pair = cookie.split(';').next().unwrap();
+            pair.split_once('=').unwrap().1.to_string()
+        })
+    };
+    let mut login = request("POST", "/rest/login");
+    login.set_header("content-type", "application/x-www-form-urlencoded");
+    login.body = b"username=admin&password=secret".to_vec();
+    let response = serve_at(&world.factory, login.clone(), &root);
+    let old = cookie_of(&response).expect("session cookie");
+    let token = header_value(&response, "moquiSessionToken").unwrap();
+    let ask = |session: &str, method: &str, path: &str| {
+        let mut asked = request(method, path);
+        asked.session_cookie = Some(session.to_string());
+        asked.set_header("moquiSessionToken", &token);
+        asked
+    };
+    login.session_cookie = Some(old.clone());
+    let response = serve_at(&world.factory, login, &root);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let new = cookie_of(&response).expect("a new session cookie for the same user's sign-in");
+    assert_ne!(new, old);
+    // not used yet: the old cookie is taken
+    assert_eq!(
+        serve_at(&world.factory, ask(&old, "GET", "/ReAuth/check"), &root).status,
+        200
+    );
+    let response = serve_at(&world.factory, ask(&new, "GET", "/ReAuth/check"), &root);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    for (method, path, query, to) in [
+        ("GET", "/ReAuth/check", None, "/ReAuth/check"),
+        (
+            "POST",
+            "/ReAuth/password",
+            Some("a=1&b=%2F"),
+            "/ReAuth/password?a=1&b=%2F",
+        ),
+        ("GET", "//other.example/x", None, "/other.example/x"),
+        ("GET", "/\\other.example/x", None, "/other.example/x"),
+    ] {
+        let mut asked = ask(&old, method, path);
+        asked.raw_query = query.map(str::to_string);
+        let response = serve_at(&world.factory, asked, &root);
+        assert_eq!(response.status, 307, "{path}");
+        assert_eq!(header_value(&response, "Location").as_deref(), Some(to));
+        assert_eq!(cookie_of(&response), None, "{path}");
+        assert_eq!(response.body_text(), "", "{path}");
+    }
 }
 
 /// SEC-WEB-84: a re-authentication at an identity provider starts only by a POST with the session token: a signed-in

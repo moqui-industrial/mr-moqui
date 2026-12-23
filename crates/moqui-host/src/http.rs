@@ -66,7 +66,7 @@ pub(crate) use upload::read_to_spool;
 use upload::{read_multipart, upload_has_user};
 // the edge link's down connection and its tunnels use these, and the tests
 #[cfg_attr(not(feature = "edge"), allow(unused_imports))]
-pub(crate) use serve::{serve_request, serve_tunneled, ExtendedConnect};
+pub(crate) use serve::{serve_request, serve_tunneled, ExtendedConnect, FromNode};
 
 pub(crate) struct HttpState {
     pub factory: Arc<ExecutionContextFactory>,
@@ -450,6 +450,7 @@ pub(crate) async fn listen(
         .with_state(state);
     let web = WebApp {
         allowed_hosts: serve::allowed_hosts_property(),
+        security_headers: Some(security_headers(&factory)),
         ..WebApp::new(app, limits, Arc::clone(&guard))
     };
     // git at a page's URL on a public-site host (docs/interfaces/Git-Hosting.md, Clone URLs)
@@ -1230,13 +1231,9 @@ async fn health(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     via: Option<axum::Extension<moqui_core::web::RequestVia>>,
     client: Option<axum::Extension<ClientAddr>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    if !status_request_allowed(
-        &state.factory.webapp_setting("webroot", "status-ips"),
-        peer.ip(),
-        client.map_or(peer.ip(), |client| client.0 .0),
-        via.map(|via| via.0).unwrap_or_default(),
-    ) {
+    if !status_allowed(&state, peer.ip(), client, via, &headers) {
         return plain(404, "not found");
     }
     // A drained instance (the isolate-instance recovery action) is taken out of the load balancer but still serves.
@@ -1259,12 +1256,7 @@ async fn metrics(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if !status_request_allowed(
-        &state.factory.webapp_setting("webroot", "status-ips"),
-        peer.ip(),
-        client.map_or(peer.ip(), |client| client.0 .0),
-        via.map(|via| via.0).unwrap_or_default(),
-    ) {
+    if !status_allowed(&state, peer.ip(), client, via, &headers) {
         return plain(404, "not found");
     }
     let Some(stats) = pool_stats(&state.factory) else {
@@ -1631,6 +1623,10 @@ async fn refuse_on_site_host(
     {
         let mut response = Response::new(axum::body::Body::from("Not found"));
         *response.status_mut() = axum::http::StatusCode::NOT_FOUND;
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         return response;
     }
     next.run(request).await
@@ -1643,6 +1639,41 @@ async fn edge_forward(mut request: Request, next: Next) -> Response {
         Some(forward) => forward.send(request).await,
         None => next.run(request).await,
     }
+}
+
+/// Gives each answer made here the conf's security headers it does not set itself, over the router's routes and the
+/// refusals before it (`moqui_core::web::missing_security_headers`): `nosniff`, a policy of who may frame it, and HSTS over
+/// https. A WebSocket's 101 is left as it is.
+fn security_headers(factory: &Arc<ExecutionContextFactory>) -> serve::SecurityHeaders {
+    let factory = Arc::clone(factory);
+    Arc::new(move |https: bool, host: &str, path: &str, response: &mut Response| {
+        if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+            return;
+        }
+        let present = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                (name.as_str().to_string(), value)
+            })
+            .collect();
+        let status = response.status().as_u16();
+        let (added, policy) =
+            moqui_core::web::missing_security_headers(&factory, https, host, path, status, present);
+        let headers = response.headers_mut();
+        for (name, value) in added {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::try_from(name),
+                axum::http::HeaderValue::try_from(value),
+            ) {
+                headers.append(name, value);
+            }
+        }
+        if let Some(policy) = policy.and_then(|policy| axum::http::HeaderValue::try_from(policy).ok()) {
+            headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, policy);
+        }
+    })
 }
 
 /// Whether the request log is on: the `logging` `request-log`, read once.
@@ -2096,32 +2127,23 @@ fn pool_stats(factory: &ExecutionContextFactory) -> Option<PoolStats> {
     Some(transactions.stats())
 }
 
-/// True when `ip` is in `configured` (the webapp's `status-ips`, comma-separated) or is a [`crate::local_peer`]: any in
-/// 127.0.0.0/8 (a client spec's own address on a test server, test_peer.rs) or `::1`, not named by an edge node.
-fn status_allowed(configured: &str, ip: &str, via: moqui_core::web::RequestVia) -> bool {
-    configured
-        .split(',')
-        .map(str::trim)
-        .any(|item| !item.is_empty() && item == ip)
-        || ip
-            .parse::<IpAddr>()
-            .is_ok_and(|address| crate::local_peer(address, via))
-}
-
-/// Whether `/health` and `/metrics` answer a request: its connection's `peer` passes [`status_allowed`], and when a
-/// believed `client-ip-header` names another `client`, that client is listed in `status-ips` too. A reverse proxy on
-/// this machine forwards every client from loopback, and an address a header names is never this machine's own
-/// (SEC-WEB-11).
-fn status_request_allowed(configured: &str, peer: IpAddr, client: IpAddr, via: moqui_core::web::RequestVia) -> bool {
-    let (peer, client) = (peer.to_canonical(), client.to_canonical());
-    let listed = |address: IpAddr| {
-        let text = address.to_string();
-        configured
-            .split(',')
-            .map(str::trim)
-            .any(|item| !item.is_empty() && item == text)
-    };
-    status_allowed(configured, &peer.to_string(), via) && (client == peer || listed(client))
+/// Whether `/health` and `/metrics` answer a request ([`moqui_core::web::status`], the rule of `/status` too).
+fn status_allowed(
+    state: &HttpState,
+    peer: IpAddr,
+    client: Option<axum::Extension<ClientAddr>>,
+    via: Option<axum::Extension<moqui_core::web::RequestVia>>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    use moqui_core::web::status;
+    let names = headers.keys().map(axum::http::HeaderName::as_str);
+    status::allowed(
+        &state.factory.webapp_setting("webroot", "status-ips"),
+        peer,
+        client.map_or(peer, |client| client.0 .0),
+        via.map(|via| via.0).unwrap_or_default(),
+        status::forwarded_unnamed(names, peer, state.guard.conf().addressing()),
+    )
 }
 
 fn from_web(factory: &Arc<moqui_core::context::ExecutionContextFactory>, mut response: WebResponse) -> Response {

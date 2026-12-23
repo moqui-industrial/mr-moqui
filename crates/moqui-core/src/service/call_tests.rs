@@ -550,6 +550,42 @@ fn message_errors_roll_back_but_return_the_results() {
     assert_eq!(rows.len(), 0, "the create was rolled back with the message error");
 }
 
+/// A call beside work that goes on: what the service left as an error message is the call's error, and the messages that
+/// were there stay as they were.
+#[test]
+fn a_call_apart_answers_its_errors_and_leaves_none_behind() {
+    let path = write_fixture(
+        "apart",
+        r#"<services>
+                <service verb="say" noun="Apart">
+                    <in-parameters><parameter name="how"/></in-parameters>
+                    <out-parameters><parameter name="note"/></out-parameters>
+                    <actions><script>
+                        if (how === "throw") throw new Error("late boom")
+                        if (how === "message") ec.message.addError("boom")
+                        note = "said"
+                    </script></actions>
+                </service>
+            </services>"#,
+    );
+    let (_facade, ctx) = seeded_context(&[]);
+    let _entered = ctx.enter();
+    crate::service::lint(std::slice::from_ref(&path)).unwrap();
+    let _authz = ctx.disable_authz();
+    ctx.message().add_error("from before");
+    let say = |how: &str| {
+        let parameters = BTreeMap::from([("how".to_string(), Value::string(how))]);
+        super::sync_apart("say#Apart", parameters, &super::CallOptions::default())
+    };
+    let thrown = say("throw").unwrap_err().to_string();
+    assert!(thrown.contains("late boom"), "{thrown}");
+    let left = say("message").unwrap_err().to_string();
+    assert!(left.contains("boom") && !left.contains("from before"), "{left}");
+    let said = say("well").unwrap();
+    assert_eq!(said.get("note").and_then(Value::as_str), Some("said"));
+    assert_eq!(ctx.message().errors(), ["from before"]);
+}
+
 /// Java's `ServiceCallback`, recording what it hears.
 struct Heard(Mutex<Vec<String>>);
 
@@ -1876,7 +1912,7 @@ fn entity_auto_parameters_are_the_declared_ones_or_all_for_an_implicit_call() {
     let implicit =
         super::super::define::ServiceDef::implicit("store#moqui.test.TestEntity", "store", "moqui.test.TestEntity");
     params.insert("notAField".to_string(), Value::string("x"));
-    let cleaned = super::validate::clean(&implicit, std::borrow::Cow::Borrowed(&params), Some(&facade)).unwrap();
+    let cleaned = super::validate::clean(&implicit, std::borrow::Cow::Borrowed(&params), Some(&facade), true).unwrap();
     assert_eq!(cleaned, params);
     sync("store#moqui.test.TestEntity", &params).unwrap();
     let row = facade
@@ -1947,7 +1983,7 @@ fn an_entity_auto_write_records_the_change_reason_passed_to_it() {
         ("emailAddress_changeReason".to_string(), Value::string("not declared")),
         ("other".to_string(), Value::string("dropped")),
     ]);
-    let cleaned = super::validate::clean(&defs[0], std::borrow::Cow::Borrowed(&params), Some(&facade)).unwrap();
+    let cleaned = super::validate::clean(&defs[0], std::borrow::Cow::Borrowed(&params), Some(&facade), true).unwrap();
     assert_eq!(cleaned.get("username_changeReason"), Some(&Value::string("kept")));
     assert!(
         !cleaned.contains_key("emailAddress_changeReason") && !cleaned.contains_key("other"),
@@ -2039,6 +2075,7 @@ fn stamp_fixture(tag: &str) -> PathBuf {
         </entity><entity entity-name="StampPlain" package="moqui.test">
             <field name="plainId" type="id" is-pk="true"/><field name="note" type="text-medium"/>
             <relationship type="many" related="moqui.test.StampLine" short-alias="lines"><key-map field-name="plainId"/></relationship>
+            <relationship type="many" related="moqui.test.StampNote" short-alias="notes"><key-map field-name="plainId"/></relationship>
         </entity><entity entity-name="StampLine" package="moqui.test" optimistic-lock="true">
             <field name="plainId" type="id" is-pk="true"/><field name="lineId" type="id" is-pk="true"/>
         </entity><entity entity-name="StampNote" package="moqui.test" optimistic-lock="true">
@@ -2221,8 +2258,8 @@ fn a_stamp_from_a_render_a_declared_service_or_an_async_call_is_dropped() {
         &[("plainId", Value::string("QUEUED")), ("noteId", Value::string("1"))],
     )
     .unwrap();
-    // two nested lines of an optimistic-lock entity: one there, whose stamp is its version, and one new; and two notes
-    // nested by their entity's name, with no relationship, whose key takes the parent's primary key
+    // two nested lines of an optimistic-lock entity: one there, whose stamp is its version, and one new; and two notes,
+    // the same, under a relationship of their own
     let child = |field: &str, id: &str| {
         Value::Map(
             [
@@ -2237,10 +2274,7 @@ fn a_stamp_from_a_render_a_declared_service_or_an_async_call_is_dropped() {
         ("plainId", Value::string("QUEUED")),
         ("lastUpdatedStamp", old.clone()),
         ("lines", Value::List(vec![child("lineId", "1"), child("lineId", "2")])),
-        (
-            "moqui.test.StampNote",
-            Value::List(vec![child("noteId", "1"), child("noteId", "2")]),
-        ),
+        ("notes", Value::List(vec![child("noteId", "1"), child("noteId", "2")])),
     ];
     assert!(queued(&given).contains_key("lastUpdatedStamp"));
     {
@@ -2274,7 +2308,7 @@ fn a_stamp_from_a_render_a_declared_service_or_an_async_call_is_dropped() {
                 .collect()
         };
         assert_eq!(stamped("lines"), [true, false], "{parameters:?}");
-        assert_eq!(stamped("moqui.test.StampNote"), [true, false], "{parameters:?}");
+        assert_eq!(stamped("notes"), [true, false], "{parameters:?}");
         // a store of an optimistic-lock entity's row checks the stamp; a new row's is dropped
         let stale = call(
             "store#moqui.test.StampLocked",

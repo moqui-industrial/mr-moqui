@@ -340,9 +340,9 @@ design of each is in the plan's section named.
   life), a dynamic view's rows opened at field read, the keyring's data keys `mlock`ed beside the root key.
 - **The audit HMAC key as a keyring purpose** (S13, §3.10): it is derived from the field key's active version today, so
   a field-key rotation changes the HMAC of a value.
-- **Drop the Moqui Java field formats?** (S1, §3.2): decide after the first release whether to stop reading the
-  `:`, `<iv>:`, hex and DES forms, which are decrypt-only today and moved to `v2` by `rewrap#EncryptedFields`; until a
-  rewrap marks an entity v2 only they are read with no MAC (the `known_gap_des_…` test and V11.3 in the proofs).
+- **Drop the Moqui Java field formats?** (S1, §3.2): the `:`, `<iv>:`, hex and DES forms are refused by default and read
+  only for a migration (`entity-facade@crypt-read-java`), which moves them to `v2` by `rewrap#EncryptedFields`. Whether to
+  take the code out, with the setting, once no Java database is left to move.
 
 ## Vaults and managed instances
 
@@ -458,7 +458,8 @@ commit with it, and Burn's main is on the branch `burn-update-0-23`). Moved here
 - **Translated captions.**
 - **The iOS app's speech**, when the iOS app is built.
 - **Voice cloning and a person's own voice for Assist**: consent and misuse need their own design first.
-- **Image models** for mr-home's photo search and tags (CLIP-like) and OCR: a plan of their own on this engine.
+- **Image models** for mr-home's photo search and tags (CLIP-like) and OCR: a plan of their own on this engine. Making
+  images is [Image-Generation](Image-Generation.md).
 - **Training and fine-tuning: left to specialists, by strategy** (the user, 2026-12-13). `ec.ml` has no autograd, and
   none is planned.
   - *Context before weights.* Assist's answers come from careful context construction: skills, memories, the screens

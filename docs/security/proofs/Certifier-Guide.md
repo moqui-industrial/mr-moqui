@@ -1,13 +1,13 @@
 # Certifying a deployment
 
 How to use mr-moqui's security proofs to check an application built on it against the OWASP Application Security
-Verification Standard (ASVS) 5.0.0 at levels 1 and 2. For a builder preparing a deployment, and for a certifier or
+Verification Standard (ASVS) 5.0.0 at levels 1 to 3. For a builder preparing a deployment, and for a certifier or
 auditor checking one. What the statuses mean is in the [index](README.md); how the proofs run is in
 [JS-Test-Client](../../dev/JS-Test-Client.md#security-proofs).
 
 ## What you get
 
-- **The matrix.** Each ASVS requirement at levels 1 and 2 with mr-moqui's status: *Framework* (met by default),
+- **The matrix.** Each ASVS requirement at levels 1 to 3 with mr-moqui's status: *Framework* (met by default),
   *Configuration* (met when the deployment sets something, named in the row), *Application* (the builder's to meet,
   with the framework's tool for it), *Gap* (not met today, with its entry in the security review's
   [register](../../../plans/archive/Security-Review.md)), *N/A*. The framework's is in this directory, one file a chapter;
@@ -83,8 +83,9 @@ The Configuration rows, and what each asks of you. The row in the matrix names t
 | --- | --- |
 | 4.4.1, 12.2.1 | the HTTPS listener (a certificate in `runtime/cert`, or ACME) or a TLS proxy, `webapp-list/webapp[webroot]@https-enabled`, and no published plain-http port but a redirect |
 | 12.2.2 | a publicly trusted certificate: ACME on System › Certificates, or the operator's own |
+| 11.7.1 | a host that encrypts memory, a confidential virtual machine or the firmware's setting ([Run-Deploy](../../Run-Deploy.md#memory-encryption)); no proof reads it |
 | 13.4.1 | deploy from `./moq archive` or the binary, not a checkout |
-| 2.4.1, 6.3.1, 13.4.4 | `webapp-list/webapp[webroot]/web-protection@enabled` (or `@trusted-proxies`): per-client rate limits, bans and the methods list; add the WebDAV methods to that list if `/dav` is used (SEC-WEB-89) |
+| 2.4.1, 6.3.1 | `webapp-list/webapp[webroot]/web-protection@enabled` (or `@trusted-proxies`): per-client rate limits and bans |
 | 3.4.5 | a `Referrer-Policy` response header (`response-header` of type `screen-render` under the webroot webapp) |
 | 3.5.4 | a host per application: a `root-screen` per `host` with `framework-routes="refuse"` |
 | 4.1.3, 15.3.4 | behind a proxy, `@client-ip-header` with `@trusted-proxies`; a proxy that sets, not appends, the forwarding headers (SEC-WEB-91) |
@@ -122,7 +123,7 @@ Gaps today, each naming the part not met and its register entry; a certifier of 
 
 ## What this does not cover
 
-- **Level 3.** The matrix covers levels 1 and 2.
+- **Level 3.** The matrix grades it (2026-12-23), and most of its rows are gaps or have no proof yet.
 - **Your application's own code.** The Application rows are yours to meet and prove; the framework's tool for each is
   named in its row. A proof of the framework's sign-in page proves nothing of an application's own.
 - **The Gaps.** A Gap row is a known shortcoming, with its register entry; check whether a later version closes it.

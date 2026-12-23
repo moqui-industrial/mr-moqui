@@ -840,6 +840,44 @@ fn a_page_asked_for_before_login_is_where_screen_last_goes_back_to() {
     assert_eq!(location_of_response(&response), Some("/".to_string()));
 }
 
+/// `save-parameters` keeps the request's parameters for the session's next request, as the shell's own `menuData` fetch
+/// does with what it took: they pass through it to the page's next request, once.
+#[test]
+fn the_pages_own_fetch_saves_its_parameters_for_the_next_request() {
+    let world = World::open("");
+    let dir = std::env::temp_dir().join(format!("moqui-screen-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("Root.xml"),
+        r#"<screen require-authentication="false">
+            <transition name="menuData" read-only="true">
+                <default-response type="none" save-parameters="true"/></transition>
+            <widgets><label text="tab ${ec.context.tab || 'none'}"/></widgets></screen>"#,
+    )
+    .unwrap();
+    let root = dir.join("Root.xml").to_string_lossy().into_owned();
+    let mut first = with_query(request("GET", "/menuData"), "tab", "two");
+    first.set_header("sec-fetch-site", "same-origin");
+    first.set_header("sec-fetch-dest", "empty");
+    let response = serve_at(&world.factory, first, &root);
+    let cookie = super::header_value(&response, "Set-Cookie").expect("session cookie");
+    let session = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+    let follow = |path: &str| {
+        let mut next = request("GET", path);
+        next.set_header("sec-fetch-site", "same-origin");
+        next.set_header("sec-fetch-dest", "empty");
+        next.session_cookie = Some(session.clone());
+        serve_at(&world.factory, next, &root)
+    };
+    assert!(follow("/menuData").status < 400);
+    let page = follow("/").body_text();
+    assert!(page.contains("tab two"), "{page}");
+    let page = follow("/").body_text();
+    assert!(page.contains("tab none"), "{page}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `save-current-screen` stores the transition path and the request parameters for the next
 /// `screen-last`. It does not add a screen-history line.
 #[test]
@@ -2048,6 +2086,28 @@ fn a_transition_that_writes_refuses_parameters_in_the_url() {
     mixed.query.push(("x".to_string(), "1".to_string()));
     let mixed = serve_at(&world.factory, mixed, &root);
     assert_eq!(mixed.status, 400, "{}", mixed.body_text());
+}
+
+/// v5.0.0-4.1.2: with https on, a page a browser asks for over http goes to https; a transition, a write or a REST call is
+/// refused, so a program that uses the wrong scheme fails at once. Over https each is served.
+#[test]
+fn only_a_page_read_over_http_is_redirected_to_https() {
+    let world = World::open(
+        r#"<moqui-conf><webapp-list><webapp name="webroot" http-host="erp.example" https-enabled="true"
+            https-host="erp.example" https-port=""/></webapp-list></moqui-conf>"#,
+    );
+    let root = fixture_root();
+    let page = serve_at(&world.factory, request("GET", "/Sub"), &root);
+    assert_eq!(page.status, 302, "{}", page.body_text());
+    assert_eq!(location_of_response(&page).as_deref(), Some("https://erp.example/Sub"));
+    for (method, path) in [("POST", "/Sub"), ("GET", "/goUrl"), ("GET", "/byId/7"), ("POST", "/okTx")] {
+        let refused = serve_at(&world.factory, request(method, path), &root);
+        assert_eq!(refused.status, 403, "{method} {path}: {}", refused.body_text());
+        assert!(refused.header("Location").is_none(), "{method} {path}");
+    }
+    let mut secure = request("GET", "/byId/7");
+    secure.https = true;
+    assert_eq!(serve_at(&world.factory, secure, &root).status, 200);
 }
 
 #[test]

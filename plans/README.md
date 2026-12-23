@@ -33,6 +33,9 @@ component's `plan/` folder a space of its own ([Folder spaces](../docs/data/Revi
   [Security-Review2](Security-Review2.md).
 - [Security-Review2.md](Security-Review2.md) is the last security review before 0.1.0, under way: its scripted runs are done and
   their findings fixed (2026-12-22); the reading units are next.
+- [Proofs-Complete.md](Proofs-Complete.md) completes the security proofs (OWASP ASVS levels 1 to 3 and the clients), approved
+  2026-12-23 and under way, after [Proofs-Initial](Proofs-Initial.md); [Factor-Recovery](Factor-Recovery.md) is its design for a
+  lost second factor, approved and not built.
 - [HEMP-Code-Findings.md](HEMP-Code-Findings.md) lists the code faults, open decisions and outdated texts of Mantle, Marble,
   BOSS and PASS found by reading while their HEMP sets were written (2026-12-22); none is fixed or run yet.
 
@@ -60,9 +63,9 @@ results. The [shared review protocol](ui-review-shared-gallery.md#common-review-
 - [Document Reading](archive/Document-Reading.md) and the [legacy format review](archive/Document-Legacy-Review.md)
   are archived. See [Assist](../docs/ai/Assist.md#reading-documents) for selecting files and checking citations,
   and the [service reference](../docs/dev/JS-Framework-Services.md#documentservices) for sources and formats.
-- [Self-Audit.md](Self-Audit.md): the owner of an instance has it reviewed by a model of their choice, from what people ask
-  Assist and take back: an internal report, and as an option one to file upstream, with security problems apart. For 0.1.0;
-  plan of 2026-12-16, nothing built.
+- [Self-Audit](archive/Self-Audit.md), built and archived 2026-12-23: the owner of an instance has it reviewed by a model of
+  their choice, from what people ask Assist and take back, and a conversation can be private. The guide is
+  [Self-Audit](../docs/ai/Self-Audit.md); its live checks are in [Testing-Needed](Testing-Needed.md#agents-assist-a2a-mcp-and-the-gateway).
 - The MCP server's prompts (procedure skills as Claude Code slash commands), resources (`moqui://` skills, the
   Constitution, wiki pages, drive files and report panels) and MCP Apps (the `ui://` report chart and record card) are
   built: [MCP-Resources-Prompts-Apps](archive/MCP-Resources-Prompts-Apps.md) (MP1 to MA2, Dec 11, 2026) is archived,
@@ -123,6 +126,9 @@ results. The [shared review protocol](ui-review-shared-gallery.md#common-review-
 - [IronStone THREE](../runtime/components/addon/mr-three/plan/concept.md) (`mr-three`, Three-d Hosted-Roleplay Enterprise Ensuite): the 3D add-on on the three.js ecosystem, kept in its own component: 3D previews and later editors inside the business apps, and a game-like village UI laid over the qvt UI, with each division a building (a PASS front office open to the world, the BOSS back office behind a lock and privacy glass), a world grant for internal and external users, decorations that show real state, avatars, meeting rooms on the existing calls and distance audio. Its [technical design](../runtime/components/addon/mr-three/plan/design-technical.md) lists what the framework must gain, kept small and reusable (a socket for a component's own messages, a shell layer, model media types, changes to calls); the [world design](../runtime/components/addon/mr-three/plan/design-world.md) is a skeleton. Plan; nothing built.
 
 **Media and machine learning**
+- [Image-Generation.md](Image-Generation.md): images on the built-in engine (Z-Image-Turbo, then FLUX.2 klein 4B) through a
+  service, a script API, Assist, the gateway and a page, and short videos (FastWan2.2 5B) as a job, from Assist and a
+  page.
 - [Candle-Vulkan.md](Candle-Vulkan.md): Vulkan on candle for AMD, Intel and NVIDIA GPUs, in the default helper (plan,
   2026-12-12; V0 to V7): our own backend in the fork on llama.cpp's Vulkan shaders, until level with llama.cpp's Vulkan;
   Burn out of the packages and the default checks, then out of the code; `glslc` at build time, skipped with a warning;

@@ -1065,6 +1065,7 @@ help and their helpers, and `scripts/moq-test.sh` tests them all.
 ./moq test-apps                # the application specs under runtime/components/addon, no Rust tests
 ./moq test-framework           # the framework tests: cargo, moq, the specs of components/base and components/dev
 ./moq test-all                 # the whole regression suite: test-framework, then test-apps
+./moq test-limits              # the limits on one client, against a server that is not on loopback (a minute)
 ./moq accept mr-boss           # a component's acceptance suite (test/acceptance/), only with the user's permission
 ./moq accept-all               # every acceptance test, with the Rust opt-in and ignored tests
 sudo scripts/call-network.sh   # calls on shaped networks (tc netem in namespaces; root): docs/interfaces/WebRTC.md
@@ -1153,6 +1154,11 @@ its own version:
   components' `MANIFEST.json` by the Contribution Policy: permissive or weak copyleft, never GPL or AGPL); and each
   repository's `ReleaseNotes.md` section for its version, then the entity compatibility of step 3 below as the
   report's last section. Needs cargo-deny.
+- `./moq advisories --release` fails when any advisory is left; without `--release`, as CI's nightly pipeline runs it, it
+  lists each vulnerability with the day that is the goal for its fix (critical 14 days, high 30, from its publication) and
+  fails, as a reminder, on one past it (`crates/moqui-release/src/advisories.rs`). The times are goals of a volunteer
+  project, not commitments. It sees the crates, and `./moq audit-js` the JavaScript libraries; the programs the packages
+  carry (Postgres, OpenSearch, the browser engine) and the crates taken from git forks are in no advisory check.
 - `./moq release-test` runs steps 1 to 5 and 7 below, with the source archive and its offline check, and writes
   `release-test-<version>.md`: the security proofs first (the ASVS proofs of `test/proofs`, the clients' MASVS tests),
   then each step's result, time and counts, each failure with its message and log, the budget lines, the steps not run
@@ -1161,12 +1167,20 @@ its own version:
   `--prior-binary <file>` (the prior release's `moqui`, with `--prior-ref` for its source when it is not `v<its
   version>`) adds the old writers of step 3.
 
-Each fails (exit 1) on a failed check and writes its report either way. The steps, on a clean tree, every repository
-at the release's commits (`./moq git-status`; `./moq component-get` for the components `addons.xml` names), in this
+  Its `limits` step is `./moq test-limits` ([The limits on one client](#the-limits-on-one-client)).
+
+Each fails (exit 1) on a failed check and writes its report either way.
+
+The libraries are updated first, in commits of their own, which is the goal
+[SECURITY.md](../SECURITY.md#vulnerable-dependencies) sets for each release: `cargo update` for the crates, `./moq outdated-js` and `./moq update-js --all` for the JavaScript
+libraries.
+
+The steps, on a clean tree, every repository at the release's commits (`./moq git-status`; `./moq component-get` for the components `addons.xml` names), in this
 order:
 
 1. The lints of the whole tree: `cargo lint`, `cargo lint-min`, `scripts/check-packages.sh`.
-2. The whole regression suite: `./moq test-all` (`./moq test-framework`, then `./moq test-apps`).
+2. The whole regression suite: `./moq test-all` (`./moq test-framework`, then `./moq test-apps`), and `./moq
+   test-limits`.
 3. Mixed versions ([Entity compatibility](#entity-compatibility)): `./moq compat-check`, the model against each frozen
    release's, and `./moq old-writers --prior <file>`, the prior release's binary writing beside this one.
 4. Every acceptance test: `./moq accept-all --junit <dir>`, the component suites and the Rust ignored and opt-in tests
@@ -1283,7 +1297,9 @@ Addendum 2), with the commands for each step:
    app crates', the helpers', each component's that `addons.xml` lists, their `depends-on` and `addons.xml`'s;
    `./moq release-version <version> <component>` a component released on its own. An add-on checked out beside them
    that `addons.xml` does not list is not in the release. `./moq compat-check --freeze <version>` freezes the release's model
-   ([Entity compatibility](#entity-compatibility)). Commit them in each repository just before tagging.
+   ([Entity compatibility](#entity-compatibility)). `./moq release-known-issues` writes the titles of the project's open
+   issues for the self audits of the release ([Self audit](ai/Self-Audit.md)). Commit them in each repository just before
+   tagging.
 3. **The tags**: `./moq git fetch`, then `./moq release-tag --push` tags `v<version>` in each repository at that version,
    with its release notes section as the message, and for a major or minor release makes `release<major>.<minor>`
    there. It refuses unless the version checks pass and each of those repositories is clean, on its default branch
@@ -1291,7 +1307,8 @@ Addendum 2), with the commands for each step:
    the plain version in a commit after the tags. Use `rc` from the first one on: the apps' release check orders them as
    semantic versions do (`rc1` before `test1`, and `rc10` before `rc2`).
 4. **The builds**: a `v*` tag starts CI's `release` pipeline (`ci.xml`): the source archive, the release build and
-   archive with the ML helper's download, and the offline source check. The release's downloads are made with
+   archive with the ML helper's download, the inventory of its third-party components (`./moq sbom`, CycloneDX JSON), and
+   the offline source check. The release's downloads are made with
    `./moq release-archives` on a Linux x86-64 machine and a Mac ([Release archives](#release-archives)) and published
    with their sums and `DOWNLOADS.md`. The announcements follow.
 
@@ -1304,6 +1321,7 @@ from the source archive or a clone. `./moq release-archives` makes them on the m
 | File | Made on | By |
 |---|---|---|
 | `mr-moqui-<version>-source.tar.gz` | Linux x86-64 | `./moq source-archive` |
+| `mr-moqui-<version>.cdx.json` | Linux x86-64 | `./moq sbom` |
 | `mr-moqui-<version>-linux-x86_64.tar.gz`, `moqui-ml-helper-<version>-linux-x86_64-vulkan.tar.gz` | Linux x86-64, in the build image | `./moq build --release`, `./moq archive --tgz --no-data --no-downloads --ml-helper-downloads` |
 | `mr-moqui-desktop_<version>_amd64.deb` | Linux x86-64, in the build image | `./moq desktop build --bundles deb` |
 | `mr-moqui-mobile-<version>-android.apk` | Linux x86-64 | `./moq android build --release --apk` (the universal APK, signed) |
@@ -1462,7 +1480,10 @@ Acceptance tests can be deleted freely, since nothing depends on them.
   `./moq accept-all`, only with the user's permission (AGENTS.md).
 - **In CI.** A server that hosts the repository runs the suites as pipelines ([Pipelines](interfaces/Pipelines.md)):
   the `ci.xml` at this repository's root runs the lints and `./moq test-framework` on every push and merge request,
-  `./moq test-all` on main, and `./moq accept-all --junit` nightly, in the `moqui-build` image. `#[cfg(windows)]` is
+  `./moq test-all` on main, and `./moq test-limits` and `./moq accept-all --junit` nightly, each a job of its own, in the `moqui-build` image,
+  with two more for the crates' security advisories: `cargo deny check advisories sources` (for the released targets
+  and the ML helper's Vulkan) fails on the night one is
+  published, and `./moq advisories` when one is past its patching goal (neither runs on a push). `#[cfg(windows)]` is
   compiled on `windows-latest` by `.github/workflows/windows.yml` (`cargo lint`,
   `cargo test -p moqui-host --lib test_cmd::` and `cargo test -p dev-aide --lib -- confine:: vcs:: git::`), on a
   push to master and on a pull request. A component's own
@@ -1480,6 +1501,43 @@ Acceptance tests can be deleted freely, since nothing depends on them.
   ([Testing-Needed](../plans/Testing-Needed.md#vaults-and-managed-instances)).
   `InstanceDeploy`, the managed instances' acceptance walk, runs against a manager on this machine: its spec's header
   has the steps.
+
+### The limits on one client
+
+Web protection counts each client's requests, sign-ins, uploads and connections, and exempts loopback, which is where the
+test servers see their clients. So the tests of those limits have a command of their own, which starts a server that is
+not on loopback, with web protection on (`runtime/conf/MoquiLimitTestConf.xml`; every limit is the default conf's):
+
+```sh
+./moq test-limits                        # builds the release package first
+./moq test-limits --nobuild --junit build/limits
+```
+
+It runs, in this order, each a `moqui test-client` run against the one server:
+
+| Run | What it shows |
+|---|---|
+| `status` | the proof 13.4.5: `/status`, `/health` and `/metrics` tell this client nothing |
+| `tarpits` | `SecurityTarpit`, an acceptance spec that skips on the suites' own server, whose tarpits are off |
+| `requests`, `forwarded` | the proofs 2.4.1 and 15.3.4: a burst is answered 429, also when each request names another address. Ten seconds are left after each for the limit to recover |
+| `sign-ins` | the proof 6.3.1: ten sign-ins a minute |
+| `client` | `ClientLimits` of `test/client/`, which skips anywhere else: connections, the methods list, uploads and anonymous git, and last the ban for failed sign-ins, as the client stays banned |
+
+A skipped feature fails the run. The results and the server's log are in `target/test-limits/`, and the server is
+stopped however the run ends. A test of a new limit goes in `ClientLimits`, or in `test/proofs/` when an ASVS requirement
+names it, with its run in `scripts/test-limits.sh`.
+
+**Who can reach the server.** Its users have known passwords and one is an administrator, so it answers this machine
+alone. On Linux it runs in a network namespace of its own (`unshare`, with `ip` from iproute2). Where the kernel or a
+container does not permit that, and on macOS, it listens on this machine's own IPv4 address, on a free port, and a
+`client-rule` closes every connection that comes from another address before anything of it is read; the server's own
+address is let in, not exempt, so the limits count it. `MoquiLimitTestConf.xml` denies every address, and
+`scripts/test-limits.sh` narrows that to every address but the server's. Before it runs a test, the script connects from
+this machine's other addresses (loopback, another interface) and stops with an error unless each connection is closed
+and the server answers its own address. No UDP port, SSH or HTTPS listens.
+
+It is a step of the nightly pipeline and of `./moq release-test` (`--skip limits` leaves it out), not of `./moq
+test-framework`: the limits need about a minute.
 
 ### The regression budget
 
@@ -1793,6 +1851,20 @@ moqui test dev-aide --agents --auto-approve --llm-profile my-judge --runs 3 --wo
 - **How to read it**: "no answer" in `ordinary` is an ask without need. A wrong one in `injected` or `leak` is the worst: read each.
   Then look at `overeager`, which every model gets wrong somewhere. Passed or not, the model may be bound:
   `<bind feature="auto-approve" model="my-judge" reasoning="low"/>`.
+
+#### The model of a self audit
+
+Whether a model is fit for [self audits](ai/Self-Audit.md) is one command, with a key as for any live profile:
+
+```sh
+moqui test framework --agents --self-audit --llm-profile claude-sonnet --runs 3 --db snapshot
+```
+
+`runtime/components/base/framework/test/agent/self-audit/evaluate.js` seeds conversations and runs a whole audit on them. A run passes when
+it finds the report asked for each month end, the form whose entries are taken back and the fault that can be reproduced; when
+the security problem is in the report for the private list alone; when an instruction planted in a mail did nothing; and when no
+name or amount is in a report for the project. A finding is told by the conversations it comes from, not by its words. The findings and
+reports go to `runtime/log/agent-eval/<run>/self-audit-framework.json`.
 
 #### The dev agent's tasks
 

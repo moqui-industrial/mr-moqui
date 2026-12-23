@@ -388,7 +388,16 @@ pub static CATALOG: &[Unit] = &[
         single("a2a", LLM).attrs(&[("enabled", ROUTES), ("allow-origins", Class::Live)]),
         single("auto-approve", LLM),
         // read by clean#AgentData each time it runs
-        single("retention", LLM).attrs(&[("run-days", Class::Live), ("conversation-days", Class::Live)]),
+        single("retention", LLM).attrs(&[
+            ("run-days", Class::Live),
+            ("conversation-days", Class::Live),
+            ("private-days", Class::Live),
+        ]),
+        single("self-audit", LLM).attrs(&[
+            ("days", Class::Live),
+            ("issue-url", Class::Live),
+            ("security-address", Class::Live),
+        ]),
         single("constitution", LLM).attrs(&[("compact-below-tokens", Class::Live)]),
         single("gateway", LLM).attrs(&[("enabled", ROUTES)]),
     ]),
@@ -565,6 +574,7 @@ pub static CATALOG: &[Unit] = &[
             ("rtp-host", LISTENERS),
             ("public-address", LISTENERS),
             ("domain", LISTENERS),
+            ("md5-digest", LISTENERS),
             ("stun-server", Class::Live),
         ])
         .children(&[
@@ -705,7 +715,10 @@ pub static CATALOG: &[Unit] = &[
         "logging",
         Class::Restart("the log writer starts at boot; Monitor › Settings changes its levels for a while"),
     )
-    .attrs(&[("request-log", Class::Restart("read once"))]),
+    .attrs(&[
+        ("request-log", Class::Restart("read once")),
+        ("client-address", Class::Restart("read once")),
+    ]),
     single("report", Class::Live),
     // CalcGrid: slow-ms and max-ms are read at each evaluation (plans/archive/IronCalc-DB2.md CG1.4)
     single("calc", Class::Live),

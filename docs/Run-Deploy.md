@@ -271,6 +271,10 @@ what is not built ([Edge-Node2 §3](../plans/archive/Edge-Node2.md#3-topologies)
   an operator puts the others with `moqui operator secret put` ([where secrets live](#where-secrets-live)). Without
   the recovery bundle (`seal.json`) the encrypted fields cannot be read.
 - **Data**: no demo data, so no `john.doe` with password `moqui` ([first start](#data-and-the-first-start)).
+- **Passwords and sign-in codes**: a new password is refused when it is common or breached, or has a name of the person,
+  the server or the organization in it. Put your own words (products, sites, projects) in
+  `user-facade/password@refuse-words`. `user-facade/login@phone-codes` `false` takes no codes by text message
+  ([passwords and sign-in codes](#passwords-and-sign-in-codes)).
 - **HTTPS**: a certificate in `runtime/cert`, or a proxy in front with `webapp-list/webapp[webroot]@trusted-proxies` set
   ([HTTPS](#https-ports-and-proxies)). Until one is there HTTPS serves a self-signed certificate, which the System
   home lists under Needs attention ([certificates](#certificates)).
@@ -610,6 +614,10 @@ and the admin shell off for everyone, each checked when a channel asks for it; t
 user. `ssh-server@login-dialog` is retired: a conf that sets it is
 refused at boot, naming `access` (`true` was `open`, `false` was `login`).
 
+SSH refuses a peer that knows only old algorithms: key exchange by `diffie-hellman-group14` or group exchange, or AES-CTR
+with a MAC that is not encrypt-then-MAC. That holds for the clients of this server and for the SFTP servers MR Moqui
+calls. OpenSSH from 6.5 (2014) and PuTTY from 0.68 (2017) connect.
+
 **The SMTP listener applies live** ([plan](../plans/archive/Runtime-Config.md), RC8). `smtp-server@enabled` starts and stops it
 while the server runs, and a new `listen-port`, `listen-host`, `protocol` (smtp or lmtp) or STARTTLS certificate
 (`starttls`, `tls-cert-file` and `tls-key-file`, or the `runtime/cert` one found by `hostname`) binds it again, new port
@@ -810,7 +818,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `webapp-list/webapp[webroot]@allow-origins` | empty (`localhost,127.0.0.1` in the dev conf) | Other origins allowed for CORS; `*` allows any origin without credentials |
 | `webapp-list/webapp[webroot]@trusted-proxies` | empty | Address ranges of the proxies in front ([proxies](#behind-a-proxy-or-load-balancer)) |
 | `webapp-list/webapp[webroot]@client-ip-header` | empty | The header those proxies put the client address in |
-| `webapp-list/webapp[webroot]@status-ips` | `127.0.0.1` | Addresses, besides loopback, that `/health` answers |
+| `webapp-list/webapp[webroot]@status-ips` | `127.0.0.1` | Addresses, besides loopback, that `/health`, `/metrics` and `/status` answer; a pattern such as `10.0.0.*` too |
 | `client-lan@enabled` | `true` | The apps' LAN path: on the HTTPS listener a client offering the ALPN `moqui-lan/1` gets the certificate of `edge@link-key`, whose pin and the local addresses `/qapps/clientConfig` gives a signed-in app, so the desktop and mobile apps reach this server on the LAN when its name cannot be reached ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan)); `false` keeps them on the name. Read when HTTPS starts |
 | `client-lan@discovery` | `dev` | The DNS-SD responder for `_moqui._tcp` (this server's name and its link key's fingerprint): `dev` on a dev instance, `true` on for any purpose, `false` off; any other value, empty included, is off with an error in the log. The apps also try the addresses they remember and those announced or entered, which need no multicast. Read when HTTPS starts |
 | `client-lan@addresses` | empty | Local addresses the client config announces to the apps (a request signed in by a device key): host or host:port (the HTTPS listen port when none), comma or space separated, for a routed site network or a name on its DNS. The host's own interface addresses follow (loopback, link-local and container or VM bridges left out) only when this is set or `client-lan@discovery` is on; with neither, none is announced. The nodes behind one name may present different `edge@link-key`s (an app keeps up to eight pins) or share one |
@@ -850,6 +858,9 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `llm-facade/constitution@compact-below-tokens` | `49152` | A model whose context window is under this gets the Constitution's rule titles in its prompt and reads a rule with the `rule` tool ([Constitution](ai/Constitution.md#agent-runs)); `0` always writes the whole text |
 | `llm-facade/limits@max-steps`, `llm-facade/limits@user-max-steps`, `llm-facade/limits@max-run-seconds`, `llm-facade/limits@user-daily-tokens`, `llm-facade/limits@user-daily-cost` | `100`, `400`, `1800`, `10000000`, `20` | An agent run's turns (its steps, and a standard model's tool calls) when its agent sets none; the most a user's Turns allowed may give their drawer and terminal runs (0 none); a run's working seconds; a user's tokens a day and their calls' cost a day at the models' prices, when no `LlmQuota` row applies (0 none). A drawer or terminal run at a limit asks whether to go on ([Assist, Turns and the window](ai/Assist.md#turns-and-the-window)) |
 | `llm-facade/limits@worker-answer-remind-hours`, `llm-facade/limits@worker-answer-days` | `24`, `7` | When a user is reminded of the answer of a local worker that waits for their decision, and when the time to decide is over and its manager is told only that it is done (0: never) ([Assist, Workers](ai/Assist.md#workers)) |
+| `llm-facade/retention@private-days` | `7` | A conversation its user made private is deleted this long after its last message, or after it was made private when that is later ([Assist](ai/Assist.md#private-conversations)); `0` keeps it as any other |
+| `llm-facade/self-audit@days` | `365` | A self audit is deleted this long after it started, its findings and reports with it; `0` keeps them ([Self audit](ai/Self-Audit.md)) |
+| `llm-facade/self-audit@issue-url`, `@security-address` | the project's issues, its private list | Where a person files the reports of a self audit; the server sends nothing there |
 | `llm-facade/retention@conversation-days`, `llm-facade/retention@run-days` | `365`, `90` | Agent conversations are deleted this long after their last message, and runs with no conversation this long after they ended, with what they wrote (`clean#AgentData`, daily; [Assist](ai/Assist.md#post-archive)); `0` keeps them |
 | `calls/recording@queue-frames`, `calls/recording@segment-mb`, `calls/recording@segment-minutes`, `calls/recording@max-mb` | `4096`, `64`, `30`, `2048` | The recorder's queue, when a file is cut into the next segment, and where a recording stops |
 | `calls/recording@prompt-audio`, `calls/captions@prompt-audio` | empty | WAV files a phone leg hears after the recording and captions tones ([SIP, Notices](interfaces/SIP.md#notices)) |
@@ -863,6 +874,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `calls/presenter@external-allow`, `calls/presenter@external-block` | empty | With external sites on (not built yet), the only domains reachable, and the domains refused |
 | `calls/presenter@mcp-hold-minutes` | `5` | An MCP client's hold on a presenter (the `present` tool, [MCP](ai/MCP.md#discovery-and-the-tools)) is let go after this long with no call of it, so the call's queue goes on |
 | `sip-server@enabled`, `sip-server@port`, `sip-server@host`, `sip-server@tls-port`, `sip-server@tls-host`, `sip-server@rtp-ports`, `sip-server@rtp-host`, `sip-server@public-address`, `sip-server@tls-ca-file` | `false`, `5060`, `127.0.0.1`, empty (5061 by convention), `sip-server@host`, `20000-20999`, `sip-server@host`, empty, the system bundle | Phone calls over SIP trunks ([SIP](interfaces/SIP.md)), on while its switch is true and only beside call media; an empty port leaves that transport closed; the public address is what trunks are told in Contact and SDP; applies while the server runs (a change starts the engine again, ending its calls) |
+| `sip-server@md5-digest` | `true` | Whether phones and trunks that know only the MD5 digest sign in, after SHA-256, which is offered first; false where all of yours know SHA-256 ([SIP, Registrar](interfaces/SIP.md#registrar)) |
 | `sip-server@stun-server` | empty | A STUN server (`host` or `host:port`, 3478 by default) that gives a Jingle call's media a server-reflexive candidate behind a NAT ([SIP, Calls by Jingle](interfaces/SIP.md#calls-by-jingle-jmp-not-yet-verified)); none when empty; read at each call |
 | `channels@webhooks-enabled`, `channels@webhook-max-bytes` | `false`, `262144` | The chat bridges' routes a provider calls: `POST /channels/{chatBridgeId}/webhook` (its body at most this many bytes) and `GET /channels/{chatBridgeId}/media/{token}` ([SMS](interfaces/SMS.md)); the switch applies while the server runs |
 | `chat@groupme-self-service` | `true` | Whether users connect their own GroupMe account in Settings, Chat ([GroupMe](interfaces/GroupMe.md#connect)); `false` leaves it to an administrator (System, Chat Bridges) |
@@ -896,8 +908,8 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `calls/queue@tick-seconds`, `calls@transfer-ring-seconds` | `5`, `30` | How often the SIP engine checks each call waiting in a queue (offers, the wait limit, the caller's place; 1 to 30), and how long a blind transfer's target rings before the caller goes to their voicemail (10 to 120) ([SIP, Queues](interfaces/SIP.md#queues), [Transfer and merge](interfaces/SIP.md#transfer-and-merge)) |
 | `calls@hold-music-location`, `calls/queue@prompt-location` | empty | Hold music for calls on hold and in queues without their own (WAV or Ogg Opus, looped; empty: a tone pattern; use only audio you may use), and a folder of `0.wav` to `9.wav` that speaks a queue caller's place (empty: pips) ([SIP, Queues](interfaces/SIP.md#queues)) |
 | `sip-server/registrar@min-expires`, `sip-server/registrar@max-expires`, `sip-server/registrar@default-expires`, `sip-server/registrar@nat-expires` | `60`, `3600`, `600`, `60` | A phone binding's expiry in seconds: its bounds, when the phone asks none, and behind a NAT without Outbound ([SIP, Registrar](interfaces/SIP.md#registrar)) |
-| `voicemail@max-seconds`, `voicemail@trash-days` | `120`, `30` | The longest voicemail message (10 to 600), and how long a deleted one waits in the trash before it and its audio go (0 keeps them) ([Voicemail](interfaces/Voicemail.md)) |
-| `voicemail@prompt-location` | empty | A folder (any resource location) with the recorded speech played after the voicemail tones: `greeting.wav`, `enter-box.wav`, `enter-pin.wav`, `pin-refused.wav`, `menu.wav`, `no-messages.wav`, `goodbye.wav`; empty plays tones only ([Voicemail, Prompts](interfaces/Voicemail.md#prompts)) |
+| `voicemail@max-seconds`, `voicemail@max-messages`, `voicemail@trash-days` | `120`, `500`, `30` | The longest voicemail message (10 to 600), the most a box holds (0 is no limit), and how long a deleted one waits in the trash before it and its audio go (0 keeps them) ([Voicemail](interfaces/Voicemail.md)) |
+| `voicemail@prompt-location` | empty | A folder (any resource location) with the recorded speech played after the voicemail tones: `greeting.wav`, `enter-box.wav`, `enter-pin.wav`, `pin-refused.wav`, `menu.wav`, `no-messages.wav`, `mailbox-full.wav`, `goodbye.wav`; empty plays tones only ([Voicemail, Prompts](interfaces/Voicemail.md#prompts)) |
 | `voicemail@pin-min-digits` | `6` | The fewest digits a new voicemail PIN has (4 to 12); four fall to the box's limit of failed tries in weeks ([Voicemail](interfaces/Voicemail.md#phone-access)) |
 | `voicemail@transcribe`, `voicemail@transcribe-language` | `false`, empty | `true` sends each voicemail to the speech provider (the model bound to `transcribe`) for its transcript, by the deployment's recording and transcription policy; the language as an ISO 639-1 code |
 | `instance@node-role` | empty | `front_edge` makes this an edge node, which takes links from paired local nodes on its HTTPS listener and has both option sets, the front (web access, ports, balancing) and the edge (delegate, queue, replicate, mail, chat, calls, SIP, PASS) ([Edge node](#a-local-server-with-an-edge-node)); `front` has the front set alone and `edge` the edge set alone, for a front node and the edge nodes behind it ([A front node](#a-front-node), [Full stack](#full-stack)); `all-in-one` makes a full server that also takes local nodes' links, routing each item by its owner ([All-in-one node](#an-all-in-one-node)). Another value is logged and means a normal node |
@@ -917,13 +929,15 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `mail-delivery@relay-host`, `mail-delivery@relay-port` | `127.0.0.1`, `10025` | On an edge node with `moqui_conf__mail_delivery__mta=postfix`, the MTA beside it that mail the local node sends is relayed to (Postfix's relay port) |
 | `mail-delivery@bounce-domain` | empty | On an edge node, the domain of the envelope sender of mail it sends out, `bounce+<item>.<tag>@` it, whose bounces the listener takes back to the message; empty sends from the message's own sender |
 | `smtp-server@internet`, `smtp-server@rspamd-url` | empty | `true` runs the SMTP listener in internet mode (port 25; `true` in `conf/edge/MoquiEdgeConf.xml`), with Rspamd's HTTP API for its spam verdict when the URL is set; its hourly limits per client address and per sender are `smtp-server` `internet-messages-per-hour` and `internet-bytes-per-hour` (1000, 1 GiB) ([Mail-Inbound](interfaces/Mail-Inbound.md#mail-in)) |
-| `mail-delivery/dkim@key`, `mail-delivery/dkim@key-next`, `mail-delivery/dkim@selector`, `mail-delivery/dkim@domains` | generated, empty, `moqui`, empty | The node's DKIM key (base64 PKCS#8, or PEM; RSA-2048 made into the seal's store the first time a server needs it), the key being rolled in (`roll#DkimKey`), the selector (a rolled key carries its own), and the domains signed for (empty: the hosted accounts' domains). `get#DkimRecord` gives the TXT record. A send by SMTP is signed only when the key is set or the send goes to this node's own listener |
+| `mail-delivery/dkim@key`, `mail-delivery/dkim@key-next`, `mail-delivery/dkim@selector`, `mail-delivery/dkim@domains` | generated, empty, `moqui`, empty | The node's DKIM key (base64 PKCS#8, or PEM; RSA-3072 made into the seal's store the first time a server needs it), the key being rolled in (`roll#DkimKey`), the selector (a rolled key carries its own), and the domains signed for (empty: the hosted accounts' domains). `get#DkimRecord` gives the TXT record, longer than the 255 characters one DNS string holds: most DNS hosts split it themselves, and where yours does not, enter it as several quoted strings. A send by SMTP is signed only when the key is set or the send goes to this node's own listener |
 | `smtp-server@arc-trusted-sealers` | empty | Domains whose passing ARC seal overrides a DMARC reject or quarantine on port 25, when the sealer recorded `dmarc=pass` for the From domain; empty for no ARC exception |
 | `mail-delivery@retry-seconds`, `mail-delivery@days` | `300`, `5` | On an edge node with the MTA in moqui, the first wait before a delivery is tried again (doubled each time, to 4 hours), and when a message not delivered goes back as a bounce |
 | `mail-delivery@mx-require-tls` | empty | On an edge node with the MTA in moqui, the recipient domains (comma-separated, `*` for every one) whose MX gets mail only over STARTTLS with a certificate valid for the host, as under an MTA-STS `enforce` policy whatever the domain publishes: an MX with no STARTTLS or a failed handshake or certificate is tried again later and the message bounces after `mail-delivery@days`, never sent in clear text. Empty: STARTTLS when offered, with any certificate, else clear text ([Mail-Inbound](interfaces/Mail-Inbound.md#mail-out)) |
 | `mail-delivery@mx-override`, `mail-delivery@dns-offline` | empty | Testing and staging only: `domain=host:port` pairs (`*` for any) used in place of the MX, and `true` for no DNS query |
 | `logging@level`, `logging@dir` | `info`, `runtime://log` | The console level, and the directory of `moqui.log` and `moqui-error.log` |
 | `logging@request-log` | `false` | `true` logs one line per HTTP request (`moqui_host::request_log`): method, redacted path, status, time, user, client address and route, no query and no headers; for tracing a client's failing calls |
+| `logging@client-address` | `true` | `false` writes `hidden` for each IP address in a log line but loopback's, for a server whose log is to have none of its clients' (a public demo); an operator needs them to see who signed in, failed to or was refused |
+| `resource-facade@outbound-hosts` | empty | The hosts the server may call when a user or a stored row gives the address (a link's preview, a webhook, a browser's push service, a remote, a script's `rest()`, a mail server, a git remote): `api.example.com`, `api.example.com:8443`, `*.example.com`, or a URL and the paths below it, apart by commas or white space. It holds on a production instance, and also for a row or setting that allows the private network. With a list, put on it every such host, those inside your network too. Empty is no list, only the refusal of internal addresses ([Attack-Surface-Outbound](security/Attack-Surface-Outbound.md#the-internal-address-guard)) |
 | `resource-facade@trash-days` | `30` | How long a `dbresource://` file or folder a user deleted waits in its trash (the root's or a drive's) before `purge_ResourceTrash_daily` deletes it for good (0 keeps it until emptied) ([Revision-Management](data/Revision-Management.md#trash)) |
 | `resource-facade@script-heap-cap-mib` | `64` | Each thread's script runtime's heap cap in MiB (1 to 65536), read once; a script past it fails with `out of memory`. `moqui.script.heap_peak` ([Monitoring](tools/Monitoring.md)) gives each ServiceJob run's peak |
 | `resource-facade@script-recheck` | `false` | `true` has a production server check its script files' modified times as a development one does, so a deploy of script files only needs no restart |
@@ -958,7 +972,7 @@ On a shared Linux dev server, `terminal@run-as="person"` runs each user's host s
    could replace it would have root through the sudoers line, and `term-exec` refuses to run otherwise. The usual
    `/opt/moqui` is the `moqui` user's, so `--print-setup` then prints the lines that install a copy at
    `/usr/local/libexec/moqui/moqui` and name it in `run-as-exec`. Install the copy again at each upgrade, with the
-   server's binary.
+   server's binary: with a copy of another version host sessions end as they start (`term-exec: --run-as needs …`).
 3. Install the sudoers line with `visudo -f /etc/sudoers.d/moqui-term`: the server's user may run only
    `<moqui> term-exec *` as root, with no password and `!use_pty`.
 4. Write `/etc/moqui/run-as.conf`, owned by root and writable by no one else: the `group` whose members may be used,
@@ -966,7 +980,7 @@ On a shared Linux dev server, `terminal@run-as="person"` runs each user's host s
 5. Set `<terminal run-as="person"/>` (with `run-as-exec` when step 2 made a copy), and on System › Terminal Sessions
    map each user to their OS account.
 
-The server then starts `sudo -n -- <moqui> term-exec --run-as <account>`; `term-exec` checks the account against the
+The server then starts `sudo -n -- <moqui> term-exec --run-as <account> --spec-file <path>`; `term-exec` checks the account against the
 file as root, gives it the pty, drops to it for the program and ends it when the session ends. A user with no account
 is refused host sessions.
 
@@ -1122,6 +1136,78 @@ EOF
 moqui load location=$PWD/adv.xml
 ```
 
+### Passwords and sign-in codes
+
+These are attributes of `user-facade` in the runtime conf, or of the environment as `moqui_conf__user_facade__...`
+([settings](#settings-and-the-environment)). None of them stops a sign-in with a password that was set before.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `password@min-length` | 8 | The fewest characters of a new password |
+| `password@min-digits`, `password@min-others` | 0 | Digits, and characters that are no letter or digit, a new password must have |
+| `password@screen` | `true` | Refuses a new password that is common or breached, or has a name of the account, the server's domain or the organization in it |
+| `password@refuse-words` | empty | More words a new password may not contain, comma separated |
+| `password@refuse-words-service` | empty | A service that answers the organization's names as the list `words`; mr-mantle sets its own |
+| `login@sent-code-minutes` | 10 | How long a code sent by email or text message is good for; 10 is the most |
+| `login@sent-codes-per-hour` | 10 | How many codes one account may have sent in an hour, to all its addresses and phones, besides one each half minute for each |
+| `login@authenticator-drift-steps` | 1 | 1 also takes an authenticator app's code of the 30 seconds before and after, so a phone's clock may be a little off; 0 takes the present code only |
+| `login@phone-codes` | `true` | Whether a text message to a phone may be a second factor |
+
+What each rule refuses, and which second factor a sign-in asks for, is in
+[Sign-in pathways](security/Sign-In-Pathways.md#what-a-new-password-may-not-be).
+
+### Session limits
+
+How long a sign-in lasts and how many an account may have at once. The first three are attributes of
+`webapp-list/webapp[webroot]/session-config` (in the environment `moqui_conf__webapp_list__webapp__WEBROOT__session_config__...`);
+a change of the conf file holds from the next reload, for the sessions that are open too.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `session-config@timeout` | 60 | Minutes with no request (and nothing typed in a terminal) after which a session ends; 0 never |
+| `session-config@absolute-hours` | empty: none | Hours after its sign-in at which a session ends however much it is used; a fraction is allowed |
+| `session-config@max-per-user` | empty: none | The most browser sessions one account may have; a sign-in over it ends those used longest ago |
+| `user-facade/login-key@device-expire-hours` | 2160 | How long an installed app stays signed in with no use; the app renews it before it runs out |
+
+At a limit the session ends on every server of the cluster: the next request is answered as one of nobody, so a page goes to the
+sign-in page and comes back after it, an open socket or stream closes at its next check, and what a form held and had not sent is
+lost. The sign-in page says so once, to a browser whose session `absolute-hours` or `max-per-user` ended in the last day; one
+that ended for want of use is not told apart from an old cookie.
+
+**What the absolute limit counts from**: the sign-in itself (a password with its second factor, an identity provider, a key). A
+new session id, confirming who you are for a guarded action, the sign-in page once more in the same browser and Login as leave it
+where it is; signing out and in again starts it anew. An installed app's key keeps the time of the sign-in that made it through
+every renewal, so the app asks for a sign-in when the limit passes, as a browser does; a login key a session made for its own
+account ends with that sign-in too. On a PASS site the visitor's delegation ends twelve hours after the sign-in, or at this
+limit when it is less, and the site's own session at the limit of the server it runs on. A key made for one service, an access
+token, an app password, the MCP server's OAuth connection and an SSH connection are credentials with an end of their own, not
+sessions, and keep it.
+
+**Why these defaults.** An hour without use is what NIST SP 800-63B (revision 4) suggests as the most for a sign-in with two
+factors (AAL2), and is enough for a screen left open over a break. There is no absolute limit by default because a day of work in
+an ERP is long and a session that ends in the middle of it loses what was typed; that departs from the same document, which
+suggests a new sign-in after at most 24 hours at AAL2 and 12 at AAL3 (30 days at AAL1). What stands in its place: actions that
+matter ask who you are again when the sign-in is older than five minutes ([Recent sign-in](security/Recent-Auth.md)), a password
+change and "sign out everywhere" end every other session, and a disabled account's sessions end at their next request. An
+installed app keeps its sign-in for 90 days of no use because it is one person's own device, listed under their Devices and ended
+there. Where accounts sign in with two factors, or the data asks for it, set `absolute-hours` to 24 or 12, and `timeout` to 15 for
+AAL3.
+
+**Several sessions at once** are allowed, with no limit by default: a person has a computer, a phone and a second browser. Each is
+in the account's own list of sessions and devices, where they end it, and an administrator with the right to ends an account's.
+`max-per-user` counts the sessions a person's sign-in on a page of this server made, a visitor's on a PASS site it serves too,
+and only such a sign-in ends one. Not counted are an app's sign-in, which is a device; a program's key or password (with each
+web request, or of a git, SSH or WebDAV client); a sign-in at a REST service, as the server of a PASS site elsewhere asks for
+its visitor; and an administrator's Login as. A session another server of the cluster made in the last seconds may not be
+counted until the next sign-in. SSH connections and terminals have limits of their own (`ssh-server@max-sessions-per-user`,
+`terminal@max-sessions-per-user`).
+
+**With an identity provider**, this server's session and the provider's are two: the limits above end this server's, and the
+provider then decides whether to ask again or to answer from its own session. An OpenID provider can be asked for a sign-in no
+older than some minutes (`OidcFlow.maxSignInMinutes`, empty by default;
+[How strong a sign-in at a provider was](security/Sign-In-Pathways.md#how-strong-a-sign-in-at-a-provider-was)). Signing out here goes to the provider's sign-out
+page when it has one; signing out there does not end a session here, which goes on to its own limits.
+
 ## Database and search
 
 ### Embedded Postgres
@@ -1139,13 +1225,15 @@ embeds it.
 
 ### Logs that grow
 
-Two jobs keep the largest logs in bounds. Both keep everything until someone with `ADMIN_OPERATION_MANAGE` sets their
-parameters (System, Jobs):
+Three jobs keep the largest logs in bounds. The first two keep everything until someone with `ADMIN_OPERATION_MANAGE` sets
+their parameters (System, Jobs), and the third runs once it is no longer paused:
 
 - `purge_Visit_daily` removes visits older than `daysToKeep` that no order, payment, login or other record refers to.
 - `purge_EntityAuditLog_daily` removes audit log rows older than `daysToKeep`, of the entities in `entityNames` only.
   Applications read the audit log as data (a document's status history, who submitted it, the stock at a date), so name only
   entities whose history nothing needs.
+- `purge_AccessRecords_daily`, which ships paused, removes sign-ins and refused uses after 365 days and authorization changes
+  and vault events after 1095. Each period is a parameter, and 0 keeps everything; each account's last own sign-in stays.
 
 On Postgres a DBA may instead partition a log table by time, with a key in the database wider than the model's
 (`PRIMARY KEY (audit_history_seq_id, changed_date)`), and drop old partitions: the table check, finds, updates and deletes by
@@ -1183,14 +1271,18 @@ moqui_conf__entity_facade__datasource__TRANSACTIONAL__password=...
 | `schema-name` | | Empty for the default schema |
 | `user`, `password` | `moqui`, ... | |
 | `sslmode` | | Empty is verified TLS. `verify-full` checks the authority and the name, `verify-ca` the authority only and needs `sslrootcert` (it trusts that file alone, as libpq does; without it the connection is refused), `require` encrypts without checking, and `disable` turns TLS off (for a local dev server only) |
+| `sslrootcert` | `/etc/moqui/db-ca.pem` | A PEM file of the authorities to trust instead of the public ones |
+| `sslcert`, `sslkey` | `/etc/moqui/db-client.pem`, `/etc/moqui/db-client.key` | PEM files of a certificate this server shows a Postgres server (its chain after it) and of its key, read at the start; keep the key file readable by the server's user alone (one that root owns may be readable by its group too), or the start logs a warning. With `sslmode` `disable` they are an error, since a certificate is shown only over TLS |
 
-On MySQL (`mysql`, `mysql8`) the same `sslmode` and `sslrootcert` apply (SEC-DAT-97). An upgrade from a build before
-this changes two things: `sslmode=require` now encrypts without checking the certificate, where before the mode was
-ignored and the certificate checked in full (set `verify-full` to keep that); and a conf connection with no mode
-(`database-conf` `jdbc-uri` style, no `sslmode`) is `verify-full` to a server off loopback and plain to `127.0.0.1`,
+With `sslcert` and `sslkey` the server signs in by certificate in place of an unchanging password: in Postgres's
+`pg_hba.conf` a line such as `hostssl moqui moqui 10.0.0.0/8 cert` takes a certificate of `ssl_ca_file`'s authority whose
+common name is the role, and `password` stays empty. The search database's url takes the same as parameters
+(`?sslrootcert=...&sslcert=...&sslkey=...`). A renewed certificate is used from the next start.
+
+On MySQL (`mysql`, `mysql8`) the same `sslmode` and `sslrootcert` apply, and `sslcert` is refused. A conf connection with
+no `sslmode` (`database-conf` `jdbc-uri` style) is `verify-full` to a server off loopback and plain to `127.0.0.1`,
 `localhost` or `::1`. A MySQL server with no TLS needs `sslmode=disable`, a database extract from it too
 (`jdbc_extract`).
-| `sslrootcert` | `/etc/moqui/db-ca.pem` | A PEM file of the authorities to trust instead of the public ones |
 
 `entity-facade@crypt-pass`, made into `seal.json` by `moqui operator init`, is the key of encrypted fields; it moves
 with the database in the recovery bundle. The datasource's `password` is a bootstrap secret too, read before the
@@ -1231,7 +1323,7 @@ else uses `ec.resource`. No foreign key or view-entity crosses between the conte
 | empty, external transactional database | the transactional database itself, with no second database |
 | `postgres`, `mysql` or `mysql8` | its `database` on that server |
 
-For a server of its own, set its `host`, `port`, `user`, `password`, `sslmode` and `sslrootcert`
+For a server of its own, set its `host`, `port`, `user`, `password`, `sslmode`, `sslrootcert`, `sslcert` and `sslkey`
 (`moqui_conf__entity_facade__datasource__CONTENT__host` and the rest). Each one left empty takes the transactional
 datasource's. So setting only `moqui_conf__entity_facade__datasource__CONTENT__database_conf_name=postgres` puts the
 content in a `moqui_content` database on the transactional server, which must exist. Its `schema-name` names a schema,
@@ -1428,6 +1520,9 @@ for SASL EXTERNAL; without one they fall back to dialback, which `s2s-require-va
 `/health` answers `{"ready":true}` to loopback and to the addresses in `webapp-list/webapp[webroot]@status-ips`, and 404 to everyone else.
 Through a reverse proxy whose client-ip header is believed, the client it names must be in `webapp-list/webapp[webroot]@status-ips` too:
 list a monitor that probes through the proxy, or have it probe the port directly.
+While no `client-ip-header` is set, a request a proxy on this machine passed on (one with an `X-Forwarded-For`,
+`Forwarded` or like header) is answered 404: set the header, and list the monitor, for `/health` or `/metrics` through
+that proxy. `/status` is answered by the same rule.
 
 The gRPC listener (webroot `grpc-listen-port`, default 4317, at `grpc-listen-bind` or the web bind address) and the edge tunnel
 ports (`edge@ssh-tunnel-port`, `edge@xmpp-port`, `edge@xmpp-tls-port`) also open only when they are configured, and each
@@ -1585,7 +1680,8 @@ and https redirects; empty is 443, as in Moqui Java. To make generated URLs use 
 Left false, the URLs follow the listeners ([plan](../plans/archive/Runtime-Config.md), §3.9): while plain HTTP is off and HTTPS
 on, as by default, an http:// URL would reach nothing, so the URLs (in mail, notifications, a render with no request)
 are https at `https-host` (else `http-host`) on `https-port`, else the HTTPS listener's own port (8443); only
-`https-enabled` makes the server redirect a screen asked for over http, or refuse a writing transition over http.
+`https-enabled` makes the server redirect a page asked for over http by GET, and refuse anything else over http (a
+transition, a REST call, a write) with 403, so a program with the wrong scheme fails at once.
 
 | Clients reach the server | Set |
 |---|---|
@@ -1884,6 +1980,20 @@ dumps off itself, and on Linux makes itself not dumpable (`PR_SET_DUMPABLE=0`, s
 read its memory; a server in the environment variable `MOQUI_AGENT_RUN`, which Dev AIDE gives an agent's command in a container, leaves that out with a warning, but for a `production` one, which takes it for an error) and locks the root key's page out of swap (`mlock`; a `LimitMEMLOCK` too low for it is logged). The
 server logs an error when it runs as root, since every child of it would be root too.
 
+#### Memory encryption
+
+While the server is unsealed its keys, and the data it works on, are plain in memory. The server keeps them from core
+dumps, from other processes of its user and, for the root key, from swap (above); it does not encrypt memory, and
+nothing in it checks whether the host does. That is a choice of the host, for a server whose hardware or hypervisor
+others can reach:
+
+- **A confidential virtual machine**, AMD SEV-SNP or Intel TDX, as the cloud providers offer it: the hypervisor's owner
+  cannot read the guest's memory. In the guest, `dmesg | grep -i "memory encryption"` names what is active.
+- **Memory encryption of the whole machine**, AMD SME or TSME, or Intel TME, turned on in the firmware: it protects
+  against someone who takes the memory modules. The kernel's log names SME; TSME and TME are seen in the firmware's
+  setup.
+- **Swap** off, or on an encrypted volume: only the root key's page is kept out of it.
+
 #### Where secrets live
 
 No secret is in `runtime/.env` or the runtime directory ([Sealed-Secrets](../plans/archive/Sealed-Secrets.md) §3.1, S4):
@@ -2057,12 +2167,16 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
 
    `db/`, `.env`, `cert/` and `log/` are not in the archive, so they stay. `MoquiConf.xml` is replaced, which is why
    per-host settings belong in `.env`.
-4. Start the server: `sudo systemctl start moqui`. The table check adds new tables and columns (`startup-add-missing`,
+4. Where host sessions run as people's own accounts (`terminal@run-as="person"`) by a root-owned copy of the binary
+   (`terminal@run-as-exec`), install that copy again from the new one
+   ([Host sessions as people's own accounts](#host-sessions-as-peoples-own-accounts)).
+5. Start the server: `sudo systemctl start moqui`. The table check adds new tables and columns (`startup-add-missing`,
    which needs the database user's right to alter tables; without it, add each new column by hand before the upgrade:
    since the Runtime-Config release, `cluster_member.listener_summary`, `VARCHAR(255)`, `ClusterMember.listenerSummary`,
    without which a member logs once that its listener summary is not written and goes on; since December 2026,
    `git_repository.trusted_remote_url`, `TEXT` on Postgres and `VARCHAR(255)` on MySQL, `GitRepository.trustedRemoteUrl`,
-   without which no repository row is written). New seed data is not
+   without which no repository row is written, and `entity_filter.some_records_only`, `CHAR(1)`, `EntityFilter.someRecordsOnly`,
+   without which every find of a user with entity filters fails). New seed data is not
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
 
@@ -2384,7 +2498,8 @@ hand on Edge Clients is not checked against the edge node's own names.
 
 **Web access.** Point each host name's DNS at the edge node; in the office's DNS the same name can point at the local
 node. A name is **passthrough**, the default (the edge node sends the connection down the link before any TLS, and the
-local node ends the TLS with its own certificate, so the edge node sees no content), or **terminate** (the edge node
+local node ends the TLS with its own certificate, so the edge node sees no content; over plain HTTP it sends a GET
+or HEAD with no key or session token to https and refuses anything else with 403), or **terminate** (the edge node
 ends the TLS, runs its web protection, and shows an offline page while the link is down). The apps, `/notws` and the
 other sockets, DAV and git over HTTPS work in both, and the local node's logs and web protection see the client's
 address.
@@ -3396,7 +3511,13 @@ every package; the manager's end needs `instances` too). The instance opens no p
 - **A link from a new address.** A link of an instance from another address than its live link's, or than its last
   link's within `manage@address-change-wait-seconds` (300) of that link going down, is refused and told to the
   administrators (topic `InstanceLinkAddress`), until an operator confirms the move on the instance's page (*Allow a new
-  address*, `confirm#InstanceLinkAddress`) or the wait passes; pairing again confirms it too. A holder of a stolen link
+  address*, `confirm#InstanceLinkAddress`) or the wait passes; pairing again confirms it too. A confirmation that no
+  link uses ends after `manage@address-confirm-hours` (24; 0: when it is used). The last address, the link's state, the
+  member that holds it and the confirmation are on the instance's row (`AppInstancePairing.linkAddress` and
+  `linkMoveDate`, `AppInstanceObserved.linkState` and `linkMember`), so the rule and a confirmation hold on every cluster
+  member and over a restart of the manager; an instance that comes back from its usual address, has just paired or never
+  linked is taken at once. When a cluster member stopped without closing its links, the others take them as down since
+  its last heartbeat once it is no longer live, so an instance that moved meanwhile is taken after the same wait. A holder of a stolen link
   key gets no command from a claim of unsealed; under the automatic unseal policy it still gets the root key by
   transit from the instance's own address, or after the wait, until the instance is revoked (the limit of the link key,
   §4.4), and that unseal from a new address raises Monitor's alert.
@@ -3659,7 +3780,9 @@ The get tasks take `-t git|current|release|binary` and `-r <repository>`. `--dev
 `runtime/components/dev`. A component with a `Cargo.toml` is linked into the binary on the next build
 ([Native-Components](dev/Native-Components.md)). A new component loads at the next start. System › Components can also
 load it on a running server, with its data, when it has no Rust code
-([Component-Deploy](tools/Component-Deploy.md#loading-a-component)). A component deployed that way is updated, moved aside and removed
+([Component-Deploy](tools/Component-Deploy.md#loading-a-component)). A component or a git mirror that a production server
+fetches over ssh needs a host that the server itself can look up: not an alias of `~/.ssh/config`, nor a name that only a
+jump host knows ([Component-Deploy](tools/Component-Deploy.md#deploying-from-git)). A component deployed that way is updated, moved aside and removed
 only in its own directory under a directory named `components` (`runtime/components/addon/<name>` by default): a conf
 whose `component-dir` is not named `components` (Moqui Java's `runtime/component`) has its deploys and removals refused
 (plans/archive/Security-Review-Low.md SEC-TLS-104).
@@ -3700,8 +3823,8 @@ mr-moqui/
       dev/            components that load only on a dev instance: dev-aide, example, demo (off until a conf names
                       it); template for component-create
       test/           test-only add-on components, loaded on a dev or test instance (not in git)
-    conf/             MoquiDevConf.xml, MoquiProductionConf.xml, MoquiDemoConf.xml, MoquiLoadTestConf.xml; a
-                      directory of confs per topology: edge/, all-in-one/, pass/, dev-group/, local-cluster/
+    conf/             MoquiDevConf.xml, MoquiProductionConf.xml, MoquiDemoConf.xml, MoquiLimitTestConf.xml,
+                      MoquiLoadTestConf.xml; a directory of confs per topology: edge/, all-in-one/, pass/, dev-group/, local-cluster/
     cert/ db/ log/ .env   per-instance files (not in git)
   podman/             the image, compose stacks and Quadlet units
   systemd/            the unit, sysusers file and drop-ins

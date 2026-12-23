@@ -40,6 +40,10 @@ fn the_listeners_are_off_until_a_port_is_set_and_take_their_hosts() {
         "{none}"
     );
     let s = on(&[("sip-server@port", "5060")]).unwrap().unwrap();
+    // MD5 for the phones and trunks that know nothing else, unless it is turned off
+    assert!(s.md5_digest);
+    let off = on(&[("sip-server@port", "5060"), ("sip-server@md5-digest", "false")]);
+    assert!(!off.unwrap().unwrap().md5_digest);
     assert_eq!(s.listen, Some("127.0.0.1:5060".parse().unwrap()));
     assert_eq!(s.tls, None);
     assert_eq!(s.rtp_ports, "20000-20999");
@@ -410,6 +414,39 @@ fn a_jingle_legs_way_is_the_federation_or_its_bridges_session() {
     );
     moqui_core::comms::remove_bridge_link("SIP_VIA_TEST", &link);
     assert_eq!(bridge.ours("ann@example.org"), None);
+}
+
+/// A blocked domain's calls end, its subdomains' too; another's, and one a bridge's own session carries, go on.
+#[test]
+fn a_blocked_domains_federated_calls_are_the_ones_to_end() {
+    use super::jingle::{blocked_legs, JingleSignal, Via};
+    let signal = |peer: &str, via: Via| JingleSignal {
+        sid: "s1".to_string(),
+        peer: peer.to_string(),
+        ours: "+15550100003@moqui.local/moqui".to_string(),
+        via,
+        answer: None,
+        offer: None,
+        begun: true,
+    };
+    let signals = std::collections::HashMap::from([
+        (
+            "a".to_string(),
+            signal("+15557770003@calls.other.example/sip", Via::Federation),
+        ),
+        (
+            "b".to_string(),
+            signal("+15557770004@else.example/sip", Via::Federation),
+        ),
+        (
+            "c".to_string(),
+            signal("+15557770005@other.example/sip", Via::Bridge("B1".to_string())),
+        ),
+    ]);
+    let blocks = moqui_xmpp::s2s::limits::Blocks::default();
+    assert!(blocked_legs(&signals, &blocks).is_empty());
+    blocks.set(["other.example".to_string()]);
+    assert_eq!(blocked_legs(&signals, &blocks), ["a"]);
 }
 
 /// The far end answers a proposal from a full JID of the bare one it went to, and goes on from it.

@@ -1104,6 +1104,18 @@ interface MoquiUserFacade {
     /** `nowTimestamp`, date filters with no date, and the entity-auto `fromDate` and audit log stamps use this time for this execution context; null clears it. */
     setEffectiveTime(time: TimestampInput | null): void;
     readonly passwordRules: { minLength: number; minDigits: number; minOthers: number };
+    /** Why the password may not become the account's, as the message to show, or null when it may: it is common or breached, contains a name of the account, the host or the organization (user-facade/password@screen), or a word of @refuse-words. The length and character minimums are passwordRules. For a new password only, never a sign-in. */
+    passwordRefused(password: string | null, userId: string | null): string | null;
+    /** Whether the user signs in with a second factor: they have one, or are in a group with requireAuthcFactor (signInFactors(userId).required). */
+    secondFactorRequired(userId: string): boolean;
+    /** What a sign-in asks for after the password: whether it asks, the factors whose code is taken, and, with none of those, whether the account has an email address a code can be sent to. */
+    signInFactors(userId: string): { required: boolean; factorIds: string[]; accountEmail: boolean };
+    /** The stored forms of a batch of printed single-use codes, in their order: argon2id, with one random salt for the batch. */
+    printedCodeHashes(codes: string[]): string[];
+    /** The index in storedHashes (single-use factors' factorOption) of the one the code is, or -1. One argon2 hash is made for each batch of printed codes among them. */
+    matchSingleUseCode(code: string | null, storedHashes: (string | null)[]): number;
+    /** The digest of what a sent code belongs to, which it keeps (UserAuthcFactor.attemptHash) and is taken in alone: the attempt of a session that proved a password and waits for the code, the session of a signed-in user, or the login key of a request signed in by one. */
+    codeAttempt(): string;
     getPreference(key: string): string | null;
     /** The kind of login key this request's user signed in with (the `api_key` or `login_key` header, or `loginUserKey`): `device` (a device's key), `token` (an access token or a key for git alone, which only git over HTTP and the REST resources that declare `key-scope` git take), `session` (a `getLoginKey` key) or `scoped` (a key for one service, tasks or the gateway, which only that service's login and the REST resources that declare its `key-scope` take); null for any other login. A key made for one service signs in its request alone, never the web session. */
     readonly loginKeyKind: "device" | "token" | "session" | "scoped" | null;
@@ -1187,6 +1199,9 @@ interface MoquiWebFacade {
      * own: false on a site of its own that refuses them (or leaves `framework-routes` unset), where a link to an app
      * goes to the webapp's own host (`getWebappRootUrl(true)`). True with no request. */
     readonly servesFrameworkScreens: boolean;
+    /** Whether the status routes (`/status`, `/health`, `/metrics`) answer this request: one made on this machine with
+     * no proxy in between, or by an address in the webroot's `status-ips`. False with no request. */
+    readonly mayReadStatus: boolean;
     /** Rotate the browser session after authentication, preserving its server-side state. */
     rotateSession(): void;
     /** Start the browser session over, as a logout does: a new session id and token, no user, and none of the session's
@@ -1863,6 +1878,10 @@ interface MoquiLlmFacade {
         schema?: MoquiMap | string; schemaName?: string;
         reasoning?: "none" | "low" | "medium" | "high" | "max"; maxOutput?: number; timeoutSeconds?: number;
         allowInTransaction?: boolean | "Y";
+        /** Only an endpoint marked local takes the call. */
+        localOnly?: boolean;
+        /** false: the content log keeps no text of the call. */
+        logContent?: boolean;
     }): {
         text: string; json: unknown; modelId: string; finish: string; inputTokens: number;
         cachedInputTokens: number; outputTokens: number; cost: number | null; callIds: string[];
@@ -1877,7 +1896,7 @@ interface MoquiLlmFacade {
         model?: string; feature?: string; tier?: "fast" | "balanced" | "thorough";
         schema?: MoquiMap | string; schemaName?: string;
         reasoning?: "none" | "low" | "medium" | "high" | "max"; maxOutput?: number; timeoutSeconds?: number;
-        allowInTransaction?: boolean | "Y";
+        allowInTransaction?: boolean | "Y"; localOnly?: boolean; logContent?: boolean;
     }, onText: (textSoFar: string) => boolean | void): {
         text: string; json: unknown; modelId: string; finish: string; inputTokens: number;
         cachedInputTokens: number; outputTokens: number; cost: number | null; callIds: string[];
@@ -1889,7 +1908,33 @@ interface MoquiLlmFacade {
     embed(texts: string[] | string, options: { model?: string; feature?: string; allowInTransaction?: boolean | "Y" }): {
         vectors: number[][]; dimension: number; modelId: string; modelName: string;
     };
+    /**
+     * An image of `prompt` for the current user (the `ImageGenerate` permission) by the model bound to `image`, as the
+     * bytes of a PNG; a refusal throws. `onStep` returning false stops the model: then null.
+     */
+    generateImage(options: {
+        prompt: string; width?: number; height?: number; seed?: number; images?: Uint8Array | Uint8Array[]; purpose?: string;
+        timeoutSeconds?: number; allowInTransaction?: boolean | "Y";
+    }, onStep?: (step: number, steps: number) => boolean | void): {
+        image: Uint8Array; mediaType: string; width: number; height: number; seed: number | null; steps: number | null;
+        modelName: string; providerLabel: string; local: boolean; truncated: boolean;
+    } | null;
+    /**
+     * What a call would take, with none made: `inputTokens` estimated from `text` (added to those given), and `cost`
+     * with all of `maxOutput` written, null for a model with no prices.
+     */
+    estimate(options: {
+        model?: string; feature?: string; tier?: "fast" | "balanced" | "thorough"; localOnly?: boolean;
+        text?: string; inputTokens?: number; maxOutput?: number;
+    }): {
+        modelId: string; modelName: string; isLocal: boolean; contextWindow: number | null; inputTokens: number;
+        cost: number | null;
+    };
+    /** Text of others as a prompt should have it, marked as untrusted. */
+    untrusted(from: string, text: string): string;
     isEnabled(): boolean;
+    /** Whether an agent's run made this call, by a tool of it, and no person or job. */
+    inAgentRun(): boolean;
     /** The summary of `text` (the `summarize` AI task). */
     summarize(text: string, options?: { maxWords?: number; allowInTransaction?: boolean | "Y" }): string;
     /** The label of `text` among `labels` (the `classify` AI task). */
@@ -2175,6 +2220,16 @@ interface MoquiWebUtilities {
     lastPathSegment(path: string): string;
     /** Why a scheduled report may not be saved at the location (outside the report save-roots, a .., a component, the conf or a .env file), or null. */
     reportSaveLocationProblem(location: string): string | null;
+    /** The parts of a URL as an outbound call reads it, or null for text that is not an absolute URL. The host is in
+     * lower case, with no brackets; the port is the scheme's default when none is written. */
+    urlParts(text: string | null | undefined): {
+        scheme: string;
+        host: string | null;
+        port: number | null;
+        path: string;
+        query: string | null;
+        userInfo: string | null;
+    } | null;
     isRestrictedGenericEntity(entityName: string): boolean;
     /** isRestrictedGenericEntity, or an entity only its own services write: a generic tool's write refuses it. With a
      * field name, also a field no generic write takes: a password field, or an identity field of UserAccount. */
@@ -2825,6 +2880,8 @@ interface MoquiMlFunctional {
     embedding(input: MoquiTensor, weight: MoquiTensor): MoquiTensor;
     gelu(x: MoquiTensor, approximate?: "none" | "tanh" | { approximate?: "none" | "tanh" }): MoquiTensor;
     silu(x: MoquiTensor): MoquiTensor;
+    /** `silu(gate) * up`, in one step on a GPU. */
+    silu_mul(gate: MoquiTensor, up: MoquiTensor): MoquiTensor;
     relu(x: MoquiTensor): MoquiTensor;
     sigmoid(x: MoquiTensor): MoquiTensor;
     tanh(x: MoquiTensor): MoquiTensor;
@@ -2840,7 +2897,7 @@ interface MoquiMlFunctional {
     interpolate(x: MoquiTensor, options: { size?: number | number[]; scale_factor?: number | number[]; mode?: "nearest" | "linear" | "bilinear" | "trilinear"; align_corners?: boolean }): MoquiTensor;
     interpolate(x: MoquiTensor, size?: number | number[] | null, scale_factor?: number | number[] | null, mode?: string, align_corners?: boolean): MoquiTensor;
     /** Fused attention: `(b, h, s, d)` or `(h, s, d)`; grouped-query heads; a float or boolean mask; causal top left (`is_causal`) or bottom right (a step over a cache). */
-    scaled_dot_product_attention(q: MoquiTensor, k: MoquiTensor, v: MoquiTensor, attn_mask?: MoquiTensor | null | { attn_mask?: MoquiTensor; is_causal?: boolean; causal?: "top_left" | "bottom_right" | number; scale?: number }, options?: { attn_mask?: MoquiTensor; is_causal?: boolean; causal?: "top_left" | "bottom_right" | number; scale?: number; enable_gqa?: boolean } | number, is_causal?: boolean, scale?: number): MoquiTensor;
+    scaled_dot_product_attention(q: MoquiTensor, k: MoquiTensor, v: MoquiTensor, attn_mask?: MoquiTensor | null | { attn_mask?: MoquiTensor; is_causal?: boolean; causal?: "top_left" | "bottom_right" | number; scale?: number }, options?: { attn_mask?: MoquiTensor; is_causal?: boolean; causal?: "top_left" | "bottom_right" | number; scale?: number; half?: boolean; enable_gqa?: boolean } | number, is_causal?: boolean, scale?: number): MoquiTensor;
     /** Rotary embedding of `x (b, h, s, d)`; cos and sin per pair (`rope_cos_sin`) or Hugging Face's full width. Ours. */
     rope(x: MoquiTensor, cos: MoquiTensor, sin: MoquiTensor, options?: { style?: "half" | "interleaved"; layout?: "pairs" | "full" }): MoquiTensor;
     /** `[cos, sin]`, `(positions, rot / 2)`; positions a count (0 to n - 1) or a list. Ours. */
@@ -3005,6 +3062,11 @@ interface MoquiMl {
     read_text(file: string): string;
     /** A JSON file of the model's directory (a checkpoint's `config.json`), parsed. */
     read_json(file: string): any;
+    /**
+     * An image a call came with (a PNG, JPEG, GIF or WebP file) as `(1, 3, height, width)` of -1 to 1: brought to at most
+     * `max_area` pixels, never enlarged for it, and cut at its middle to sides that are whole multiples of `multiple`.
+     */
+    read_image(bytes: Uint8Array, options?: MoquiMlPlace & { max_area?: number; multiple?: number }): MoquiTensor;
     // memory
     /** Runs `fn`; every tensor made meanwhile is freed when it returns, except those in its result (in arrays and plain objects). */
     scope<T>(fn: () => T): T;

@@ -161,8 +161,9 @@ A lease is how the server uses operational items (§3.7):
    lease names its cluster member, and another member's leases are that member's).
 
 A lease's operation, and an operational item's binding, name and type, hold no control character (a newline, an
-escape): the server refuses one, and `moqui vault approve` and the shell show any it finds escaped, so a name cannot
-forge a line of the approval prompt.
+escape): the server refuses one, and `moqui vault` (in all it prints of the server's and other members' names, ids and
+fingerprints) and the shell show any they find escaped, so a name cannot forge a line of the approval prompt or drive
+the terminal.
 
 A leased value stays in its operation. It is never a parameter of a queued or scheduled call: an async call, a call
 registered for the end of a transaction, a job run, a call queued when the service queue is full and a call's tx
@@ -464,7 +465,8 @@ to instead (`crates/moqui-core/src/web/vault_policy.rs`): a request whose path n
 default subscreens, never an extra-path name such as a Knowledge page called `Vault`, gets the site's `screen-render`
 policy with `vault@screen-policy`'s directives added, when the response sets no policy of its own. The `/qapps` page is
 resolved as the same path under `/apps`, and a host's own root screen is resolved for its host. A directive the site
-sets is kept and given only the worker's `blob:` and `'wasm-unsafe-eval'`; a fetch directive the site leaves to its
+sets is kept and given only the worker's `blob:` and `'wasm-unsafe-eval'`, less each `unsafe` word this one does not name
+(the default site policy allows inline script, a vault page does not); a fetch directive the site leaves to its
 `default-src` starts from it. The site's other headers, `X-Frame-Options` among them, stay. By default the added
 directives are:
 

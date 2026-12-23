@@ -1,6 +1,6 @@
 # V4 API and Web Service
 
-The framework's status for each OWASP ASVS 5.0.0 requirement of chapter V4 at levels 1 and 2. The topic is in our words;
+The framework's status for each OWASP ASVS 5.0.0 requirement of chapter V4 at levels 1 to 3. The topic is in our words;
 the requirement's own text is in [ASVS 5.0.0](https://github.com/OWASP/ASVS/tree/v5.0.0/5.0/en). How to read this
 table, and what a status claims, is in the [index](README.md).
 
@@ -8,15 +8,21 @@ table, and what a status claims, is in the [index](README.md).
 
 | Requirement | L | Topic | Status | Evidence | Proof |
 | --- | --- | --- | --- | --- | --- |
-| v5.0.0-4.1.1 | 1 | Content-Type matches the body and names a charset | Gap | screen output (`screen/sri/mod.rs` `content_type_header`) and static files (`static_files.rs` `media_type`) carry one; some `text/plain` answers do not (`web/mod.rs` `send_resource_response` 404 and 500) | - |
-| v5.0.0-4.1.2 | 2 | Only browser pages redirect HTTP to HTTPS | Gap | with `@https-enabled` true, `render.rs` `redirect_to_https` 302s every screen path, `/rest` included (`require-encryption` defaults true, `rest.xml` sets none); with it false nothing redirects | - |
+| v5.0.0-4.1.1 | 1 | Content-Type matches the body and names a charset | Framework | screen output (`screen/sri/mod.rs` `content_type_header`), static files (`static_files.rs` `media_type`), text answers (`web/mod.rs` `send_text_response_with`, `PLAIN_TEXT`) and the host's refusals carry one; a user's own file is sent with its stored type, its charset not known | V4ApiWebService "v5.0.0-4.1.1: an answer with a body names its type, and a text one its charset" |
+| v5.0.0-4.1.2 | 2 | Only browser pages redirect HTTP to HTTPS | Framework | with `webapp-list/webapp[webroot]@https-enabled` true, a page asked for by GET or HEAD goes to https and anything else over http is 403 (`screen/render.rs` `redirect_to_https`); an edge node cannot see what kind of route a passthrough host's path is, so it goes by method and credential: a GET or HEAD with no key and no session token in its headers goes to https, a program's too, and anything else is 403 (`edge_link/web.rs` `reads_with_no_credential`); with it false (as shipped) the server redirects nothing, and the proxy in front decides | Rust `screen::tests::render::only_a_page_read_over_http_is_redirected_to_https`, `only_a_read_with_no_credential_goes_from_http_to_https` (`edge_link/web_tests.rs`) |
 | v5.0.0-4.1.3 | 2 | Clients cannot override headers a proxy sets | Configuration | no header believed by default (`web/address.rs` `ClientAddressing`, `web::client_ip`); behind a proxy `@client-ip-header` with `@trusted-proxies` (a header with no list is believed from any peer, but for a loopback address; ignored on front and edge roles (map)); `X-Forwarded-Proto` behind the same gate; behind a trusted proxy the forwarding headers are read from their first value, the client's own where the proxy appends (SEC-WEB-91) | V4ApiWebService "v5.0.0-4.1.3: a client's own forwarding headers change neither its scheme nor its host"; V4ApiWebService "v5.0.0-4.1.3: a header naming a user signs nobody in; the user's own session does" |
+| v5.0.0-4.1.4 | 3 | Only the HTTP methods a route supports | Gap | met: unknown methods and TRACE get 405 (screen/render.rs refused_method); static files, DAV and script servlets (oxide/web.rs) answer 405; an OPTIONS that reaches the screens is always a 204 that runs nothing (screen/mod.rs, before the path is read); not met: a transition with no method takes any (screen/definition.rs of), so it also runs on PUT, PATCH and DELETE; a screen answers a POST as it does a GET; the 204 of an OPTIONS names no methods (no `Allow`) | to write: black-box |
+| v5.0.0-4.1.5 | 3 | Sensitive messages between systems are signed | Application | tools: system message HMAC (SystemMessageRemote messageAuthEnumId, sendAuthEnumId: SmatHmacSha256, SmatHmacSha256Timestamp, SmatHmacSha512), ec.resource.hmac; built in: git webhook signature (GitServices.xml), signed CI deploy attestation, chat webhook signatures; cluster and edge links use pinned TLS keys instead | - |
 
 ## V4.2 HTTP Message Structure Validation
 
 | Requirement | L | Topic | Status | Evidence | Proof |
 | --- | --- | --- | --- | --- | --- |
 | v5.0.0-4.2.1 | 2 | HTTP message boundaries resist request smuggling | Framework | hyper 1.12 (HTTP/1.1) and h2 0.4.20 frame each request (`moqui-host` listeners, `Cargo.lock`); library behaviour not read; a proxy in front is the deployer's (likely) | V4ApiWebService "v5.0.0-4.2.1: a body is framed by its chunks when lengths disagree; malformed framing is refused" |
+| v5.0.0-4.2.2 | 3 | Content-Length always matches the body sent | Gap | met: hyper computes it for normal answers; not met: a script's response.setHeader("Content-Length") passes through (script/host/web.rs web_set_header) and hyper trusts it in release builds; the same for headers of ec.service.rest() | to write: in-process |
+| v5.0.0-4.2.3 | 3 | No connection-level headers over HTTP/2 | Framework | h2 0.4.21 refuses them on receipt (frame/headers.rs); hyper 1.13.1 strips them on send (proto/h2 strip_connection_headers); edge_link/web.rs strip_hop_by_hop; HTTP/3 is not served | to write: in-process (moqui-host/src/http/serve_tests.rs) |
+| v5.0.0-4.2.4 | 3 | Line breaks in HTTP/2 headers are refused | Framework | h2 decodes into http 1.6.0 HeaderName and HeaderValue, which refuse control bytes except tab | to write: in-process (a raw frame in serve_tests.rs) |
+| v5.0.0-4.2.5 | 3 | Outgoing URLs and headers stay within what the receiver takes | Gap | inbound limits exist (max-uri-length 8192, max-header-bytes 64 KiB, max-headers 100); not met: moqui-lib/src/http.rs checks header validity but no length; the shell's GET URLs are unbounded (moqui.objToSearch) | to write: in-process |
 
 ## V4.3 GraphQL
 
