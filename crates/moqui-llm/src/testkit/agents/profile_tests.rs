@@ -25,7 +25,11 @@ fn the_native_chat_scripts_that_use_the_evaluation_seed_are_recognized_by_catalo
         let model = ModelConf::new("any-profile", "local", id);
         let seeded = matches!(
             entry["script"].as_str(),
-            Some("component://framework/ml/glimmer.js" | "component://framework/ml/qwen4.js")
+            Some(
+                "component://framework/ml/glimmer.js"
+                    | "component://framework/ml/qwen4.js"
+                    | "component://framework/ml/nemochonk.js"
+            )
         );
         assert_eq!(SeedBase::for_model(ProtocolId::Local, &model).is_some(), seeded, "{id}");
     }
@@ -92,6 +96,10 @@ fn native_glimmer_evaluation_seeds_replace_only_the_run_seed() {
     }
     assert!(base.options_for(u64::from(u32::MAX) + 1).is_err());
     assert_eq!(model.api_config.as_ref().unwrap()["seed"], 42);
+    model.name = "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs".to_string();
+    let das = SeedBase::for_model(ProtocolId::Local, &model).unwrap();
+    assert_eq!(das.options_for(7).unwrap(), base.options_for(7).unwrap());
+    assert!(das.options_for(u64::from(u32::MAX) + 1).is_err());
     model.name = "another-script".to_string();
     assert!(SeedBase::for_model(ProtocolId::Local, &model).is_none());
     let remote = SeedBase::for_model(ProtocolId::ChatCompletions, &model).unwrap();

@@ -2036,7 +2036,7 @@ along with this software (see the LICENSE.md file). If not, see
             const unsubscribeOf = (headers) => {
                 const value = headerValue(headers, 'List-Unsubscribe')
                 if (!value) return null
-                const addresses = (value.match(/<[^>]+>/g) || []).map((entry) => entry.slice(1, -1).trim())
+                const addresses = (value.slice(0, 4000).match(/<[^>]+>/g) || []).map((entry) => entry.slice(1, -1).trim())
                 const https = addresses.find((address) => /^https:\/\//i.test(address))
                 const web = https || addresses.find((address) => /^http:\/\//i.test(address))
                 const mailto = addresses.find((address) => /^mailto:/i.test(address))
@@ -2198,6 +2198,7 @@ along with this software (see the LICENSE.md file). If not, see
         ]]></script></actions>
     </service>
 
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="push" noun="RemoteChanges" type="rust" location="moqui_mail::push_remote_changes"
             allow-remote="false">
         <description>Internal (authorization disabled): queue the server side of a local change of an account with an
@@ -2224,6 +2225,7 @@ along with this software (see the LICENSE.md file). If not, see
 
     <!-- ========== Sync, autodiscover and import (Rust: moqui_core::service::mail) ========== -->
 
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="sync" noun="EmailAccount" type="rust" location="moqui_mail::sync_account"
             transaction="ignore" allow-remote="false">
         <description>
@@ -2282,6 +2284,7 @@ along with this software (see the LICENSE.md file). If not, see
             its own.</description>
         <out-parameters><parameter name="clearedCount" type="Integer"/></out-parameters>
     </service>
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="sync" noun="DueEmailAccounts" type="rust" location="moqui_mail::sync_due_accounts"
             transaction="ignore" authenticate="anonymous-all" allow-remote="false">
         <description>The ServiceJob sync_EmailAccounts_frequent: sync each account with an incoming server whose last sync
@@ -2298,6 +2301,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="busyCount" type="Integer"/>
         </out-parameters>
     </service>
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="discover" noun="EmailServer" type="rust" location="moqui_mail::discover_server"
             transaction="ignore" allow-remote="false">
         <description>The servers for an address, for the MailAccounts wizard, within a few seconds: Thunderbird autoconfig
@@ -2327,6 +2331,7 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <!-- ========== Sign-in with a provider (OAuth 2.0; Rust: moqui_mail::oauth, docs/interfaces/Mail-OAuth.md) ========== -->
 
+    <!-- hemp: framework:process/MailOAuth -->
     <service verb="start" noun="OAuthSignIn" type="rust" location="moqui_mail::start_oauth_sign_in"
             transaction="ignore" allow-remote="false">
         <description>Begin the sign-in with Google or Microsoft for a mail account, in a popup (moqui.oauthPopup). For an
@@ -2365,6 +2370,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="expiresIn" type="Integer"><description>Seconds the sign-in may take</description></parameter>
         </out-parameters>
     </service>
+    <!-- hemp: framework:process/MailOAuth -->
     <service verb="complete" noun="OAuthSignIn" type="rust" location="moqui_mail::complete_oauth_sign_in"
             transaction="ignore" authenticate="anonymous-all" allow-remote="false">
         <description>Internal: the provider's callback, run by the webroot transition /emailOAuth/callback (sendPage sends
@@ -2473,6 +2479,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="providerName"/>
         </out-parameters>
     </service>
+    <!-- hemp: framework:process/MailOAuth -->
     <service verb="revoke" noun="OAuthSignIn" type="rust" location="moqui_mail::revoke_oauth_sign_in"
             allow-remote="false">
         <description>Sign an account (manage permission) out of its provider: the refresh token is revoked there when
@@ -3309,6 +3316,7 @@ along with this software (see the LICENSE.md file). If not, see
         ]]></script></actions>
     </service>
 
+    <!-- hemp: framework:process/NightlyClean -->
     <service verb="clean" noun="MailChanges" authenticate="anonymous-all" transaction="ignore">
         <description>The daily job of the mail change cursors: a cursor not read for days (the property
             client-sync@mail-change-keep-days, 30 by default) goes dormant: its log goes and no change is noted for it until it is read
@@ -3566,7 +3574,7 @@ along with this software (see the LICENSE.md file). If not, see
             draftStamp = null
             statusId = null
             const stampOf = (value) => value == null || value === '' ? null : (typeof value === 'object' && typeof value.getTime === 'function' ? value.getTime() : Number(value))
-            const textOf = (html) => html ? String(html).replace(/<(style|script)[^>]*>[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ')
+            const textOf = (html) => html ? StringUtilities.stripTags(StringUtilities.stripStyleScript(String(html), ' '), ' ')
                     .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
                     .replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() : ''
             const access = ec.service.sync().name('org.moqui.mail.EmailClientServices.get#EmailAccountAccess').call()
@@ -3754,6 +3762,7 @@ along with this software (see the LICENSE.md file). If not, see
         ]]></script></actions>
     </service>
 
+    <!-- hemp: framework:process/SendMail -->
     <service verb="send" noun="Draft" transaction="ignore">
         <description>
             Send a draft (or retry a send that failed) from an account the user may send from, through the account's server
@@ -3872,6 +3881,7 @@ along with this software (see the LICENSE.md file). If not, see
             statusId = 'ES_DRAFT'
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SendMail -->
     <service verb="claim" noun="DraftSend">
         <description>Internal (authorization disabled): move a message from one of fromStatusIdList to toStatusId
             (ES_SCHEDULED with its scheduledSendDate, or ES_READY to send now) under a row lock, out of its folder (the
@@ -3907,6 +3917,7 @@ along with this software (see the LICENSE.md file). If not, see
             sendClaimDate = message.sendClaimDate ?? null
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SendMail -->
     <service verb="deliver" noun="DraftMessage" transaction="ignore">
         <description>Internal (authorization disabled), for send#Draft and send#DueDrafts, in three steps that each hold
             a transaction only while they write: claim the message (claim#DraftSend to ES_READY, from fromStatusIdList)
@@ -4024,6 +4035,7 @@ along with this software (see the LICENSE.md file). If not, see
             if (!result.claimed) ec.logger.warn(`Email message ${emailMessageId} was not sent: its send claim is no longer its own`)
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SendMail -->
     <service verb="record" noun="SendResult">
         <description>Internal (authorization disabled): after send#EmailMessage, a sent message goes to its account's Sent
             folder, read, dated when it was sent, and the message it replies to is marked answered; one that failed stays
@@ -4744,6 +4756,7 @@ along with this software (see the LICENSE.md file). If not, see
                     .updateAll({sequenceNum: (index + 1) * 10}))
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="run" noun="EmailRules">
         <description>
             Run the rules of an account on messages: on the mail the sync just stored (emailAccountId and
@@ -4854,7 +4867,7 @@ along with this software (see the LICENSE.md file). If not, see
             for (const identity of ec.entity.find('moqui.basic.email.EmailIdentity').condition('emailAccountId', accountId).list())
                 if (identity.emailAddress) own.add(String(identity.emailAddress).toLowerCase())
             const now = ec.user.nowTimestamp
-            const textOf = (html) => html ? String(html).replace(/<(style|script)[^>]*>[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ')
+            const textOf = (html) => html ? StringUtilities.stripTags(StringUtilities.stripStyleScript(String(html), ' '), ' ')
                     .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
                     .replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() : ''
             const escape = (text) => String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -5204,6 +5217,7 @@ along with this software (see the LICENSE.md file). If not, see
             testedCount = result.testedCount || 0
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="report" noun="Spam">
         <description>Spam: move messages (or a thread) to their account's Junk folder (send permission), with the IMAP
             keyword $Junk where the server keeps keywords, so a server that learns from it does. notSpam moves those in
@@ -5312,6 +5326,7 @@ along with this software (see the LICENSE.md file). If not, see
         ]]></script></actions>
     </service>
 
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="unsubscribe" noun="Message" transaction="ignore">
         <description>
             Unsubscribe from the list a message came from, by its List-Unsubscribe header (RFC 2369), the way it offers:
@@ -5747,6 +5762,7 @@ along with this software (see the LICENSE.md file). If not, see
             ec.entity.find('moqui.basic.email.EmailOutOfOfficeSent').condition('emailAccountId', emailAccountId).deleteAll()
         ]]></script></actions>
     </service>
+    <!-- hemp: framework:process/SyncMail -->
     <service verb="send" noun="OutOfOfficeReplies" transaction="ignore">
         <description>
             Internal (authorization disabled), for the sync after the rules: the account's automatic reply
@@ -5755,6 +5771,7 @@ along with this software (see the LICENSE.md file). If not, see
             - once per sender in replyOncePerDays (4 by default; EmailOutOfOfficeSent), and only to mail received since the
               reply was turned on (its fromDate, else when it was stored) and in the last 7 days, so a first sync of old
               mail answers nothing;
+            - to the one address the mail is from: none to mail with no address, or with more than one, in its From;
             - only to mail sent to the account (its address or one of its identities in To or Cc), not to Bcc or a list;
             - never to a list or bulk mail (List-Id, List-Unsubscribe, List-Post, Precedence bulk, list or junk), to
               another automatic message (Auto-Submitted other than no, X-Auto-Response-Suppress, X-Autoreply,
@@ -5837,12 +5854,22 @@ along with this software (see the LICENSE.md file). If not, see
                 }
                 return out
             }
+            // the one address a message is from, as an address and nothing else, or null: mail from several people, or from
+            // what is no plain address, has no one to answer
+            const ONE_ADDRESS = /^[^\s@,;:<>()[\]"\\\u0000-\u001f\u007f]+@[\p{L}\p{N}](?:[\p{L}\p{N}.-]*[\p{L}\p{N}])?$/u
+            const senderOf = (message) => {
+                const sender = lower(message.fromAddress)
+                if (!ONE_ADDRESS.test(sender)) return null
+                // the names in quotes and comments of the field may hold an @ or a comma of their own
+                const from = String(headerValue(message.headersString, 'From') || '').replace(/"(?:[^"\\]|\\.)*"/g, '').replace(/\([^()]*\)/g, '')
+                return from.split(/[,;]/).filter((entry) => entry.includes('@')).length > 1 ? null : sender
+            }
             // why a message gets no automatic reply, or null when it gets one
             const SYSTEM_SENDER = /^(mailer-daemon|postmaster|no[-_.]?reply|do[-_.]?not[-_.]?reply|bounces?|listserv|majordomo)([+@-]|$)/i
             const refusal = (message) => {
                 const headers = message.headersString
-                const sender = lower(message.fromAddress)
-                if (!sender || !sender.includes('@')) return 'no sender'
+                const sender = senderOf(message)
+                if (sender == null) return 'not from one address'
                 if (own.has(sender)) return 'mail from the account itself'
                 if (SYSTEM_SENDER.test(sender)) return 'a no-reply or system sender'
                 for (const name of ['List-Id', 'List-Unsubscribe', 'List-Post', 'X-Autoreply', 'X-Autorespond']) {
@@ -5883,8 +5910,8 @@ along with this software (see the LICENSE.md file). If not, see
                         ec.entity.find('moqui.security.UserAccount').condition(cf.makeCondition('emailAddress', 'equals', address, false, true)).count() > 0
                 return internalOf[address]
             }
-            const textOf = (html) => html ? String(html).replace(/<(style|script)[^>]*>[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>/gi, '\n')
-                    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+            const textOf = (html) => html ? StringUtilities.stripTags(StringUtilities.stripStyleScript(String(html), ' ').replace(/<br\s*\/?>/gi, '\n')
+                    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')).replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
                     .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim() : ''
 
             const replied = new Set()
@@ -5897,8 +5924,8 @@ along with this software (see the LICENSE.md file). If not, see
             const audience = reply.replyAudienceEnumId || 'EraEveryone'
             let contacts = null
             if (audience === 'EraContacts' && account.ownerUserId) {
-                const external = Array.from(new Set(messages.map((message) => lower(message.fromAddress))
-                        .filter((address) => address.includes('@') && !isInternal(address))))
+                const external = Array.from(new Set(messages.map(senderOf)
+                        .filter((address) => address != null && !isInternal(address))))
                 if (external.length) {
                     ec.message.pushErrors()
                     const found = ec.service.sync().name('org.moqui.mail.EmailClientServices.filter#ContactAddresses')
@@ -5923,7 +5950,7 @@ along with this software (see the LICENSE.md file). If not, see
             }
             for (const message of messages) {
                 if (message.statusId !== 'ES_RECEIVED' || ['EfkJunk', 'EfkTrash'].includes(folderKinds[message.emailFolderId])) { skippedCount++; continue }
-                const sender = lower(message.fromAddress)
+                const sender = senderOf(message)
                 const why = refusal(message) ?? outsideAudience(sender)
                 if (why != null || replied.has(sender)) {
                     if (why) ec.logger.info(`No automatic reply of email account ${emailAccountId} to message ${message.emailMessageId}: ${why}`)
@@ -5952,7 +5979,7 @@ along with this software (see the LICENSE.md file). If not, see
                     answer.setFields({statusId: 'ES_DRAFT', emailAccountId: emailAccountId, emailServerId: account.emailServerId,
                         emailIdentityId: identity ? identity.emailIdentityId : null,
                         fromAddress: identity?.emailAddress || account.emailAddress, fromName: identity ? (identity.displayName ?? null) : (account.accountName ?? null),
-                        toAddresses: message.fromAddress, subject: reply.subject || `Automatic reply: ${message.subject || ''}`.trim(),
+                        toAddresses: String(message.fromAddress).trim(), subject: reply.subject || `Automatic reply: ${message.subject || ''}`.trim(),
                         contentType: 'text/html', body: html, bodyText: textOf(html), snippet: textOf(html).substring(0, 137), isRead: 'Y',
                         messageDate: ec.user.nowTimestamp, inReplyTo: message.messageId ?? null,
                         referencesHeader: references.length ? references.slice(-20).join(' ') : null, hasAttachment: 'N',

@@ -2684,6 +2684,28 @@ fn an_idle_worker_syncs_new_inbox_mail_and_stops() {
     assert!(super::idle::worker_accounts(ctx.factory()).is_empty());
 }
 
+/// The sender of a message is its one address, with the name beside it: a comma in the name, an address in quotes and an
+/// address literal are read as they are written.
+#[test]
+fn the_sender_is_an_address_and_a_name() {
+    for (from, address, name) in [
+        ("Carol <carol@example.com>", "carol@example.com", "Carol"),
+        (
+            "\"Doe, Jane\" <jane.doe+list@example.com>",
+            "jane.doe+list@example.com",
+            "Doe, Jane",
+        ),
+        ("Dave <dave@[IPv6:2001:db8::1]>", "dave@[IPv6:2001:db8::1]", "Dave"),
+    ] {
+        let raw = format!("From: {from}\r\nTo: alice@example.com\r\nSubject: Hi\r\n\r\nHello\r\n");
+        let parsed = super::store::parse_message(raw.as_bytes()).unwrap();
+        assert_eq!(
+            (parsed.from_address.as_str(), parsed.from_name.as_str()),
+            (address, name)
+        );
+    }
+}
+
 /// The parse of a message: Message-ID, threading headers, addresses, the bodies and the snippet.
 #[test]
 fn parse_message_reads_headers_bodies_and_files() {
@@ -2711,6 +2733,24 @@ fn parse_message_reads_headers_bodies_and_files() {
     assert_eq!(reply.references, "<o@x> <p@x>");
     assert_eq!(reply.snippet, "Hello there friend");
     assert_eq!(reply.header("list-id"), "<l.x>");
+    // of a long References field the nearest 20 are looked up, after In-Reply-To
+    let ids: Vec<String> = (1..=30).map(|at| format!("<{at}@x>")).collect();
+    let long = super::store::parse_message(
+        mail(
+            "<r@x>",
+            "a@x",
+            "b@x",
+            "Re",
+            &format!("In-Reply-To: <p@x>\nReferences: {}\n", ids.join("\n ")),
+            "Hello",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let candidates = long.parent_candidates();
+    assert_eq!(candidates.len(), 21);
+    assert_eq!(candidates[..2], ["<p@x>", "<30@x>"]);
+    assert_eq!(candidates[20], "<11@x>");
     assert!(super::store::parse_message(b"\x00\x01 not mail").is_err());
     assert!(super::store::parse_message(b"   \r\n").is_err());
 }

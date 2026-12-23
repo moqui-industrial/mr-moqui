@@ -1054,8 +1054,12 @@ interface MoquiUserFacade {
     getVisitUserId(): string | null;
     /** Whether the login key logged its user in; a key that does not adds an error message. With `scope` (`git`), a key made for that scope logs in too, and a key of another scope does not. */
     loginUserKey(loginKey: string, scope?: string): boolean;
-    /** The old password of a password change, behind the login gate: true when it is the current password or the reset password still in date. A null or unknown userId, a locked or terminated account and a wrong password are all false and take as long; a wrong one counts as a failed login. */
-    checkOldPassword(userId: string | null, oldPassword: string | null): boolean;
+    /** The old password of a password change, behind the login gate: password when it is the current password, resetPassword when it is a reset password still in date. A null or unknown userId, a locked or terminated account, an address outside ipAllowed and a wrong password are all null and take as long; a wrong one counts as a failed login. */
+    checkOldPassword(userId: string | null, oldPassword: string | null): "password" | "resetPassword" | null;
+    /** The user this web session may take the step for by what it proved in the last minutes, while the account's password is the same: signIn, the code that finishes a sign-in; passwordChange, the code that stands in for the old password. */
+    preAuthenticated(step: "signIn" | "passwordChange"): { userId: string; username: string; proof: "signIn" | "password" | "resetPassword" } | null;
+    /** Keep in the session what checkOldPassword answered, for the code the password change asks for next. */
+    keepPasswordProof(userId: string, proof: "password" | "resetPassword"): void;
     /** A second factor's code that stands in for a login (validate#UserAuthcFactorCode with countFailure), behind the login gate: the id of the factor it verified, else null. A still disabled account is counted and its code not checked, no more of a user's codes are compared at once than the failures the account has left (one past them is counted and not compared), and a wrong code counts as a failed login. */
     checkCountedCode(userId: string | null, code: string | null): string | null;
     /** Count a failed login of the account as a wrong password is counted: committed at once, and failures counted at once each counted; past the login rules' maxFailures the account locks. */
@@ -1186,6 +1190,10 @@ interface MoquiWebFacade {
     readonly servesFrameworkScreens: boolean;
     /** Rotate the browser session after authentication, preserving its server-side state. */
     rotateSession(): void;
+    /** Start the browser session over, as a logout does: a new session id and token, no user, and none of the session's
+     * attributes, messages or screen history. For a frontend whose sign-in is another server's (a remote PASS
+     * deployment), when its visitor signs out. */
+    renewSession(): void;
     /** Send this response no session: no session or visitor cookie and no session token. A request that came with no
      * session and nobody signed in keeps none and starts no Visit; one that has a session keeps it and is sent nothing
      * new (docs/security/Attack-Surface.md, Pages without a session). */
@@ -1763,6 +1771,12 @@ interface MoquiServerEc {
          * user and authorization come back after. Only a service's own code may call it (docs/security/Attack-Surface.md).
          */
         runAsSystem<T>(body: () => T): T;
+        /**
+         * `body()` logged in as the user, in a fresh execution context sharing the transaction, with authorization on and
+         * nothing inherited from the caller's artifacts. Throws when the user cannot log in. Only a service's own code may
+         * call it.
+         */
+        runAsLogin<T>(username: string, body: () => T): T;
         /** No hit of this execution context is counted against a tarpit until `enableTarpit()`. Returns whether it was already disabled. */
         disableTarpit(): boolean;
         enableTarpit(): void;
@@ -2139,6 +2153,10 @@ interface MoquiStringUtilities {
     regexTest(pattern: string, text: string | null, ignoreCase?: boolean | null): boolean;
     /** Text with each character of each match of pattern replaced by mask's first character (`*` by default), matched as regexTest matches. */
     regexMask(pattern: string, text: string | null, mask?: string | null, ignoreCase?: boolean | null): string;
+    /** Text with each `<...>` replaced (by nothing by default), in linear time: text to show or search, not cleaned HTML. */
+    stripTags(text: string | null, replacement?: string | null): string;
+    /** Text with each closed `<style>` and `<script>` element replaced, its content too, in linear time. */
+    stripStyleScript(text: string | null, replacement?: string | null): string;
     urlEncodeIfNeeded(text: string | null): string;
     encodeAsciiFilename(filename: string | null): string;
     /** A formatter of a mask (`#` digit, `U`/`L` letter, `A` letter or digit, `?` letter, `H` hex, `*` any), or null for no mask. */
@@ -2518,6 +2536,25 @@ interface MoquiMlGrammar {
     accept(id: number): boolean;
     accept_text(text: string): boolean;
     reset(): void;
+}
+
+/** Mistral 5 Nano on a single GGUF or two ordered shards. */
+interface MoquiMlNemoChonk {
+    readonly plan: string;
+    tokenizer(): MoquiMlTokenizer;
+    meta(name: string): unknown;
+    held(): Omit<ReturnType<MoquiMlQwen4["held"]>, "aside">;
+    context(seed: number): MoquiMlNemoChonkContext;
+}
+
+interface MoquiMlNemoChonkContext {
+    readonly position: number;
+    prefill(ids: ArrayLike<number>, poll: () => boolean | void): MoquiTensor | null;
+    step(anchor: number, history: ArrayLike<number>, options: MoquiMlSampleOptions & { drafts?: number }): number[];
+    snapshot(): MoquiMlNemoChonkContext;
+    park(): number;
+    resume(seed?: number): void;
+    dispose(): void;
 }
 
 /** Muse Glimmer 1.5. Contexts share immutable weights and keep separate attention caches. */
@@ -2908,6 +2945,22 @@ interface MoquiMl {
         ): MoquiMlGrammar;
     };
     sample(logits: MoquiTensor, options?: MoquiMlSampleOptions): number | number[];
+    NemoChonk: {
+        new (
+            first: string,
+            second: string | null,
+            options?: {
+                expert_quant?: "MXFP4" | "IQ1_M" | "Q3_K";
+                mtp_drafts?: number;
+                max_tokens?: number;
+                contexts?: 1;
+                prefill_chunk?: number;
+                second_device?: string;
+                parked_mb?: number;
+                reserve_mb?: number;
+            },
+        ): MoquiMlNemoChonk;
+    };
     Glimmer: {
         new (
             body: string,

@@ -66,8 +66,12 @@ BasicComms (`runtime/components/base/basic-comms`) is the framework's Comms app.
 ## Call links
 
 `/call/<token>` is a call link's guest page. Its token is 32 random characters; only its hash is stored. The token is
-refused once the link is revoked or expired. The page's transitions are `joinGuest`, `guestState`, `iceServers`,
-`recordingState`, `ackRecording`, `withdrawRecording` and `leaveGuest`, all
+refused once the link is revoked or expired, and while its owner's account is disabled for good or past its end date; a
+guest's credential then works nowhere either. After a guest was removed from a meeting or turned away, each later guest of
+it waits in the lobby whatever the link's policy (`Calls.js` `straightIn`); nothing tells one guest from another, so the
+same person may ask again under any name. The page's transitions are `joinGuest`, `guestState`, `iceServers`,
+`recordingState`, `ackRecording`, `withdrawRecording`, `ackTranscript`, `withdrawTranscript`, `boardFile`,
+`uploadBoardFile` and `leaveGuest`, all
 without the session token. `joinGuest` takes a name of up to 60 characters and gives a 40-character credential that
 lasts 4 hours (hash kept). basic-comms declares a per-client rate limit for it (`call-guest`: `POST /call/*/joinGuest`,
 10 a minute, burst 5), which applies only while per-client web protection is on (`webapp-list/webapp[webroot]@trusted-proxies` set, or
@@ -225,7 +229,10 @@ cluster member may open a link for any room id: the cluster's members are truste
 ICE-TCP (`media-server@tcp-port`, off unless set) takes TCP connections on the same address: at most 1,000, and 64 from one
 source address. A connection that sends
 nothing for 30 seconds is closed. Each carries
-RFC 4571 frames of up to 2,048 bytes into the same SFU, which accepts only what a peer's ICE session takes. A port that
+RFC 4571 frames of up to 2,048 bytes into the same SFU, which accepts only what a peer's ICE session takes. The frames
+have a queue of their own (2,048, 16 of one connection; `rtc/tcp.rs`), of which the media thread takes 4 a turn, and 64
+signaling commands, before it runs the media and reads UDP again. A connection is read at 3,000 frames a second at most
+and closed after 100 in a row that no peer took. A port that
 did not bind as call media started is opened by the listener registry's retry once it is free, on the running node with
 the same limits ([Runtime-Config](../../plans/archive/Runtime-Config.md) RC11-c).
 
@@ -508,10 +515,11 @@ rules are release gates ([SIP](../interfaces/SIP.md) "Fraud controls"):
 - **Codecs.** G.711 and G.722 are decoded in house, in safe Rust: tables are indexed only with masked values and sums
   saturate. Opus is opus-rs 0.1.42, a Rust port of libopus with no C code but with unchecked indexing
   (`get_unchecked`), raw pointers and `transmute` throughout. The wrapper (`crates/moqui-audio/src/opus.rs`) sets
-  the output size (5,760 samples) and no input limit, so frames go to `decode` and `decode_fec` as they came: from a
+  the output size (5,760 samples) and checks each packet's framing before the library sees it (`packet_valid`,
+  SEC-COM-87). Frames come from a
   phone or trunk that negotiated Opus, and from any leg that publishes audio, a guest's included, while the call has a
-  mixed recording, captions or a phone leg (each decodes every browser's Opus). The recorder catches a panic and fails
-  the recording; the captions thread and the phone leg's worker (`crates/moqui-host/src/sip/leg.rs`) do not. A jitter
+  mixed recording, captions or a phone leg (each decodes every browser's Opus). The decoder catches a panic
+  and is made anew, for every one of these. A jitter
   buffer holds 10 frames a stream, and a stream idle 5 seconds is dropped.
 - **DTMF.** `DtmfReceiver` takes a new digit only after the previous digit's end bit or 40 ms of RTP time, and
   `DigitRate` allows 20 digits a second (`dtmf.rs`). The leg's worker reads at most 64 datagrams a tick
@@ -523,7 +531,11 @@ rules are release gates ([SIP](../interfaces/SIP.md) "Fraud controls"):
   `sip-server/limits@request-rate` a second per source (`sip-server/limits@request-burst` at once; 20 and 100 by default, an IPv6
   source as its /64), drops them while `sip-server/limits@max-transactions` (2,000) run, and closes TCP and TLS connections past
   `sip-server/limits@max-connections` (500), or past `sip-server/limits@max-connections-per-source` (100) from one source, so one source cannot
-  hold the connections the registrar's phones keep open. What is over is dropped unanswered; requests in a dialog and responses pass, so calls
+  hold the connections the registrar's phones keep open. All unknown sources together (no trunk's address, bound phone's
+  or authenticated connection's) have 200 new requests a second (2,000 at once), 50 INVITEs among them (500), and three
+  quarters of the transactions (`strangers.rs`): this bounds what rsipstack keeps of answered requests for 32 seconds
+  and the cost of clearing it, and leaves the known the rest. What is over is dropped unanswered; requests in a dialog
+  and responses pass, so calls
   going on are not cut. A request is in a dialog only when
   `DialogLayer::get_dialog` finds its Call-ID and both tags (`ua.rs` `is_new_request` with `Known`); a CANCEL, or the ACK
   of a non-2xx answer, passes only when it names an INVITE the inspector let through (`AdmittedInvites`: the top Via's
@@ -605,7 +617,8 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   accounts loaded before the form was kept whose names give one form have one JID, and none of them signs in over XMPP.
   A new account of a name whose form another has is refused (`UserAccountCanonicalUsername`).
 - **Failures** are counted per source address (moqui-lib `source_guard.rs`, as the SIP engine counts failed digests):
-  5 in 10 minutes block the address for an hour, a /64 for IPv6; the account is never locked. The counter is in memory
+  5 in 10 minutes block the address for an hour, a /64 for IPv6; the account is never locked. A SCRAM exchange started and
+  not finished counts apart, 50 in 10 minutes (`SourceGuard::unfinished`). The counter is in memory
   in each node's process (`Server.guard`): it is not shared between nodes, not kept across a restart, and not the web sign-in's.
   Over WebSocket the
   address is the HTTP listener's `ClientAddr` (the client a trusted proxy names), the value web protection uses. Over
@@ -688,16 +701,20 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   (XEP-0185), compared in constant time; a node without the secret makes one per process. Every stanza must come
   `from` a domain authenticated on its stream and go `to` one of ours, or the stream ends (`invalid-from`,
   `host-unknown`, `improper-addressing`). Per remote domain a rate (`s2s-rate`, `s2s-burst`; past it a stanza is
-  dropped), a block list, and at most 16 pending dialback verifications a stream; stanza size and depth as the client
+  dropped), four times it for the domains of one parent and for those at one source address and twenty times for all, a
+  block list, and at most 16 pending dialback verifications and 128 authenticated domains a stream; a dialback answer
+  counts only for a request the stream made and waits for. The services of other servers' stanzas run at most a quarter
+  of the request workers at once, the streams unread while they are taken; stanza size and depth as the client
   streams'; connections counted per source with the client ports'. Outbound, at most `s2s-max-domains` streams, idle
-  ones closed; a remote's servers come from its SRV records (or `s2s-hosts`), which another domain's owner writes, so
+  ones closed, the subdomains of one domain a quarter at most, and streams opened only to verify a key a quarter with a
+  small share for a source address or parent domain; at the limit the one unused the longest closes for a new one; a remote's servers come from its SRV records (or `s2s-hosts`), which another domain's owner writes, so
   the connection goes only to public addresses (`moqui_lib::net::public_addresses`, resolved once and connected to
   as checked) unless `s2s-allow-internal`, which still refuses link-local and cloud metadata addresses. What comes in is
   routed by the host: the server's ping and disco#info are answered and a pending request's answer taken; any other iq
   is refused `service-unavailable`. A message or presence to a local user goes to `XmppServices.receive#RemoteStanza`
   (internal, `allow-remote="false"`, as authorization-off work): its `from` must be of the stream's authenticated
   domain; refused for a domain an administrator blocked, a JID or domain the user blocked, and a sender the user's
-  `CHAT_XMPP_REMOTE` does not take (contacts by default: a roster JID or an existing conversation), and dropped without
+  `CHAT_XMPP_REMOTE` does not take (contacts by default: a JID the user added or accepted, never one that only asked, or an existing conversation), and dropped without
   an answer, so a stranger cannot tell a user exists. A taken message is stored through `ingest#Event` as the federation
   bridge's own inbound (it sets the bridge's transport mark only around that one call); its sender is a
   `ChatExternalUser`, never a local identity. Presence reaches a user only from a contact they subscribed to, and a
@@ -705,8 +722,11 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   adapter with the SMS adapters' guards: public addresses over HTTPS only (`s2s-allow-internal` lifts both, never for
   link-local or metadata), three redirects, the bridge's size cap, an unsafe content type stored as
   `application/octet-stream`. A room is reached from another server only when its owner opened it
-  (`federationEnabled`, refused for encrypted and timed rooms); a remote occupant is never a local identity, a nickname
-  clash is refused, and its messages are reflected only to the room's remote occupants. Stanzas are not logged; a
+  (`federationEnabled`, refused for encrypted and timed rooms); a remote occupant is never a local identity but an
+  outside member from joining (agents keep out of the room from then on), a nickname
+  clash is refused (with a local member's name, on an exact match only), and its messages are reflected only to the room's remote occupants. One a moderator took out loses
+  every occupant row with the removal and is refused until a moderator invites them; a blocked domain's occupants get
+  nothing. Stanzas are not logged; a
   refusal is logged at debug with the domain and reason.
 - **A JMP number's JID on another server** (J6, `crates/moqui-xmpp/src/client.rs`, moqui-channels `jmp_client.rs`;
   only for a bridge an administrator or the number's person made with adapter `sms-jmp-client`). The node holding the
@@ -714,8 +734,8 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   addresses only unless `allowInternalAddresses`; TLS always, the certificate checked against the public roots and the
   config's `caPem` for the account's domain; SASL refuses anything weaker than PLAIN over that TLS, and a SCRAM
   server's signature is checked. The password is kept in the bridge's encrypted `configJson`. From the stream only the
-  gateway's messages (or carbons and archived copies of them) are taken, by the same checks as `receive#JmpStanza`; a
-  server's ping is answered, anything else is dropped.
+  gateway's messages (or carbons and archived copies of them, which count only from the account itself) are
+  taken, by the same checks as `receive#JmpStanza`; a server's ping is answered, anything else is dropped.
 - **JMP's account commands** (J7, moqui-channels `jmp_commands.rs`). `JmpServices.list#Commands` and `run#Command`
   (not remote) run only for the JMP bridge's owner or a ChatBridgeAdmin, and send only to that bridge's gateway, from
   its number's address; the answers are data forms shown as text and fields, never markup. A result's SIP account
@@ -725,7 +745,8 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   message to a number's address goes to the SIP engine; a proposal is always answered `proceed` (the session decides),
   and a `session-initiate` rings only a number whose calls are by its JMP bridge, from that bridge's gateway domain (the
   stream's authenticated domain, checked by `receive#PhoneCall`), else it is terminated `decline`; the call then meets
-  the same limits as a trunk's (concurrent calls, the route, call handling). Other actions name a session of a leg here
+  the same limits as a trunk's (concurrent calls, the route, call handling). Other actions name a session of a leg here,
+  by its id, the way it came (federation or the bridge) and the bare JID of its peer (`JingleSignal::is_of`),
   or are answered `item-not-found` (`unknown-session`). Its media is str0m's full ICE with DTLS-SRTP on a port of
   `sip-server@rtp-ports`, so only an endpoint that completed ICE with the leg's credentials and the DTLS fingerprint in
   the signalling exchanges audio; the remote candidates come from the gateway's stanzas.
@@ -737,7 +758,9 @@ sign-ins by source are kept across its starts (one guard for every start of it),
   the set is whole; before it is, stanzas are queued and the local node decides as above. Each item names the
   authenticated domain, and the local node's `receive#QueuedStanza` takes only the queue's own call (the edge user, an
   item with its receipt). Outbound, `send#QueuedStanza` refuses a stanza not from the sending pairing's domains, so one
-  paired node cannot send as another. The queue's size caps and retention bound what waits for an away node.
+  paired node cannot send as another. The queue's size caps and retention bound what waits for an away node, and
+  stanzas may fill half of a pairing's cap: past it a message is returned `resource-constraint`, so mail and other items
+  are not pushed out. 64 stanzas at most wait in memory to be queued, the streams unread meanwhile.
 - **Upload files** (XEP-0363; the route's row is in
   [Attack-Surface-Routes.md](Attack-Surface-Routes.md#host-routes-and-servlets)). An upload is stored at
   `dbresource://xmpp-upload/<xmppUploadId>/<name>` (`xmpp-server/upload@root` names another root). The token is 32 random
@@ -804,8 +827,10 @@ user's number that nobody answers, and on the access number (`PnrVoicemail`) whe
 
 The bridge layer ([Chat bridges](../interfaces/Chat-Bridges.md), C1) opens no port. The host routes two endpoints for
 it (`crates/moqui-host/src/channels.rs`): `POST /channels/{bridge}/webhook` and `GET /channels/{bridge}/media/{token}`
-(their rows are in [Attack-Surface-Routes.md](Attack-Surface-Routes.md)). Five adapters are registered
-(`crates/moqui-channels/src/lib.rs`): SMS for Telnyx, Twilio and Sinch, and RCS for Twilio and Sinch.
+(their rows are in [Attack-Surface-Routes.md](Attack-Surface-Routes.md)). The adapters registered
+(`crates/moqui-channels/src/lib.rs`, `adapters`) are SMS for Telnyx, Twilio and Sinch, RCS for Twilio and Sinch,
+GroupMe, a phone's SIM, iMessage through BlueBubbles, JMP and the JMP client, and the mesh ones. The iMessage bridge's
+webhook has no signature: its proof is a secret in the URL's query.
 
 - **Input.** No screen transition names `ChatBridgeServices.ingest#Event`: services and code in the server call it (an
   adapter, after its
@@ -816,10 +841,14 @@ it (`crates/moqui-host/src/channels.rs`): `POST /channels/{bridge}/webhook` and 
   transaction id, more than 200 items or 1 MB, or an item that names a local user. An item posts only as an external
   actor (no login, no `UserAccount`) into a room an administrator mapped to that bridge (`noMapping` otherwise), as a
   member a moderator has not taken out, edits and deletes only its own messages, and carries plain text (escaped to
-  HTML). An item's `attachments` are refused (`attachmentsUnsupported`); its `media` (up to 10 an item) is fetched and
+  HTML). An item's `attachments` are refused (`attachmentsUnsupported`); its `media` (up to 10 an item) is fetched,
+  outside the message's transaction and within a time and a size for a message and a batch, and
   stored by `store#BridgeMedia`, with a type from a fixed list (else `application/octet-stream`) and a name with no
   path part. `transportVerified` is honored only under the context mark of that bridge. A puppet link to a local user is provenance, never authority. Its messages fetch no link
   previews, reach a room's agents only under the room's `agentsReadExternal`, and never start the framework's agents.
+  A room linked to another network's room or group counts as one with people from outside from the link on, before one of
+  them writes (`moqui_core::service::chat::outside_rooms`, one rule for `find#AgentHiddenRooms`, the chat agents, remote
+  members and a call's assistant).
 - **Output.** A room's messages go only to the networks an administrator mapped it to; a link to an external room grants
   no rights. Delivery rows keep no message text. Two other entities do: a refused queued webhook is kept whole in
   `ChatBridgeWebhookRefused.requestJson` for 30 days (the body, the headers but cookie and authorization, the
@@ -868,7 +897,7 @@ it (`crates/moqui-host/src/channels.rs`): `POST /channels/{bridge}/webhook` and 
   `external-conversation` (`mutation: true`), and the spam filter calls the `call-context` hook the same way for a
   first contact. With `VoicePolicy.smsSpamLookup` Y a first contact also causes a paid Twilio Lookup, at most
   `smsSpamLookupMaxPerDay` (100) a day. A Twilio bridge's file fetch carries the API's Basic credentials to the URL in
-  the signed webhook's `MediaUrl{N}`, whatever its host (the header is dropped on a redirect to another host), and
+  the signed webhook's `MediaUrl{N}` only at the API's own origin or the media service's (`media_auth`, SEC-COM-96), and
   the paging of `ParticipantConversations` follows a `next_page_url` that starts with `conversationsBaseUrl` as a
   string. A group text makes, deletes and hooks Twilio Conversations on the provider account with the bridge's
   credentials (`providers/twilio/group.rs`).
@@ -912,7 +941,7 @@ it (`crates/moqui-host/src/channels.rs`): `POST /channels/{bridge}/webhook` and 
   the caller is in (their mappings), at most 600 numbers an hour a user (`moqui.sms.names.asked`), the first contact name
   the apps' `call-context` providers give the caller (`call#Providers` as the user, the apps they may open); it takes no
   other user's id, so a user learns of a number only what their own apps would show them for a call from it, and
-  cannot read an app's contacts by guessing numbers. `open#PairRoom` has no count or rate: each call with a new number
+  cannot read an app's contacts by guessing numbers. `open#PairRoom` has an hourly limit of new rooms a user (`newRoomAllowed`, SEC-COM-99): each call with a new number
   makes a room and member rows for all the number's users and pushes "joined" to them, and it makes the number one of a
   phone room the user is in, which is all `find#PhoneNames` asks, so the bound on what a user with a text number reads
   of an app's contacts is the providers' own answer for that user and the 600 an hour.

@@ -1831,12 +1831,9 @@ pub(super) fn self_plan(
     }
     let on = device::device_name(device);
     match spec.script.file_name().and_then(|name| name.to_str()) {
-        Some("glimmer.js") => {
-            let draft = spec.settings.get("drafts").and_then(serde_json::Value::as_f64) != Some(0.0)
-                && spec.files.iter().any(|name| name.starts_with("dflash-"));
-            let vision = crate::ops::qwen4::preview::vision_of(&spec.dir, &spec.files, &spec.settings).is_some();
+        Some("nemochonk.js") => {
             return Some(
-                match crate::ops::glimmer::placement::plan(&spec.settings, device, others, draft, vision) {
+                match crate::ops::nemochonk::placement::plan(&spec.settings, device, others) {
                     Ok((_, report)) => report,
                     Err(e) => moqui_ml_proto::types::PlanReport {
                         device: on,
@@ -1845,6 +1842,18 @@ pub(super) fn self_plan(
                     },
                 },
             );
+        }
+        Some("glimmer.js") => {
+            use crate::ops::glimmer::placement;
+            let sizes = placement::Sizes::preview(&spec.dir, &spec.files, &spec.settings, device)?;
+            return Some(match placement::plan(&spec.settings, device, others, &sizes) {
+                Ok((_, report)) => report,
+                Err(e) => moqui_ml_proto::types::PlanReport {
+                    device: on,
+                    refused: Some(e.to_string()),
+                    ..Default::default()
+                },
+            });
         }
         Some("qwen4.js") => {}
         _ => return None,
@@ -2009,11 +2018,25 @@ impl Inner {
     fn placement(&self, spec: &ModelSpec, device: &Device) -> Placement {
         let small = spec.mode != Mode::Chat;
         if places_itself(spec) {
+            let mut working = working_of(&spec.need) + parked_bytes(spec) + setting_mb(spec, "engram_cache_mb");
+            if spec.script.ends_with("nemochonk.js") {
+                if let Some(plan) = self_plan(spec, device, &[]) {
+                    // Charge the CPU cache even at a larger than default context. When
+                    // mapping is disabled the expert matrices are private memory too.
+                    if device.is_cpu() {
+                        working = working.max(plan.cache + parked_bytes(spec) + 1024 * MIB);
+                    }
+                    if !crate::weights::gguf::maps(self.config.map_weights) {
+                        working = working
+                            .saturating_add(crate::ops::nemochonk::placement::host_weights(&plan, &spec.settings));
+                    }
+                }
+            }
             return Placement {
                 gpu: None,
                 need: Need {
                     weights_bytes: 0,
-                    working_bytes: working_of(&spec.need) + parked_bytes(spec) + setting_mb(spec, "engram_cache_mb"),
+                    working_bytes: working,
                     exact: true,
                 },
                 mapped: self.mapped_bytes(spec, device),
@@ -2063,9 +2086,9 @@ impl Inner {
         }
     }
 
-    /// What `spec` keeps on the host as its files' mapped pages when it loads on `device`, the CPU (none on another,
-    /// whose tensors are read and uploaded): a GGUF's quantized tensors ([`gguf_quantized_bytes`]); for a model that
-    /// places itself (Qwen4) on the CPU every quantized tensor of its body but `token_embd.weight` (read by row, as the
+    /// What `spec` keeps on the host as its files' mapped pages. Ordinary CPU models map a GGUF's quantized tensors
+    /// ([`gguf_quantized_bytes`]). Glimmer also maps its BF16 embedding on the CPU beside a GPU, and expands DFlash
+    /// selectors and convolution projections. Qwen4 maps every quantized CPU tensor but `token_embd.weight` (read by row, as the
     /// engram is, not mapped; its MTP block is counted whether its settings load it or not), beside a GPU the experts
     /// its plan leaves in RAM. Nothing where mapping is off (`ml@map-weights`, a system other than Unix). The x86 and
     /// arm64 repacks of a 2-D matrix leave its blocks read once and evictable, yet they are counted, as the copied
@@ -2093,8 +2116,16 @@ impl Inner {
         if let Some(mapped) = lock_map(&self.mapped_bytes).get(&key) {
             return *mapped;
         }
-        let mapped = if !places_itself(spec) || (device.is_cpu() && spec.script.ends_with("glimmer.js")) {
+        let mapped = if !places_itself(spec) {
             gguf_quantized_bytes(spec)
+        } else if spec.script.ends_with("nemochonk.js") {
+            self_plan(spec, device, &[])
+                .filter(|p| p.refused.is_none())
+                .as_ref()
+                .map(|plan| crate::ops::nemochonk::placement::mapped(plan, &spec.settings))
+        } else if spec.script.ends_with("glimmer.js") {
+            crate::ops::glimmer::placement::Sizes::preview(&spec.dir, &spec.files, &spec.settings, device)
+                .map(|sizes| sizes.mapped_bytes(true))
         } else if device.is_cpu() {
             crate::ops::qwen4::preview::body_of(&spec.dir, &spec.files, &spec.settings)
                 .and_then(|body| moqui_ml_meta::store::gguf::quantized_bytes_except(&body, &["token_embd.weight"]))

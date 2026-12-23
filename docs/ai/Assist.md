@@ -697,7 +697,8 @@ On Chat (`BasicComms/Chat.xml`, also as an app mounts it) Assist has four tools 
 | `chat_unread` | The rooms with something the user has not read, and from where to read on | no |
 | `chat_send` | A text, also in answer to a message or in a thread; a reaction; a pin, or taking one off | each time |
 
-- **Rooms kept from agents** are in none of them: encrypted rooms, and rooms with a person from outside the organization
+- **Rooms kept from agents** are in none of them: encrypted rooms, and rooms with a person from outside the organization or
+  linked to a group of another network, from the link on
   (`ChatServices.find#AgentHiddenRooms`). They are not in the list, the counts or a search, and a call that names one is
   refused in the same words as one that names no room. So is a room the user cannot open, one in Spam & blocked, and the server's
   [command room](../tools/Chat-Commands.md).
@@ -706,7 +707,7 @@ On Chat (`BasicComms/Chat.xml`, also as an app mounts it) Assist has four tools 
   agent's read of messages, lists, files, links, reactions and reminders by the chat services themselves (`ChatExpiry.js` `agentWithheld`).
 - **Reading marks nothing read**, and what others have read is not told.
 - **The card** says who reads it first: the people in the room, everyone when it is public,
-  those who see its record, a network it goes out to, with what may cost money there, and the agents in it, which may answer. Then comes the
+  those who see its record, a network it goes out to, and the agents in it, which may answer. Then comes the
   text, last and whole: one longer than the card shows is refused. It can be edited there (**Edit arguments**). It is sent as plain text: a `/` runs no command and an `@` calls nobody.
 - `room` names the room by its id or its name. Without it a call works in the one the page shows.
 
@@ -1580,13 +1581,14 @@ locked; a learned one never takes the name of a site or file skill.
 
 ## The event stream
 
-`GET /assist/runs/{runId}/events` is Server-Sent Events for the run's owner (anyone else 404; no user 401; an origin
+`GET /assist/runs/{runId}/events` is Server-Sent Events for the run's owner, who needs `AgentUse` (anyone else 404; no user 401; an origin
 the server does not allow 403; more than 256 streams on a node 503 with `Retry-After`). It replays the stored events
 after `Last-Event-ID` (or `?after=`), then follows the run live. A stored event is `id: <seq>`, `event: <type>`, `data:
 {"seq", "type", "payload"}`; a live one has no `id:` and `seq` null. `retry: 2000` comes first, `: ping` every 15 s. The
 stream ends after `run.done`, or after a `run.state` that pauses the run for its user (INPUT_REQUIRED or AUTH_REQUIRED):
 open it again from the last id after the user acts. A [long wait](#long-waits) (`pauseKind` `AgpsWait`) and a
-question to [the user's page](#the-users-page) (`AgpsPage`) do not end it. `GET /assist/runs/{runId}/events.json?after=` is the catch-up of a client
+question to [the user's page](#the-users-page) (`AgpsPage`) do not end it. About once a minute it asks whether the session or key, the account and
+`AgentUse` still stand, and ends when they do not. `GET /assist/runs/{runId}/events.json?after=` is the catch-up of a client
 that polls: `{"events": [{"seq", "type", "payload"}], "lastEventSeq", "statusId", "state"}` (at most 1000).
 
 The events (`crates/moqui-llm/src/run/events.rs` is the sink; the payloads are built where each is emitted):
@@ -2839,7 +2841,8 @@ tasks, `ec.llm.summarize`/`classify`/`extract`/`startRun`, `propose#AiFieldValue
   picture of the room is ever taken; to ask about one, reply to it. The room's rules hold. None is taken of an encrypted,
   a disappearing or a view-once message, of a removed one, of one past the room's `retentionDays`, or of one from
   outside (unless the room has `agentsReadExternal`). An agent answers nobody in a room with a guest or another outside
-  member, so it takes no picture there either. A message brings at most `assist@max-attachments` pictures of
+  member, or linked to another network's group, so it takes no picture there either. A message brings at most
+  `assist@max-attachments` pictures of
   `@max-attachment-bytes` each. What is left out is said to the model with the reason. A picture's text, its file's name
   and who sent it are other people's words, and the model gets them as untrusted. The copy is the sender's, in their
   conversation with the agent, and goes with the chat file it was made of (`AgentArtifact.chatAttachmentId`): when the
@@ -3415,8 +3418,9 @@ A shipped agent (`isSystem`) can be changed; loading the seed again puts its val
 
 ### Native Glimmer and the llama.cpp reference
 
-Use the development profile `glimmer` for `muse-glimmer-1.5-30b-int4` on the built-in helper.
-The separate `muse-glimmer` profile still targets llama.cpp on loopback port 8080. Both use low
+On the built-in helper, use the development profile `glimmer` for `muse-glimmer-1.5-30b-int4`
+or `glimmer-iq3` for `muse-glimmer-1.5-30b-gsq-rco-iq3_xxs`. The separate `muse-glimmer`
+profile targets llama.cpp on loopback port 8080. All three use low
 effort for `none`. Keep a separately validated Auto-approve judge. Good tool-use results alone do
 not clear the two prior failures on the leakage gate.
 
@@ -3428,7 +3432,7 @@ moqui test tools --agents --spec assist --llm-profile glimmer --reasoning low --
 moqui test tools --agents --spec images --llm-profile glimmer --reasoning low --seed 7
 ```
 
-Both profiles record seeds 7, 8 and 9 for the three Assist runs. Native Glimmer accepts unsigned
+Each profile records seeds 7, 8 and 9 for the three Assist runs. Native Glimmer accepts unsigned
 32-bit seeds. Check each transcript header to confirm the effective seed. The samplers and
 verification kernels differ across engines, so matching seeds can still produce different text.
 The images run needs the matching projector. Inspect each call's first-token time, decode rate

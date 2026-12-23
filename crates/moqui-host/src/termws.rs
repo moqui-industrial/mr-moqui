@@ -89,7 +89,10 @@ impl FromRequestParts<Arc<HttpState>> for UpgradeFacts {
         let listener = parts.extensions.get::<OnListener>().map(|on| on.name);
         Ok(Self(
             Facts::of(peer, via, https, addressing.header(), client_ip, |name| {
-                headers.get(name).and_then(|value| value.to_str().ok())
+                let value = headers.get(name)?;
+                // a forwarding header that is not ASCII is still there: the request came through a proxy
+                let forwarding = moqui_core::web::address::is_forwarding(name, addressing.header());
+                value.to_str().ok().or_else(|| forwarding.then_some("?"))
             }),
             listener,
         ))
@@ -135,17 +138,29 @@ pub(crate) async fn upgrade(
     let factory = Arc::clone(&state.factory);
     let lookup_id = session_id.clone();
     let client = site.client_text();
-    let loaded = tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>, CoreError> {
-        let user_id = match key {
-            Some(key) => crate::notws::key_user(Arc::clone(&factory), key, client)?.0,
-            None => session_user(Arc::clone(&factory), lookup_id)?,
+    // the user, and whether the attempt counts as an authentication failure (a bad key, as `/notws` counts it)
+    let loaded = tokio::task::spawn_blocking(move || -> Result<(Option<(String, String)>, bool), CoreError> {
+        let (user_id, failed) = match key {
+            Some(key) => crate::notws::key_user(Arc::clone(&factory), key, client)?,
+            None => (session_user(Arc::clone(&factory), lookup_id)?, false),
         };
         let Some(user_id) = user_id else {
-            return Ok(None);
+            return Ok((None, failed));
         };
-        Ok(username_of(&factory, &user_id)?.map(|username| (user_id, username)))
+        Ok((
+            username_of(&factory, &user_id)?.map(|username| (user_id, username)),
+            failed,
+        ))
     })
     .await;
+    let loaded = loaded.map(|result| {
+        result.map(|(found, failed)| {
+            if failed {
+                site.record_auth_failure(&state);
+            }
+            found
+        })
+    });
     let (user_id, username) = match loaded {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None)) => return plain(401, "unauthorized"),
@@ -155,7 +170,7 @@ pub(crate) async fn upgrade(
     };
     // the socket closes with the listener it came over, or with the process when it came over none
     let factory = Arc::clone(&state.factory);
-    ws.on_upgrade(move |socket| {
+    ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| {
         run_socket(
             socket,
             Opened {
@@ -181,6 +196,10 @@ pub(crate) async fn upgrade(
         )
     })
 }
+
+/// The largest message a terminal's window may send (SEC-FIL-201): keys, a resize, or a piece of a paste, which the
+/// page sends in pieces of 256 KiB (WebrootTerminal.js `send`). A larger one closes the socket.
+const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// The `session` of the query: a kept session's id, URL-safe characters only.
 fn session_of(query: &str) -> Option<String> {
@@ -709,6 +728,7 @@ async fn run_ephemeral(mut socket: WebSocket, opened: Opened, mut shutdown: toki
         label: label.clone(),
         // The user logged in over HTTP, so this session has no login dialog to check an address for.
         client_ip: String::new(),
+        via_edge: false,
         admission: crate::term::Admission::Take,
         redraw: None,
         listener: crate::term::Origin::of(listener),

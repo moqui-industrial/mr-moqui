@@ -278,8 +278,8 @@
         public addresses unless xmpp-server@s2s-allow-internal is true (a private federation or a test), and
         xmpp-server@s2s-hosts (domain=host:port, comma separated) names a domain's server before its SRV records; peers' certificates
         are checked against the public roots and any in the PEM file xmpp-server@s2s-ca-file. A remote domain sends at most
-        xmpp-server@s2s-rate stanzas a second and xmpp-server@s2s-burst at once; at most xmpp-server@s2s-max-domains remote
-        domains have an outbound stream at once, and a stream idle xmpp-server@s2s-idle-seconds is closed. A change of any
+        xmpp-server@s2s-rate stanzas a second and xmpp-server@s2s-burst at once (4 times that for one parent domain or source
+        address, 20 times for all); at most xmpp-server@s2s-max-domains remote domains have an outbound stream at once, and a stream idle xmpp-server@s2s-idle-seconds is closed. A change of any
         s2s setting starts the node again. Behind an edge node (plans/archive/JMP-Chat.md J4) xmpp-server@s2s-through-edge true
         federates through it: no s2s port or stream here, the stanzas both ways on the edge queue (xmppIn, xmppOut), and the
         edge node takes 5269 for its paired nodes' domains on edge@xmpp-s2s-port (on edge@xmpp-s2s-host), with its own
@@ -1037,8 +1037,8 @@
             collab-max-state-bytes="8388608" sftp-max-read="67108864" pinned-max-age="86400">
         <!-- A drive's share links (FileServices download#PublicShare and upload#PublicShare; SEC-BOS-83, SEC-FIL-06), per
             link and per requester, the counts in a window (ten minutes for a folder's zip, an hour for uploads):
-            folder-zip-max-bytes and folder-zip-max-files: the most a folder's zip holds; a larger folder is refused, not
-            cut. folder-zip-builds-per-link: the zips made for a link in ten minutes (a zip kept and sent again counts
+            folder-zip-max-bytes and folder-zip-max-files: the most a folder's zip holds (and the most folders below it); a
+            larger folder is refused, not cut. folder-zip-builds-per-link: the zips made for a link in ten minutes (a zip kept and sent again counts
             nothing). folder-zip-downloads-per-requester: the folder zips one requester asks for in ten minutes.
             upload-max-files and upload-max-bytes: one upload call; upload-link-max-files and upload-link-max-bytes: through
             a link in all; upload-calls-per-link and upload-calls-per-requester: upload calls in an hour. -->
@@ -1769,8 +1769,10 @@
         resolver, or a DMARC DNS error where it matters (the domain's record not read, or its policy reject or
         quarantine), answer 451, so an instance in internet mode with no DNS defers all mail unless
         mail-delivery@dns-offline is true.
-        proxy-protocol: each connection starts with a PROXY v1 or v2 header, and
-        the address it names must be in allowed-addresses too. spam-headers: the gateway's spam verdict fields; mail one
+        proxy-protocol: each connection starts with a PROXY v1 or v2 header, and the address it names must be in
+        allowed-addresses (any, in internet mode with that list empty). proxy-addresses: the proxies' IPs and CIDRs, the
+        only peers taken then; empty for allowed-addresses, which then names the proxy too. With neither the listener
+        does not start. spam-headers: the gateway's spam verdict fields; mail one
         of them says yes to goes to Junk. plus-separator: the plus-addressing characters (sales+news@ is sales@); none
         turns it off. max-message-size is bytes; the timeouts are seconds (each command or data chunk, and a whole
         session). protocol: smtp, or lmtp (LHLO, and a reply per recipient after the data). starttls: offer STARTTLS,
@@ -1787,7 +1789,7 @@
     -->
     <smtp-server enabled="false" listen-port="2525" listen-host="127.0.0.1"
             allowed-addresses="" hostname="" authserv-id="" internet="false" rspamd-url="" arc-trusted-sealers=""
-            proxy-protocol="false" spam-headers="X-Spam-Flag,X-Spam-Status,X-Spam" plus-separator="+"
+            proxy-protocol="false" proxy-addresses="" spam-headers="X-Spam-Flag,X-Spam-Status,X-Spam" plus-separator="+"
             max-message-size="26214400" max-recipients="100" max-connections="20" command-timeout="300"
             session-timeout="1800" protocol="smtp" starttls="false" require-tls="false"
             tls-cert-file="" tls-key-file="" chunking="true" dsn="false"

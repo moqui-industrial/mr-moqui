@@ -352,11 +352,21 @@
         save(name) { return host("response.save", { id: this.id, name: String(name) }); }
     }
 
+    const SIGN_IN = /^\/(rest\/login|Login\/)/;
     class Session {
         constructor(id) { this.id = id; }
         request(method, path, opts) {
-            return new Response(host("http.request", { session: this.id, method: String(method).toUpperCase(), path: String(path),
-                opts: options(opts) }));
+            const { waitLimit, ...sent } = options(opts);
+            const send = () => new Response(host("http.request", { session: this.id, method: String(method).toUpperCase(),
+                path: String(path), opts: sent }));
+            const res = send();
+            // A deployment limits the sign-ins of one client (ten a minute by default), and each spec makes its own: wait
+            // as long as the server says, once, unless the spec is of the limit (waitLimit: false).
+            if (res.status !== 429 || config.profile !== "deployment" || waitLimit === false || !SIGN_IN.test(String(path))) return res;
+            const wait = Number(res.header("retry-after"));
+            if (!(wait > 0 && wait <= 90)) return res;
+            host("sleep", { ms: wait * 1000 });
+            return send();
         }
         get(path, opts) { return this.request("GET", path, opts); }
         post(path, opts) { return this.request("POST", path, opts); }
@@ -702,7 +712,7 @@
         close() { this._host("page.close"); }
     }
     define("browser", Object.freeze({
-        // { user, password, viewport: { width, height }, colorScheme, reducedMotion, javaScript, timeout,
+        // { user, password, viewport: { width, height }, colorScheme, reducedMotion, javaScript, timeout, settleAfterAction,
         // problems: { warnings } }; with user, the page signs in through the form at /Login (before javaScript: false
         // turns the page's scripts off).
         newPage(opts) {
@@ -712,6 +722,7 @@
                 colorScheme: o.colorScheme == null ? null : String(o.colorScheme),
                 reducedMotion: o.reducedMotion == null ? null : String(o.reducedMotion),
                 javaScript: o.javaScript == null ? null : !!o.javaScript, timeout: timeoutOf(o),
+                settleAfterAction: o.settleAfterAction !== false,
                 captureThisTab: !!o.captureThisTab, problems: o.problems || null, feature: __moquiTest.caseName || null });
             if (opened.skipped) skip(`no browser: ${opened.skipped}`);
             return new Page(opened.id);

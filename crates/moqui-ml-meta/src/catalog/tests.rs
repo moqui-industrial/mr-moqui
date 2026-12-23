@@ -431,20 +431,77 @@ fn the_framework_catalog_offers_qwen4_its_settings() {
 }
 
 #[test]
+fn nemochonk_pins_the_original_and_both_concise_variants_with_optional_mtp() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/components/base/framework/ml/catalog.json");
+    let catalog = Catalog::parse(&std::fs::read_to_string(path).unwrap(), "framework").unwrap();
+    let model = catalog.get("nemochonk-nano-95b-a7b-preview-mxfp4_moe").unwrap();
+    let small = catalog.get("nemochonk-nano-95b-a7b-concise-v2-iq1_m").unwrap();
+    assert_eq!(small.download_bytes(), 26_996_816_768);
+    assert_eq!(small.files.len(), 1);
+    assert_eq!(small.settings["expert_quant"], "IQ1_M");
+    assert!(small.files[0].url.ends_with(&format!("/IQ1_M/{}", small.files[0].path)));
+    let q3 = catalog.get("nemochonk-nano-95b-a7b-concise-v2-q3_k").unwrap();
+    assert_eq!(q3.settings["expert_quant"], "Q3_K");
+    assert_eq!(q3.files.len(), 2);
+    assert_eq!(q3.download_bytes(), 44_967_374_912 + 727_649_216);
+    for (i, f) in q3.files.iter().enumerate() {
+        assert!(f.path.ends_with(&format!("Q3_K-{:05}-of-00002.gguf", i + 1)));
+        assert!(f.url.ends_with(&format!("/Q3_K/{}", f.path)));
+    }
+    for entry in [q3, small, model] {
+        assert_eq!(entry.settings["mtp_drafts"], 0);
+        assert_eq!(entry.script, model.script);
+    }
+    assert_eq!(model.download_bytes(), 39_453_921_216 + 15_728_618_464);
+    assert_eq!(model.files.len(), 2);
+    assert!(model.files[0].path.ends_with("MXFP4_MOE-00001-of-00002.gguf"));
+    assert!(model.files[1].path.ends_with("MXFP4_MOE-00002-of-00002.gguf"));
+    assert!(model.vision.is_none());
+    assert!(model.notice.as_deref().unwrap().contains("LICENSE.md"));
+    let levels = &model.agent.as_ref().unwrap().reasoning;
+    assert_eq!(levels["none"]["reasoning_effort"], "low");
+    assert_eq!(levels["medium"]["reasoning_effort"], "high");
+    assert_eq!(levels["max"]["reasoning_effort"], "max");
+}
+
+#[test]
 fn glimmer_pins_a_target_drafter_and_optional_vision_with_a_usage_notice() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/components/base/framework/ml/catalog.json");
     let catalog = Catalog::parse(&std::fs::read_to_string(path).unwrap(), "framework").unwrap();
-    let m = catalog.get("muse-glimmer-1.5-30b-int4").expect("Glimmer");
-    assert_eq!(m.download_bytes(), 15_686_273_440 + 1_883_980_192);
-    assert_eq!(m.files.len(), 2);
-    assert!(m.files[1].path.starts_with("dflash-"));
-    assert!(m.vision.as_ref().unwrap().path.starts_with("mmproj-"));
-    assert!(m.notice.as_deref().unwrap().contains("USAGE_POLICY.md"));
-    let levels = &m.agent.as_ref().unwrap().reasoning;
-    assert_eq!(levels["none"]["reasoning_effort"], "low");
-    assert_eq!(levels["medium"]["reasoning_effort"], "medium");
-    assert_eq!(levels["max"]["reasoning_effort"], "xhigh");
-    assert_eq!(m.settings["drafts"], 15);
-    assert_eq!(m.settings["kv_cache"], "auto");
+    for (id, target, draft, vision, bytes) in [
+        (
+            "muse-glimmer-1.5-30b-int4",
+            "INT4-Q4_K",
+            "INT4-Q4_K",
+            "INT4",
+            15_686_273_440 + 1_883_980_192,
+        ),
+        (
+            "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs",
+            "GSQ-RCO-IQ3_XXS",
+            "Q4_K",
+            "BF16",
+            12_627_774_976 + 1_645_665_280,
+        ),
+    ] {
+        let m = catalog.get(id).expect("Glimmer");
+        assert_eq!(m.comparison_group.as_deref(), Some("muse-glimmer-1.5-30b"));
+        assert_eq!(m.download_bytes(), bytes);
+        assert_eq!(m.files.len(), 2);
+        assert_eq!(m.files[0].path, format!("Muse-Glimmer-1.5-30B-{target}.gguf"));
+        assert_eq!(m.files[1].path, format!("dflash-Muse-Glimmer-1.5-30B-{draft}.gguf"));
+        assert_eq!(
+            m.vision.as_ref().unwrap().path,
+            format!("mmproj-Muse-Glimmer-1.5-30B-{vision}.gguf")
+        );
+        assert!(m.notice.as_deref().unwrap().contains("USAGE_POLICY.md"));
+        let levels = &m.agent.as_ref().unwrap().reasoning;
+        assert_eq!(levels["none"]["reasoning_effort"], "low");
+        assert_eq!(levels["medium"]["reasoning_effort"], "medium");
+        assert_eq!(levels["max"]["reasoning_effort"], "xhigh");
+        assert_eq!(m.settings["drafts"], 15);
+        assert_eq!(m.settings["kv_cache"], "auto");
+    }
 }

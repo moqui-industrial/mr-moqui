@@ -341,6 +341,8 @@ page's `moqui-config` JSON. The session sends it as `X-CSRF-Token`.
 **Logins.** `login(user, password)`, on `http` or any session, posts `/rest/login`, the API login, which needs no
 session token, and returns that response. The password is `moqui` when left out. It throws when the login fails
 (`login of no.such.user failed: HTTP 401: ...`) or needs a second factor (`login of <user> needs a second factor`).
+In the `deployment` profile a request to `/rest/login` or `/Login/...` that the server's limit refuses (429) waits as long
+as its `Retry-After` says, up to 90 seconds, and is sent once more; `waitLimit: false` in its options leaves the 429.
 `logout()` gets `/rest/logout`. `formLogin(user, password, { returnTo, headers })` gets `/Login` for its cookie, then posts `/Login/login` with
 redirects off and returns that response, for the redirect proofs.
 
@@ -383,7 +385,7 @@ http.raw("GET /js/../../Login.xml HTTP/1.1\r\nHost: localhost\r\nConnection: clo
 
 ### WebSocket
 
-`ws.connect(path, { session, headers, origin, timeout })` opens a socket with the session's cookies (`http` by default)
+`ws.connect(path, { session, headers, origin, timeout })` opens a socket to the server, or to the server of a full URL (`http://host/notws`), with the session's cookies (`http` by default)
 and returns `{ status, headers, open, send(text), receive({ timeout }), close() }`. `headers` are the handshake
 response's, by lower-case name. A refused handshake does not throw: `open` is false and `status` is the HTTP answer,
 such as 401 or 403, because the security proofs check refusals. `receive` returns the next text frame, or null on
@@ -433,7 +435,7 @@ throws on each call.
 
 ### Browser
 
-`browser.newPage({ user, password, viewport: { width, height }, colorScheme, reducedMotion, javaScript, timeout, problems })`
+`browser.newPage({ user, password, viewport: { width, height }, colorScheme, reducedMotion, javaScript, timeout, problems, settleAfterAction })`
 opens a page in a browser context of its own, so each page has its own cookies. With `user` it signs in through the form
 at `/Login` (`password` is `moqui` by default) and fails when the page stays there. That is done once a spec for each
 user and password: later pages of the user are given the cookies of that sign-in, so they share its server session, and
@@ -503,6 +505,12 @@ visible element with the text. `getByLabel` finds the control of a matching `lab
 `moqui.webrootVue`, no `.q-loading-bar--visible` or `.q-inner-loading`, and no `fetch` or `XMLHttpRequest` in flight (a
 counter is injected into each new document). A page that is not the Moqui client settles when it is loaded and has no
 request in flight. `goto` and the actions settle within the page's timeout and go on when it ends; `settle()` throws.
+
+An offline fixture that knows exactly when each input has taken effect can use
+`browser.newPage({ settleAfterAction: false })`. Locator actions and key presses then return without the automatic
+idle wait. They still send browser input, check for page problems and, for locators, wait for an actionable element.
+Wait for the relevant result before continuing, for example with `page.waitFor(() => !document.querySelector(".q-menu"))`
+after Escape. Navigation and explicit `page.settle()` still wait for idle. The default is `true`.
 
 **Page problems** are:
 

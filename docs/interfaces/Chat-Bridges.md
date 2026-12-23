@@ -37,7 +37,13 @@ with a `ChatExternalUser`). Exactly one identity is set, unique within its kind.
   way; nothing on the bridge changes.
 - Agents stay local service-user actors. An external actor's message reaches a room's agents only when the room's
   `agentsReadExternal` is Y. The framework's own agents (`AgentServices.handle#ChatMessage`) never run for one: a run is
-  always its local sender's, and they do not act in a room an external actor is in.
+  always its local sender's, and they do not act in a room with people from outside.
+- **A room has people from outside** (`ChatServices.find#OutsideRooms`, the one rule agents keep out by) when an outside
+  user or an external actor is a member, and from the moment it is linked to a room, group or conversation of another
+  network (`ChatRoomBridge` with no `thruDate`), whichever way the link goes and before anyone there writes: they get what
+  is said meanwhile. Every connector's link counts, also a person's own bridge (SMS, SIM, iMessage, GroupMe, JMP), as no
+  bridge marks a conversation that holds only its owner. Two links do not count by themselves, only by their members: one
+  member's own (`memberChatActorId`: a text member, a radio that follows the room) and a federated room's own address.
 
 ## The adapter contract
 
@@ -152,9 +158,14 @@ contract:
 3. **Each item on its own**, in order, in a transaction of its own (`process#InboundItem`): a malformed item is rejected
    by its `itemId` (`malformed`, `attachmentsUnsupported`, `noMapping`, `notInbound`, `notMember`, `archived`, `notOwn`)
    and the others go on. An item's `mentions` may be `['@room']` only (GroupMe's `@all`): the text's first `@all` or
-   `@everyone` becomes the room's mention. A message's files come as `media` (up to 10 addresses): each is fetched by the adapter in the
-   item's transaction (`store#BridgeMedia`, a safe content type, no uploader) and sent with the message; one that cannot
-   be fetched is named in the message's text and the rest go on; a SIM bridge's are `sim:upload/<id>` alone, the
+   `@everyone` becomes the room's mention. A message's files come as `media` (up to 10 addresses): each is fetched by the adapter before the
+   item's transaction (`store#BridgeMedia`, a safe content type, no uploader) and sent with the message, all of them
+   within 30 seconds and 50 MiB (a fetch under way ends by its adapter's own timeout) and a batch's within a minute; one
+   that is not fetched is named in the message's text and the rest go on. An item with `filesLater` (its sender named the
+   files' server: XMPP federation's) is answered `waiting` (`files`), and up to 4 threads a node of their own fetch such
+   files (`chat_bridge_files.rs`), one message of a sender's domain at a time, 60 seconds for a message's and 5 minutes
+   for a batch's, then post it. At most 50 messages of a domain and 1,000 in all wait; past that a message is posted at
+   once without its files, named in its text; a SIM bridge's are `sim:upload/<id>` alone, the
    files its phone posted, which its adapter reads from the server's store. An `attachments` list is still refused. A
    message with `backfill` true (an old one the bridge brings in: a SIM import, a text the phone held) keeps its
    `originDate` as its `sentDate`, does not become the room's last message when it is older than that, and notifies

@@ -1381,6 +1381,19 @@ printf 'suite(["Walk"], { server: { components: ["app-x"] } })\n' >"$R/runtime/c
 : >"$R/runtime/components/addon/app-y/test/client/Page.spec.js"
 printf '// No server: offline\nsuite(["Page"])\n' >"$R/runtime/components/addon/app-y/test/client/suite.js"
 : >"$R/runtime/components/base/fw-x/test/Fw.spec.js"
+# The database workers share the machine with the workspace tests only in a parallel run.
+mkdir -p "$FIX/cpus"
+printf '#!/bin/sh\necho "$CPU_COUNT"\n' >"$FIX/cpus/nproc"
+chmod +x "$FIX/cpus/nproc"
+framework_workers() {
+    : >"$CALLS"
+    env PATH="$FIX/cpus:$PATH" CPU_COUNT="$1" MOQUI_TEST_SPEED=1 MOQ_TEST_PARALLEL=1 MOQ_TEST_WORKERS="${2:-}" \
+        "$M" test-framework --release --nobuild || return 1
+    cat "$CALLS"
+}
+check "parallel framework leaves room on eight CPUs" 0 'stub: test .*fw-x .*--workers 2' -- framework_workers 8
+check "parallel framework keeps four workers on a larger machine" 0 'stub: test .*fw-x .*--workers 4' -- framework_workers 12
+check "parallel framework honors the worker override" 0 'stub: test .*fw-x .*--workers 3' -- framework_workers 8 3
 check "test-apps without a shared build can use an installed release" 0 'moq test --release --nobuild -- app-x' -- dry "$M" test-apps
 check "build a shared test server for the app checks" 0 'passed  workspace build' -- \
     env MOQ_TEST_DB_LOG="$FIX/db-framework" MOQUI_TEST_SPEED=1 MOQ_TEST_PARALLEL=0 "$M" test-framework
@@ -1407,6 +1420,10 @@ printf 'suite(["V3Web"], { server: { components: ["fw-x"] } })\n' >"$R/runtime/c
 : >"$R/runtime/components/addon/app-y/test/proofs/V8Access.spec.js"
 printf 'suite(["V8Access"], { server: { components: ["app-y"] } })\n' >"$R/runtime/components/addon/app-y/test/proofs/suite.js"
 check "test-framework serves the framework proofs" 0 'moq test-client --debug --nobuild -- --serve --proofs fw-x$' -- dry "$M" test-framework
+: >"$R/runtime/components/base/fw-x/test/client/Walk.spec.js"
+printf 'suite(["Walk"], { server: { components: ["fw-x"] } })\n' >"$R/runtime/components/base/fw-x/test/client/suite.js"
+check "test-framework schedules served browsers before offline browsers" 0 '--serve --proofs fw-x .*--serve fw-x .*webroot --offline' -- \
+    sh -c "MOQ_DRY_RUN=1 '$M' test-framework 2>&1 | grep 'moq test-client ' | tr '\\n' ' '"
 check "test-apps serves the app proofs" 0 'moq test-client --debug --nobuild -- --serve --proofs app-y$' -- dry "$M" test-apps
 lacks "test-apps runs no server spec of a component with only proofs" 'moq test --debug --nobuild -- .*app-y' -- dry "$M" test-apps
 lacks "accept runs no proof" '--proofs' -- dry "$M" accept
@@ -1603,6 +1620,20 @@ EOF
     check "component-get nested set" 0 'Getting comp-c' -- "$M" component-get outer
     rm -rf "$R/runtime/components/addon/comp-b"
     check "component-depends" 0 'comp-a depends on comp-b' -- "$M" component-depends
+    # a release's components: each clone, and what it depends on, at the tag and not its branch's head (SEC-SUP-202)
+    for name in comp-a comp-b; do
+        git -C "$FIX/src/$name" tag v7 && git -C "$FIX/src/$name" push -q "$FIX/repos/$name.git" v7
+        (cd "$FIX/src/$name" && git commit -q --allow-empty -m "after the release" && git push -q "$FIX/repos/$name.git" master)
+    done
+    mv "$R/runtime/components/addon" "$FIX/addon-kept" && mkdir "$R/runtime/components/addon"
+    check "component-get --tag" 0 'Getting comp-b .* at v7 ' -- "$M" component-get --tag refs/tags/v7 comp-a
+    for name in comp-a comp-b; do
+        check "$name is at the tag" 0 '^v7$' -- git -C "$R/runtime/components/addon/$name" describe --tags --exact-match HEAD
+    done
+    check "component-get --tag with no such tag" 1 'git clone of comp-c failed' -- "$M" component-get --tag v7 comp-c
+    check "component-get --tag needs one" 1 'needs a tag' -- "$M" component-get --tag "" comp-a
+    check "component-get --tag is git's" 1 'takes no -t current' -- "$M" component-get --tag v7 -t current comp-e
+    rm -rf "$R/runtime/components/addon" && mv "$FIX/addon-kept" "$R/runtime/components/addon"
     check "component-get bad type" 1 'not git, current' -- "$M" component-get -t svn comp-a
     check "a depends-on names a fork by its component name" 0 'Getting mr-comp-d' -- "$M" component-get comp-e
     check "the fork goes in its own directory" 0 '' -- test -f "$R/runtime/components/addon/mr-comp-d/component.xml"
@@ -2000,9 +2031,11 @@ if have zip && have unzip && have tar && have gzip; then
     : >"$R/runtime/components/base/fw-z/test/acceptance/Walk.spec.js"
     : >"$R/runtime/components/base/fw-z/service/z/test/Keep.xml"
     mkdir -p "$R/runtime/components/base/fw-z/plan" "$R/runtime/components/base/fw-z/plans" \
+        "$R/runtime/components/base/fw-z/hemp" \
         "$R/runtime/components/base/fw-z/screen/plan"
     : >"$R/runtime/components/base/fw-z/plan/design.md"
     : >"$R/runtime/components/base/fw-z/plans/Next.md"
+    : >"$R/runtime/components/base/fw-z/hemp/actors.xml"
     : >"$R/runtime/components/base/fw-z/screen/plan/Keep.xml"
     : >"$R/runtime/components/test/tc/component.xml"
     : >"$R/runtime/components/dev/dv/component.xml"
@@ -2050,7 +2083,7 @@ if have zip && have unzip && have tar && have gzip; then
         check "$kind keeps a deeper plan directory" 0 '' -- grep -qF " $top/components/base/fw-z/screen/plan/Keep.xml" <<<"$list"
         check "$kind keeps a deeper target directory" 0 '' -- grep -qF " $top/components/base/fw-z/src/target/Keep.rs" <<<"$list"
         for unwanted in "$top/runtime" "$top/log" "$top/tmp" "$top/save" "$top/install" db/install \
-            cert/dev-ca/signer opensearch/logs/. '\.git/' '\.moq-archive' fw-z/test/ fw-z/plan/ fw-z/plans/ components/test/ components/dev/ \
+            cert/dev-ca/signer opensearch/logs/. '\.git/' '\.moq-archive' fw-z/test/ fw-z/plan/ fw-z/plans/ fw-z/hemp/ components/test/ components/dev/ \
             fw-z/target/ __pycache__ 'Edit\.xml~' fw-z/moqui-gpl-helper db/seal.json; do
             lacks "$kind leaves out $unwanted" "$unwanted" -- printf '%s\n' "$list"
         done
@@ -2078,7 +2111,7 @@ if have zip && have unzip && have tar && have gzip; then
         check "$kind readme" 0 'keep this archive private' -- cat "$O/x/$top/README.txt"
         check "$kind readme has the steps of a first start, with no database in it" 0 'initial_admin_enabled=true' -- \
             cat "$O/x/$top/README.txt"
-        check "$kind readme says the tests are left out" 0 'each component.s test/, plan/ and plans/' -- \
+        check "$kind readme says the tests are left out" 0 'each component.s test/, plan/, plans/' -- \
             cat "$O/x/$top/README.txt"
         check "$kind readme says the seal is left out" 0 'the seal \(db/seal.json: no database goes in with it\)' -- \
             cat "$O/x/$top/README.txt"
@@ -2208,6 +2241,7 @@ if have zip && have unzip && have tar && have gzip; then
     check "archive --with-tests keeps the test set" 0 ' tested/components/test/tc/component.xml' -- unzip -l "$O/tested.zip"
     check "archive --with-tests keeps plan/" 0 ' tested/components/base/fw-z/plan/design.md' -- unzip -l "$O/tested.zip"
     check "archive --with-tests keeps plans/" 0 ' tested/components/base/fw-z/plans/Next.md' -- unzip -l "$O/tested.zip"
+    check "archive --with-tests keeps hemp/" 0 ' tested/components/base/fw-z/hemp/actors.xml' -- unzip -l "$O/tested.zip"
     lacks "archive --with-tests still leaves out the dev set" 'components/dev/' -- unzip -l "$O/tested.zip"
     check "archive --with-dev keeps the dev set" 0 ' withdev/components/dev/dv/component.xml' -- \
         sh -c "'$M' archive --with-dev '$O/withdev.zip' && unzip -l '$O/withdev.zip'"
@@ -2373,13 +2407,77 @@ check "nasm.sh dry run prints the pinned download" 0 '^\+ curl -fsSL -o nasm-[0-
     win_tool MOQ_DRY_RUN=1 "$BASH" "$R/scripts/nasm.sh" ensure
 lacks "a dry run prints no directory" '^/' -- win_tool MOQ_DRY_RUN=1 "$BASH" "$R/scripts/cmake.sh" ensure
 
+# ========== release-archives: the check and the signature ==========
+
+A=$FIX/archives
+mkdir -p "$A" "$R/docs"
+for name in mr-moqui-9.9.9-source.tar.gz mr-moqui-9.9.9-linux-x86_64.tar.gz moqui-ml-helper-9.9.9-linux-x86_64-vulkan.tar.gz \
+    mr-moqui-desktop_9.9.9_amd64.deb mr-moqui-mobile-9.9.9-android.apk mr-moqui-9.9.9-macos-aarch64.tar.gz \
+    mr-moqui-desktop-9.9.9-macos-aarch64.dmg; do
+    echo "$name" >"$A/$name"
+    (cd "$A" && { sha256sum "$name" 2>/dev/null || shasum -a 256 "$name"; } >"$name.sha256")
+done
+echo notes >"$A/DOWNLOADS.md"
+rel999() { "$M" release-archives --version 9.9.9 "$@"; }
+check "release-archives --check says a release is unsigned" 0 'unsigned  SHA256SUMS' -- rel999 --check "$A"
+if have ssh-keygen; then
+    ssh-keygen -q -t ed25519 -N '' -C release -f "$FIX/release-key"
+    ssh-keygen -q -t ed25519 -N '' -C other -f "$FIX/other-key"
+    check "release-archives --sign needs the public key in docs" 1 'docs/release-signers has no public key' -- \
+        rel999 --sign "$FIX/release-key" --dir "$A"
+    check "and leaves no signature" 1 '' -- test -e "$A/SHA256SUMS.sig"
+    printf '# the release key\nmr-moqui namespaces="mr-moqui-release" %s\n' "$(cat "$FIX/release-key.pub")" >"$R/docs/release-signers"
+    check "release-archives --sign refuses another key" 1 'the signature does not verify' -- rel999 --sign "$FIX/other-key" --dir "$A"
+    check "release-archives --sign" 0 'Signed: ' -- rel999 --sign "$FIX/release-key" --dir "$A"
+    check "the sums name every file" 0 '^7$' -- sh -c "wc -l <'$A/SHA256SUMS' | tr -d ' '"
+    check "release-archives --check takes the signature" 0 'signed    SHA256SUMS' -- rel999 --check "$A"
+    # a file replaced with its own .sha256 beside it: only the signed list tells
+    echo tampered >"$A/mr-moqui-mobile-9.9.9-android.apk"
+    (cd "$A" && { sha256sum mr-moqui-mobile-9.9.9-android.apk 2>/dev/null || shasum -a 256 mr-moqui-mobile-9.9.9-android.apk; } \
+        >mr-moqui-mobile-9.9.9-android.apk.sha256)
+    check "a replaced file is not in the signed sums" 1 'signed without mr-moqui-mobile-9.9.9-android.apk' -- rel999 --check "$A"
+    cat "$A"/*.sha256 >"$A/SHA256SUMS"
+    check "nor may the sums change after they are signed" 1 'mismatch  SHA256SUMS.sig' -- rel999 --check "$A"
+    rm -f "$A/mr-moqui-mobile-9.9.9-android.apk"
+    check "release-archives --sign wants every file" 1 'not signed' -- rel999 --sign "$FIX/release-key" --dir "$A"
+    rm -f "$R/docs/release-signers"
+else
+    skipped="$skipped release-sign"
+fi
+# SEC-SUP-201: an add-on unpacked from a zip, or a GPL helper that is not there, has no tag to be at
+case $(uname -s)-$(uname -m) in
+    Linux-x86_64 | Darwin-arm64)
+        if have git; then
+            mkdir -p "$R/runtime/components/addon/zipped"
+            echo '<component name="zipped"/>' >"$R/runtime/components/addon/zipped/component.xml"
+            echo '<addons><component name="zipped" group="g" version="9.9.9"/></addons>' >"$R/addons.xml"
+            # the fixture's own files are no change of the release's
+            echo '*' >>"$R/.git/info/exclude"
+            git -C "$R" commit -q --allow-empty -am release && git -C "$R" tag v9.9.9
+            check "release-archives takes no add-on without git" 1 'addon/zipped is no git clone' -- rel999 --dir "$FIX/made"
+            (cd "$R/runtime/components/addon/zipped" && git init -q && git add . && git commit -qm init && git tag v9.9.9)
+            rm -rf "$R/helpers"
+            check "nor a GPL helper that is not cloned" 1 'helpers/mr-gpl-helper is no git clone' -- rel999 --dir "$FIX/made"
+            rm -rf "$R/addons.xml" "$R/runtime/components/addon/zipped"
+        fi
+        ;;
+esac
+
 # The deploy files (SEC-OUT-13): the unit leaves only the runtime and its components writable and keeps the binary and
 # the conf read-only in it; the image gives the moqui user neither the binary, the conf nor the runtime directory.
 unit=$SRC/systemd/moqui.service
 check "unit ProtectSystem strict" 0 '' -- grep -qx 'ProtectSystem=strict' "$unit"
 check "unit writes the runtime and its components" 0 '' -- grep -qx 'ReadWritePaths=/opt/moqui /opt/moqui/components' "$unit"
-check "unit keeps the binary and the conf read-only" 0 '' -- \
-    grep -qx 'ReadOnlyPaths=/opt/moqui/moqui -/opt/moqui/MoquiConf.xml -/opt/moqui/conf' "$unit"
+check "unit keeps the binary, its helpers and the conf read-only" 0 '' -- \
+    grep -qx 'ReadOnlyPaths=/opt/moqui/moqui -/opt/moqui/moqui-ml-helper -/opt/moqui/moqui-gpl-helper -/opt/moqui/MoquiConf.xml -/opt/moqui/conf' "$unit"
+# SEC-OUT-203: the browser worker's socket is plain ws, so its unit does not publish it on every address
+check "the browser worker is published on this machine alone" 0 '^PublishPort=127\.0\.0\.1:9480:9480$' -- \
+    grep '^PublishPort=' "$SRC/podman/quadlet/moqui-browser-worker.container"
+# SEC-SUP-202: a pipeline names the components it gets (with no names a clean checkout has no list to take), and the
+# release's are at its tag
+lacks "ci.xml names the components it gets" 'component-get"' -- cat "$SRC/ci.xml"
+check "the release pipeline's components are at its tag" 0 '^1$' -- \
+    sh -c "sed -n '/pipeline name=\"release\"/,/<\/pipeline>/p' '$SRC/ci.xml' | grep -c 'component-get --tag .*MOQUI_CI_REF.* apps mr-l10n'"
 check "image runtime directory root's and sticky" 0 '' -- \
     sh -c "grep -q 'chown root:moqui /opt/moqui ' '$SRC/podman/Containerfile' && grep -q 'chmod 1775 /opt/moqui\$' '$SRC/podman/Containerfile'"
 lacks "image gives moqui no binary or runtime directory" 'chown (-R )?moqui:moqui /opt/moqui( |$)|chown .*moqui:moqui .*/opt/moqui/moqui' -- \

@@ -70,7 +70,7 @@ On the server:
    unzip mr-moqui-20261029.zip
    sudo install -d -o moqui -g moqui /opt/moqui
    sudo cp -a mr-moqui-20261029/. /opt/moqui/ && sudo chown -R moqui:moqui /opt/moqui
-   sudo chown -R root:root /opt/moqui/moqui /opt/moqui/MoquiConf.xml /opt/moqui/conf   # read-only to the server
+   sudo chown -R root:root /opt/moqui/moqui* /opt/moqui/MoquiConf.xml /opt/moqui/conf   # read-only to the server
    ```
 
    The embedded Postgres loads `libgssapi_krb5.so.2` and libxml2, which a minimal system may lack: on Debian and Ubuntu,
@@ -320,8 +320,8 @@ built (`./moq build --embed <level>`, [Embedded runtime and programs](Build-Test
 | Level | What is built in |
 | --- | --- |
 | `framework` (the default) | The framework and tools components less their `test/`, a webroot stub listed in `crates/moqui-embedded/webroot-files.txt` (the REST, login, error and html `/apps` screens, the html render mode's style sheet and scripts with Tom Select and SortableJS; no fonts, icons, `/qapps` or web client libraries), and the runtime's `conf/` with every example and starter conf |
-| `production` | The framework level with the whole webroot (the web client) and every other component of the base and add-on sets, each less its top-level `test/`, `plan/` and `plans/`: the file set of `./moq archive` |
-| `all` | The production level with each component's `test/`, `plan/` and `plans/`, and the dev and test sets: `./moq archive --with-tests --with-dev` |
+| `production` | The framework level with the whole webroot (the web client) and every other component of the base and add-on sets, each less its top-level `test/`, `plan/`, `plans/` and `hemp/`: the file set of `./moq archive` |
+| `all` | The production level with each component's `test/`, `plan/`, `plans/` and `hemp/`, and the dev and test sets: `./moq archive --with-tests --with-dev` |
 
 Neither the binary nor `./moq archive` takes the names `crates/moqui-embedded/archive-excludes.txt` lists (`.git`, a
 component crate's `target/`, `__pycache__`, editor backups); the binary also leaves out dot files. It uses the copy
@@ -615,9 +615,9 @@ while the server runs, and a new `listen-port`, `listen-host`, `protocol` (smtp 
 (`starttls`, `tls-cert-file` and `tls-key-file`, or the `runtime/cert` one found by `hostname`) binds it again, new port
 first. Turned off or moved, it takes no new connection at once and tells its open sessions `421` 5 seconds later (at
 once with "end connections now"). The rest of `smtp-server` (`allowed-addresses`, `hostname`, `internet`,
-`authserv-id`, the limits and timeouts, `proxy-protocol`, `plus-separator`, `spam-headers`, `chunking`, `dsn` and the
+`authserv-id`, the limits and timeouts, `proxy-protocol`, `proxy-addresses`, `plus-separator`, `spam-headers`, `chunking`, `dsn` and the
 internet mode's limits and Rspamd URL) applies to the next session; a session keeps the settings it started with. On but
-missing what it needs (no `allowed-addresses` outside internet mode, a `protocol` that is neither, `require-tls` without
+missing what it needs (no `allowed-addresses` outside internet mode, `proxy-protocol` with no proxy named, a `protocol` that is neither, `require-tls` without
 `starttls`) it is a Failed row naming it, and a front node never runs it. A STARTTLS certificate that does not load
 keeps the bind that runs, whose row says so, and `require-tls` is not in force on a bind that offers no STARTTLS. A new
 bind that could take the old one's place only after it closed (the same port) and then failed is not tried again by the
@@ -1070,7 +1070,7 @@ While the only accounts are the seeded ones nobody logs in as (`_NA_` and the ag
 `user-facade/login@initial-admin-enabled` is `true`, the login page shows **Create Initial Admin Account**
 ([the first administrator](#the-first-administrator)). Once any person has an account, the form is gone and the
 service refuses the call. A request from the server's own machine (a loopback peer, straight to the listener, with no
-proxy's forwarding header) creates it as is; from any other address the form asks for the one-time setup secret the
+proxy's forwarding header) creates it as is; from any other address, or through an edge node, the form asks for the one-time setup secret the
 server writes to its startup log while no account exists, and a restart makes a new one. On a machine other people
 sign in to, `user-facade/login@initial-admin-local` `in-process` makes only a request of the server's own process this
 machine's (the Desktop app's node sets it), and a starter that hands the secret to its own client sets it as
@@ -1612,7 +1612,10 @@ The server terminates HTTPS itself, so a proxy is optional. A proxy or load bala
   address with `trusted-proxies` empty is listed under Needs attention.
 - `webapp-list/webapp[webroot]@trusted-proxies` lists the proxies' address ranges (`10.0.0.0/8`, `fd00::/8`, or single addresses). Only
   those peers are believed for `X-Forwarded-Proto` and the client address header. The client address is then the
-  rightmost address that is not a trusted proxy.
+  rightmost address that is not a trusted proxy, whether a proxy replaces the header, extends its line or adds a line of
+  its own (several lines are one list in their order). When there is no address at that place (`unknown`, say, or text
+  that is not ASCII), the request counts as the client `0.0.0.0`, never as the proxy or this machine: all such requests
+  share one client's limits, and the log says so at most once a minute.
 - `webapp-list/webapp[webroot]@client-ip-header` names the header: `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP` or
   `CloudFront-Viewer-Address`.
 - Each trusted proxy must set or replace `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Port` (or append its
@@ -1622,6 +1625,10 @@ The server terminates HTTPS itself, so a proxy is optional. A proxy or load bala
   untouched lets the client choose the scheme or host its request counts as (SEC-WEB-91).
 - Setting `webapp-list/webapp[webroot]@trusted-proxies` also turns on the per-client web protection: rate limits, connection limits and
   bans by client address. Without a proxy, `moqui_conf__webapp_list__webapp__WEBROOT__web_protection__enabled=true` turns it on.
+  A production server that takes HTTPS or HTTP from the network with neither set says so at its start and under Needs
+  attention; `false` written there is a decision (a load balancer that limits, say) and is not nagged about. Before
+  turning it on, check on System › Security › Web Protection that the server sees each client's own address: a rootless
+  container's port forwarding, or a proxy not named here, shows it one address for everyone, who then share one limit.
 - A `rate-limit` or a client, path or user-agent rule with `host="shop.example.com"` (or `*.example.com`) applies only
   to that site, on top of the rules without `host`, so one site can be stricter than the others.
 - A ban is shared with the other cluster members and up the edge link: a ban a local node starts (a sign-in that
@@ -2045,7 +2052,7 @@ organization's) keeps its old rule ids and holds on every rule; reset or edit it
    ```sh
    sudo rm -rf /opt/moqui/moqui /opt/moqui/components
    sudo cp -a mr-moqui-20261105/. /opt/moqui/ && sudo chown -R moqui:moqui /opt/moqui
-   sudo chown -R root:root /opt/moqui/moqui /opt/moqui/MoquiConf.xml /opt/moqui/conf
+   sudo chown -R root:root /opt/moqui/moqui* /opt/moqui/MoquiConf.xml /opt/moqui/conf
    ```
 
    `db/`, `.env`, `cert/` and `log/` are not in the archive, so they stay. `MoquiConf.xml` is replaced, which is why

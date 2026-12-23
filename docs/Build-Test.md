@@ -1312,10 +1312,14 @@ from the source archive or a clone. `./moq release-archives` makes them on the m
 
 Beside them: `<file>.sha256` for each, `SHA256SUMS`, and `DOWNLOADS.md`, which is [Downloads](Downloads.md) with the
 version and the commit. Copy the Mac's files beside the Linux ones and run `./moq release-archives --check <dir>`, which
-names a file that is missing or does not match its sum.
+names a file that is missing or does not match its sum. Then `./moq release-archives --sign <key> --dir <dir>` checks
+them again, writes `SHA256SUMS` of them all and signs it with the release's SSH key (`ssh-keygen -Y sign`) as
+`SHA256SUMS.sig`; from then on `--check` verifies the signature too. The public key is in
+[`release-signers`](release-signers), and what a user does with it in
+[Downloads](Downloads.md#check-what-you-downloaded).
 
-- **Ready.** Each repository of the release (mr-moqui and the add-ons `addons.xml` names, which must be checked out)
-  is clean and at its tag `v<version>`; `--untagged` makes a rehearsal, with those as warnings and `DOWNLOADS.md`
+- **Ready.** Each repository of the release (mr-moqui, the add-ons `addons.xml` names and `helpers/mr-gpl-helper`, all
+  git clones: an unpacked zip has no tag to be checked by) is clean and at its tag `v<version>`; `--untagged` makes a rehearsal, with those as warnings and `DOWNLOADS.md`
   marked. `--skip source,server,desktop,android` leaves parts out.
 - **The Linux binaries** are built in the build image, `localhost/moqui-build` (`podman/build.sh --build-image
   --desktop`, which adds GTK 4's headers, patchelf and the Tauri CLI), through `podman/build.sh --run-in-build-image`:
@@ -1379,7 +1383,9 @@ Each regression command saves its latest summary under `target/` as `test-framew
 `test-apps-times.txt` or `test-all-times.txt`. Step times include any build the step runs and can overlap.
 The speed baseline runs alone before the tests. It selects just the host's `it` target with the workspace's
 features so Cargo reuses that executable. On machines with at least eight logical CPUs the Rust tests then
-run alongside the component tests. With a shared build, the shell checks overlap the server specs before
+run alongside the component tests. When the suites overlap on eight or fewer logical CPUs, the framework
+server specs use two database workers to leave room for the other suite. Otherwise they use four.
+Set `MOQ_TEST_WORKERS` to choose the count explicitly. With a shared build, the shell checks overlap the server specs before
 the Rust tests start, to reduce competition between database workers. With a separate package build the
 shell checks run before the component tests. Component output goes to the log named at the start and prints
 after both groups finish. Set `MOQ_TEST_PARALLEL=0` to run in sequence on a machine short of memory, or `1`

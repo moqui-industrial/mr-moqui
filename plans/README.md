@@ -31,6 +31,10 @@ component's `plan/` folder a space of its own ([Folder spaces](../docs/data/Revi
   access, one answer to one question, what the framework settles before 0.1.0, consolidations, and built capabilities no
   app uses. The evidence is in [big-reviews1/](big-reviews1/). Decided 2026-12-16, all for 0.1.0 and before
   [Security-Review2](Security-Review2.md).
+- [Security-Review2.md](Security-Review2.md) is the last security review before 0.1.0, under way: its scripted runs are done and
+  their findings fixed (2026-12-22); the reading units are next.
+- [HEMP-Code-Findings.md](HEMP-Code-Findings.md) lists the code faults, open decisions and outdated texts of Mantle, Marble,
+  BOSS and PASS found by reading while their HEMP sets were written (2026-12-22); none is fixed or run yet.
 
 **UI review plans**
 
@@ -87,7 +91,7 @@ results. The [shared review protocol](ui-review-shared-gallery.md#common-review-
 
 **Dev tools**
 - [Dev-HEMP.md](Dev-HEMP.md): Dev AIDE structured by HEMP (design of 2026-11-18, reviewed for implementation
-  2026-12-05; P0 to P7 built 2026-12-05): the book's terms, the menu by its process (Requirements,
+  2026-12-05; P0 to P7 built 2026-12-05; HEMP sets written for Dev AIDE and the framework's components 2026-12-22): the book's terms, the menu by its process (Requirements,
   Existing System, User Interface Design, Technical Design, Implementation, Review), HEMP artifacts as XML files in a
   component's `hemp/` directory and in the artifact index, Coarchy's process story, actor, value and gap and overlap
   screens adapted, an overview of a site drawn as the HEMP artifact diagram with an item's trace in the Artifact
@@ -138,6 +142,7 @@ results. The [shared review protocol](ui-review-shared-gallery.md#common-review-
   2026-12-10) is archived, with the engine in a CPU helper and optional candle CUDA and Burn Vulkan ones (Burn since
   removed), the 1.7B speech models as the GPU default, GPU memory in admission, a cheaper end of a live turn and the
   gateway's cache key; what is after it is in [Future-Plans](Future-Plans.md#machine-learning).
+- [Mistral 5 Nano on the built-in engine](NemoChonk.md#where-to-resume) covers the Vulkan and CPU split, matched llama.cpp benchmarks, MTP and seeded Assist comparisons.
 - [Qwen4-Local.md](Qwen4-Local.md): Qwen4-35B-A3B on the built-in engine, on CUDA and the CPU (built; next steps in its §6), and
   [Qwen4-Metal.md](Qwen4-Metal.md): the same on a 32 GB Mac's GPU (built 2026-12-12; what is open at its end).
 - The built-in ML engine is built: [Machine-Learning](archive/Machine-Learning.md) (M0b to M11, 2026-12-05 to

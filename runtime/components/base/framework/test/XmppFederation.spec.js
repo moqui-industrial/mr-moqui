@@ -166,6 +166,32 @@ feature("subscriptions follow RFC 6121: presence in only once subscribed, a prob
     }
 })
 
+feature("a request is no contact until the user accepts it: declined it leaves nothing, accepted its sender may write", {
+    when() {
+        const jid = "asker@remote.test"
+        const asked = presence(jid, "subscribe")
+        const pending = item(jid)
+        const before = from(jid, {id: "q1", body: "hello"})
+        as(A, "note#RosterSubscription", {jid, type: "unsubscribed"})
+        const declined = item(jid)
+        presence(jid, "subscribe")
+        as(A, "note#RosterSubscription", {jid, type: "subscribed"})
+        const accepted = from(jid, {id: "q2", body: "hello"})
+        presence("added@remote.test", "subscribe")
+        as(A, "store#RosterItem", {jid: "added@remote.test", name: "Added"})
+        const added = from("added@remote.test", {id: "q3", body: "hello"})
+        return {asked, pending, before, declined, accepted, added}
+    },
+    then({asked, pending, before, declined, accepted, added}) {
+        asked.outcome == "route"
+        pending.requestOnly == "Y"
+        before.reasonCode == "notContact"
+        declined == null
+        accepted.outcome == "accepted"
+        added.outcome == "accepted"
+    }
+})
+
 feature("a receipt marks the delivery it answers as delivered", {
     when() {
         const sent = sys(() => {
@@ -260,5 +286,71 @@ feature("a room its owner opens to other servers takes joins with a free nicknam
         closedAgain.errors == ""
         occupantsClosed == 0
         timed.errors.includes("disappearing")
+    }
+})
+
+feature("someone on another server is an outside member of a room from joining; taken out they get nothing more and come back once a moderator invites them", {
+    when() {
+        const made = sys(() => {
+            ec.user.internalLoginUser("fed.spec.a")
+            return ec.service.sync().name("org.moqui.chat.ChatServices.create#Room").parameters({roomTypeEnumId: "CrtPrivate", roomName: "Fed members"}).call()
+        })
+        const id = made.chatRoomId
+        const roomJid = id + "@rooms.moqui.local"
+        const jid = "member@remote.test"
+        const join = (resource, type) => as(null, "receive#RemoteStanza", {domain: "remote.test", from: jid + "/" + resource,
+            to: roomJid + "/Member", stanza: "presence", type: type || "", chatRoomId: id, roomJid, nick: resource})
+        const outside = () => sys(() => Array.from(ec.entity.find("moqui.chat.ChatRoomMember").condition({chatRoomId: id, userId: null}).list()))
+        const occupants = () => as(null, "get#RemoteOccupants", {chatRoomId: id}).occupantList
+        const hidden = () => as(null, "org.moqui.chat.ChatServices.find#AgentHiddenRooms", {chatRoomIdList: [id], forAgent: true, forRead: false}).reasonByRoom[id]
+        const invite = () => as(A, "invite#RemoteMember", {chatRoomId: id, remoteJid: jid})
+        const removedList = () => {
+            ec.user.internalLoginUser("fed.spec.a")
+            return as(null, "org.moqui.chat.ChatServices.get#Room", {chatRoomId: id}).removedList
+        }
+        const hiddenBefore = hidden()
+        const inviteClosed = invite()
+        owner({chatRoomId: id, federationEnabled: true})
+        join("phone")
+        join("laptop")
+        const members = outside()
+        const joinedOccupants = occupants()
+        const hiddenJoined = hidden()
+        ec.user.internalLoginUser("fed.spec.a")
+        const removed = as(null, "org.moqui.chat.ChatServices.remove#Member", {chatRoomId: id, chatActorId: members[0].chatActorId})
+        const removedOccupants = occupants()
+        const hiddenRemoved = hidden()
+        const back = join("phone")
+        const listed = removedList()
+        const invited = invite()
+        const listedInvited = removedList()
+        const again = join("phone")
+        const membersAgain = outside()
+        owner({chatRoomId: id, federationEnabled: false})
+        const closedMembers = outside()
+        owner({chatRoomId: id, federationEnabled: true})
+        const reopened = join("phone")
+        return {listed, listedInvited, hiddenBefore, inviteClosed, members, joinedOccupants, hiddenJoined, removed, removedOccupants, hiddenRemoved, back, invited, again,
+            membersAgain, closedMembers, reopened}
+    },
+    then({listed, listedInvited, hiddenBefore, inviteClosed, members, joinedOccupants, hiddenJoined, removed, removedOccupants, hiddenRemoved, back, invited, again,
+        membersAgain, closedMembers, reopened}) {
+        hiddenBefore == null
+        inviteClosed.reasonCode == "notFederated"
+        members.length == 1 && members[0].leftDate == null
+        joinedOccupants.length == 2
+        hiddenJoined == "externalMembers"
+        removed.errors == ""
+        removedOccupants.length == 0
+        hiddenRemoved == null
+        back.outcome == "refused" && back.reasonCode == "removed"
+        // the web chat's Invite back: who was taken out, until invited
+        listed.length == 1 && listed[0].remoteJid == "member@remote.test" && listed[0].chatActorId == members[0].chatActorId && !!listed[0].name
+        listedInvited.length == 0
+        invited.errors == ""
+        again.outcome == "joined"
+        membersAgain.length == 1 && membersAgain[0].leftDate == null
+        closedMembers[0].leftDate != null
+        reopened.outcome == "joined"
     }
 })
