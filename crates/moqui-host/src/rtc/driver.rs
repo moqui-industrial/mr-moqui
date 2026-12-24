@@ -57,9 +57,12 @@ const MAX_WAIT: Duration = Duration::from_millis(5);
 /// The largest datagram read.
 const DATAGRAM: usize = 2_048;
 /// The commands, and the datagrams of ICE-TCP connections, taken in one turn at most: each turn then runs the media,
-/// sends what is due and takes a UDP datagram.
+/// sends what is due and takes the UDP datagrams that came, at most [`UDP_A_TURN`].
 const COMMANDS_A_TURN: usize = 64;
 const TCP_A_TURN: usize = 4;
+/// Many, so that those of a leg that floods, which the SFU drops at once ([`SfuConfig::leg_packets_per_second`]), are out of
+/// the socket's buffer before it is full and the others' are lost there.
+const UDP_A_TURN: usize = 64;
 /// SDP larger than this is refused.
 const MAX_SDP: usize = 64 * 1024;
 /// The `mute`, `hand`, `reaction` and `unpublish` frames a leg may send at once, and how many a second it gets back
@@ -181,15 +184,16 @@ fn pairing_legs() -> usize {
 }
 
 /// The SFU's work counters ([`moqui_rtc::SfuStats`]) as the driver last copied them, for the telemetry gauges
-/// `moqui.rtc.sfu.*` (plans/archive/High-Level-Review.md HL-008): datagrams received and accepted, accept checks, drives, drive
+/// `moqui.rtc.sfu.*` (plans/archive/High-Level-Review.md HL-008): datagrams received, accepted and over a leg's allowance, accept checks, drives, drive
 /// passes and peer polls, each a running total. The driver owns the SFU, so it copies them at most once a second.
 #[derive(Default)]
-struct SfuGauges([std::sync::atomic::AtomicU64; 6]);
+struct SfuGauges([std::sync::atomic::AtomicU64; 7]);
 
 /// The gauge names, in the order of [`SfuGauges`].
-const SFU_GAUGES: [&str; 6] = [
+const SFU_GAUGES: [&str; 7] = [
     "moqui.rtc.sfu.received",
     "moqui.rtc.sfu.accepted",
+    "moqui.rtc.sfu.over_allowance",
     "moqui.rtc.sfu.accept_checks",
     "moqui.rtc.sfu.drives",
     "moqui.rtc.sfu.drive_passes",
@@ -222,6 +226,7 @@ impl SfuGauges {
         let values = [
             stats.received,
             stats.accepted,
+            stats.over_allowance,
             stats.accept_checks,
             stats.drives,
             stats.drive_passes,
@@ -244,10 +249,18 @@ pub(super) fn run(
     revoke: Option<Revoke>,
     stop: &AtomicBool,
 ) {
-    let config = SfuConfig {
+    let mut config = SfuConfig {
         udp_candidates: vec![public],
         ..SfuConfig::default()
     };
+    let packets = moqui_core::context::conf_env::setting("media-server@leg-packets-per-second");
+    match packets.trim().parse() {
+        Ok(packets) => config.leg_packets_per_second = packets,
+        Err(_) => tracing::warn!(
+            "media-server@leg-packets-per-second \"{packets}\" is not a number: {} are taken",
+            config.leg_packets_per_second
+        ),
+    }
     let mut driver = Driver {
         factory,
         own,
@@ -302,22 +315,32 @@ pub(super) fn run(
             } else {
                 let _ = socket.set_read_timeout(Some(wait));
             }
-            let received = socket.recv_from(&mut buf);
-            if more {
-                let _ = socket.set_nonblocking(false);
-            }
-            match received {
-                Ok((n, source)) => {
-                    let now = Instant::now();
-                    driver.sfu.handle_receive(now, Proto::Udp, source, public, &buf[..n]);
+            // the first is waited for, the rest are those already here
+            for _ in 0..UDP_A_TURN {
+                let received = socket.recv_from(&mut buf);
+                if !more {
+                    more = socket.set_nonblocking(true).is_ok();
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => tracing::debug!("call media socket read failed: {e}"),
+                match received {
+                    Ok((n, source)) => {
+                        let now = Instant::now();
+                        driver.sfu.handle_receive(now, Proto::Udp, source, public, &buf[..n]);
+                    }
+                    Err(e) => {
+                        if !matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) {
+                            tracing::debug!("call media socket read failed: {e}");
+                        }
+                        break;
+                    }
+                }
+                if !more {
+                    break;
+                }
             }
+            let _ = socket.set_nonblocking(false);
             let now = Instant::now();
             if now >= next {
                 driver.sfu.handle_timeout(now);
@@ -527,6 +550,7 @@ impl Driver<'_> {
                 self.notices.room_closed(&room);
                 self.connected.remove(&room);
                 self.stages.remove(&room);
+                self.presenter_guests.remove(&room);
                 self.follows.remove(&room);
                 self.ink.remove(&room);
                 self.origins.remove(&room);
@@ -560,8 +584,7 @@ impl Driver<'_> {
                 } else {
                     self.presenter_guests.remove(&room);
                 }
-                let browser = self.stages.get(&room).is_some_and(|f| f["stage"]["kind"] == "browser");
-                self.sfu.set_members_screen_only(&room, browser && !guests);
+                self.present_stage(&room);
             }
             Command::RoomNotice {
                 room,
@@ -822,10 +845,9 @@ impl Driver<'_> {
             self.sfu.set_guest_video_recipient(&key, frame["boundGuest"] == true);
             // a newer stage of the join goes to the whole room, this leg with it
             let sent = frame.get("boundStage").is_some_and(|stage| self.stage(room, stage));
+            // Joining can create or replace the SFU room after the stage and its grant arrived.
+            self.present_stage(room);
             if let Some(stage) = self.stages.get(room) {
-                // Joining can create or replace the SFU room after the grant arrived.
-                self.sfu
-                    .set_presentation(room, screen_leg(stage), stage["stage"]["kind"] == "follow");
                 if !sent {
                     self.to_leg(&key, generation, stage.clone());
                 }
@@ -910,6 +932,18 @@ impl Driver<'_> {
         }
     }
 
+    /// The kept stage of `room` on its SFU room: whose screen is presented, and who gets it. The Assist presenter's
+    /// video reaches guests only when its host let them watch (plans/archive/Assist-Presenter.md §2.10).
+    fn present_stage(&mut self, room: &str) {
+        let Some(frame) = self.stages.get(room) else {
+            return;
+        };
+        let kind = &frame["stage"]["kind"];
+        self.sfu.set_presentation(room, screen_leg(frame), *kind == "follow");
+        let members_only = *kind == "browser" && !self.presenter_guests.contains(room);
+        self.sfu.set_members_screen_only(room, members_only);
+    }
+
     /// A stage of the call services: kept and sent to the room's legs when it is newer than the one here (true).
     fn stage(&mut self, room: &str, frame: &Json) -> bool {
         let Some(revision) = frame["revision"].as_u64().filter(|n| *n > 0) else {
@@ -939,13 +973,8 @@ impl Driver<'_> {
         {
             self.follows.remove(room);
         }
-        self.sfu
-            .set_presentation(room, screen_leg(frame), frame["stage"]["kind"] == "follow");
-        // the Assist presenter's video reaches guests only when its host let them watch
-        // (plans/archive/Assist-Presenter.md §2.10)
-        let members_only = frame["stage"]["kind"] == "browser" && !self.presenter_guests.contains(room);
-        self.sfu.set_members_screen_only(room, members_only);
         self.stages.insert(room.to_string(), frame.clone());
+        self.present_stage(room);
         // The service sends to each participating media node after commit.
         self.to_room(room, None, frame.clone());
         true

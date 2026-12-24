@@ -1076,7 +1076,9 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
                     : `$headerFields.push({t:"placeholder",id:$uid(${jsString(fieldIdOf(field) + "." + widget.name)}),text:${jsString(widget.name)}});\n`;
             });
             // an agent finds by no ai-opt-out field: its find field is left out of an agent's render
-            code += aiOff(field) && own ? `if (!$isAgent()) {\n${ownContext(hasSet, own)}}\n` : ownContext(hasSet, own);
+            const finds = aiOff(field) && own ? `if (!$isAgent()) {\n${ownContext(hasSet, own)}}\n` : ownContext(hasSet, own);
+            // a field its hide condition hides is not offered to find by either
+            code += S.hideGuard(field, finds);
         });
         return code;
     };
@@ -1441,9 +1443,13 @@ try {
                 const header = child(field, "header-field");
                 return header ? attr(header, "show-order-by") : "";
             };
-            const sortField = column.find((field) => showOrderBy(field) === "true" || showOrderBy(field) === "case-insensitive");
-            const orderBy = sortField ? (showOrderBy(sortField) === "case-insensitive" ? "^" : "") + attr(sortField, "name") : "";
-            const orderCode = orderBy ? `,orderBy:${jsString(orderBy)}` : "";
+            const sortFields = column.filter((field) => showOrderBy(field) === "true" || showOrderBy(field) === "case-insensitive");
+            // a field its hide condition hides is not offered to order by: the next of the column's is, or none
+            const orderExpr = sortFields.reduceRight((rest, field) => {
+                const orderBy = jsString((showOrderBy(field) === "case-insensitive" ? "^" : "") + attr(field, "name"));
+                return attr(field, "hide") ? `((${attr(field, "hide")}) ? ${rest} : ${orderBy})` : orderBy;
+            }, "undefined");
+            const orderCode = sortFields.length ? `,orderBy:${orderExpr}` : "";
             // The client sizes columns from print-width as the text mode does, against the canvas it has.
             const sized = column.find((field) => attr(field, "print-width"));
             const widthCode = sized ? `,printWidth:${jsString(attr(sized, "print-width"))},printWidthType:${jsString(attr(sized, "print-width-type") || "characters")}` : "";
@@ -1818,10 +1824,10 @@ ${focusListCode}${specialRows}${actionDialogs ? "        " + ifSelOn(actionDialo
         "widgets": pass,
         "fail-widgets": pass,
         "dynamic-form": pass,
-        // The user's columns form is a nested unit, so it and the form's own code both sit in one fragment's "c".
-        "form-list-user-columns": stmt((node, children) =>
+        // The form with the user's columns or custom fields is a nested unit, so it and the form's own code both sit in one fragment's "c".
+        "form-for-user": stmt((node, children) =>
             `$openRender({t:"fragment",id:$uid(${jsString((attr(node, "name") || "list") + ".columns")})});
-if (!sri.renderUserColumnsForm(${jsString(attr(node, "name") || "list")})) {
+if (!sri.renderFormForUser(${jsString(attr(node, "name") || "list")})) {
     $w("[");
     $stack.push($comma);
     $comma = false;
@@ -2045,7 +2051,7 @@ ${items}$closeChildren();
         "check", "date-find", "date-period", "time-range", "date-time", "display", "display-entity", "drop-down", "dynamic-options",
         "editable", "file", "hidden", "ignored", "lookup", "password", "radio", "range-find", "reset", "submit",
         "text-area", "text-find", "text-line", "scan-input", "entity-options", "list-options", "option", "depends-on", "field-layout",
-        "field-ref", "form-list-column", "columns", "column", "auto-fields-entity", "auto-fields-service",
+        "field-ref", "form-list-column", "columns", "column", "auto-fields-entity", "auto-fields-service", "auto-fields-custom",
         "auto-widget-entity", "auto-widget-service", "exclude", "entity-find", "entity-find-one", "set",
         "hidden-parameters", "row-selection", "row-actions", "visible-when", "require-when", "editable-load", "action", "first-row",
         "second-row", "last-row", "parameter", "dialog", "tree-node", "tree-sub-node", "view-board", "view-calendar", "view-tree"

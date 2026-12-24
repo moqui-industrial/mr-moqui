@@ -18,21 +18,21 @@ along with this software (see the LICENSE.md file). If not, see
 
     <parameter name="dataDocumentId" required="true" from="dataDocumentId || dataDocumentId_0"/>
 
-    <transition name="createDataDocumentCondition"><service-call name="create#moqui.entity.document.DataDocumentCondition"/>
+    <transition name="createDataDocumentCondition" method="post"><service-call name="create#moqui.entity.document.DataDocumentCondition"/>
         <default-response url=".."/></transition>
-    <transition name="updateDataDocumentCondition"><service-call name="update#moqui.entity.document.DataDocumentCondition"/>
+    <transition name="updateDataDocumentCondition" method="post"><service-call name="update#moqui.entity.document.DataDocumentCondition"/>
         <default-response url=".."/></transition>
-    <transition name="deleteDataDocumentCondition"><service-call name="delete#moqui.entity.document.DataDocumentCondition"/>
+    <transition name="deleteDataDocumentCondition" method="post"><service-call name="delete#moqui.entity.document.DataDocumentCondition"/>
         <default-response url=".."/></transition>
 
     <!-- not read-only (SEC-RTE-08): the field tree sends it as a POST with the session token (screen/tree.rs loadMethod) -->
-    <transition name="createFieldDynamic"><service-call name="org.moqui.impl.EntityServices.create#DataDocumentField"/>
+    <transition name="createFieldDynamic" method="post"><service-call name="org.moqui.impl.EntityServices.create#DataDocumentField"/>
         <default-response url="."/></transition>
-    <transition name="createDataDocumentField"><service-call name="org.moqui.impl.EntityServices.create#DataDocumentField"/>
+    <transition name="createDataDocumentField" method="post"><service-call name="org.moqui.impl.EntityServices.create#DataDocumentField"/>
         <default-response url=".."/></transition>
-    <transition name="updateDataDocumentField"><service-call name="org.moqui.impl.EntityServices.update#DataDocumentField"/>
+    <transition name="updateDataDocumentField" method="post"><service-call name="org.moqui.impl.EntityServices.update#DataDocumentField"/>
         <default-response url=".."/></transition>
-    <transition name="deleteDataDocumentField"><service-call name="delete#moqui.entity.document.DataDocumentField"/>
+    <transition name="deleteDataDocumentField" method="post"><service-call name="delete#moqui.entity.document.DataDocumentField"/>
         <default-response url=".."/></transition>
 
     <actions>
@@ -46,7 +46,8 @@ along with this software (see the LICENSE.md file). If not, see
             <econdition field-name="dataDocumentId"/><order-by field-name="sequenceNum,fieldPath"/></entity-find>
         <set field="fieldAliasSet" from="[]"/>
         <iterate list="ddFieldList" entry="ddf">
-            <script>const alias = ddf.fieldNameAlias || (ddf.fieldPath.includes(':') ? ddf.fieldPath.substring(ddf.fieldPath.lastIndexOf(':')+1) : ddf.fieldPath); if (!fieldAliasSet.includes(alias)) fieldAliasSet.push(alias)</script>
+            <!-- the document's own name for a field with no alias: the end of its path, or a json field's key there -->
+            <script>const alias = ddf.fieldNameAlias || /(?:^|:)\w+\.([a-z][A-Za-z0-9]*)(?::[a-z-]+)?$/.exec(ddf.fieldPath)?.[1] || ddf.fieldPath.split(':').pop(); if (!fieldAliasSet.includes(alias)) fieldAliasSet.push(alias)</script>
         </iterate>
     </actions>
     <widgets>
@@ -111,7 +112,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- hemp: tools:outline/DataDocuments#ebeh0 -->
             <form-list name="FieldList" list="ddFieldList" transition="updateDataDocumentField" multi="true">
                 <row-actions>
-                    <set field="curField" from="fieldNameAlias || (fieldPath.includes(':') ? fieldPath.substring(fieldPath.lastIndexOf(':')+1) : fieldPath)"/>
+                    <set field="curField" from="fieldNameAlias || /(?:^|:)\w+\.([a-z][A-Za-z0-9]*)(?::[a-z-]+)?$/.exec(fieldPath)?.[1] || fieldPath.split(':').pop()"/>
                     <set field="isDup" from="knownFields.includes(curField)"/>
                     <script>knownFields.push(curField)</script>
                 </row-actions>

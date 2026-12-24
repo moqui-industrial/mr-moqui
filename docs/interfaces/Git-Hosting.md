@@ -711,7 +711,8 @@ merge request`). Match the start of the error; the text after it may change.
 | `GitDefaultBranch` | `delete#GitRef` | the default branch cannot be deleted |
 | `GitArchived` | every write, `create#MergeRequest`, `fork#GitRepository` | the repository is archived (or being deleted) |
 | `GitNoSuchRef` | `delete#GitRef`, `commit#GitFiles`, `create#MergeRequest`, `merge#MergeRequest`, a push to `refs/for/` | no such branch or tag |
-| `GitStaleRef` | the ref writes, `merge#MergeRequest` (`expectedHeadCommitId`) | the ref moved since it was read; the merge request's head is not the expected one |
+| `GitStaleRef` | the ref writes, `merge#MergeRequest` and an approval by `submit#MergeRequestReview` (`expectedHeadCommitId`) | the ref moved since it was read; the merge request's head is not the expected one |
+| `GitHeadRequired` | an approval by `submit#MergeRequestReview` | it names no `expectedHeadCommitId`, the commit its reviewer read |
 | `GitFileChanged` | `commit#GitFiles` | `errorCode`, with no error: a path's blob is not the expected one |
 | `GitReservedContext` | `create#GitCommitStatus` | a context the system keeps |
 | `GitHasForks` | `delete#GitRepository` | other repositories were forked from it |
@@ -753,19 +754,22 @@ error (`fs::fetch_error_kind`).
 A `GitBranchRule` protects refs of a repository: `refPattern` (one that starts with `refs/` is matched against the full
 ref name, any other against a branch's name; `*` is any run of characters), `allowForcePush`, `allowDelete`,
 `requireMergeRequest`, `requiredApprovals`, `dismissStaleApprovals` (a new head of the source sets its approvals back
-to requested), `requiredStatusContexts`, `allowedMergeMethods` and `pushUserGroupId` (only its members push directly).
+to requested), `requiredStatusContexts`, `allowedMergeMethods` and `pushUserGroupId` (only its members push directly,
+and only they merge a merge request while no rule of the ref asks for an approval; with `requiredApprovals` 1 or more
+anyone with the update right merges one that has its approvals).
 The git server enforces them before a pushed ref moves (the refusal shows on the client, `protected branch: main changes
 through a merge request`), and so do the ref services: they are built in, not a gitECA rule a component could remove.
 Every rule that names a ref applies. A write through `git://` (a wiki save, release notes) by a user with the update
 right passes and is logged. `store#`, `delete#GitBranchRule` and `get#GitBranchRules` (what the rules of a ref ask
-together, and whether the user may push to it directly).
+together, and whether the user may push to it directly, `mayPushDirectly`, or merge into it, `mayMerge`).
 
 ### Archive
 
 `archive#GitRepository` (delete right) sets `archivedDate`: the repository is read only (pushes are refused with 403,
 ref writes, merges and `git://` writes with an error), its open merge requests are closed, and `find#GitRepositories`
 leaves it out unless asked. `unarchive#GitRepository` makes it writable again. `update#GitRepository` changes the
-description, the default branch and the default merge method (`defaultMergeMethodEnumId`, `GmmMerge` or `GmmSquash`).
+description, the default branch, the default merge method (`defaultMergeMethodEnumId`, `GmmMerge` or `GmmSquash`) and
+whether [pipelines](Pipelines.md#trust-and-approval) run (`pipelinesEnabled`).
 
 ### Usage and delete
 
@@ -905,8 +909,9 @@ authorization disabled):
   (nor is a `Basic` header value). It goes only where it was given for: any change of the URL (another path on the
   same host too, where the same token reaches the editor's own repositories), of `username`, or of
   `hostKeyFingerprint` needs the credential again in the same call, or `clearCredential`.
-- **Whose.** The credential rides on the delete right of who gave it (`createdByUserId`, set when the mirror is made
-  and each time a credential is given): a push of a mirror whose giver no longer has that right pauses it (`enabled`
+- **Whose.** The credential rides on the delete right of who gave it (`credentialUserId`, set when the mirror is made
+  and each time a credential is given): a push of a mirror whose giver no longer has that right, or whose account is
+  closed (disabled for good or past its end date; a lock after failed sign-ins is not), pauses it (`enabled`
   N, `lastResult` `paused`, `lastError` says why) without using the credential, until an administrator gives the
   credential again and enables it. A mirror stored with authorization disabled (`storedAuthzDisabled` Y, the
   application's) is not held to it.
@@ -923,8 +928,10 @@ authorization disabled):
   is pushed by that one before it lets go, with the refs as they are then. A push (up to 30 minutes) checks its lease
   right before it records its outcome, so one that lost it to another member records nothing.
 - **Told.** The first failure after a success is a notification (topic `GitMirrorFailure`, kept and shown) to the user
-  who stored the mirror (`createdByUserId`); an application that wants a repository's owners told subscribes them or
-  reads the rows.
+  who gave the credential (`credentialUserId`); an application that wants a repository's owners told subscribes them or
+  reads the rows. A pause is one on the same topic, with `paused` in its message, to that user and to who can undo it:
+  the owner of the repository's drive and its members with the manage permission, or the `ADMIN` group when the
+  repository is not a drive's or its drive has neither.
 - **Out.** Each push asks the [outbound check](#outbound-check) (`kind` `push-mirror`); a refusal is the push's
   `not pushed: <message>` error. The address rules are the webhooks': no loopback, private or link-local address (by
   name or written out), and no plain `http://`, unless `git-server` `webhook-private-network="true"`; no redirect is
@@ -992,9 +999,9 @@ read.
 | `create#MergeRequest` | of a branch of the repository by a user who may push; with `sourceRepositoryId`, of a fork's branch by a user who may view the target and has the update right on the fork; one open request per source and target; head, merge base and mergeability read now. With authorization disabled only: `mergeRequestNum`, a free number (an import). Imported (`imported`, with authorization disabled or the delete right): see below |
 | `update#MergeRequest` | title, description, target (a branch of the repository, else `GitNoSuchRef`), draft (marked ready), merge method, delete the source after; by the author or a user with update |
 | `set#MergeRequestReviewers` | replace, add or remove reviewers (not the author) |
-| `submit#MergeRequestReview` | approve, request changes or comment, at the current head; only a user who may push (update) approves, a viewer comments or requests changes; the author does not approve their own |
+| `submit#MergeRequestReview` | approve, request changes or comment, at the current head; only a user who may push (update) approves, a viewer comments or requests changes; the author does not approve their own; an approval names the head its reviewer read (`expectedHeadCommitId`, the `headCommitId` that `get#MergeRequest` answered): without it it is refused (`GitHeadRequired`), and once the head is another too (`GitStaleRef`) |
 | `close#`, `reopen#MergeRequest` | |
-| `merge#MergeRequest` | by its method (given, its own, else the repository's default) once the target's branch rules are met: the approvals (of the current head when stale ones are dismissed; only those of users who may push now count, each decided as its reviewer), the required checks successful on the head, a method they allow; update right (an application with roles of its own checks them before it calls). What merges is the head the approvals and checks were counted for, by its id: a source that moves meanwhile is not merged, nor is a branch or tag named as that id. With `expectedHeadCommitId` (the head the caller showed) a merge request whose head is another now is refused with `GitStaleRef` before anything is written. The target moves as every ref a service writes does, so a [pre rule](#the-pre-events-of-every-write) sees the merge's commits and its refusal is the error. It writes the target only; the source branch is deleted when asked (`deleteSourceBranch`): one of the same repository when its branch rules allow, one of another repository (a fork) only when the calling user holds the delete right there, with authorization disabled too, unless the call has authorization disabled and `forceDeleteSourceBranch` |
+| `merge#MergeRequest` | by its method (given, its own, else the repository's default) once the target's branch rules are met: the approvals (of the current head when stale ones are dismissed; only those of users who may push now count, each decided as its reviewer, and none of a closed account), the required checks successful on the head, a method they allow; update right (an application with roles of its own checks them before it calls). What merges is the head the approvals and checks were counted for, by its id: a source that moves meanwhile is not merged, nor is a branch or tag named as that id. With `expectedHeadCommitId` (the head the caller showed) a merge request whose head is another now is refused with `GitStaleRef` before anything is written. The target moves as every ref a service writes does, so a [pre rule](#the-pre-events-of-every-write) sees the merge's commits and its refusal is the error. It writes the target only; the source branch is deleted when asked (`deleteSourceBranch`): one of the same repository when its branch rules allow, one of another repository (a fork) only when the calling user holds the delete right there, with authorization disabled too, unless the call has authorization disabled and `forceDeleteSourceBranch` |
 | `get#MergeRequest` | the request, its reviewers, the head's checks, the target's rules and what keeps it from merging now (`missingList`), and what the user may do |
 | `find#MergeRequests` | of the repositories the user may view: by repository, status, author, reviewer, waiting for a user's review, target, title |
 | `get#MergeRequestApprovals` | the approvals that count toward the branch rules, as `merge#MergeRequest` counts them |
@@ -1081,7 +1088,7 @@ has and who sees the fork are the application's, checked before the call and set
   ([Merge request refs](#merge-request-refs)), so opening it is what shows those commits to the target's readers,
   and with `review-start-hidden` it starts hidden as a push for review does. A push to the fork's branch moves it
   while the author still has the update right on the fork. It stops following and keeps its head
-  (`sourceDetachedDate`) when the author has lost that right, when the fork's owner detaches it
+  (`sourceDetachedDate`) when the author has lost that right or their account is closed, when the fork's owner detaches it
   (`detach#MergeRequestSource`: the delete right on the fork, or the author), and when the fork is deleted (so a
   repository made later with its id feeds nothing). The LFS objects of the files it adds become the target's too,
   through the target's upload check (`lfs-upload-check-service`), so the merged files read as their content and the
@@ -1178,7 +1185,7 @@ call `GitServices`, `GitReviewServices` and `GitCiServices`.
 | `git/{repositoryId}/writeCheck` | GET | `verify#Write`: what the application that keeps the repository says of an `operation`, before a client offers the control |
 | `git/{repositoryId}/mergeRequests` | GET, POST | `find#MergeRequests` (`filter`: `mine`, `review`, `open`, `all`); `create#MergeRequest` |
 | `git/{repositoryId}/mergeRequests/{mergeRequestNum}` | GET, PATCH | `get#MergeRequest`, `update#MergeRequest` |
-| `.../mergeRequests/{n}/close`, `/reopen`, `/reviews`, `/merge` | POST | `close#MergeRequest`, `reopen#MergeRequest`, `submit#MergeRequestReview`, `merge#MergeRequest` |
+| `.../mergeRequests/{n}/close`, `/reopen`, `/reviews`, `/merge` | POST | `close#MergeRequest`, `reopen#MergeRequest`, `submit#MergeRequestReview` (a body with `decision` `approve` needs `expectedHeadCommitId`), `merge#MergeRequest` |
 | `.../mergeRequests/{n}/reviewers` | PUT | `set#MergeRequestReviewers` |
 | `.../mergeRequests/{n}/diff`, `/approvals` | GET | `get#MergeRequestDiff`, `get#MergeRequestApprovals` |
 | `git/{repositoryId}/pipelines/...`, `/jobs/...`, `/artifacts/...`, `/environments`, `/deployments/...` | | [Pipelines](Pipelines.md#rest) |

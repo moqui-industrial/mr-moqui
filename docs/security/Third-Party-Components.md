@@ -15,14 +15,14 @@ or more of these:
 | AWS-LC (`aws-lc-sys`) | C, Input | All cryptography: TLS, SSH, WebRTC, signatures | The only crypto library: `deny.toml` refuses ring and a second copy |
 | Chromium, for PDF and the presenter | C, Input | Rendering pages; the presenter opens web pages | A process of its own; the presenter's runs with its sandbox or not at all, behind the server's proxy ([Process](Attack-Surface-Process.md)) |
 | Postgres with its extensions; OpenSearch | C (Postgres) | The database; search | Processes of their own; the embedded database has no TCP port on Unix |
-| The GPL media helper (`moqui-gpl-helper`) | C, Input | Converting uploaded media | A process of its own, never linked |
+| The GPL media helper (`moqui-gpl-helper`), with FFmpeg and its codecs | C, Input | Converting uploaded media | A process of its own, never linked. Its crates are in the advisory checks; FFmpeg and the codecs, pinned by version and sum, are in none |
 | jemalloc | C | Memory allocation of the binaries | - |
 | SQLite; CEF, GTK and the system's web views | C, Input | The apps' local store and windows; not in the server | - |
 | quickjs-oxide | Fork, Input | Scripts and templates, on every request | Forbids `unsafe`; no JIT; time and memory limits on a script |
 | `imap` 3.0.0-alpha.15 | Early, Input | Reading mailboxes of outside servers | A size and a time limit on an answer ([External systems](External-Systems.md)) |
 | `mail-parser`, `html5ever`, `ammonia` | Input | Mail from anyone, and HTML before it is shown | HTML is cleaned by `ammonia` |
 | `image`, `zip`, `calamine`, IronCalc (Fork), `tar`, `flate2` | Input | Uploaded pictures, archives and spreadsheets | Limits on size ([Files](Attack-Surface-Files.md)) |
-| `gix` | Input | Packs that a git client pushes | `git-server@max-object-size` (536870912) and `git-server@max-delta-depth` (4095) |
+| `gix` | Input | Packs that a git client pushes | `git-server@max-object-size` and `git-server@max-delta-depth` |
 | `yrs` | Fork, Input | Updates of documents edited together | The fork bounds the depth and the memory of an update |
 | `hyper`, `axum`, `tonic`, `rustls` | Input | Every web request | Limits on headers, bodies and time |
 | `russh`, `russh-sftp`, and the `ssh-key` 0.7.0-rc.12 that `russh` takes | Input, Early (`ssh-key`) | The SSH server, and the SSH and SFTP clients | - |

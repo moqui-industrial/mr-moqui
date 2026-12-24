@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jiff::Timestamp;
+use moqui_db::json_field::{self, JsonKey};
 use moqui_db::model::FieldAlias;
 use moqui_db::sql::{Condition, FieldRef, LimitOffset, OrderBy};
 use moqui_lib::error::Error;
@@ -78,6 +79,8 @@ pub struct FieldNode {
     pub member_alias: String,
     pub fields: Vec<DocField>,
     pub relationships: Vec<RelNode>,
+    /// Whether it reads the audit log of one field that is no custom field, as an order's changes of status.
+    pub audits_column: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -703,6 +706,7 @@ fn load_info(facade: &EntityFacade, data_document_id: &str) -> Result<DocumentIn
         member_alias: PRIMARY_ALIAS.to_string(),
         fields: Vec::new(),
         relationships: Vec::new(),
+        audits_column: false,
     };
     let mut member_count = 0usize;
     let mut has_expression = false;
@@ -727,7 +731,7 @@ fn load_info(facade: &EntityFacade, data_document_id: &str) -> Result<DocumentIn
             )?;
         }
         let is_expression = last.starts_with('(');
-        let alias = text(row.get("fieldNameAlias")).unwrap_or_else(|| last.clone());
+        let alias = text(row.get("fieldNameAlias")).unwrap_or_else(|| last_name(last).to_string());
         if is_expression && text(row.get("fieldNameAlias")).is_none() {
             return Err(Error::new(format!(
                 "DataDocument {data_document_id} expression field {path} needs a fieldNameAlias"
@@ -738,6 +742,9 @@ fn load_info(facade: &EntityFacade, data_document_id: &str) -> Result<DocumentIn
         } else {
             let entity_name = node.entity.clone();
             let (field_type, encrypted) = facade.with_entity(&entity_name, |entity, _, _| {
+                if let Some(key) = entity.json_key(last)? {
+                    return Ok((key.type_name().to_string(), false));
+                }
                 entity
                     .field(last)
                     .map(|field| (field.field_type.clone(), field.encrypt))
@@ -747,6 +754,15 @@ fn load_info(facade: &EntityFacade, data_document_id: &str) -> Result<DocumentIn
                         ))
                     })
             })?;
+            // a custom field limited to groups is not put in a document, as every reader of the document sees all of it
+            if !node.audits_column && super::custom_fields::is_limited(facade, &entity_name, last)? {
+                omitted.push(format!("{alias} ({entity_name})"));
+                tracing::warn!(
+                    "DataDocument {data_document_id} field {path} is a custom field limited to groups and is left out of the \
+                     document, which any reader of it would see"
+                );
+                continue;
+            }
             // an encrypted field or a password field is not put in a document, whose rows are read with
             // authorization off, decrypted, and indexed (plans/archive/Security-Review-Medium.md SEC-DAT-02)
             if encrypted || super::sensitive::USER_ACCOUNT_SECRET_FIELDS.contains(&last.as_str()) {
@@ -820,7 +836,7 @@ fn child_node<'a>(
         return Ok(&mut node.relationships[index].node);
     }
     let parent = node.entity.clone();
-    let (related, type_one, short_alias) = facade.with_entity(&parent, |entity, _, _| {
+    let (related, type_one, short_alias, key_values) = facade.with_entity(&parent, |entity, _, _| {
         let rel = entity.relationship(rel_name).ok_or_else(|| {
             Error::new(format!(
                 "Could not find relationship [{rel_name}] for entity [{parent}] in DataDocument [{data_document_id}]"
@@ -830,6 +846,7 @@ fn child_node<'a>(
             rel.related.clone(),
             rel.relationship_type.starts_with("one"),
             rel.short_alias.clone(),
+            rel.key_values.clone(),
         ))
     })?;
     let related = facade.with_entity(&related, |entity, _, _| Ok(entity.full_name.clone()))?;
@@ -845,6 +862,7 @@ fn child_node<'a>(
         document_alias,
         type_one,
         node: FieldNode {
+            audits_column: super::custom_fields::audits_a_column(&related, &key_values),
             entity: related,
             member_alias,
             fields: Vec::new(),
@@ -855,11 +873,41 @@ fn child_node<'a>(
     Ok(&mut node.relationships[last].node)
 }
 
+/// The name a document's field with no `fieldNameAlias` has, from its field path: the field, or of a key of a json field
+/// the key, `weight` of `parts:customFields.weight:number-decimal`.
+pub fn default_field_name(path: &str) -> String {
+    field_path_to_list(path)
+        .last()
+        .map(|last| last_name(last).to_string())
+        .unwrap_or_default()
+}
+
+/// [`default_field_name`] of the last part of a path.
+fn last_name(last: &str) -> &str {
+    match JsonKey::split(last) {
+        Some((_, key)) if !last.starts_with('(') => key.split(':').next().unwrap_or(key),
+        _ => last,
+    }
+}
+
 /// `Rel:Rel:field`. An expression keeps its colons: `issuances:(a ? b : c)` is `issuances` and the
 /// expression.
+///
+/// The last part may be a key of a json field with its type, `customFields.weight:number-decimal`.
 pub fn field_path_to_list(path: &str) -> Vec<String> {
     match path.find('(') {
-        None => path.split(':').map(str::to_string).collect(),
+        None => {
+            let mut out: Vec<String> = path.split(':').map(str::to_string).collect();
+            // a relationship's name has no lower-case part after its last point
+            let typed = |name: &String| JsonKey::split(name).is_some_and(|(_, key)| json_field::is_key(key));
+            if out.len() > 1 && typed(&out[out.len() - 2]) {
+                if let (Some(type_name), Some(key)) = (out.pop(), out.last_mut()) {
+                    key.push(':');
+                    key.push_str(&type_name);
+                }
+            }
+            out
+        }
         Some(0) => vec![path.to_string()],
         Some(open) => {
             let (relationships, expression) = path.split_at(open);

@@ -106,6 +106,8 @@ type MoquiFields<N extends string> = [MoquiEntityOf<N>] extends [never]
       ? MoquiEntityOf<N>["fields"]
       : MoquiMap;
 type MoquiFieldName<N extends string> = keyof MoquiFields<N> & string;
+/** One key of a `type="json"` field, with the type it is compared as when that is not text: `customFields.weight:number-decimal`. */
+type MoquiJsonKeyName<N extends string> = `${MoquiFieldName<N>}.${string}`;
 type MoquiPk<N extends string> = [MoquiEntityOf<N>] extends [never]
     ? string
     : MoquiEntityOf<N> extends MoquiEntityShape
@@ -143,6 +145,8 @@ type MoquiFieldProperties<N extends string> = {
 };
 interface EntityValueMethods<N extends string = string> {
     get<K extends MoquiFieldName<N>>(field: K): MoquiFields<N>[K] | null;
+    /** A key of a json field the find selected, named without its type. */
+    get(field: MoquiJsonKeyName<N>): unknown;
     /** The setters and writes return the value, so they chain: `makeValue(name).setAll(fields).setSequencedIdPrimary().create()`. */
     set<K extends MoquiFieldName<N>>(field: K, value: MoquiFieldInput<MoquiFields<N>[K]>): this;
     setFields(fields: MoquiMap, setIfEmpty?: boolean, namePrefix?: string | null, pks?: boolean | null): this;
@@ -161,6 +165,8 @@ interface EntityValueMethods<N extends string = string> {
     /** Whether the field changed since the value was read or last written, so an update writes it. */
     isFieldModified(field: string): boolean;
     isModified(): boolean;
+    /** Whether the field is encrypted and could not be decrypted, so it reads as a placeholder: not a value to compare with, sign with or send. */
+    isUnreadable(field: string): boolean;
     /** What the field held when the value was read or last written. */
     getOriginalDbValue(field: string): unknown;
     /** Whether every primary key field has a value. */
@@ -377,14 +383,14 @@ interface MoquiVectorStatus {
 
 /** A find builder. Each chain method returns the builder; a run (`list()`, `one()`, `count()`) can be repeated. */
 interface EntityFind<N extends string = string> {
-    condition(field: MoquiFieldName<N>, value: unknown): EntityFind<N>;
+    condition(field: MoquiFieldName<N> | MoquiJsonKeyName<N>, value: unknown): EntityFind<N>;
     /** The operator is a name of Java's factory: `equals`, `not-equals`, `less-than`, `greater`, `<=`, `like`, `in`, `between`, `is-null` and the rest. An unknown one is an error. */
-    condition(field: MoquiFieldName<N>, operator: string | null, value: unknown): EntityFind<N>;
+    condition(field: MoquiFieldName<N> | MoquiJsonKeyName<N>, operator: string | null, value: unknown): EntityFind<N>;
     /** Rows in effect at the moment (now when empty): from is null or not after it, thru is null or after it. */
     conditionDate(fromField: string, thruField: string, moment?: TimestampInput | null): EntityFind<N>;
     condition(fields: MoquiMap | null): EntityFind<N>;
     condition(condition: EntityCondition | null): EntityFind<N>;
-    havingCondition(condition: EntityCondition | null): EntityFind<N>;
+    havingCondition(condition: EntityCondition | MoquiMap | null): EntityFind<N>;
     searchFormMap(inputs: MoquiMap, defaultParameters?: MoquiMap | null, skipFields?: string | null, ...rest: unknown[]): EntityFind<N>;
     requireSearchFormParameters(require?: boolean): EntityFind<N>;
     useCache(flag?: boolean | null): EntityFind<N>;
@@ -598,6 +604,15 @@ interface ServiceResultFuture<S extends string> {
 interface DataLoadFailure {
     location: string;
     reason: string;
+    /** With `restoreSnapshot`, how many records of one entity in the location the reason is about. */
+    records?: number;
+}
+
+/** An entity a snapshot's load leaves out by rule: how many of its records, and why. */
+interface DataLoadSkipped {
+    entityName: string;
+    records: number;
+    reason: string;
 }
 
 /** `ec.entity.makeDataLoader()`: each setter returns the loader; `load`, `check`, `checkInfo` and `list` run it. */
@@ -615,6 +630,7 @@ interface EntityDataLoader {
     csvDelimiter(delimiter: string): EntityDataLoader;
     csvCommentStart(commentStart: string): EntityDataLoader;
     csvQuoteChar(quoteChar: string): EntityDataLoader;
+    /** The timeout of each of the load's transactions. */
     transactionTimeout(seconds: number): EntityDataLoader;
     useTryInsert(flag: boolean): EntityDataLoader;
     onlyCreate(flag: boolean): EntityDataLoader;
@@ -626,8 +642,17 @@ interface EntityDataLoader {
     messageNoActionFiles(flag: boolean): EntityDataLoader;
     restrictSensitiveEntities(flag: boolean): EntityDataLoader;
     protectUserAccounts(flag: boolean): EntityDataLoader;
-    /** The records loaded. A file or location that failed is in the messages and, as `{location, reason}`, in failures; a text that fails throws. */
-    load(messages?: string[], failures?: DataLoadFailure[]): number;
+    /** On an instance whose purpose is production: load demo data, whose accounts have published passwords, after all. */
+    confirmDemoData(flag: boolean): EntityDataLoader;
+    /** The warning that names those accounts, for a load that needs `confirmDemoData(true)`; null when nothing has to be confirmed. */
+    demoDataWarning(): string | null;
+    /** The import of a data snapshot: it goes on past what it cannot load, leaves out the entities a snapshot does not bring, and commits as it goes. */
+    restoreSnapshot(flag: boolean): EntityDataLoader;
+    /**
+     * The records loaded. A file or location that failed is in the messages and, as `{location, reason}`, in failures; a text that fails throws.
+     * With `restoreSnapshot` there is also a failure for each entity with records that did not load, and `skipped` has the entities left out by rule.
+     */
+    load(messages?: string[], failures?: DataLoadFailure[], skipped?: DataLoadSkipped[]): number;
     /** With no argument the messages of what did not match; with an array, the fields checked. */
     check(): string[];
     check(messages: string[]): number;
@@ -639,6 +664,37 @@ interface EntityDataLoader {
 }
 
 // ---- server ec: the facade surface ----
+
+/** A custom field defined for an entity (docs/data/Custom-Fields.md), as `ec.entity.getCustomFields` answers it. */
+interface MoquiCustomField {
+    customFieldId: string;
+    /** `customFields.weight`: its name in forms, finds and rows. */
+    name: string;
+    key: string;
+    /** `weight:number-decimal`: the key as a write names it. */
+    typedKey: string;
+    label: string;
+    help: string | null;
+    /** An enumeration of CustomFieldType, such as `CftDecimal`. */
+    type: string;
+    required: boolean;
+    defaultValue: string | null;
+    minValue: string | null;
+    maxValue: string | null;
+    maxLength: number | null;
+    showInList: boolean;
+    isFilter: boolean;
+    isIndexed: boolean;
+    typeFieldName: string | null;
+    recordTypes: string[];
+    screens: string[];
+    options: { value: string; label: string; ended: boolean }[];
+    /** False only for one that `all` adds. */
+    maySee: boolean;
+    mayChange: boolean;
+    ended: boolean;
+    record: { entityName: string; text: string } | null;
+}
 
 interface MoquiEntityFacade {
     find<N extends (keyof MoquiEntityMap & string) | (string & {})>(entityName: N): EntityFind<N>;
@@ -670,6 +726,24 @@ interface MoquiEntityFacade {
     embedPendingVectors(options?: { entityName?: string | null; fieldName?: string | null; limit?: number | null } | null): MoquiMap[];
     /** MR Moqui: how many rows of the framework-filled vector fields wait for the fill job. */
     vectorBacklog(options?: { entityName?: string | null; fieldName?: string | null } | null): MoquiMap[];
+    /**
+     * MR Moqui: make the index that serves ranges and order of one key of a `type="json"` field
+     * (`customFields.weight:number-decimal`), without blocking the table. True when the index is there; false when the
+     * database did not make it, which is logged. Finds work without it. An error with a transaction open: call it from a
+     * service with `transaction="ignore"` registered on commit.
+     */
+    addJsonKeyIndex(entityName: string, fieldName: string): boolean;
+    /** MR Moqui: the custom fields defined for an entity that the user sees, in the order they are shown. */
+    getCustomFields(entityName: string, all?: boolean): MoquiCustomField[];
+    /** MR Moqui: the entities that have `customFields`, no views: what a custom field may be of. */
+    getCustomFieldEntityNames(): string[];
+    /**
+     * MR Moqui: a condition for a find of EntityAuditLog that leaves out the changes of the custom fields the user does
+     * not see; null when they see them all.
+     */
+    customFieldAuditCondition(entityName: string | string[]): EntityCondition | null;
+    /** MR Moqui: drop the index `addJsonKeyIndex` made; true when it is gone. An error with a transaction open. */
+    dropJsonKeyIndex(entityName: string, fieldName: string): boolean;
     /** The time zone of the database timestamps: UTC. Accepted and ignored as the fourth argument of `ec.l10n.format`. */
     readonly databaseTimeZone: string;
     /** By the primary key values in the entity's key order; null with fewer values than key fields. */
@@ -686,12 +760,17 @@ interface MoquiEntityFacade {
         (MoquiMap & { entityName: string; fieldName: string; type: string; inDbView: boolean; deprecated: boolean })[];
     getEntityDefinition(entityName: string): (MoquiMap & {
         entityInfo: MoquiMap & { deprecated: boolean; rebuilt: boolean; runtime: boolean };
+        /** The records that hold this one for the entity filters; null when a mark does not lead to one record. */
+        filterParents: { entityName: string; through: "all" | "any"; empty: "nobody" | "shared" }[] | null;
+        /** A view's members, each with its own fields that the view has a plain alias of; null for an entity. */
+        memberEntities: { entityAlias: string; entityName: string; optional: boolean; aggregated: boolean;
+            fieldNames: string[] }[] | null;
         getFieldInfo(fieldName: string): (MoquiMap & { name: string; type: string; isPk: boolean; deprecated: boolean }) | null;
     }) | null;
     getConditionFactory(): MoquiEntityFacade["conditionFactory"];
     readonly conditionFactory: {
         /** A condition joined to another: `makeCondition(left, "or", right)`. */
-        makeCondition(left: EntityCondition, joinOperator: string, right: EntityCondition | null): EntityCondition;
+        makeCondition(left: EntityCondition, joinOperator: string, right: EntityCondition | MoquiMap | null): EntityCondition;
         makeConditionToField(field: string, operator: string, toField: string): EntityCondition;
         /** A condition every row meets. */
         getTrueCondition(): EntityCondition;
@@ -703,8 +782,8 @@ interface MoquiEntityFacade {
         makeConditionWhere(sql: string): EntityCondition | null;
         /** A search by word: every word of `text` (the first 10) in one of the fields, ignoring case and taken as typed (`contains`); null when the text has no word. */
         makeContains(fields: string | string[], text: string | null): EntityCondition | null;
-        /** A map in the list is its entries compared with `mapOperator` (equals) and joined by `mapJoinOperator` (and). */
-        makeCondition(conditions: (EntityCondition | MoquiMap)[], joinOperator?: string, mapOperator?: string, mapJoinOperator?: string): EntityCondition;
+        /** A map or a record in the list is its entries compared with `mapOperator` (equals) and joined by `mapJoinOperator` (and); null is skipped, and anything else is an error. */
+        makeCondition(conditions: (EntityCondition | MoquiMap | null | undefined)[], joinOperator?: string, mapOperator?: string, mapJoinOperator?: string): EntityCondition;
         /** The entries compared with `operator` (equals) and joined by `joinOperator` (and). */
         makeCondition(fields: MoquiMap, operator?: string, joinOperator?: string): EntityCondition;
         makeConditionDate(
@@ -859,7 +938,10 @@ interface MoquiResourceFacade {
     getChildChanges(location: string): (MoquiResourceChange & { name: string })[];
     /** The versions under a location, newest first; on git:// each commit under the path with the paths it changed. */
     getChangeLog(location: string, limit?: number | null): { versionName: string; previousVersionName: string | null; versionDate: unknown; userId: string | null; note: string | null; paths: string[] }[];
+    /** The bytes of every file under a location; more files than are counted (a million) throw. */
     getTreeSize(location: string): number;
+    /** The same for a page that shows it: null when they were not counted in maxMillis, or are too many. */
+    getTreeSize(location: string, maxMillis: number | null): number | null;
     /** What the storage names a file's content by (`location#versionName`: that version's), to pin a revision: the tag
      * and size to give sendPinnedResourceResponse. Null for a file on disk or nothing there. */
     getContentAddress(location: string): { kind: "git-lfs" | "git-object" | "content-blob" | "digest"; id: string; size: number; tag: string } | null;
@@ -1055,12 +1137,18 @@ interface MoquiUserFacade {
     loginUserKey(loginKey: string, scope?: string): boolean;
     /** The old password of a password change, behind the login gate: password when it is the current password, resetPassword when it is a reset password still in date. A null or unknown userId, a locked or terminated account, an address outside ipAllowed and a wrong password are all null and take as long; a wrong one counts as a failed login. */
     checkOldPassword(userId: string | null, oldPassword: string | null): "password" | "resetPassword" | null;
-    /** The user this web session may take the step for by what it proved in the last minutes, while the account's password is the same: signIn, the code that finishes a sign-in; passwordChange, the code that stands in for the old password. */
-    preAuthenticated(step: "signIn" | "passwordChange"): { userId: string; username: string; proof: "signIn" | "password" | "resetPassword" } | null;
+    /** The user this web session may take the step for by what it proved in the last minutes, while the account's password is the same: signIn, the code that finishes a sign-in; passwordChange, the code that stands in for the old password; enrol, the first code of the factor that a recovery sets up (thirty minutes). */
+    preAuthenticated(step: "signIn" | "passwordChange" | "enrol"): { userId: string; username: string; proof: "signIn" | "password" | "resetPassword" | "factorRecovery" } | null;
     /** Keep in the session what checkOldPassword answered, for the code the password change asks for next. */
     keepPasswordProof(userId: string, proof: "password" | "resetPassword"): void;
     /** A second factor's code that stands in for a login (validate#UserAuthcFactorCode with countFailure), behind the login gate: the id of the factor it verified, else null. A still disabled account is counted and its code not checked, no more of a user's codes are compared at once than the failures the account has left (one past them is counted and not compared), and a wrong code counts as a failed login. */
     checkCountedCode(userId: string | null, code: string | null): string | null;
+    /** The code of a recovery of a lost second factor (moqui.security.FactorRecovery), behind the gate of checkCountedCode and counted as a failed login when wrong: the recovery's id, else null. siteId is the PASS site it is given at, empty for this server's own pages. It finishes no sign-in: openFactorEnrolment follows, and the code is good until the new factor is confirmed. */
+    checkCountedRecoveryCode(userId: string | null, code: string | null, siteId?: string | null): string | null;
+    /** The system user (uid) of the moqui operator command that runs this service, else null: a job, a queued call or a request has none, whoever wrote it. */
+    operatorUid(): number | null;
+    /** Once the code of a recovery was taken, turn the session's sign-in of that account, which waits for its second factor, into the setting up of a new one (preAuthenticated("enrol")). An error when no sign-in of it waits. */
+    openFactorEnrolment(userId: string): void;
     /** Count a failed login of the account as a wrong password is counted: committed at once, and failures counted at once each counted; past the login rules' maxFailures the account locks. */
     countFailedLogin(userId: string): void;
     /** Whether the account of username may sign in now, read as the sign-in core reads it for a credential that is not the password (not disabled for good, not past its end date, not a display account, no password change owed; a lock window of the password does not stop it); changes nothing. For a protocol that checks its own credential. */
@@ -1479,6 +1567,8 @@ interface MoquiServiceCallSpecial {
     parameter(name: string, value: unknown): MoquiServiceCallSpecial;
     registerOnCommit(): void;
     registerOnRollback(): void;
+    /** On this thread as soon as the transaction has committed; its messages go to `ec.message`, its errors to the log. */
+    runOnCommit(): void;
 }
 
 /** `ec.service.rest()`, as Java's `RestClient`. */
@@ -2060,6 +2150,13 @@ interface MoquiScreenRenderer {
     getFieldValueClass(field: MoquiElement): string;
     getNamedValuePlain(name: string, form: MoquiElement): string;
     getFieldEntityValue(widget: MoquiElement): string;
+    /** The value of a custom list or yes/no field as people read it: the labels of its options. */
+    customFieldText(entityName: string, key: string, value: unknown): string;
+    /**
+     * Whether the user sees a custom field of the record that the expression `record` gives, on this screen or the one at
+     * `screenPath`; with `mayChange`, whether they may change one.
+     */
+    hasCustomFields(entityName: string, record: string, screenPath?: string | null, mayChange?: boolean): boolean;
     getFieldOptions(widget: MoquiElement): Map<string, string>;
     getFieldValidation(subNode: MoquiElement): { classes: string; regexp?: string; message?: string };
     getFormNode(name: string): MoquiElement;
@@ -2234,6 +2331,9 @@ interface MoquiWebUtilities {
     /** isRestrictedGenericEntity, or an entity only its own services write: a generic tool's write refuses it. With a
      * field name, also a field no generic write takes: a password field, or an identity field of UserAccount. */
     isGenericWriteRefused(entityName: string, fieldName?: string): boolean;
+    /** What EntityValue.getPlainValueMap gives, as a generic tool shows it: no password field, `<field>IsSet` for an
+     * encrypted one, the custom fields the user sees, and no record of an entity those tools do not read. */
+    genericRecord(plainValueMap: MoquiMap | null): MoquiMap | null;
     /** The response text of a POST of the body, or of a GET with none. */
     simpleHttpStringRequest(location: string, requestBody?: string | null, contentType?: string | null): string | null;
     /** The response text of a POST of the parameters as a form. */
@@ -2616,6 +2716,7 @@ interface MoquiMlGlimmer {
     readonly pipeline: boolean;
     readonly plan: string;
     readonly vision: boolean;
+    image_tokens(bytes: Uint8Array): number;
     encode(bytes: Uint8Array): MoquiTensor;
     readonly contexts: number;
     tokenizer(): MoquiMlTokenizer;

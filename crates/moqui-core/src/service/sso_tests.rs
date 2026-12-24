@@ -809,6 +809,81 @@ fn a_sign_in_gives_and_ends_only_the_groups_its_role_maps_may() {
     assert!(groups_of(&facade, &field(&eve, "userId")).is_empty());
 }
 
+#[test]
+fn the_default_group_is_given_when_an_account_is_made_or_first_linked() {
+    let (facade, context) = entered();
+    let _entered = context.enter();
+    let _authz = context.disable_authz();
+    crate::service::load_definitions().unwrap();
+    let flow = seed(
+        &facade,
+        "moqui.security.sso.AuthFlow",
+        &[
+            ("authFlowId", Value::string("GREETING_FLOW")),
+            ("defaultUserGroupId", Value::string("SSO_GUESTS")),
+            ("accountLinkEnumId", Value::string("AflVerifiedEmail")),
+        ],
+    );
+    seed(
+        &facade,
+        "moqui.security.sso.AuthFlowRoleMap",
+        &[
+            ("authFlowId", Value::string("GREETING_FLOW")),
+            ("roleName", Value::string("staff")),
+            ("userGroupId", Value::string("SSO_STAFF")),
+        ],
+    );
+    let sign_in = |id: &str, username: &str, roles: &[&str]| {
+        sync_account(&facade, &flow, &profile(id, username, roles), username).unwrap();
+        let account = facade
+            .find(ACCOUNT)
+            .unwrap()
+            .disable_authz()
+            .eq("username", Value::string(username))
+            .one()
+            .unwrap()
+            .unwrap();
+        let user_id = field(&account, "userId");
+        (groups_of(&facade, &user_id), user_id)
+    };
+    // The account the sign-in makes gets it, and keeps it at the next one.
+    let (groups, fay) = sign_in("sub-fay", "sso.fay", &[]);
+    assert_eq!(groups, ["SSO_GUESTS"]);
+    assert_eq!(sign_in("sub-fay", "sso.fay", &[]).0, ["SSO_GUESTS"]);
+    // Its membership ended, it signs in with no groups; a role the provider names gives its group as before.
+    let mut member = active_members(&facade, &fay).unwrap().remove(0);
+    member.set("thruDate", crate::user::now_value());
+    member.update(&facade).unwrap();
+    assert!(sign_in("sub-fay", "sso.fay", &[]).0.is_empty());
+    assert_eq!(sign_in("sub-fay", "sso.fay", &["staff"]).0, ["SSO_STAFF"]);
+    // A mapped role at the first sign-in gives its group alone.
+    assert_eq!(sign_in("sub-gus", "sso.gus", &["staff"]).0, ["SSO_STAFF"]);
+    // An existing account gets it when it is linked, unless a membership of it was ended before.
+    for (user_id, username) in [("SSO_HAL", "sso.hal"), ("SSO_IDA", "sso.ida")] {
+        seed(
+            &facade,
+            ACCOUNT,
+            &[
+                ("userId", Value::string(user_id)),
+                ("username", Value::string(username)),
+                ("emailAddress", Value::string(format!("{username}@example.com"))),
+            ],
+        );
+    }
+    seed(
+        &facade,
+        "moqui.security.UserGroupMember",
+        &[
+            ("userGroupId", Value::string("BY_HAND")),
+            ("userId", Value::string("SSO_IDA")),
+            ("fromDate", crate::user::stamp_value(0)),
+            ("thruDate", crate::user::stamp_value(1_000)),
+        ],
+    );
+    assert_eq!(sign_in("sub-hal", "sso.hal", &[]).0, ["SSO_GUESTS"]);
+    assert!(sign_in("sub-ida", "sso.ida", &[]).0.is_empty());
+}
+
 /// Admin P10 review (F-P10-2): a provider's id is linked with its provider, so a second provider never signs in the
 /// first one's account by asserting its id; a closed account is refused before anything is written; a plain mapped name
 /// is a claim and nothing else.
@@ -1009,10 +1084,28 @@ fn the_sso_linked_service_hears_of_a_sign_in_once_and_not_of_a_manual_link() {
         context.message().errors()
     );
 
-    // A manual link requires a recent sign-in even under a disabled parent. Confirming identity
-    // for the edit must not fire the provider's sign-in hook a second time.
+    // A manual link is an account administrator's and requires a recent sign-in, even under a disabled parent. Confirming
+    // identity for the edit must not fire the provider's sign-in hook a second time.
     {
         let _authz = context.disable_authz();
+        for (entity, name, value) in [
+            (
+                "moqui.security.UserGroupPermission",
+                "userPermissionId",
+                "ADMIN_IDENTITY_MANAGE",
+            ),
+            ("moqui.security.UserGroupMember", "userId", user_id.as_str()),
+        ] {
+            seed(
+                &facade,
+                entity,
+                &[
+                    ("userGroupId", Value::string("SSO_LINKERS")),
+                    (name, Value::string(value)),
+                    ("fromDate", crate::user::stamp_value(0)),
+                ],
+            );
+        }
         let mut parameters = BTreeMap::new();
         parameters.insert("userId".to_string(), Value::string(&user_id));
         parameters.insert("externalUserId".to_string(), Value::string("9999"));

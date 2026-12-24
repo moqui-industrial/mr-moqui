@@ -22,6 +22,7 @@ use status_check::check_status;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use moqui_db::json_field::JsonKey;
 use moqui_db::model::{EntityDefinition, KeyMap};
 use moqui_lib::error::Error as LibError;
 use moqui_lib::object::{is_empty, Value};
@@ -59,11 +60,16 @@ pub struct CallOptions {
     /// `rollback` (plans/archive/Monitoring.md, Later: Business operations).
     pub operation_retry: bool,
     /// `generic()`: a call of a service a request or a stored row names, not one the framework's own code makes: Tools ›
-    /// Service Run and a `ServiceJob`'s run. Its entity-auto write refuses an entity no
+    /// Service Run, a `ServiceJob`'s run and an agent's service tool. Its entity-auto write refuses an entity no
     /// generic write takes and an account's password or identity change, as Service REST and the other generic tools do
     /// and as a record nested in any call does (`run_entity`, [`generic_entity_refusal`], [`account_write_refusal`]); a
     /// defined service, which checks its own permissions, runs as any call does, and so do the entity-auto calls it makes.
     pub generic: bool,
+    /// The parameters are of another than the code that makes the call, as an agent's of a tool: its entity-auto write, and
+    /// each record nested in it, takes only the custom fields the user may change, as a request's own call does
+    /// ([`custom_field_refusal`]). The entity itself is not refused, as `generic` does it: whoever offered the service
+    /// chose it.
+    pub on_behalf: bool,
 }
 
 impl CallOptions {
@@ -439,11 +445,16 @@ pub(super) fn prepare_async(name: &str, parameters: &BTreeMap<String, Value>) ->
         }
         Err(err) => return Err(err),
     };
-    // queued from a request, an entity-auto call goes without a stamp it was given, as it would run here: the worker has
-    // no request to tell it so
+    // queued from a request, an entity-auto call goes without a stamp it was given, and is refused a custom field the user
+    // may not change, as it would run here: the worker has no request to tell it so
     if def.kind == ServiceKind::EntityAuto && from_request() {
         if let Some(facade) = &facade {
             drop_posted_stamps(facade, &def.verb, &def.noun, &mut cleaned, 0);
+            if !ExecutionContext::with_current(ExecutionContext::in_service_body).unwrap_or(false) {
+                if let Some(refusal) = custom_field_refusal(facade, &def.verb, &def.noun, &cleaned) {
+                    return Err(Error::new(refusal));
+                }
+            }
         }
     }
     reject_queued_credentials(&cleaned)?;
@@ -796,6 +807,12 @@ fn sync_input(
     let Some(def) = def else {
         return Err(Error::new(format!("Service {name} not found")));
     };
+    if def.internal && !command {
+        return Err(Error::of_kind(
+            crate::context::ErrorKind::Unauthorized,
+            format!("Service {} is internal: only another service calls it", def.name),
+        ));
+    }
     let _profile = crate::telemetry::profile::operation(&def.name);
     super::coverage::record(&def.name);
     // Java's `currentParameters`: what a pre-validate rule sets is what is validated.
@@ -929,7 +946,14 @@ fn sync_input(
             note_skipped_call();
             return Ok(());
         }
-        let ran = execute(&def, &cleaned, &facade, options.generic, command);
+        let call = AutoCall {
+            generic: options.generic,
+            on_behalf: options.on_behalf,
+            command,
+            trusted_load: false,
+            from_request: from_request(),
+        };
+        let ran = execute(&def, &cleaned, &facade, call);
         // As Java's `finally` after the runner: tx-rollback rules are registered once the service ran, with its results,
         // empty when it failed. tx-commit is last so a post-service entity write can still register the feed schedule
         // hook.
@@ -1440,20 +1464,33 @@ pub(crate) fn run_tx_rules(
     .ok_or_else(|| Error::new("no execution context for transaction rules"))?
 }
 
-/// Java's `ServiceCallSpecial.registerOnCommit` and `registerOnRollback`: run `name` asynchronously once the
-/// transaction in place commits (`on_commit`) or rolls back.
+/// When a service registered by [`register_on_end`] runs, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnEnd {
+    /// On a service worker once the transaction commits (Java's `ServiceCallSpecial.registerOnCommit`).
+    Commit,
+    /// On a service worker once the transaction rolls back (`registerOnRollback`).
+    Rollback,
+    /// On this thread as soon as the transaction has committed, before the caller goes on: for work of the change's own
+    /// whose outcome the caller's user is told of with it, and which must not undo the change
+    /// ([`super::pool::run_here`]).
+    CommitHere,
+}
+
+/// Java's `ServiceCallSpecial.registerOnCommit` and `registerOnRollback`: run `name` once the transaction in place
+/// commits or rolls back, as `when` says.
 ///
 /// The call is checked now, as an async call made here is ([`prepare_async`]): its input is validated and the caller
 /// must be authorized for it, against the artifact stack in place, whose screen or service may authorize it by
 /// inheritance. When the transaction ends those frames are gone (a screen transition commits after its screens are
-/// popped), so the worker rechecks the granting artifact and service as the user who registered the call. A call
+/// popped), so the run rechecks the granting artifact and service as the user who registered the call. A call
 /// refused here is an error and nothing is registered. A sim session registers nothing because it never commits.
 ///
 /// # Errors
 ///
 /// Returns an error for an unknown service, when no transaction is in place, or when the caller may not run the
 /// service.
-pub fn register_on_end(name: &str, parameters: &BTreeMap<String, Value>, on_commit: bool) -> Result<(), Error> {
+pub fn register_on_end(name: &str, parameters: &BTreeMap<String, Value>, when: OnEnd) -> Result<(), Error> {
     let name = canonical(name);
     let facade = current_facade().ok_or_else(|| Error::new("no entity facade is installed"))?;
     resolve(&name, Some(&facade))?;
@@ -1472,16 +1509,17 @@ pub fn register_on_end(name: &str, parameters: &BTreeMap<String, Value>, on_comm
         // A sim session, or input that failed validation, whose errors are in the message facade.
         AsyncCall::Skip(_) => return Ok(()),
     };
-    let hook = move || {
+    let submit = move || {
         let name = call.name.clone();
-        if let Err(err) = factory.service_pools().submit_checked(&factory, call) {
+        if when == OnEnd::CommitHere {
+            super::pool::run_here(&factory, &call);
+        } else if let Err(err) = factory.service_pools().submit_checked(&factory, call) {
             tracing::error!(error = %err, "Could not run service {name} registered for the end of the transaction");
         }
     };
-    if on_commit {
-        tx.on_commit(hook)?;
-    } else {
-        tx.on_rollback(hook)?;
+    match when {
+        OnEnd::Commit | OnEnd::CommitHere => tx.on_commit(submit)?,
+        OnEnd::Rollback => tx.on_rollback(submit)?,
     }
     Ok(())
 }
@@ -1635,6 +1673,24 @@ pub(crate) fn context_in_params(name: &str) -> Option<Arc<[super::define::ParamD
     validate::declared_in(&def, facade.as_ref()).ok()
 }
 
+/// Which of `names` the service `name` declares as results and not as in-parameters, and did not give (`given`).
+pub(crate) fn left_out(name: &str, names: &[String], given: impl Fn(&str) -> bool) -> Vec<String> {
+    let Ok(def) = resolve(&canonical(name), current_facade().as_ref()) else {
+        return Vec::new();
+    };
+    let declares =
+        |params: &[super::define::ParamDef], name: &str| params.iter().any(|param| param.name.as_str() == name);
+    let (takes, gives) = (
+        super::define::merged_in_params(&def),
+        super::define::merged_out_params(&def),
+    );
+    names
+        .iter()
+        .filter(|name| declares(&gives, name) && !declares(&takes, name) && !given(name))
+        .cloned()
+        .collect()
+}
+
 /// Whether a call of `name` with the whole context leaves out the maps in it: an entity-auto service that a screen calls
 /// (a transition, or an action of one). Its call takes the context as it is, and what a screen's context holds came with
 /// the request; a screen that writes nested records passes them in its in-map.
@@ -1724,12 +1780,18 @@ impl ToolService {
     ///
     /// # Errors
     ///
-    /// Returns an error when no service has that name, or it is an interface.
+    /// Returns an error when no service has that name, or it is an interface or internal.
     pub fn of(name: &str) -> Result<Self, Error> {
         let def = resolve(&canonical(name), current_facade().as_ref())?;
         if def.kind == ServiceKind::Interface {
             return Err(Error::new(format!(
                 "{} is an interface service, which cannot run",
+                def.name
+            )));
+        }
+        if def.internal {
+            return Err(Error::new(format!(
+                "{} is internal: only another service calls it",
                 def.name
             )));
         }
@@ -1871,14 +1933,12 @@ fn verb_action(verb: &str) -> &'static str {
     }
 }
 
-/// Run the service's body. `generic`: the call is a generic one ([`CallOptions::generic`]), which an entity-auto body
-/// checks.
+/// Run the service's body. `call` is for an entity-auto one.
 fn execute(
     def: &ServiceDef,
     parameters: &BTreeMap<String, Value>,
     facade: &EntityFacade,
-    generic: bool,
-    command: bool,
+    call: AutoCall,
 ) -> Result<BTreeMap<String, Value>, LibError> {
     // what it does outside the database is refused whole, before a part of it is done
     if let Some(effect) = def.outside_effect {
@@ -1939,15 +1999,7 @@ fn execute(
                 .map_err(|err| LibError::new(err.message()).with_source(err))
             })
         }
-        ServiceKind::EntityAuto => {
-            let call = AutoCall {
-                generic,
-                command,
-                trusted_load: false,
-                from_request: from_request(),
-            };
-            run_entity(facade, &def.verb, &def.noun, parameters, 0, call)
-        }
+        ServiceKind::EntityAuto => run_entity(facade, &def.verb, &def.noun, parameters, 0, call),
         ServiceKind::Inline => run_inline(def, parameters),
     }
 }
@@ -2041,7 +2093,7 @@ pub fn generic_entity_refusal(
     let full_name = facade
         .with_entity(entity_name, |entity, _, _| Ok(entity.full_name.clone()))
         .unwrap_or_else(|_| entity_name.to_string());
-    let refused = (sensitive::is_generic_write_refused(&full_name) || sensitive::is_generic_write_refused(entity_name))
+    let refused = sensitive::is_write_refused(facade, entity_name)
         && !(sensitive::is_secret_config_entity(&full_name) && crate::user::is_in_group("ADMIN")?);
     if refused || sensitive::account_owned_email_server(facade, &full_name, parameters)? {
         return Ok(Some(format!(
@@ -2126,9 +2178,75 @@ struct AutoCall {
     /// framework's own calls (a service's or screen's `service-call`, [`store_entity`]) are not; a record nested in
     /// one is, whoever calls ([`run_entity`]).
     generic: bool,
+    /// [`CallOptions::on_behalf`].
+    on_behalf: bool,
     /// An entity-auto call made from a request ([`from_request`]): a `lastUpdatedStamp` it was given is not written
     /// ([`posted_stamp_kept`]).
     from_request: bool,
+}
+
+impl AutoCall {
+    /// Whether what is written is whatever someone outside gave: a generic call, one made for another, or one a request
+    /// makes with no service between them. A service's own body decided what it writes, and a load is trusted.
+    fn direct(self) -> bool {
+        self.generic || self.on_behalf || (self.from_request && !self.command && !self.trusted_load)
+    }
+}
+
+/// Why an entity-auto `verb` of `noun` with `parameters` is refused to the current user for its custom fields, or None: it
+/// sets one they may not change, in the record or one nested in it, or picks the records to delete by one they do not see
+/// (docs/data/Custom-Fields.md). For a call whose parameters are not its caller's own.
+#[must_use]
+pub fn custom_field_refusal(
+    facade: &EntityFacade,
+    verb: &str,
+    noun: &str,
+    parameters: &BTreeMap<String, Value>,
+) -> Option<String> {
+    nested_field_refusal(facade, verb, noun, parameters, 0)
+}
+
+fn nested_field_refusal(
+    facade: &EntityFacade,
+    verb: &str,
+    noun: &str,
+    parameters: &BTreeMap<String, Value>,
+    depth: u32,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    if let Some(refusal) = field_refusal(facade, verb, noun, parameters) {
+        return Some(refusal);
+    }
+    if verb == "delete" {
+        return None;
+    }
+    parameters
+        .iter()
+        .filter(|(key, value)| !reserved(key) && matches!(value, Value::Map(_) | Value::List(_)))
+        .find_map(|(key, value)| {
+            // the links that a call writes through ([`nest`]), which is never a load
+            let link = link_for(facade, noun, key, false).ok().flatten()?;
+            nested_maps(value)
+                .iter()
+                .find_map(|child| nested_field_refusal(facade, "store", &link.entity, child, depth + 1))
+        })
+}
+
+/// [`custom_field_refusal`] of one record.
+fn field_refusal(
+    facade: &EntityFacade,
+    verb: &str,
+    noun: &str,
+    parameters: &BTreeMap<String, Value>,
+) -> Option<String> {
+    use crate::entity::custom_fields;
+    if verb == "delete" {
+        custom_fields::condition_refusal(facade, noun, parameters.keys().map(String::as_str))
+    } else {
+        custom_fields::write_refusal(facade, noun, parameters)
+    }
 }
 
 /// Whether the current call comes from outside: a web request runs, or a screen render does (a transition or an action
@@ -2261,6 +2379,11 @@ fn run_entity(
             return Err(LibError::new(refusal));
         }
     }
+    if call.direct() {
+        if let Some(refusal) = field_refusal(facade, verb, noun, parameters) {
+            return Err(LibError::new(refusal));
+        }
+    }
     // the entities only their own services write (the database audit, SQL run tokens, external connections, ETL
     // mappings and runs): never through an entity-auto service, whoever calls it
     if crate::entity::sensitive::is_audit_entity(noun) {
@@ -2274,10 +2397,10 @@ fn run_entity(
     let drop_stamp = call.from_request && !posted_stamp_kept(facade, verb, noun, parameters);
     let settable = |entity: &moqui_db::model::EntityDefinition, key: &str, value: &Value| {
         !reserved(key)
-            && entity
-                .field(key)
-                .is_some_and(|f| call.trusted_load || !f.is_creation_stamp())
-            && !matches!(value, Value::Map(_) | Value::List(_))
+            && entity.field(key).is_some_and(|f| {
+                (call.trusted_load || !f.is_creation_stamp())
+                    && (f.is_json() || !matches!(value, Value::Map(_) | Value::List(_)))
+            })
             && !(drop_stamp && key == "lastUpdatedStamp")
     };
     let pk_names = crate::entity::cache::pk_field_names(facade, noun)?;
@@ -2364,9 +2487,15 @@ fn run_entity(
         }
     }
     let mut status_out = BTreeMap::new();
+    let posted = call.from_request && !call.trusted_load;
     match verb {
         "update" => {
-            check_status(facade, noun, &record, pk_names, parameters, &mut status_out)?;
+            // A row the user does not find has no status to check the new one against. The finds of the entity and the
+            // update may be authorized by different records, so the update alone need not refuse it; the answer is the
+            // same whether the row is not there or is hidden from the user.
+            if check_status(facade, noun, &record, pk_names, parameters, &mut status_out, posted)? == Some(false) {
+                return Err(LibError::new(facade.missing_update(noun, record.fields())));
+            }
             record.update(facade)?
         }
         "create" => {
@@ -2382,7 +2511,7 @@ fn run_entity(
             {
                 // Java's store checks status with one uncached read. A missing row is created
                 // directly; other stores choose create/update through EntityValue.refresh.
-                if check_status(facade, noun, &record, pk_names, parameters, &mut status_out)? {
+                if check_status(facade, noun, &record, pk_names, parameters, &mut status_out, posted)? == Some(true) {
                     record.create_or_update(facade)?;
                 } else {
                     record.create(facade)?;
@@ -2406,8 +2535,10 @@ fn run_entity(
 }
 
 /// `EntityAutoServiceRunner.deleteEntity`: every primary key field is needed, and `*` in one or more of them deletes
-/// each record that matches the other fields given. Java deletes only the named records, not nested ones: deleting
-/// children after the parent would break their foreign keys, and before it would delete rows the caller never named.
+/// each record that matches the other fields, and keys of a json field, given; it is refused when names the entity does
+/// not have are all that is given beside the `*`, as a mistyped name would take every record. Java deletes only the named
+/// records, not nested ones: deleting children after the parent would break their foreign keys, and before it would
+/// delete rows the caller never named.
 fn delete_entity(
     facade: &EntityFacade,
     noun: &str,
@@ -2427,16 +2558,33 @@ fn delete_entity(
     let wildcard = |name: &str| parameters.get(name).and_then(Value::as_str) == Some("*");
     if pk_names.iter().any(|name| wildcard(name)) {
         let fields = facade.with_entity(noun, |entity, _, _| {
-            Ok(entity.fields.iter().map(|field| field.name.clone()).collect::<Vec<_>>())
+            let mut fields: Vec<String> = entity.fields.iter().map(|field| field.name.clone()).collect();
+            // `customFields.severity`: one that is no key is an error of the find
+            let key = |name: &&String| JsonKey::split(name).is_some_and(|(field, _)| entity.is_json_field(field));
+            fields.extend(parameters.keys().filter(key).cloned());
+            Ok(fields)
         })?;
         let mut find = facade.find(noun)?;
-        for field in fields {
-            if wildcard(&field) {
+        let mut narrowed = false;
+        for field in &fields {
+            if wildcard(field) {
                 continue;
             }
-            if let Some(value) = parameters.get(&field).filter(|value| !is_empty(value)) {
-                find = find.eq(&field, value.clone());
+            if let Some(value) = parameters.get(field).filter(|value| !is_empty(value)) {
+                find = find.eq(field, value.clone());
+                narrowed = true;
             }
+        }
+        let unknown: Vec<&str> = parameters
+            .iter()
+            .filter(|(name, value)| !is_empty(value) && !reserved(name) && !fields.contains(name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !narrowed && !unknown.is_empty() {
+            return Err(LibError::new(format!(
+                "{noun} does not have {}: nothing given narrows which records to delete",
+                unknown.join(", ")
+            )));
         }
         for row in find.list()?.iter() {
             row.delete(facade)?;

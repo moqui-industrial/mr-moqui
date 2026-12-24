@@ -817,20 +817,8 @@ fn has_scheme(location: &str) -> bool {
 pub fn save_screen_last_info(path: Option<&str>) {
     let current = with_current_render(|state| state.url_info.full_path_url());
     if let Some(path) = path.map(str::to_string).or(current) {
-        user::session::save_screen_last(&path, &plain_request_parameters());
+        user::session::save_screen_last(&path, web::parameters());
     }
-}
-
-/// The request parameters as text, without passwords, the session token, or uploaded files.
-fn plain_request_parameters() -> BTreeMap<String, String> {
-    web::parameters()
-        .into_iter()
-        .filter(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            !lower.contains("password") && lower != "moquisessiontoken" && !matches!(value, Value::Object(_))
-        })
-        .map(|(name, value)| (name, moqui_lib::object::to_plain_string(&value)))
-        .collect()
 }
 
 /// Appends the script samples of a render job when it ends ([`crate::script::oxide::sampler`]).
@@ -972,6 +960,10 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
     }
     check_authentication(&info)?;
     drop(url_span);
+    let reads_only = script::preview::ScreensRead::held();
+    if reads_only && (info.file_resource.is_some() || info.target_transition_name.is_some()) {
+        return Err(super::statics::not_run(&info.target_screen.location));
+    }
     // Under a screen that says include-child-content a text file or template renders inside the screens, with the
     // request in the context; a binary file is still sent.
     let child_content = info.file_resource.as_ref().filter(|file| {
@@ -987,6 +979,7 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
         } else {
             super::static_files::respond(factory, job.request, file, versioned)?;
         }
+        web::mark_static_file();
         if info.target_screen.track_artifact_hit && web::output_status() == 200 {
             record_content_telemetry(file, started);
         }
@@ -994,21 +987,10 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
     }
 
     // Parameters live in a context frame for the request, so nothing leaks into the next one.
-    let _frame = ContextFrame::push();
     // `context` names the context itself, so a parameter of that name (GitHub's commit status field, which outside CI
     // posts) is not put there: it stays among the request's parameters, which a REST service and a transition's
     // service call read
-    for (name, value) in job.parameters {
-        if name == "context" {
-            continue;
-        }
-        script::set_context_name(name, value.clone())?;
-    }
-    for (name, value) in &info.inline_parameters {
-        if name != "context" && !job.parameters.contains_key(name) {
-            script::set_context_name(name, Value::string(value))?;
-        }
-    }
+    let _frames = push_request_values(job, &info)?;
 
     if info.target_transition_name.is_some() {
         if job.screens_only {
@@ -1069,6 +1051,9 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
         }
         record_history(job, &state);
         return Ok(());
+    }
+    if reads_only {
+        return Err(super::statics::not_run(&state.url_info.target_screen.location));
     }
     // a qvue asked for as its bundle: the text the render writes is compiled in its place, so it is kept whole
     let bundle = state.render_mode == "qvue" && super::qvue_bundle::asked(job.request);
@@ -1268,7 +1253,18 @@ fn record_history(job: &Job<'_>, state: &RenderState) {
     let mut path = state.url_info.full_path_url();
     // The sign-in pages are not places to return to.
     let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
-    if ["Login", "SecondFactor", "ChangePassword", "sso", "error", "rest", "rpc"].contains(&first) {
+    if [
+        "Login",
+        "SecondFactor",
+        "FactorRecovery",
+        "ChangePassword",
+        "sso",
+        "error",
+        "rest",
+        "rpc",
+    ]
+    .contains(&first)
+    {
         return;
     }
     let query: Vec<(String, String)> = job
@@ -1784,7 +1780,14 @@ fn redirect_to_login(factory: &ExecutionContextFactory, job: &Job<'_>, info: &Sc
     } else {
         format!("/{path}")
     };
-    user::session::save_screen_last(&path, &plain_request_parameters());
+    // after the sign-in the browser comes back with a GET, which a form's action does not take; a body sent to the page is not
+    // of the page
+    if info.target_transition_name.is_none() || info.transition(Some("get")).is_some() {
+        let read = matches!(job.request.method.as_str(), "GET" | "HEAD");
+        let of_page = |name: &str| read || job.request.query.iter().any(|(asked, _)| asked == name);
+        let parameters = web::parameters().into_iter().filter(|(name, _)| of_page(name));
+        user::session::save_screen_last(&path, parameters);
+    }
     save_messages();
     if info.last_standalone != 0
         || info.target_transition_name.is_some()
@@ -2044,14 +2047,13 @@ fn reached_paths(facade: &ScreenFacade, info: &ScreenUrlInfo) -> Vec<String> {
 
 /// The methods a screen renders for.
 const SCREEN_METHODS: &[&str] = &["GET", "HEAD", "POST", "OPTIONS"];
-/// The methods a transition of method `any` runs for: a REST transition dispatches the others itself.
-const TRANSITION_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// The `Allow` list of a request whose method the screen or transition it reached does not take, whatever web
-/// protection's `methods` list says (SEC-WEB-89): a screen renders for GET, HEAD, POST and OPTIONS, and a transition of
-/// method `any` runs for those and PUT, PATCH and DELETE, so TRACE or a made-up method neither renders a page nor runs
-/// a transition. A transition of the method itself takes it, and one with none for the method is answered by
-/// [`run_transition`]; a file is answered by its own rules.
+/// protection's `methods` list says (SEC-WEB-89): a screen renders for GET, HEAD and POST (a page asked for with its
+/// parameters in the body, as the browser client and an html form do to keep them out of the address), and a transition of
+/// method `any` runs for those and, when it says `any` itself, PUT, PATCH and DELETE ([`TransitionDef::any_methods`]), so
+/// TRACE or a made-up method neither renders a page nor runs a transition. A transition of the method itself takes it, and
+/// one with none for the method is answered by [`run_transition`]; a file is answered by its own rules.
 fn refused_method(method: &str, info: &ScreenUrlInfo) -> Option<&'static [&'static str]> {
     if info.file_resource.is_some() {
         return None;
@@ -2060,19 +2062,45 @@ fn refused_method(method: &str, info: &ScreenUrlInfo) -> Option<&'static [&'stat
     let Some(name) = info.target_transition_name.as_deref() else {
         return (!takes(SCREEN_METHODS)).then_some(SCREEN_METHODS);
     };
-    let any = info
-        .target_screen
-        .transitions
-        .iter()
-        .filter(|item| item.name == name)
-        .fold(None, |any, item| {
-            if item.method.eq_ignore_ascii_case(method) {
-                Some(false)
-            } else {
-                any.or((item.method == "any").then_some(true))
+    let named = || info.target_screen.transitions.iter().filter(|item| item.name == name);
+    if named().any(|item| item.method.eq_ignore_ascii_case(method)) {
+        return None;
+    }
+    let allowed = named().find(|item| item.method == "any")?.any_methods();
+    (!takes(allowed)).then_some(allowed)
+}
+
+/// What the screen, transition or file at `path` answers to, for the `Allow` of an OPTIONS; `None` for a path that a
+/// request is refused at, whatever its method.
+pub(super) fn allowed_methods(factory: &ExecutionContextFactory, root: &str, path: &str) -> Option<Vec<String>> {
+    let info = ScreenUrlInfo::parse(factory, root, path, 0).ok()?;
+    check_web_settings(&info).ok()?;
+    if web::reached::refused(&reached_paths(&ScreenFacade::of(factory), &info)).is_some() {
+        return None;
+    }
+    let mut allowed: Vec<String> = Vec::new();
+    let mut add = |names: &[&str]| {
+        for name in names {
+            if !allowed.iter().any(|found| found.eq_ignore_ascii_case(name)) {
+                allowed.push(name.to_ascii_uppercase());
             }
-        });
-    (any == Some(true) && !takes(TRANSITION_METHODS)).then_some(TRANSITION_METHODS)
+        }
+    };
+    if info.file_resource.is_some() {
+        add(&["GET", "HEAD"]);
+    } else if let Some(name) = info.target_transition_name.as_deref() {
+        for item in info.target_screen.transitions.iter().filter(|item| item.name == name) {
+            match item.method.as_str() {
+                "any" => add(item.any_methods()),
+                "get" => add(&["GET", "HEAD"]),
+                method => add(&[method]),
+            }
+        }
+    } else {
+        add(SCREEN_METHODS);
+    }
+    add(&["OPTIONS"]);
+    Some(allowed)
 }
 
 fn run_transition(
@@ -2689,6 +2717,38 @@ fn set_all_parameters(info: &ScreenUrlInfo, transition: &TransitionDef) -> Resul
     Ok(())
 }
 
+/// The request's values in the context: those of a name that a screen on the path or the transition declares as a
+/// `parameter` are the screens', any other is the request's own until something sets it
+/// ([`script::RequestFrames`]).
+fn push_request_values(job: &Job<'_>, info: &ScreenUrlInfo) -> Result<script::RequestFrames, Error> {
+    let mut sent = moqui_lib::object::ValueMap::default();
+    for (name, value) in job.parameters {
+        sent.insert(name.clone(), value.clone());
+    }
+    for (name, value) in &info.inline_parameters {
+        if !job.parameters.contains_key(name) {
+            sent.insert(name.clone(), Value::string(value));
+        }
+    }
+    let mut declared = moqui_lib::object::ValueMap::default();
+    if !sent.is_empty() {
+        let transition = info.transition(Some(job.method));
+        let parameters = info
+            .path_defs
+            .iter()
+            .flat_map(|def| def.parameters.iter())
+            .chain(info.target_screen.parameters.iter())
+            .chain(transition.iter().flat_map(|transition| transition.parameters.iter()));
+        // one with a from or a value is set when its screen runs
+        for parameter in parameters.filter(|parameter| parameter.from.is_none() && parameter.value.is_none()) {
+            if let Some(value) = sent.shift_remove(&parameter.name) {
+                declared.insert(parameter.name.clone(), value);
+            }
+        }
+    }
+    script::RequestFrames::push(sent, declared)
+}
+
 pub(super) fn parameter_value(parameter: &ParameterDef) -> Result<Option<Value>, Error> {
     if let Some(from) = &parameter.from {
         return Ok(Some(script::eval_value(from)?));
@@ -2709,7 +2769,7 @@ fn respond(
         // Java's `saveScreenLastInfo(full path, null)`: the target a later `screen-last` returns to,
         // with the request parameters. Screen history is a different list (`record_history`).
         let path = info.full_path_url();
-        user::session::save_screen_last(&path, &plain_request_parameters());
+        user::session::save_screen_last(&path, web::parameters());
     }
     if response.kind == ResponseKind::None {
         if response.save_parameters {
@@ -2971,7 +3031,8 @@ fn send_json_redirect(
     let mut current = serde_json::Value::Object(
         web::parameters()
             .into_iter()
-            .filter(|(_, value)| !matches!(value, V::Object(_)))
+            // nor the body as it came, which has every field again
+            .filter(|(name, value)| !matches!(value, V::Object(_)) && !name.starts_with("_requestBody"))
             .map(|(name, value)| {
                 (
                     name,
@@ -3035,16 +3096,15 @@ fn save_messages() {
         (messages, facade.errors().to_vec(), facade.validation_errors().to_vec())
     })
     .unwrap_or_default();
-    for (message, kind) in &messages {
-        user::session::add_flash_message_typed(message, kind);
-    }
     // A validation error is saved as one, which the next page shows with its field; its text is not also an error line.
     let as_text: Vec<String> = validation.iter().map(|error| error.message.clone()).collect();
-    for message in errors.iter().filter(|message| !as_text.contains(message)) {
-        user::session::add_flash_error(message);
-    }
-    for error in &validation {
-        user::session::add_flash_validation_error(&validation_map(error));
+    let errors: Vec<String> = errors
+        .into_iter()
+        .filter(|message| !as_text.contains(message))
+        .collect();
+    let validation: Vec<_> = validation.iter().map(validation_map).collect();
+    if !(messages.is_empty() && errors.is_empty() && validation.is_empty()) {
+        user::session::add_flash(&messages, &errors, &validation);
     }
 }
 
@@ -3062,16 +3122,9 @@ fn validation_map(error: &crate::context::ValidationError) -> BTreeMap<String, S
     ])
 }
 
-/// The request parameters of a failed submit ride the session so the form shows what was typed. A
-/// password or the token is not kept.
+/// The request parameters of a failed submit ride the session so the form shows what was typed, but for secrets.
 fn save_error_parameters() {
-    for (name, value) in web::parameters() {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("password") || lower == "moquisessiontoken" || matches!(value, Value::Object(_)) {
-            continue;
-        }
-        user::session::set_error_parameter(&name, &moqui_lib::object::to_plain_string(&value));
-    }
+    user::session::set_error_parameters(web::parameters());
 }
 
 /// The request's parameters kept for the session's next request (`save-parameters`), but those of a request another
@@ -3080,9 +3133,7 @@ fn save_parameters() {
     if web::current_request().is_some_and(|request| web::get_write_refused(&request)) {
         return;
     }
-    for (name, value) in web::parameters() {
-        user::session::save_parameter(&name, &moqui_lib::object::to_plain_string(&value));
-    }
+    user::session::save_parameters(web::parameters());
 }
 
 pub(super) fn with_query(mut location: String, parameters: &BTreeMap<String, String>) -> String {

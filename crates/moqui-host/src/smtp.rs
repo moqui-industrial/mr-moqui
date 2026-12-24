@@ -53,8 +53,8 @@
 //! Internet mode (`internet`, `smtp-server@internet`; the MTA in moqui on port 25, plans/archive/Edge-Node.md §5.4 E5b) takes mail from
 //! any address, with STARTTLS on by default and per-address limits (`max-connections-per-ip`,
 //! `connections-per-minute`, 421 past them), and hourly limits (`internet-messages-per-hour`,
-//! `internet-bytes-per-hour`) on the messages stored from each client address (IPv6 by its /64) and from each envelope
-//! sender, whichever is reached first: a `MAIL` that would go past one is answered 451 4.7.1 (SEC-MAIL-07). Mail counts
+//! `internet-bytes-per-hour`) on the messages brought by each client address (IPv6 by its /64), stored or refused once
+//! their data was read, and on those stored from each envelope sender, whichever is reached first: a `MAIL` that would go past one is answered 451 4.7.1 (SEC-MAIL-07). Mail counts
 //! as its sender's when SPF passed for it, and else as that sender's from the client's network ([`sender_key`]). One
 //! network's connections are at most a quarter of `max-connections` ([`NETWORK_SHARE`]), and a connection names an
 //! accepted recipient within [`INTERNET_IDLE`]. After the data and before the answer it checks SPF, DKIM, DMARC and ARC
@@ -71,7 +71,7 @@
 //! first time do not store it twice. Both run on a request worker with authorization disabled.
 //!
 //! Limits: `smtp-server` `max-message-size` bytes (advertised as SIZE; a larger message is read to its end and refused with
-//! 552), `smtp-server` `max-recipients` a message (452 after), `smtp-server` `max-connections` at once (421 after), `smtp-server` `command-timeout`
+//! 552), an address of RFC 5321's lengths (501), `smtp-server` `max-recipients` a message (452 after), `smtp-server` `max-connections` at once (421 after), `smtp-server` `command-timeout`
 //! seconds for each command line or data chunk, `smtp-server` `session-timeout` seconds for a whole connection. Each session's
 //! outcome is logged, with its addresses and sizes, never the message.
 
@@ -85,6 +85,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use moqui_core::context::{Error as CoreError, ExecutionContextFactory};
 use moqui_lib::error::Error;
+use moqui_lib::http::SendFailure;
 use moqui_mail::delivery::{self as inbound, Envelope, Options, Outcome, RecipientDsn, Recipients};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -99,6 +100,13 @@ mod queue;
 
 /// The longest command line, with its CRLF. RFC 5321 asks for 512; extensions make it longer.
 const MAX_COMMAND: usize = 4096;
+/// The octets of an address: RFC 5321's path of 256 with its angle brackets (4.5.3.1.3), so its domain is under 255 too. A
+/// longer one is refused, never cut: what checks the mail is told each address whole.
+const MAX_ADDRESS: usize = 254;
+/// The bytes of one message's recipients as the headers Rspamd is asked with, where it is asked; the next recipient is
+/// answered 452, so the sender names it in another message. A hundred of the longest fit, and with the other headers they
+/// stay under what a request may have (`resource-facade@outbound-max-header-bytes`, 64 KiB) and what Rspamd reads (80 KiB).
+const RSPAMD_RECIPIENTS: usize = 48 * 1024;
 /// A data line is read in chunks of at most this many bytes.
 const DATA_CHUNK: usize = 64 * 1024;
 /// Commands answered with a syntax or sequence error before the connection is closed (an unknown recipient is one only in
@@ -934,7 +942,7 @@ impl Hourly {
         None
     }
 
-    /// Count a message of `size` bytes stored at `now`.
+    /// Count a message of `size` bytes at `now`.
     fn charge(&mut self, now: Instant, size: u64) {
         self.expire(now);
         match self.0.back_mut() {
@@ -1103,10 +1111,18 @@ fn sender_refusal(
     by_sender.map(|why| format!("<{}>: {why}", clip(key)))
 }
 
-/// Count a stored message of `size` bytes against its client address and its envelope sender (`proven` when SPF passed
-/// for it, [`sender_key`]): once, however many recipients it had.
-fn charge_hourly(
-    per_ip: &std::sync::Mutex<std::collections::HashMap<IpAddr, PerIp>>,
+/// Count a message of `size` bytes against its client address, whatever it is answered: it was read, and is checked.
+fn charge_address(per_ip: &std::sync::Mutex<std::collections::HashMap<IpAddr, PerIp>>, ip: IpAddr, size: u64) {
+    moqui_lib::sync::lock(per_ip)
+        .entry(limit_key(ip))
+        .or_default()
+        .hour
+        .charge(Instant::now(), size);
+}
+
+/// Count a stored message of `size` bytes against its envelope sender (`proven` when SPF passed for it, [`sender_key`]):
+/// once, however many recipients it had.
+fn charge_sender(
     per_sender: &std::sync::Mutex<std::collections::HashMap<String, Hourly>>,
     ip: IpAddr,
     mail_from: &str,
@@ -1114,11 +1130,6 @@ fn charge_hourly(
     size: u64,
 ) {
     let now = Instant::now();
-    moqui_lib::sync::lock(per_ip)
-        .entry(limit_key(ip))
-        .or_default()
-        .hour
-        .charge(now, size);
     let Some(key) = sender_key(mail_from, (!proven).then_some(ip)) else {
         return;
     };
@@ -1502,7 +1513,7 @@ struct Session<'a, B> {
     transaction: Option<Transaction>,
     errors: usize,
     messages: usize,
-    /// The bytes of the messages stored on this connection.
+    /// The bytes of the messages brought on this connection, stored or refused.
     message_bytes: usize,
     accepted: usize,
     refused: usize,
@@ -1804,6 +1815,9 @@ impl<B: Backend> Session<'_, B> {
         let Some((address, parameters)) = parse_path(path) else {
             return self.error("501 5.1.7 Bad sender address syntax").await;
         };
+        if too_long(&address) {
+            return self.error("501 5.1.7 Sender address too long").await;
+        }
         let dsn = self.esmtp && self.config().dsn;
         let mut utf8 = false;
         let mut ret = String::new();
@@ -1878,6 +1892,18 @@ impl<B: Backend> Session<'_, B> {
         self.reply("250 2.1.0 Ok").await
     }
 
+    /// Whether Rspamd is asked here and one more recipient, `address`, is past what it is told ([`RSPAMD_RECIPIENTS`]).
+    fn past_rspamd(&self, address: &str) -> bool {
+        let asked = self
+            .config()
+            .internet
+            .as_ref()
+            .is_some_and(|internet| !internet.rspamd_url.is_empty());
+        let header = |address: &str| "Rcpt: \r\n".len() + address.len();
+        let named = self.transaction.iter().flat_map(|transaction| &transaction.recipients);
+        asked && named.map(|rcpt| header(&rcpt.address)).sum::<usize>() + header(address) > RSPAMD_RECIPIENTS
+    }
+
     async fn rcpt(&mut self, rest: &str) -> Result<(), End> {
         let Some(count) = self
             .transaction
@@ -1892,6 +1918,9 @@ impl<B: Backend> Session<'_, B> {
         let Some((address, parameters)) = parse_path(path) else {
             return self.error("501 5.1.3 Bad recipient address syntax").await;
         };
+        if too_long(&address) {
+            return self.error("501 5.1.3 Recipient address too long").await;
+        }
         let dsn_on = self.esmtp && self.config().dsn;
         let mut dsn = RecipientDsn::default();
         let mut seen: Vec<String> = Vec::new();
@@ -1924,7 +1953,7 @@ impl<B: Backend> Session<'_, B> {
         if !well_formed && !address.eq_ignore_ascii_case("postmaster") {
             return self.error("501 5.1.3 Bad recipient address syntax").await;
         }
-        if count >= self.config().max_recipients {
+        if count >= self.config().max_recipients || self.past_rspamd(&address) {
             self.refused += 1;
             return self.reply("452 4.5.3 Too many recipients").await;
         }
@@ -2111,8 +2140,15 @@ impl<B: Backend> Session<'_, B> {
         self.reply(&lines.join("\r\n")).await
     }
 
-    /// The end of `DATA` or the last `BDAT`: store the message (none when it was over the limit) and answer.
+    /// The end of `DATA` or the last `BDAT`: store the message (none when it was over the limit) and answer. It counts
+    /// toward the connection's messages and, in internet mode, its address's hour, stored or not.
     async fn finish_message(&mut self, transaction: Transaction, raw: Option<Vec<u8>>) -> Result<(), End> {
+        let read = raw.as_ref().map_or(self.config().max_message, Vec::len);
+        self.messages += 1;
+        self.message_bytes = self.message_bytes.saturating_add(read);
+        if self.config().internet.is_some() {
+            charge_address(&self.shared.per_ip, self.client_ip, read as u64);
+        }
         let Some(raw) = raw else {
             tracing::warn!(
                 "SMTP session {} refused a message from <{}>: larger than smtp-server max-message-size ({} bytes)",
@@ -2213,11 +2249,8 @@ impl<B: Backend> Session<'_, B> {
                     }
                 }
                 if failed.len() < transaction.recipients.len() {
-                    self.messages += 1;
-                    self.message_bytes = self.message_bytes.saturating_add(size);
                     if self.config().internet.is_some() {
-                        charge_hourly(
-                            &self.shared.per_ip,
+                        charge_sender(
                             &self.shared.per_sender,
                             self.client_ip,
                             &transaction.mail_from,
@@ -2365,6 +2398,14 @@ impl<B: Backend> Session<'_, B> {
                         );
                     }
                 }
+                // our own doing, and it passes: the sender tries again rather than the message going in unjudged
+                Err(SendFailure::Limit(why)) => {
+                    tracing::warn!(
+                        "SMTP session {} answered a message with 451, Rspamd not asked: {why}",
+                        self.id
+                    );
+                    return Err("451 4.3.0 Spam check not available, try again later".to_string());
+                }
                 Err(err) => tracing::warn!("SMTP session {}: no Rspamd verdict, taken as not spam: {err}", self.id),
             }
         }
@@ -2441,8 +2482,8 @@ fn rspamd_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-/// A name or address the client gave as a header's value: in UTF-8, as Rspamd reads it, without its control characters,
-/// which no header holds. The check runs whatever the client called itself.
+/// A name or address the client gave as a header's value: whole, in UTF-8, as Rspamd reads it, without its control
+/// characters, which no header holds. The check runs whatever the client called itself.
 fn header_text(text: &str) -> reqwest::header::HeaderValue {
     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
     reqwest::header::HeaderValue::from_bytes(clean.as_bytes())
@@ -2461,11 +2502,11 @@ async fn rspamd(
     session: &moqui_mail::auth::Session,
     queue_id: &str,
     recipients: &[String],
-) -> Result<Rspamd, String> {
+) -> Result<Rspamd, SendFailure> {
     let endpoint = format!("{}/checkv2", url.trim_end_matches('/'));
     let parsed = reqwest::Url::parse(&endpoint).map_err(|err| format!("{url}: {err}"))?;
     if moqui_lib::http::link_local_literal(&parsed) {
-        return Err(format!("{url} is a link-local address and is never allowed"));
+        return Err(format!("{url} is a link-local address and is never allowed").into());
     }
     let ip = session.client_ip.map(|ip| ip.to_string()).unwrap_or_default();
     let mut request = rspamd_client()?
@@ -2478,14 +2519,15 @@ async fn rspamd(
     for recipient in recipients {
         request = request.header("Rcpt", header_text(recipient));
     }
-    let response = request.body(raw.to_vec()).send().await.map_err(|err| {
-        let reason = moqui_lib::http::guard_refusal(&err).unwrap_or_else(|| err.to_string());
-        format!("{url}: {reason}")
+    let sent = moqui_lib::http::send_limited(request.body(raw.to_vec()));
+    let sent = sent.await.map_err(|failure| match failure {
+        SendFailure::Limit(why) => SendFailure::Limit(format!("{url}: {why}")),
+        SendFailure::Failed(why) => SendFailure::Failed(format!("{url}: {why}")),
     })?;
-    if !response.status().is_success() {
-        return Err(format!("{url}: {}", response.status()));
+    if !sent.response.status().is_success() {
+        return Err(format!("{url}: {}", sent.response.status()).into());
     }
-    let body: serde_json::Value = response.json().await.map_err(|err| format!("{url}: {err}"))?;
+    let body: serde_json::Value = sent.response.json().await.map_err(|err| format!("{url}: {err}"))?;
     Ok(Rspamd {
         action: body["action"].as_str().unwrap_or("no action").to_ascii_lowercase(),
         score: body["score"].as_f64().unwrap_or(0.0),
@@ -2608,6 +2650,12 @@ fn parse_path(text: &str) -> Option<(String, &str)> {
         return None;
     }
     Some((address.to_string(), rest))
+}
+
+/// Whether `address` is longer than [`MAX_ADDRESS`]. Its local part may be over the RFC's 64 octets, as a mailing's bounce
+/// address is, which holds its recipient's, and the forum's address for replies, which holds a token.
+fn too_long(address: &str) -> bool {
+    address.len() > MAX_ADDRESS
 }
 
 /// Text from the client for a reply or the log: at most 200 characters.

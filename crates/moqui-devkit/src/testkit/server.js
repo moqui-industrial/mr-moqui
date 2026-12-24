@@ -17,6 +17,11 @@
         return out;
     });
 
+    // A service as a `moqui operator` command of the system user uid runs it: in a context of its own, with nobody signed
+    // in, authorization off and the operator's mark (ec.user.operatorUid()). Throws the service's errors.
+    define("operatorCall", (name, params, uid = 0) =>
+        JSON.parse(__moquiTestHost.operatorCall(String(name), JSON.stringify(params || {}), uid)));
+
     // Compare entity XML with the database; the messages of what did not match, which a failure also shows.
     define("checkData", (xml) => {
         const errors = ec.entity.makeDataLoader().xmlText(xml).check();
@@ -106,6 +111,18 @@
             return fn();
         } finally {
             putConf(selector, before);
+        }
+    });
+
+    // withWithheld({permissions, artifactGroups}, fn): fn with the signed-in user's session narrowed by what they would have
+    // turned off for agents in Assist settings, as a drawer or terminal run of theirs is. Another user's login in fn is
+    // whole, and a login of theirs again as narrow (internalLoginUser) or whole (a password, a key), as in such a run.
+    define("withWithheld", (withheld, fn) => {
+        const before = __moquiTestHost.setWithheld(JSON.stringify(T.plain(withheld, 0)));
+        try {
+            return fn();
+        } finally {
+            __moquiTestHost.setWithheld(before == null ? null : before);
         }
     });
 
