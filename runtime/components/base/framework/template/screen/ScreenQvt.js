@@ -387,6 +387,14 @@
         const bind = (name, value) => (st.inForm ? { "v-model": fieldRef(name), ":fields": "formProps.fields" } : { "model-value": value });
         const bindOnly = (name, value) => (st.inForm ? { "v-model": fieldRef(name) } : { "model-value": value });
 
+        // A field the user may edit in a form others may fill in with them (sri.coEditForm): its name, and how its value is written,
+        // which their browsers read it by (WebrootTogether.js). Not a hidden, password, file or find field, nor one that says so.
+        const together = (n, kind, disabled) => {
+            const field = fieldOf(n);
+            if (!st.coEdit || disabled || st.disabled || at(field, "co-edit") === "false" || at(field, "ai-opt-out") === "true") return;
+            st.coEdit.push([fnm(n), kind]);
+        };
+
         const validation = (sub) => (at(sub, "validate-service") || at(sub, "validate-entity") ? sri.getFieldValidation(sub) : { classes: "" });
         const validate = (sub) => {
             const v = validation(sub);
@@ -410,7 +418,7 @@
             if (at(n, "rules")) rules.push(at(n, "rules"));
             // getFieldValidationJsRules; a required field is the widget's required prop.
             const sub = n.parent;
-            const js = at(sub, "validate-service") || at(sub, "validate-entity") ? sri.getFieldValidationJsRules(sub) : [];
+            const js = at(sub, "validate-service") || at(sub, "validate-entity") ? sri.getFieldValidationJsRules(sub, isNumberInput(n)) : [];
             js.forEach((rule) => { if (rule.expr !== "!!value") rules.push("value => (" + rule.expr + ") || " + sq(rule.message)); });
             return rules.length ? "[" + rules.join(",") + "]" : null;
         };
@@ -448,6 +456,16 @@
             return sri.getFieldValueString(n);
         };
 
+        // The text of a text-line. A browser's number input takes and sends a plain number alone (65000.5, in every locale), and shows
+        // an empty field for one with the user's separators, so that has the value without them, the zeros after its fraction or
+        // its format (docs/ui/Qvt-Client.md, Number fields).
+        const isNumberInput = (n) => n.name === "text-line" && at(n, "input-type") === "number";
+        const inputText = (n) => {
+            if (!isNumberInput(n)) return sri.getFieldValueString(n);
+            const plain = sri.getFieldValuePlainString(fieldOf(n), at(n, "default-value"));
+            return /^-?\d+\.\d+$/.test(plain) ? plain.replace(/\.?0+$/, "") : plain;
+        };
+
         // What addValue reads of a widget, once for each widget: a list row asks it of every field on every row.
         const valueWidgets = new WeakMap();
         const valueWidgetOf = (widget) => {
@@ -472,7 +490,7 @@
             // sets nothing, the display's cell reads the same values in the same frame, so it takes them from rowTexts
             const shown = v.plainDisplay ? sri.getFieldValueTexts(widget, true) : null;
             if (shown && plainSub && st.rowTexts) st.rowTexts.set(widget, shown);
-            let plain = shown ? shown[1] : sri.getFieldValuePlainString(field, "");
+            let plain = shown ? shown[1] : sri.getFieldValuePlainString(field, "", true);
             if (blank(plain)) plain = xn(v.noCurrent);
             if (plain && plain.charAt(0) === "[") plain = plain.substring(1, plain.length - 1).replace(/ /g, "");
             const kind = v.kind;
@@ -505,7 +523,7 @@
                 } else out[name] = current && current.length ? current[0] : null;
                 if (xn(at(widget, "show-not")) === "true") out[name + "_not"] = ctx(name + "_not") || "N";
             } else if (kind === "text-line" || kind === "text-area" || kind === "lookup") {
-                out[name] = sri.getFieldValueString(widget);
+                out[name] = inputText(widget);
             } else if (kind === "scan-input") {
                 // the id a scan resolves to and its companions, which m-scan-input fills for each scan
                 out[name] = sri.getFieldValueString(widget);
@@ -534,7 +552,7 @@
                 if (!at(widget, "also-hidden") || at(widget, "also-hidden") === "true") out[name] = plain;
                 out[name + "_display"] = sri.getFieldEntityValue(widget) || "";
             } else if (kind === "hidden") {
-                out[name] = sri.getFieldValuePlainString(field, at(widget, "default-value"));
+                out[name] = sri.getFieldValuePlainString(field, at(widget, "default-value"), true);
             } else if (kind === "file" || kind === "ignored" || kind === "password") {
                 // nothing to seed
             } else if (kind === "radio") {
@@ -632,7 +650,7 @@
         const textLine = (n) => {
             const id = fid(n);
             const name = fnm(n);
-            const value = sri.getFieldValueString(n);
+            const value = inputText(n);
             const check = validate(n.parent);
             if (at(n, "ac-transition")) {
                 const remoteInfo = remote(n, at(n, "ac-transition"));
@@ -646,6 +664,7 @@
                     "depends-optional": at(n, "depends-optional") === "true" ? true : null, tooltip: tip(n),
                     ":options": value ? js_([{ value, label: initialText || value }]) : "[]", "options-load-init": value ? true : null
                 }, bind(name, value))) + "></m-drop-down>");
+                together(n, "choice");
                 return;
             }
             const align = at(fieldOf(n), "align");
@@ -659,14 +678,20 @@
                 ...requiredAttrs(n, check), mask: mask ? quasarMask(mask) : null, "fill-mask": mask ? "_" : null,
                 "reverse-fill-mask": mask && check.number ? true : null, ":rules": rulesOf(n, check), form: owner(), tooltip: tip(n)
             };
-            if (at(n, "default-transition")) {
-                const remoteInfo = remote(n, at(n, "default-transition"));
-                Object.assign(attrs, {
-                    "default-url": remoteInfo.url, "default-load-init": true, "depends-optional": at(n, "depends-optional") === "true" ? true : null,
-                    ":depends-on": js_(remoteInfo.dependsOn), ":default-parameters": js_(remoteInfo.params)
-                });
-            }
+            Object.assign(attrs, defaultAttrs(n));
             w("<m-text-line" + A(Object.assign(attrs, bind(name, value))) + "></m-text-line>");
+            // the browser's own number input has one form for all
+            if (attrs.type !== "password") together(n, attrs.type === "number" ? "plain" : check.number ? "number" : "text", disabled);
+        };
+
+        // The default-transition of a text line or a text area.
+        const defaultAttrs = (n) => {
+            if (!at(n, "default-transition")) return {};
+            const remoteInfo = remote(n, at(n, "default-transition"));
+            return {
+                "default-url": remoteInfo.url, "default-load-init": true, "depends-optional": at(n, "depends-optional") === "true" ? true : null,
+                ":depends-on": js_(remoteInfo.dependsOn), ":default-parameters": js_(remoteInfo.params)
+            };
         };
 
         // A scan field (scan-input): m-scan-input posts the text to the scanResolve transition of this screen, which runs the
@@ -702,7 +727,9 @@
                 autogrow: at(n, "autogrow") === "true", maxlength: at(n, "maxlength") || null, disable: st.disabled || null, form: owner(), tooltip: tip(n),
                 "mention-url": mention ? mention.url : null, ":mention-parameters": mention && Object.keys(mention.params).length ? js_(mention.params) : null,
                 "record-url": record ? record.url : null, ":record-parameters": record && Object.keys(record.params).length ? js_(record.params) : null
-            }, bindOnly(name, sri.getFieldValueString(n)))) + "></m-text-area>");
+            }, defaultAttrs(n), (at(n, "default-transition") ? bind : bindOnly)(name, sri.getFieldValueString(n)))) + "></m-text-area>");
+            // the changes several people make in a plain text are merged; in a formatted one the last text set stands
+            together(n, rich || editorType === "html" ? "text" : "long", at(n, "read-only") === "true");
         };
 
         const password = (n) => {
@@ -727,7 +754,7 @@
         const hidden = (n) => {
             if (st.inForm) return;
             w("<input" + A({
-                type: "hidden", name: fnm(n), id: fid(n), value: sri.getFieldValuePlainString(fieldOf(n), at(n, "default-value")), form: owner()
+                type: "hidden", name: fnm(n), id: fid(n), value: sri.getFieldValuePlainString(fieldOf(n), at(n, "default-value"), true), form: owner()
             }) + ">\n");
         };
 
@@ -773,6 +800,8 @@
                 format: maskFormat(format), ...requiredAttrs(n, check), ":rules": at(n, "rules") ? "[" + at(n, "rules") + "]" : null,
                 "auto-year": at(n, "auto-year") || "true", ":minute-step": at(n, "minute-stepping") || "5", form: owner(), tooltip: tip(n)
             }, bindOnly(name, value))) + "></m-date-time>");
+            // a date and time is another text in another time zone; a date or a time alone is the same for all
+            together(n, /^(date|time)$/.test(at(n, "type")) ? "text" : "instant " + maskFormat(format));
         };
 
         const timeRangeNames = (n) => [at(n, "from-name") || "from", at(n, "thru-name") || "thru"];
@@ -919,6 +948,7 @@
                 }, st.inForm ? { "v-model": fieldRef(name + "_not") } : { "model-value": param(name + "_not") === "Y" ? "Y" : "N" })) + "></m-check></template>";
             }
             w(out + "</m-drop-down>");
+            together(n, multiple ? "choices" : "choice");
         };
 
         const checkOrRadio = (n, kind) => {
@@ -939,6 +969,7 @@
             };
             const model = st.inForm ? { "v-model": fieldRef(name) } : kind === "checkbox" ? { ":model-value": js_(value) } : { "model-value": value };
             w("<" + tag + A(Object.assign(attrs, model)) + "></" + tag + ">");
+            together(n, kind === "checkbox" ? "choices" : "choice");
         };
 
         // ---- display ----
@@ -1039,7 +1070,7 @@
             if (formKind === "form-single") attrs.display = value;
             const text = formKind !== "form-single" ? (value ? (rawText(n) ? value : t(value).replace(/\n/g, "<br>")) : "&nbsp;") : "";
             w("<m-display" + A(attrs) + ">" + (text ? "<template v-slot:default>" + text + "</template>" : "") + "</m-display>");
-            if (alsoHidden) w("<input" + A({ type: "hidden", id, name, value: sri.getFieldValuePlainString(field, ""), form: owner() }) + ">");
+            if (alsoHidden) w("<input" + A({ type: "hidden", id, name, value: sri.getFieldValuePlainString(field, "", true), form: owner() }) + ">");
         };
 
         // ---- links, images, labels ----
@@ -1086,13 +1117,15 @@
                     passThrough: at(n, "pass-through-parameters") === "true", badge: at(n, "badge"), tooltip: at(n, "tooltip"),
                     confirmation: at(n, "confirmation"), style: at(n, "style"), linkType: at(n, "link-type"), btnType: at(n, "btn-type"),
                     noParam: at(n, "url-noparam") === "true", target: at(n, "target-window"), load: at(n, "dynamic-load-id"),
-                    recentAuth: xn(at(n, "recent-auth")) === "true",
+                    recentAuth: at(n, "recent-auth"),
                     disableCondition: at(n, "disable-condition"), disableMessage: at(n, "disable-message")
                 };
                 links.set(n, l);
             }
             return l;
         };
+        // an expression is this page's and this row's own, never the one kept with the element
+        const asksFirst = (l) => xn(l.recentAuth) === "true";
 
         // The id of a link in a field: fid's, then the url, its parts read once for each element (a list asks it on every row).
         const linkFieldId = (n) => {
@@ -1185,7 +1218,7 @@
                     href, id: formId || null, target: xn(l.target) || null, "load-id": xn(l.load) || null,
                     "data-confirm": confirmation || null, "aria-label": accessibleLabel, class: textLink ? cls("m-link-text", style) : null,
                     "data-browser-navigation": !screen && parts.url.isTransition(),
-                    "data-recent-auth": !screen && l.recentAuth ? true : null
+                    "data-recent-auth": !screen && asksFirst(l) ? true : null
                 }, keyAttrs(key))) + ">" + (textLink ? inner : "<q-btn" + A(Object.assign({ dense: true, unelevated: true, "no-caps": true,
                     "aria-label": accessibleLabel }, btnKind(btnType, "m-link", style))) + ">" + inner + "</q-btn>") + "</" + tag + ">";
             }
@@ -1339,8 +1372,8 @@
             }
             w("<m-dynamic-dialog" + A({
                 id, url: url.getUrlWithParams(), color, width: at(n, "width") || null, "button-text": buttonText, "button-icon": buttonIcon,
-                "button-class": cls(st.inList ? "m-btn-flat" : null, buttonStyle), title: x(at(n, "title")) || buttonText, "open-dialog": ctx("_openDialog") === id ? true : null,
-                shortcut: keyOf(n) || null, "keep-open": at(n, "keep-open") === "true" ? true : null,
+                "button-class": cls(st.inList ? "m-btn-flat" : null, buttonStyle), title: x(at(n, "title")) || buttonText,
+                tooltip: x(at(n, "tooltip")) || null, "open-dialog": ctx("_openDialog") === id ? true : null, shortcut: keyOf(n) || null, "keep-open": at(n, "keep-open") === "true" ? true : null,
                 "keep-values": at(n, "keep-open") === "true" ? xn(at(n, "keep-values")) || null : null
             }) + "></m-dynamic-dialog>");
         };
@@ -1459,28 +1492,33 @@
             st.disabled = url.getDisableLink();
             const isForm = !url.isScreenUrl() || url.isTransition();
             const tag = isForm ? "m-form" : "m-form-link";
+            // for the others who have this form of this record open (docs/logic/Entity-Watch.md, Editing a form together)
+            const shared = isForm && !skipStart && !st.disabled ? sri.coEditForm(at(n, "name"), at(n, "co-edit")) : null;
+            st.coEdit = shared ? [] : null;
             const bodyParameters = at(n, "body-parameters") ? at(n, "body-parameters").split(",").map((item) => item.trim()).filter((item) => item) : null;
             const attrs = {
                 name: formId, id: formId, action: url.path,
                 method: isForm && url.getTransitionMethod() === "get" ? "GET" : null, "read-only": isForm && url.isReadOnly() ? true : null,
-                "focus-field": at(n, "focus-field") || null, ":body-parameter-names": bodyParameters ? arr(bodyParameters) : null,
+                "focus-field": xn(at(n, "focus-field")) || null, ":body-parameter-names": bodyParameters ? arr(bodyParameters) : null,
                 "submit-message": isForm && at(n, "background-message") ? at(n, "background-message") : null,
                 "submit-reload-id": isForm ? xn(at(n, "background-reload-id")) || null : null,
                 "submit-hide-id": isForm ? xn(at(n, "background-hide-id")) || null : null,
                 "exclude-empty-fields": at(n, "exclude-empty-fields") === "true" ? true : null,
                 "recent-auth": isForm && xn(at(n, "recent-auth")) === "true" ? true : null,
-                ":parent-checkbox-set": st.selectedForm ? "formProps" : null,
+                ":parent-checkbox-set": st.selectedForm ? "formProps" : null, "co-edit": shared || null,
                 "v-slot:default": "formProps", ":fields-initial": initial(singleValues(n, formAttrs)),
                 ":validation-errors-initial": isForm ? savedErrors(at(n, "name")) : null
             };
             w((skipStart ? "" : '<div class="q-my-md"><' + tag + A(attrs) + ">"));
             // A form the user may not submit says why its fields are disabled, rather than open with nothing to do.
             if (isForm && st.disabled && !skipStart) w('<p class="m-muted" role="note">' + t(L("You do not have permission to submit this form, so its fields are read-only.")) + "</p>");
-            return { skipStart, tag };
+            return { skipStart, tag, shared };
         };
 
         const formClose = (n, opened) => {
             if (!opened.skipStart) w("</" + opened.tag + "></div>\n");
+            // a form that names no record of its own shares the fields of the record its map is
+            if (opened.shared) sri.coEditFields(opened.shared, !at(n, "co-edit") || at(n, "co-edit") === "true", st.coEdit);
             pop();
         };
 
@@ -1603,7 +1641,8 @@
             }
             // the exports in one menu: csv, xlsx, the text dialog (its button is the item), and print
             const exportUrl = (mode, filename) => sri.getScreenUrlInstance().cloneUrlInstance().addParameter("renderMode", mode).addParameter("pageNoLimit", "true").addParameter("lastStandalone", "true").addParameter("saveFilename", filename).getUrlWithParams();
-            const exportItem = (href, text, target) => '<q-item clickable v-close-popup tag="a"' + (target ? "" : " download") + A({ href, target: target || null }) + "><q-item-section>" + t(text) + "</q-item-section></q-item>";
+            const asks = xn(at(n, "recent-auth")) === "true";
+            const exportItem = (href, text, target) => '<q-item clickable v-close-popup tag="a"' + (target ? "" : " download") + A({ href, target: target || null, "data-recent-auth": asks && !target ? true : null }) + "><q-item-section>" + t(text) + "</q-item-section></q-item>";
             const csv = at(n, "show-csv-button") === "true";
             const xlsx = at(n, "show-xlsx-button") === "true" && ec.screen.isRenderModeValid("xlsx");
             const text = at(n, "show-text-button") === "true";
@@ -1824,7 +1863,7 @@
 
         const selectedRowCard = (cfg) => {
             if (!cfg.rowSelection) return;
-            w('<q-card flat><q-card-section horizontal class="q-pa-sm">');
+            w('<q-card flat><q-card-section class="row q-pa-sm">');
             cfg.rowSelection.actions.forEach((action) => {
                 if (action.dialog) {
                     const d = action.dialog;
@@ -1898,7 +1937,14 @@
             } : {};
             // the board, calendar and tree views and the peek pane around the list (a list split in parts with skip-start or skip-end has none)
             const views = cfg.views && !skipStart && !skipEnd ? Object.assign({ valueDescs: cfg.valueDescs.r }, cfg.views) : null;
-            if (views) viewsOpen(info, n, views, formId, { visible, listUrl, multi, skipForm });
+            // a request for the rows of one of the views: they are the answer, and there is no list to write (viewsOpen)
+            const rowsAsked = sri.getListRows();
+            if (views && (!rowsAsked || rowsAsked.formId === formId)) viewsOpen(info, n, views, formId, { visible, listUrl, multi, skipForm });
+            if (rowsAsked) {
+                sri.safeCloseList(info);
+                pop();
+                return;
+            }
 
             if (!skipStart) {
                 if (multi) {
@@ -2190,6 +2236,8 @@
         // opens the record. A column of a status board is each status of its type in sequence order (get#ListViewColumns), and the flow's
         // transitions tell the board where a card may go. A view-tree (style-guide §3.15) has a tree_{index} slot per row: the row's cells in
         // a form of the row, as the list writes them, the first with the tree's indent; a peek-url is the detail the peek pane loads.
+        // The list is always written; the cards (of the board and the calendar) and the tree rows only for the view shown. For another
+        // view the client asks for its rows when it is chosen (sri.getListRows): the same rows as an m-list-view-rows, and nothing else.
         // the key of the user's choice of view (the LIST_VIEW_ preference): the screen's path and the form's name
         const viewsKey = (n) => String(sri.getScreenUrlInstance().path || "").replace(/^\/(apps|qapps)(?=\/|$)/, "") + "#" + at(n, "name");
         const listOf = (text) => idList(text) || [];
@@ -2217,7 +2265,24 @@
             Array.from(out.flow || []).forEach((step) => { const from = String(step.statusId); (flow[from] = flow[from] || []).push(String(step.toStatusId)); });
             return { columns, flow };
         };
+        // the views offered, as moqui.listViews.views gives them, and the one of them the page opens with: the list's own parameter
+        // {form id}_view (the client's, on a page with more lists), else the view parameter (a view of the list; a screen may have a
+        // parameter of that name for a choice of its own), else the user's last choice, else the first
+        const viewNames = (n, v) => {
+            const has = { list: true, board: !!v.board, calendar: !!v.calendar, tree: !!v.tree };
+            const named = listOf(at(n, "views")).filter((name, index, all) => has[name] === true && all.indexOf(name) === index);
+            return named.length ? named : Object.keys(has).filter((name) => has[name]);
+        };
         const viewsOpen = (info, n, v, formId, list) => {
+            const names = viewNames(n, v);
+            const rowsAsked = sri.getListRows();
+            if (rowsAsked && !names.includes(rowsAsked.view)) return;
+            const chosen = [formId + "_view", "view"].map((name) => String(ctx(name) || "")).find((name) => names.includes(name)) || null;
+            // a page looking for changes (WebrootWatch.js, viewsIn) is written at the view it was, whatever is preferred by now
+            const checked = String(ec.web?.request?.getHeader("X-Moqui-Watch-Check") || "").split("&").map((pair) => pair.split("="))
+                .find((pair) => pair.length === 2 && pair[0] === encodeURIComponent(formId));
+            const kept = rowsAsked || chosen ? null : checked ? checked[1] : ec.user.getPreference("LIST_VIEW_" + viewsKey(n));
+            const shown = rowsAsked ? rowsAsked.view : chosen || (names.includes(kept) ? kept : names[0]);
             const board = v.board;
             const calendar = v.calendar;
             const tree = v.tree;
@@ -2348,18 +2413,27 @@
             let peekCfg = null;
             const peek = viewTransition(at(n, "peek-url"));
             if (peek && v.keys.peek.length) peekCfg = { url: peek.path, parameters: peek.getParameterMap(), keyField: v.keys.peek[0] };
-            w("<m-list-views" + A({
-                id: formId + "_views", "form-name": at(n, "name"), "form-location": viewsKey(n), ":views": js_(listOf(at(n, "views"))), ":rows": js_(rows),
-                ":board": boardCfg ? js_(boardCfg) : null, ":calendar": calendarCfg ? js_(calendarCfg) : null, ":tree": treeCfg ? js_(treeCfg) : null,
-                ":peek": peekCfg ? js_(peekCfg) : null
-            }) + ">\n");
+            const settings = {
+                ":rows": js_(rows), ":board": boardCfg ? js_(boardCfg) : null, ":calendar": calendarCfg ? js_(calendarCfg) : null,
+                ":tree": treeCfg ? js_(treeCfg) : null
+            };
+            if (rowsAsked) {
+                sri.startListRows();
+                w("<m-list-view-rows" + A(Object.assign({ view: shown }, settings)) + ">\n");
+            } else {
+                w("<m-list-views" + A(Object.assign({
+                    id: formId + "_views", "form-name": at(n, "name"), "form-location": viewsKey(n), ":views": js_(listOf(at(n, "views")))
+                }, settings, {
+                    ":peek": peekCfg ? js_(peekCfg) : null, shown, chosen, "rows-url": names.length > 1 ? sri.getCurrentScreenUrl().path : null, "rows-form": formId
+                })) + ">\n");
+            }
             // a card per row, outside the row's form: its cells show their text, links and dialogs as in the list
             push();
             Object.assign(st, { inForm: false, skipForm: true, multi: false, owner: "" });
             const cell = (part) => {
                 if (part && part.cell) part.cell();
             };
-            for (let i = 0; i < info.count && (board || calendar); i++) {
+            for (let i = 0; i < info.count && (shown === "board" || shown === "calendar"); i++) {
                 if (rows[i] && rows[i]._moquiRowType) continue;
                 sri.startFormListRow(info, i);
                 try {
@@ -2384,7 +2458,7 @@
             // a tree row per row of the page: its cells as the list writes them, in a form of the row as the list's (none in a multi or
             // skip-form list), the first with the tree's indent and chevron (m-tree-lead, from the slot's props)
             const rowForm = !(list.multi || list.skipForm);
-            for (let i = 0; i < info.count && tree; i++) {
+            for (let i = 0; i < info.count && shown === "tree"; i++) {
                 if (rows[i] && rows[i]._moquiRowType) continue;
                 sri.startFormListRow(info, i);
                 try {
@@ -2412,6 +2486,10 @@
                 }
             }
             pop();
+            if (rowsAsked) {
+                w("</m-list-view-rows>\n");
+                sri.endListRows();
+            }
         };
 
         // markdown-view: an m-markdown with the markdown as an attribute value (never template text, so nothing in it is compiled), the
@@ -2446,8 +2524,10 @@
         // state: what the state expression gave, null without one
         const screenContext = (n, state) => {
             const value = (text) => (text && text !== "null" ? text : null);
+            const entity = value(xn(at(n, "record-entity"))), id = value(xn(at(n, "record-id")));
+            if (entity && id) sri.watchRecord(entity, id, at(n, "viewers") !== "false");
             w("<m-screen-context" + A({
-                "record-entity": value(xn(at(n, "record-entity"))), "record-id": value(xn(at(n, "record-id"))),
+                "record-entity": entity, "record-id": id,
                 title: value(at(n, "title") ? x(at(n, "title")) : ""), "selection-form": value(xn(at(n, "selection-form"))),
                 ":state": state ? js_(state) : null
             }) + "></m-screen-context>\n");
@@ -2985,7 +3065,7 @@
         if (selection) {
             const actions = childrenNamed(selection, "action").map((action) => {
                 const dialog = child(action, "dialog");
-                const form = child(action, "form-single");
+                const form = S.actionForm(action);
                 const rendered = `{"dialog": ${dialog ? bareLit(dialog) : "null"}, "render": () => {\n${form ? form.source : ""}}}`;
                 const condition = attr(action, "condition");
                 return condition ? `(${S.heldCode(condition, `action of form-list ${attr(node, "name")}`)} ? ${rendered} : null)` : rendered;
@@ -3333,7 +3413,7 @@
         "range-find": widget("rangeFind", false),
         "reset": resetMacro,
         "submit": submitMacro,
-        "text-area": widget("textArea", false),
+        "text-area": widget("textArea", true),
         "text-find": widget("textFind", false),
         "text-line": widget("textLine", true),
         "scan-input": widget("scanInput", true)

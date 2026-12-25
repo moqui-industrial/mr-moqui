@@ -76,7 +76,8 @@ for the field itself: it would take more rows than was asked ([JS-Core-API](../d
 The rules of the comparisons:
 
 - **Null.** A row without the key is in no comparison and in no negation of one, as a null column is: `not-equals` finds
-  only rows that have another value, and so does a search form's `_not`. `is-null` finds the row.
+  only rows that have another value. `is-null` finds the row, and so does a search form's `_not`: Not of a value finds the
+  rows that have none too.
 - **Several values.** `equals` finds a list that has the value, and `in` a list that has any of them; `not-equals` and
   `not-in` leave those out. A `like`, a range and an order read the list's JSON text.
 - **Long texts.** Every comparison is of the whole text. An order is too, but on MySQL and MariaDB: there texts with the
@@ -320,6 +321,11 @@ leaves out for everyone it leaves out for them too. **A new way for records to l
 
 The framework spec `SecretAnswers` has a field that a find selected by its key, or a view has an alias of, in a JSON answer.
 
+A saved find may be another user's, by a field that its reader does not see. Its names, values and order are in the context of the
+page before the actions run. The rows are found without them, but the screen's links and forms have `orderByField`, and whatever the
+screen itself keeps of its find. So a list's actions first take out of the context each `customFields.` name, and each part of
+`orderByField`, that is of no field in `ec.entity.getCustomFields(entityName)`.
+
 Where a map is left out whole, the records are plain maps that no longer say their entity, so there is nothing to limit by.
 A service that means to answer the values gives the list of `get#CustomFieldValues`. Only a map is left out: a list or a
 text under that name, as another system's JSON may have, stays.
@@ -349,11 +355,13 @@ Not limited, as whoever has them may read all of the database or decided what is
   offers. They see its values only as a member of one. The limit that a general administrator or a data file set
   (`isAdminLimit` is not `N`) stays, and so does one to a group the app does not offer: the manager changes the rest of such
   a field. A field that is also on another app's screen is in the list of both, and only a general administrator changes it.
+  A key that records already have with no definition is a general administrator's to define, as nobody else sees such values.
+  A manager who ends a field is told that records keep a value and not how many, as the count is over every organization.
 
   An app says which its screens are with a provider in its root screen, whose service implements `get#ManagedScreens`: it
   checks that the user manages the app's settings, and answers the screens they may open, the groups a field may be limited
-  to, and in `recordLabels` what the app calls a record (`{'mantle.work.effort.WorkEffort': 'Task'}`; without it, the name
-  of the entity). A path that is of no screen is left out with an error in the log.
+  to, in `screenLabels` the names of its other screens, and in `recordLabels` what the app calls a record
+  (`{'mantle.work.effort.WorkEffort': 'Task'}`; without it, the name of the entity). A path that is of no screen is left out with an error in the log.
 
   ```xml
   <shell-providers><custom-field-screens name="shop.fields" service="shop.SettingServices.get#ManagedScreens"/></shell-providers>
@@ -400,8 +408,11 @@ The transition passes on all that the form posted, as a service gets only the pa
 </service>
 ```
 
-- **`store#CustomFieldValues`** takes from `values` what a form posts (`customFields.weight`) and a map `customFields`, and
-  leaves any other name alone. It stores the values that are given and answers the `changedNames`. An empty value removes the
+- **`store#CustomFieldValues`** takes from `values` what a form posts (`customFields.weight`, or with its type,
+  `customFields.weight:number-decimal`) and a map `customFields`, and leaves any other name alone. A service that checks a value
+  of its own accord first, such as whether the user sees the party a field names, reads `values` by key with
+  `ec.resource.script("component://framework/service/org/moqui/impl/CustomFields.js").givenValues(values)`, so that no
+  spelling goes past its check. It stores the values that are given and answers the `changedNames`. An empty value removes the
   key. When one is refused, each has its error, on its field, and nothing is stored. A field the user may not change has the
   error of one that is not there. No `values` at all is an error of the caller. Of a date, eight digits alone are a day
   (`20261231`) and fewer are refused.
@@ -428,6 +439,11 @@ The transition passes on all that the form posted, as a service gets only the pa
   browser posts can be changed: a request made by hand can name another screen, and is then neither asked for the required
   fields of this one nor given their defaults. Where a field must be given whoever calls, the service passes its `screenPath`.
 - Call it after the record's own fields are stored: the record's type says which fields it has.
+- **More to ask before it writes.** With `checkOnly` it stores nothing: the errors are those of a store, and `changedValues` is what
+  it would store, by key, for a service whose own rules judge the change with the record's other fields. `recordValues` are fields
+  that the caller is about to write, such as the record's type.
+- **Without a form.** With `skipRequired` no field is asked for, as when an import or an email makes the record; with `isCreate` it
+  still gets the defaults.
 - **`get#CustomFieldValues`** answers `fieldList`: `name`, `key`, `label`, `help`, `type`, `required`, `mayChange`, `value`,
   `text` (the value as shown) and `options`, of the fields the user sees. Give this in a service's answer, as an answer that
   has a `customFields` map loses it ([Who sees a field](#who-sees-a-field)). Without a `primaryKey` it answers a new record's.
@@ -460,6 +476,9 @@ from is posted with the others.
 | `options-transition` | Answers the options of a user or party field as [dynamic-options](../dev/Practices-App-Dev.md) takes them, given `term`, `customFieldId` and `type` (`CftUser`, `CftParty`), and checks what the user may search. Without it the field takes an ID |
 | `after` | The form's field the new ones follow; the one before the element when left out. In a `field-layout` they go below that field's line, or where `fields-not-referenced` is |
 | `per-row` | How many of them share a line of the `field-layout`, 1 by default and up to 4 |
+| `condition` | An expression: with a false one the render has none of them |
+| `required-fields`, `read-only-fields` | In a `form-single`, for one render: the fields that get a mark as required beside those defined so, and those shown as text to one who may change them. Comma lists of keys or names, expanded, as the rules of a status flow give them. The browser holds nobody up for the mark: the save's service says what is missing |
+| `type-field` | In a `form-single`, the input that holds the record's type when it is not named as the entity's field (`type` for `purposeEnumId`): it shows and hides the fields for some types of record |
 
 - **In a `form-single`** the values are those of `customFields` in the form's `map`, so name the record there. A map that
   does not have the entity's primary key is a new record, which shows the defaults and asks for what is required: an empty or

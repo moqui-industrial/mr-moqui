@@ -306,6 +306,7 @@ pub(crate) async fn listen(
     reload_conf_on_hangup(&factory, shutdown_rx.clone());
     crate::monitor::register_guard_gauges(&factory, &guard);
     tokio::spawn(sweep(Arc::clone(&guard), shutdown_rx.clone()));
+    crate::notws::watch::start(&factory, shutdown_rx.clone());
     tokio::spawn(sample_load(
         Arc::clone(&factory),
         Arc::clone(&guard),
@@ -1449,7 +1450,8 @@ async fn dispatch_screen(
             Ok(slot) => slot,
             Err(refused) => return refused.response(),
         };
-        match read_multipart(&state, body, limit, &content_type, client, slot).await {
+        let read = read_multipart(&state, body, limit, &content_type, &web.path, client, slot);
+        match read.await {
             Ok(parsed) => web.multipart = Some(Arc::new(parsed)),
             Err(refused) => return refused.response(),
         }

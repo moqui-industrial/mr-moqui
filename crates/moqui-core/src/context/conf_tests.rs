@@ -14,6 +14,8 @@
 
 use moqui_lib::node::MNode;
 
+use super::super::conf_schema::{Key, Unit, CATALOG};
+
 #[test]
 fn a_component_web_protection_merges_by_name_and_appends_rules() {
     let base = MNode::parse_text(
@@ -404,6 +406,27 @@ fn the_dev_conf_datasource_overrides_keep_the_default_jdbc_child() {
     assert_eq!(crate::entity::datasource::datasource_nodes(&base).len(), before);
 }
 
+/// A component names its site service (Mantle's, for the notices of a site's customers) and keeps the other settings.
+#[test]
+fn a_component_sets_one_attribute_of_the_account_notices() {
+    let parse = |text: &str| MNode::parse_text("moqui-conf", text).unwrap();
+    let base = parse(
+        r#"<moqui-conf><user-facade><account-notices enabled="true" attempt-hours="24" site-service=""/></user-facade></moqui-conf>"#,
+    );
+    let over = parse(
+        r#"<moqui-conf><user-facade><account-notices site-service="app.Sites.get#AccountSite"/></user-facade></moqui-conf>"#,
+    );
+    super::merge_conf(&base, &over);
+    let facade = base.first_named("user-facade").unwrap();
+    assert_eq!(facade.children_named("account-notices").len(), 1);
+    let notices = facade.first_named("account-notices").unwrap();
+    assert_eq!(
+        notices.attribute("site-service").as_deref(),
+        Some("app.Sites.get#AccountSite")
+    );
+    assert_eq!(notices.attribute("attempt-hours").as_deref(), Some("24"));
+}
+
 #[test]
 fn each_component_adds_authz_elements_and_keeps_the_defaults() {
     let base = MNode::parse_text(
@@ -470,7 +493,7 @@ fn every_keyed_merge_has_its_key_in_the_conf_schema() {
                 <user-agent-rule name="u"/></web-protection>
         </webapp></webapp-list>
         <artifact-execution-facade><artifact-execution type="AT_SERVICE"/></artifact-execution-facade>
-        <user-facade><authz><sealed-permission name="s"/><privileged-group name="g"/></authz></user-facade>
+        <user-facade><authz><sealed-permission name="s"/><privileged-group name="g"/><recent-auth-job name="j"/></authz></user-facade>
         <resource-facade><resource-reference scheme="s"/><template-renderer extension="e"/><script-runner extension="e"/></resource-facade>
         <screen-facade><screen-text-output type="t"/><screen-output type="t"/>
             <screen location="l"><subscreens-item name="i"/></screen><custom-field-record type="CftUser"/></screen-facade>
@@ -504,6 +527,41 @@ fn every_keyed_merge_has_its_key_in_the_conf_schema() {
     assert_eq!(media.children_named("preset").len(), 2);
     let p = media.first_named_attrs("preset", &[("name", "p")]).unwrap();
     assert_eq!(p.attribute("container").as_deref(), Some("mp4"));
+}
+
+/// Every settings element that the conf schema has one of is merged: a component's attribute of it replaces the default's and
+/// the others stay. A merge that names its children leaves out one it does not name, whose settings then do nothing.
+#[test]
+fn a_components_settings_reach_every_single_element() {
+    fn walk(units: &[Unit], open: &str, close: &str, path: &str, missed: &mut Vec<String>) {
+        for unit in units.iter().filter(|unit| matches!(unit.key, Key::Single)) {
+            let (path, name) = (format!("{path}/{}", unit.name), unit.name);
+            let conf = |attributes: &str| {
+                let text = format!("{open}<{name} {attributes}/>{close}");
+                MNode::parse_text("moqui-conf", &text).unwrap()
+            };
+            let base = conf(r#"kept="default" changed="default""#);
+            super::merge_conf(&base, &conf(r#"changed="component""#));
+            let merged = path.split('/').skip(1).try_fold(base, |node, name| {
+                let found = node.children_named(name);
+                (found.len() == 1).then(|| found[0].clone())
+            });
+            let has = |name: &str| merged.as_ref().and_then(|node| node.attribute(name));
+            if (has("kept").as_deref(), has("changed").as_deref()) != (Some("default"), Some("component")) {
+                missed.push(format!("{path}: {:?} {:?}", has("kept"), has("changed")));
+            }
+            walk(
+                unit.children,
+                &format!("{open}<{name}>"),
+                &format!("</{name}>{close}"),
+                &path,
+                missed,
+            );
+        }
+    }
+    let mut missed = Vec::new();
+    walk(CATALOG, "<moqui-conf>", "</moqui-conf>", "", &mut missed);
+    assert!(missed.is_empty(), "{missed:#?}");
 }
 
 /// Every element the XSD takes under `moqui-conf` is one the conf schema knows, so the generic merge of a component's

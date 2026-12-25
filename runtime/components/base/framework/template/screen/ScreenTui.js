@@ -398,6 +398,8 @@ $w("]");
     };
     const keyOfNode = (node) => (inFormList(node) ? "" : S.shortcutOf(node));
     const shortcutProp = (node) => (keyOfNode(node) ? `,shortcut:${jsString(keyOfNode(node))}` : "");
+    // a widget's tooltip as code, "" without one: the name of a button that has only an icon
+    const tooltipText = (node) => (attr(node, "tooltip") ? `String(${S.expandExpr(attr(node, "tooltip"))} || "")` : '""');
     // keep-open on a dialog: it stays open after a good submit, its form started again but for the keep-values fields
     // (plans/archive/MR-Upgrade-Framework.md F7)
     const keepProp = (node) => {
@@ -423,7 +425,7 @@ $w("]");
         return `(() => {
             let $text = ${!attr(node, "entity-name") && !attr(node, "text-map") && (attr(node, "text") || "").indexOf("${") < 0 ? `$xc(${jsString(attr(node, "text") || "")})` : S.linkTextExpr(node)};
             if ($text == null || $text === "null") $text = "";${attr(node, "encode") === "false" ? " $text = $htmlPlain($text, true);" : ""}
-            ${attr(node, "icon") ? `if (!String($text).trim()) $text = $iconLabel(${jsString(attr(node, "icon"))}, ${attr(node, "tooltip") ? `String(${S.expandExpr(attr(node, "tooltip"))} || "")` : '""'});` : ""}
+            ${attr(node, "icon") ? `if (!String($text).trim()) $text = $iconLabel(${jsString(attr(node, "icon"))}, ${tooltipText(node)});` : ""}
             const $made = sri.makeUrlByType(${jsString(attr(node, "url") || "")}, ${jsString(attr(node, "url-type") || "transition")}, ${S.nodeLit(node, true)}, ${jsString(attr(node, "expand-transition-url") || "true")});
             const $link = {t:"link",id:$uid(${linkIdExpr(node, inList)}),text:String($text),url:$made ? ($made.getUrlWithParams() || "") : ""};
             ${attr(node, "target-window") ? `if (String(${S.expandNoL10nExpr(attr(node, "target-window"))} || "") === "_blank") $link.browser = true;` : ""}
@@ -584,7 +586,11 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
                 attr(widget, "mask") ? `mask:${jsString(attr(widget, "mask"))}` : "",
                 /^\d+$/.test(attr(widget, "size")) ? `size:${attr(widget, "size")}` : ""
             ].filter(Boolean).map((part) => "," + part).join("");
-            const base = `{kind:"textLine",value:String(${valueCall(widget)} || "")${extra}}`;
+            // a number input has the plain number, as in ScreenQvt.js, and the client sends it as one
+            const value = attr(widget, "input-type") === "number"
+                ? `sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(attr(widget, "default-value"))}).replace(/^(-?\\d+)(?:\\.0+|(\\.\\d*?[1-9])0+)$/, "$1$2")`
+                : `String(${valueCall(widget)} || "")`;
+            const base = `{kind:"textLine",value:${value}${extra}}`;
             const steps = [];
             if (attr(widget, "prefix")) steps.push(`$w.prefix = String(${S.expandExpr(attr(widget, "prefix"))} || "");`);
             // disabled is a condition, as qvt's cond(); written as a ${} text it is that text being "true"
@@ -606,7 +612,9 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
             const readOnly = flag(widget, "read-only") || rich;
             const rows = /^\d+$/.test(attr(widget, "rows")) ? attr(widget, "rows") : "0";
             const value = rich ? `$htmlPlain(${valueCall(widget)}, false)` : `${valueCall(widget)} || ""`;
-            return `{kind:"textArea",value:String(${value}),rows:${rows},editorType:${jsString(editor)}${readOnly ? ",readOnly:true" : ""}}`;
+            const area = `{kind:"textArea",value:String(${value}),rows:${rows},editorType:${jsString(editor)}${readOnly ? ",readOnly:true" : ""}}`;
+            if (readOnly || !attr(widget, "default-transition")) return area;
+            return `$withRemote(${area}, ${remoteExpr(widget, attr(widget, "default-transition"))}, "defaultUrl", "defaultParameters")`;
         }
         if (widget.name === "text-find") {
             const ignoreCase = !attr(widget, "ignore-case") || flag(widget, "ignore-case");
@@ -656,14 +664,14 @@ ${kind === "check" ? "" : `        if ($value && !$options.some(($opt) => $opt.v
             const text = widget.name === "display" ? S.displayValueExpr(widget) : `sri.getFieldEntityValue(${S.nodeLit(widget, false)})`;
             // also-hidden (the default) posts the plain value with the form, as qvt's display does.
             const alsoHidden = !attr(widget, "also-hidden") || flag(widget, "also-hidden");
-            const base = `{kind:"display",text:String(${text} || "")${alsoHidden ? `,value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, "") || "")` : ""}}`;
+            const base = `{kind:"display",text:String(${text} || "")${alsoHidden ? `,value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, "", true) || "")` : ""}}`;
             // dynamic-transition: the text and value asked for again when a depends-on field changes, as qvt's m-display.
             if (!attr(widget, "dynamic-transition")) return base;
             return `$withRemote(${base}, ${remoteExpr(widget, attr(widget, "dynamic-transition"))}, "valueUrl", "valueParameters")`;
         }
         if (widget.name === "editable") return editableExpr(widget);
         // a hidden value is posted back whole, as html's: a Timestamp key keeps its seconds and milliseconds, which a formatted value loses
-        if (widget.name === "hidden") return `{kind:"hidden",value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(attr(widget, "default-value"))}) || "")}`;
+        if (widget.name === "hidden") return `{kind:"hidden",value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(attr(widget, "default-value"))}, true) || "")}`;
         if (widget.name === "submit" || widget.name === "reset") {
             // a submit's own text wins over the field's title, as html's
             // an icon button whose field says title="" has no text (not the field name), so it is labelled from its icon
@@ -965,7 +973,7 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
                 ${condition ? `if (!(${condition})) return "";` : ""}
                 const $made = sri.makeUrlByType(${jsString(attr(widget, "transition") || "")}, "transition", ${S.nodeLit(widget, true)}, "true");
                 let $button = String(${S.expandExpr(attr(widget, "button-text") || "")} || "");${attr(widget, "icon") ? `
-                if (!$button.trim()) $button = $iconLabel(${jsString(attr(widget, "icon"))}, "");` : ""}
+                if (!$button.trim()) $button = $iconLabel(${jsString(attr(widget, "icon"))}, ${tooltipText(widget)});` : ""}
                 return {t:"dynamicDialog",id:$uid(${jsString(idOf(widget) + ".")} + $rowKey),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(widget, "title") ? `String(${S.expandExpr(attr(widget, "title"))} || "") || $button` : "$button"}${keepProp(widget)}};
             })()`;
         }
@@ -1038,7 +1046,7 @@ $emit({t:"field",id:$uid(${jsString(fieldIdOf(field) + "." + scanIdField)}),name
             const kept = sub.children.filter(postsHidden);
             if (!kept.length) return "";
             return S.setCode(sub) + kept.map((widget) =>
-                `$rowHidden.push({name:${nameExpr},value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(widget.name === "hidden" ? attr(widget, "default-value") : "")}) || "")});\n`).join("");
+                `$rowHidden.push({name:${nameExpr},value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(widget.name === "hidden" ? attr(widget, "default-value") : "")}, true) || "")});\n`).join("");
         });
         return aiOff(field) && code ? `if (!$isAgent()) {\n${code}}\n` : code;
     }).join("");
@@ -1234,7 +1242,7 @@ try {
             sub.children.forEach((widget) => {
                 if (notWidget(widget)) return;
                 if (widget.name === "hidden") {
-                    if (!SECRET.has(name.toLowerCase())) hidden += `$hidden.push({name:${jsString(name)},value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(attr(widget, "default-value"))}) || "")});\n`;
+                    if (!SECRET.has(name.toLowerCase())) hidden += `$hidden.push({name:${jsString(name)},value:String(sri.getFieldValuePlainString(${S.fieldLit(widget)}, ${jsString(attr(widget, "default-value"))}, true) || "")});\n`;
                     return;
                 }
                 const expr = fieldObject(field, sub, widget, { idExpr: `$uid(${jsString(fieldIdOf(field) + "." + kind)})` });
@@ -1409,7 +1417,7 @@ try {
         const selection = child(node, "row-selection");
         const actionDialogs = selection ? childrenNamed(selection, "action").map((action, index) => {
             const dialog = child(action, "dialog");
-            const form = child(action, "form-single");
+            const form = S.actionForm(action);
             if (!form) return "";
             if (!dialog) {
                 const open = '$openChildren({t:"form",';
@@ -1991,7 +1999,7 @@ ${children}$closeChildren();
         "dynamic-dialog": stmt((node) => guarded(node, `{
     const $made = sri.makeUrlByType(${jsString(attr(node, "transition") || "")}, "transition", ${S.nodeLit(node, true)}, "true");
     let $button = String(${S.expandExpr(attr(node, "button-text") || "")} || "");${attr(node, "icon") ? `
-    if (!$button.trim()) $button = $iconLabel(${jsString(attr(node, "icon"))}, "");` : ""}
+    if (!$button.trim()) $button = $iconLabel(${jsString(attr(node, "icon"))}, ${tooltipText(node)});` : ""}
     $emit({t:"dynamicDialog",id:$uid(${idLit(node)}),url:$made ? ($made.getUrlWithParams() || "") : "",button:$button,title:${attr(node, "title") ? `String(${S.expandExpr(attr(node, "title"))} || "") || $button` : "$button"}${shortcutProp(node)}${keepProp(node)}});
 }
 `)),

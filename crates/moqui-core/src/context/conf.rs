@@ -430,12 +430,20 @@ fn merge_config_nodes(base: &MNode, over: &MNode) {
     );
     // call media, with its TURN server merged as one element
     base.merge_child_with_child_key(over, "media-server", "turn-server", &[], None);
-    // calls, their queue, recording, captions, transcript, assist and agent each merged as one element
+    // calls, their presenter, queue, recording, captions, transcript, assist and agent each merged as one element
     if let Some(over_calls) = over.first_named("calls") {
         match base.first_named("calls") {
             Some(base_calls) => {
                 base_calls.copy_attributes_from(&over_calls);
-                for child in ["queue", "recording", "captions", "transcript", "assist", "agent"] {
+                for child in [
+                    "presenter",
+                    "queue",
+                    "recording",
+                    "captions",
+                    "transcript",
+                    "assist",
+                    "agent",
+                ] {
                     base_calls.merge_single_child(&over_calls, child);
                 }
             }
@@ -706,16 +714,18 @@ fn merge_user_facade(base: &MNode, over: &MNode) {
         base.append_node(over_node.deep_copy());
         return;
     };
+    base_node.copy_attributes_from(&over_node);
     base_node.merge_single_child(&over_node, "password");
     base_node.merge_single_child(&over_node, "login-key");
     base_node.merge_single_child(&over_node, "login");
     base_node.merge_single_child(&over_node, "factor-recovery");
+    base_node.merge_single_child(&over_node, "account-notices");
     merge_authz(&base_node, &over_node);
 }
 
-/// `authz`'s attributes replace the base's, as other settings elements do, but its `sealed-permission` and
-/// `privileged-group` children are added to the base's by `name`, never replacing them: each component adds its own
-/// to the lists and keeps the framework's.
+/// `authz`'s attributes replace the base's, as other settings elements do, but its `sealed-permission`,
+/// `privileged-group` and `recent-auth-job` children are added to the base's by `name`, never replacing them: each
+/// component adds its own to the lists and keeps the framework's.
 fn merge_authz(base: &MNode, over: &MNode) {
     let Some(over_authz) = over.first_named("authz") else {
         return;
@@ -725,7 +735,7 @@ fn merge_authz(base: &MNode, over: &MNode) {
         return;
     };
     base_authz.copy_attributes_from(&over_authz);
-    for child in ["sealed-permission", "privileged-group"] {
+    for child in ["sealed-permission", "privileged-group", "recent-auth-job"] {
         base_authz.merge_children_by_keys(&over_authz, child, keys(&["user-facade", "authz", child]), None);
     }
 }
@@ -766,11 +776,14 @@ fn merge_resource_facade(base: &MNode, over: &MNode) {
         keys(&[RESOURCE, "script-runner"]),
         None,
     );
-    // the share link limits (SEC-BOS-83), the rich-text image limits (SEC-CLI-92) and the malware scan, one element each
+    // the share link limits (SEC-BOS-83), the rich-text image limits (SEC-CLI-92), the malware scan, the limits of uploads
+    // and those of the document reader, one element each
     if let (Some(base_resource), Some(over_resource)) = (base.first_named(RESOURCE), over.first_named(RESOURCE)) {
         base_resource.merge_single_child(&over_resource, "drive-share");
         base_resource.merge_single_child(&over_resource, "rich-text-images");
         base_resource.merge_single_child(&over_resource, "malware-scan");
+        base_resource.merge_single_child(&over_resource, "uploads");
+        base_resource.merge_single_child(&over_resource, "document-reader");
     }
 }
 
@@ -918,6 +931,8 @@ fn merge_llm_facade(base: &MNode, over: &MNode) {
         "auto-approve",
         "content-log",
         "retention",
+        "agent-watch",
+        "self-audit",
         "constitution",
         "screen-sessions",
         "mcp",
@@ -962,6 +977,7 @@ fn merge_entity_facade(base: &MNode, over: &MNode) {
         Some(&mut merge_datasource),
     );
     base_node.merge_single_child(&over_node, "server-jndi");
+    base_node.merge_single_child(&over_node, "entity-watch");
     append_named(&base_node, &over_node, "load-entity");
     append_named(&base_node, &over_node, "load-data");
     base_node.merge_node_with_child_key(

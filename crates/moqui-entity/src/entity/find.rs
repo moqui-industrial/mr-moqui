@@ -17,8 +17,8 @@
 use std::sync::{Arc, Mutex};
 
 use moqui_db::sql::{
-    count_view, count_with, select_nearest, select_view_with, select_with, select_with_head, Condition,
-    ConditionValues, LimitOffset, Lock, Nearest, OrderBy, SelectOptions, NEAREST_SCORE,
+    count_view, count_with, select_nearest, select_view_with, select_with, select_with_head, view_members_read,
+    Condition, ConditionValues, LimitOffset, Lock, Nearest, OrderBy, SelectOptions, NEAREST_SCORE,
 };
 use moqui_lib::error::Error;
 use moqui_lib::object::{basic_convert, Value};
@@ -32,6 +32,7 @@ use super::params::{is_selected, keep_selected, known_names, map_row, selected_c
 use super::sim_view;
 use super::value::{EntityArtifact, EntityList, EntityValue};
 use super::vector_field::{nearest_settings, query_nearest, NearestInput, NearestQuery, NEAREST_LIMIT, NEAREST_MOST};
+use super::watch::{self, rows::RowWatch};
 use crate::driver::DbRow;
 use crate::transaction::TransactionManager;
 
@@ -45,6 +46,17 @@ pub const TYPE_FORWARD_ONLY: i32 = 1003;
 pub const TYPE_SCROLL_INSENSITIVE: i32 = 1004;
 /// Java's `ResultSet.TYPE_SCROLL_SENSITIVE`, a find for update's iterator; here as scroll insensitive.
 pub const TYPE_SCROLL_SENSITIVE: i32 = 1005;
+
+/// The SQL a find and its clones ran, in their order: it is read after the find was used up too.
+#[derive(Clone, Default)]
+pub struct QueryTexts(Arc<Mutex<Vec<String>>>);
+
+impl QueryTexts {
+    #[must_use]
+    pub fn list(&self) -> Vec<String> {
+        lock(&self.0).clone()
+    }
+}
 
 /// A find builder. Methods consume `self` so conditions chain. A clone is the same find, for a count beside a list.
 #[derive(Clone)]
@@ -82,7 +94,7 @@ pub struct EntityFind {
     /// Set by [`Self::stored`]: the rows as the database has them.
     stored: bool,
     /// SQL actually executed by this find; clones retain its diagnostic history.
-    query_texts: Arc<Mutex<Vec<String>>>,
+    query_texts: QueryTexts,
     /// Rows a bulk write reads in one query ([`Self::bulk_chunk`]); `None` is [`BULK_CHUNK`].
     bulk_chunk: Option<i64>,
     /// The conditions Java keeps in its `simpleAndMap`: a field value ([`Self::condition_field`]) or a map entry
@@ -150,7 +162,7 @@ impl EntityFind {
             result_set_type: TYPE_FORWARD_ONLY,
             use_clone: false,
             stored: false,
-            query_texts: Arc::new(Mutex::new(Vec::new())),
+            query_texts: QueryTexts::default(),
             bulk_chunk: None,
             simple: Vec::new(),
             generic_input: false,
@@ -159,12 +171,12 @@ impl EntityFind {
         }
     }
 
-    pub fn query_texts(&self) -> Arc<Mutex<Vec<String>>> {
-        Arc::clone(&self.query_texts)
+    pub fn query_texts(&self) -> QueryTexts {
+        self.query_texts.clone()
     }
 
     fn record_query(&self, sql: &str) {
-        lock(&self.query_texts).push(sql.to_string());
+        lock(&self.query_texts.0).push(sql.to_string());
     }
 
     /// Java's `useClone(true)`: read from a clone of the entity's group (`{group}#clone1` and so on) when one is open,
@@ -574,6 +586,7 @@ impl EntityFind {
             return Ok(None);
         };
         let _artifact = EntityArtifact::push(&self.facade, &self.entity_name, "view", operation)?;
+        watch::rows::note_rows(&self.facade, &self.entity_name, cached.iter().map(EntityValue::fields));
         Ok(Some(self.attach_l10n(cached)))
     }
 
@@ -642,7 +655,11 @@ impl EntityFind {
             self.require_transaction_for_lock()?;
             cache::before_selective_find(&self.facade, lookup, &self.selective())?
         } else {
-            cache::before_find(&self.facade, lookup)?
+            let answered = cache::before_find(&self.facade, lookup)?;
+            if let Some(rows) = &answered {
+                watch::rows::note_rows(&self.facade, &self.entity_name, rows.iter().map(EntityValue::fields));
+            }
+            answered
         };
         match answered {
             Some(rows) if self.stored => self.sealed_again(rows).map(Some),
@@ -963,7 +980,7 @@ impl EntityFind {
             self.facade,
             self.entity_name,
             plan.columns,
-            (plan.hidden, plan.checks),
+            (plan.hidden, plan.checks, plan.watch),
             StreamTx {
                 tx: plan.tx,
                 token,
@@ -1173,6 +1190,7 @@ impl EntityFind {
                     hidden,
                     checks,
                     tx: tx.clone(),
+                    watch: RowWatch::of(&self.facade, &self.entity_name),
                 })
             })?;
         let settings = nearest_settings(target.version, limit);
@@ -1221,7 +1239,15 @@ impl EntityFind {
             [one] => Some(one.clone()),
             all => Some(Condition::and(all.to_vec())),
         };
-        let use_clone = self.use_clone && !self.lock.is_locking();
+        let use_clone = self.use_clone && !self.lock.is_locking() && !watch::read::reads_primary();
+        if use_clone && self.facade.reads_clone(&self.entity_name) {
+            watch::read::from_replica();
+        }
+        let mut row_watch = if count_only {
+            None
+        } else {
+            RowWatch::of(&self.facade, &self.entity_name)
+        };
         // In a transaction-cache frame, a view, and a distinct or having find of an entity the frame holds rows of, read
         // the frame's held rows through shadowed tables (or have them written first).
         let aggregate = (self.distinct || !self.having.is_empty()) && !self.lock.is_locking();
@@ -1271,7 +1297,7 @@ impl EntityFind {
                     )));
                 }
                 let select_fields: Vec<String> = select_fields.into_iter().chain(hidden.iter().cloned()).collect();
-                let options = SelectOptions {
+                let mut options = SelectOptions {
                     distinct: self.distinct,
                     lock: self.lock,
                     skip_locked: self.skip_locked,
@@ -1288,6 +1314,18 @@ impl EntityFind {
                     {
                         order.push(entry.clone());
                     }
+                }
+                // The keys of the records the rows show, for the tab that shows them (plans/Entity-Watch.md), dropped as the
+                // key of an encrypted field is. After the order, which goes by the fields the find itself selects.
+                let (mut select_fields, mut hidden) = (select_fields, hidden);
+                if let Some(watch) = row_watch.as_mut().filter(|_| !select_fields.is_empty()) {
+                    let add = !self.distinct && having.is_none() && !has_aggregate(entity);
+                    let more = watch.more_fields(entity, &select_fields, add, || {
+                        view_members_read(entity, model, dialect, &FindValues, condition.as_ref(), &order, &options)
+                    })?;
+                    select_fields.extend(more.iter().cloned());
+                    hidden.extend(more);
+                    options.fields.clone_from(&select_fields);
                 }
                 let (statement, columns) = if entity.is_view {
                     let statement = if count_only {
@@ -1347,6 +1385,7 @@ impl EntityFind {
                         hidden: Vec::new(),
                         checks,
                         tx: tx.clone(),
+                        watch: row_watch.take(),
                     });
                 } else {
                     let (fields, columns) = selected_columns(entity, model, &select_fields)?;
@@ -1360,6 +1399,7 @@ impl EntityFind {
                     hidden,
                     checks,
                     tx: tx.clone(),
+                    watch: row_watch.take(),
                 })
             })
     }
@@ -1370,8 +1410,12 @@ impl EntityFind {
             let mut values = Vec::with_capacity(rows.len());
             let name: Arc<str> = Arc::from(entity.full_name.as_str());
             let json = super::value::json_fields(entity);
+            let mut watch = plan.watch.clone();
             for row in rows {
                 let mapped = map_row(&plan.columns, row);
+                if let Some(watch) = &mut watch {
+                    watch.note(&mapped);
+                }
                 // a `v2` value stays as stored until its field is read (plans/archive/Sealed-Secrets.md §3.5)
                 let (stored, sealed) = field_rw::seal_read(&facade, entity, mapped)?;
                 if !plan
@@ -1555,6 +1599,8 @@ struct ReadPlan {
     /// The values a row found by a blind index must hold ([`field_rw::BlindCheck`]).
     checks: Vec<field_rw::BlindCheck>,
     tx: TransactionManager,
+    /// What is noted of the rows for the tab that shows them ([`super::watch`]).
+    watch: Option<RowWatch>,
 }
 
 /// A row a blind index found whose decrypted value is not the one asked for: a database writer copied an index from
@@ -1614,6 +1660,8 @@ pub struct EntityListIterator {
     hidden: Vec<String>,
     /// See [`ReadPlan::checks`].
     checks: Vec<field_rw::BlindCheck>,
+    /// See [`ReadPlan::watch`].
+    watch: Option<RowWatch>,
     tx: Option<StreamTx>,
     open: bool,
     /// In memory: every row.
@@ -1639,7 +1687,7 @@ impl EntityListIterator {
         facade: EntityFacade,
         entity_name: String,
         columns: Arc<[(Arc<str>, String)]>,
-        (hidden, checks): (Vec<String>, Vec<field_rw::BlindCheck>),
+        (hidden, checks, watch): (Vec<String>, Vec<field_rw::BlindCheck>, Option<RowWatch>),
         tx: StreamTx,
         scrollable: bool,
     ) -> Self {
@@ -1651,6 +1699,7 @@ impl EntityListIterator {
             columns,
             hidden,
             checks,
+            watch,
             tx: Some(tx),
             open: true,
             memory: None,
@@ -1679,6 +1728,7 @@ impl EntityListIterator {
             columns: Arc::new([]),
             hidden: Vec::new(),
             checks: Vec::new(),
+            watch: None,
             tx: None,
             open: false,
             memory: Some(list.into_values()),
@@ -1946,6 +1996,9 @@ impl EntityListIterator {
                 return Ok(None);
             };
             let mapped = map_row(&self.columns, row);
+            if let Some(watch) = &mut self.watch {
+                watch.note(&mapped);
+            }
             let facade = self.facade.clone();
             let hook = facade.clone();
             let checks = &self.checks;

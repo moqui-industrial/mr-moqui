@@ -27,6 +27,9 @@ component's `plan/` folder a space of its own ([Folder spaces](../docs/data/Revi
 **Under way for 0.1.0**
 - [Order-Task-Screens.md](Order-Task-Screens.md): the Order and Task screens of BOSS (gaps against Marble and Redmine, layouts for wide
   windows) and custom fields on the main entities, approved 2026-12-23.
+- [Entity-Watch.md](Entity-Watch.md): a registry of the records each open screen shows, change notices pushed to the tabs that show
+  them, who else has a record open, and editing one form together, approved 2026-12-24 and built; then agents and the terminal
+  (P9 to P13), of which the `watch` tool is built.
 
 **Three reviews of December 14 and 15**
 - [Big-Reviews1.md](Big-Reviews1.md) is the pass after the data model: the significant findings of the
@@ -38,8 +41,8 @@ component's `plan/` folder a space of its own ([Folder spaces](../docs/data/Revi
 - [Security-Review2.md](Security-Review2.md) is the last security review before 0.1.0, under way: its scripted runs and its reading
   are done, every finding above Low is fixed and the organization filter rules are built (2026-12-24); pass P7, the open
   Low findings and the final pin are left.
-- [Proofs-Complete.md](Proofs-Complete.md) completes the security proofs (OWASP ASVS levels 1 to 3 and the clients), approved
-  2026-12-23 and under way, after [Proofs-Initial](Proofs-Initial.md); [Factor-Recovery](Factor-Recovery.md) is its design for a
+- [Proofs-Complete.md](Proofs-Complete.md) completes the security proofs (OWASP ASVS levels 1 to 3 and the clients), after
+  [Proofs-Initial](Proofs-Initial.md); its first section is what is left; [Factor-Recovery](Factor-Recovery.md) is its design for a
   lost second factor, approved and built 2026-12-23.
 - [HEMP-Code-Findings.md](HEMP-Code-Findings.md) lists the code faults, open decisions and outdated texts of Mantle, Marble,
   BOSS and PASS found by reading while their HEMP sets were written (2026-12-22); none is fixed or run yet.

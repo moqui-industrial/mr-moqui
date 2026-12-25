@@ -135,7 +135,7 @@ database's locale, and a find by a prefix uses their index. Text fields sort as 
 | `./moq run` | Start the server on the dev conf. |
 | `./moq test <component> [--spec S] [--feature F]` | Server specs on a fresh database ([Testing](../Build-Test.md#component-specs)). |
 | `./moq test-client <component> --serve -- --spec S` | Client specs against a started server ([JS-Test-Client](JS-Test-Client.md)). |
-| `./moq test-apps` | The regression suite of every app component, before a commit ([The two suites](../Build-Test.md#the-two-suites)). |
+| `./moq test-apps` | The regression suite of every app component, once at the end of a batch or work session ([The full run](../Build-Test.md#the-full-run)). |
 | `./moq accept <component> [--spec S]` | The acceptance suite (`test/acceptance/`), only when asked or when you add or change an acceptance test. |
 | `target/release/moqui lint --screens [report-file]` | Screen expression lint. The argument is the report's **output** file, not a screen to check: passing a screen path overwrites that screen. |
 | `moqui lint [service-file]`, `moqui lint --groovy <dir>` | Service expression lint; leftover Groovy. |
@@ -433,6 +433,11 @@ to Rust:
   - **A decision on what was reviewed** (an approval, an acceptance, an issue, a release) names the revision it is of, and
     the row keeps it (`decidedRevision`, `acknowledgedRevision`). It is no edit check: it says what was decided on.
   - **A dated row** (a policy, a price, a rate) is ended and another made, so an older edit is still there to read.
+- A check that decides a write (a code not yet used, a limit, a balance, stock left) holds when two calls make it at once:
+  read the row it is about with `forNoKeyUpdate` (`for-no-key-update="true"`; `forUpdate` where a key changes), check,
+  then write, in one transaction; or write with the check as the update's condition and look at the count. For a sum over
+  many rows lock the one they belong to (the customer, the promotion). `parallel` in a spec proves it. An entity-auto
+  update holds the row of a `statusId` it checks.
 - `optimistic-lock="true"` on an entity makes the check for every writer: an update of the row that does not carry the
   `lastUpdatedStamp` it read is refused ([Services](../logic/Services.md)). Use it where each writer reads the row first
   and losing an edit costs money (`Invoice`, `Payment`, `BankReconciliation`); a service, a job and an import that
@@ -560,9 +565,9 @@ References: [JS-Screen-Scripts](JS-Screen-Scripts.md) (actions, transitions and 
   which does not post a row-selection's checked rows. A row-selection action that opens another screen with the
   selection needs at least one action in its transition (Products' `bulkPrice` normalizes the id list).
 - **A transition names the HTTP method it takes**; any other is a 405 before its actions run (OWASP ASVS 3.5.3 and 4.1.4;
-  mr-boss's `InProcessProofs` and mr-pass's `SourceRules` refuse one that names none). A `get` one takes a HEAD too. One that
-  names none takes GET, HEAD and POST; only `any` takes PUT, PATCH and DELETE, which the REST transitions dispatch by. Choose
-  it by who calls it, not by its name:
+  mr-boss's `InProcessProofs`, mr-pass's `SourceRules`, and mr-marble's and dev-aide's `TransitionMethods` refuse one that
+  names none). A `get` one takes a HEAD too. One that names none takes GET, HEAD and POST; only `any` takes PUT, PATCH and
+  DELETE, which the REST transitions dispatch by. Choose it by who calls it, not by its name:
 
   | The transition | Declare | Because |
   |---|---|---|
@@ -578,7 +583,9 @@ References: [JS-Screen-Scripts](JS-Screen-Scripts.md) (actions, transitions and 
   (a new link, a code, a test's result) is made by the POST and kept in the session until the page reads it (mr-boss's
   `template/ShownOnce.js`, basic-comms' `template/MailTest.js`). In a spec, `render(path, parameters, null)` is a GET: give
   `"post"` for a transition that acts, above all where the test expects a refusal, which a 405 would seem to be. The
-  framework's `TransitionMethods` checks the framework's own screens, and names the few that write on a GET.
+  framework's `TransitionMethods` checks the framework's own screens, and names the few that write on a GET. A component's own
+  spec reads its screens with the same reader (`component://framework/test/TransitionReader.js`; mr-marble's
+  `test/TransitionMethods.spec.js` is one).
 - **Open a dialog after a reload** with the `_openDialog=<dialog id>` parameter, for "edit this row" links that reload
   the page with the row selected, and for a "Review" transition whose answer (`url="."` with `_openDialog` in its
   `parameter-map`) hands back what to review: both clients open it, a server-static screen too.
@@ -813,12 +820,14 @@ loads reads alone: put what writes in a transition, not in the actions of a scre
 ## 7. Tests
 
 There are two suites ([The two suites](../Build-Test.md#the-two-suites), the
-[testing skill](../../.agents/skills/testing/SKILL.md)): the **regression suite** (`test/`), small rule tests run while
-working and before every commit, and the **acceptance suite** (`test/acceptance/`), complete scenarios run on a schedule,
-before a release or when asked. Say which suite a new test goes in, and why. Regression tests check rules, not pages:
-write one for a business rule you add or change (its result and its refusals) and for a bug you fix. What to run before
-a commit, by what changed, is the [pre-commit skill](../../.agents/skills/pre-commit/SKILL.md): `./moq test-apps` for
-application work, and the Rust checks as well when the change reaches a crate.
+[testing skill](../../.agents/skills/testing/SKILL.md)): the **regression suite** (`test/`), small rule tests, of which
+the specs of what you touched run while working and before a commit, and the **acceptance suite** (`test/acceptance/`),
+complete scenarios run on a schedule, before a release or when asked. Say which suite a new test goes in, and why.
+Regression tests check rules, not pages: write one for a business rule you add or change (its result and its refusals)
+and for a bug you fix. What to run before a commit, by what changed, is the
+[pre-commit skill](../../.agents/skills/pre-commit/SKILL.md). The whole regression suite, `./moq test-apps`, with the Rust
+checks when a change reached a crate, is [the full run](../Build-Test.md#the-full-run): once at the end of a batch or
+work session, for all of its commits.
 
 ### Server specs (`test/*.spec.js`)
 
@@ -850,8 +859,9 @@ application work, and the Rust checks as well when the change reaches a crate.
 - A spec line that begins with `(` or `[` continues the line before it (no semicolons): compute the value in `when`
   and compare it in `then`.
 - A Mantle spec creates its own data and does not depend on BOSS.
-- Run the specs of the screens and services you touched while working (`./moq test <component> --spec ...`), and
-  `./moq test-apps` before a commit. Run an acceptance test only when the user asks, or when you add or change one.
+- Run the specs of the screens and services you touched while working and before a commit (`./moq test <component> --spec
+  ...`), and `./moq test-apps` once, in the full run at the end of a batch or work session. Run an acceptance test only
+  when the user asks, or when you add or change one.
 - **Keep a spec fast.** A regression spec runs in well under a second as a rule; one over 15 seconds fails the run,
   and a component over 1.5 times its budget (`test/budget`) fails it too
   ([The regression budget](../Build-Test.md#the-regression-budget)). Cut duplicates or move the scenario to
@@ -910,8 +920,8 @@ application work, and the Rust checks as well when the change reaches a crate.
 - Screens that differ by record kind share a template; each screen declares only the parameters it reads.
 - Mantle's services used or extended, not rebuilt beside them; service implementations in inline XML Actions, script
   modules only for complex logic; no caller-name guards, no self-guarding EECAs, nothing for tests in production files.
-- The phase's regression tests for the rules it added pass, `./moq test-apps` passes within budget, and `moqui lint
-  --screens` has no new idiom sites. The plan's "usable when" scenarios are acceptance tests to write, named in the
+- The phase's regression tests for the rules it added pass, with the specs of what it touched, and `moqui lint
+  --screens` has no new idiom sites. `./moq test-apps` and the budgets are the full run's, after the plan's last phase. The plan's "usable when" scenarios are acceptance tests to write, named in the
   plan; running them is not part of done.
 - A mechanical pass over the changed files:
   - `isInGroup(` in a service or script;

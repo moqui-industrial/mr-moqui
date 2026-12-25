@@ -408,6 +408,8 @@ pub struct RenderState {
     pub stopped: RefCell<Vec<String>>,
     /// A screen rendered by `include-screen`, which is the active screen while it renders.
     pub override_def: RefCell<Option<Arc<ScreenDef>>>,
+    /// A request for the rows of one view of a form-list.
+    pub(crate) list_rows: super::list_rows::ListRows,
     /// Text for the end of the output, and for a script block after it.
     pub after_text: RefCell<String>,
     pub script_text: RefCell<String>,
@@ -419,6 +421,8 @@ pub struct RenderState {
     /// `ScreenRenderImpl.baseLinkUrl`. A markdown template rendered while it is set resolves its relative link and
     /// image destinations against it (the wiki screens set it to the wiki space); `None` leaves them as written.
     pub base_link_url: RefCell<Option<String>>,
+    /// The entity of the map of the form-single being rendered, when that is an entity value (`sri.coEditForm`).
+    pub form_map_entity: RefCell<Option<String>>,
     /// The first form focus id of this render (`form.field`). Empty until a form macro sets it.
     pub focus: RefCell<String>,
     /// Node ids `sri.uniqueId` has given out in this document, and the next suffix to try for each id asked for.
@@ -501,11 +505,13 @@ impl RenderState {
             skipped_calls_at_start: ExecutionContext::with_current(|ec| ec.message().skipped_calls()).unwrap_or(0),
             stopped: RefCell::new(Vec::new()),
             override_def: RefCell::new(None),
+            list_rows: super::list_rows::ListRows::default(),
             after_text: RefCell::new(String::new()),
             script_text: RefCell::new(String::new()),
             form_lists: RefCell::new(Vec::new()),
             dynamic_forms: RefCell::new(std::collections::HashMap::new()),
             base_link_url: RefCell::new(None),
+            form_map_entity: RefCell::new(None),
             focus: RefCell::new(String::new()),
             node_ids: RefCell::default(),
             once: RefCell::new(std::collections::HashSet::new()),
@@ -992,12 +998,32 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
     // service call read
     let _frames = push_request_values(job, &info)?;
 
+    // the records this request reads, for the tab it is of (watch.rs); a render within it is not what the tab shows
+    let (reading, _paused) = if job.enforce_request_checks {
+        (crate::watch::reading(job.request, factory.entity()), None)
+    } else if job.options.noted {
+        (None, None)
+    } else {
+        (None, Some(crate::watch::read::pause()))
+    };
+    let watch = |reading: Option<crate::watch::Reading>| {
+        if let Some(reading) = reading {
+            reading.done();
+        }
+    };
+
     if info.target_transition_name.is_some() {
         if job.screens_only {
             web::send_json_error(404, "A screen was asked for, and this path is a transition");
             return Ok(());
         }
-        return run_transition(factory, job, info);
+        let reading = reading.filter(|_| info.transition(Some(job.method)).is_some_and(|found| found.read_only));
+        if let Some(reading) = &reading {
+            reading.announce(web::shows_once());
+        }
+        run_transition(factory, job, info)?;
+        watch(reading);
+        return Ok(());
     }
 
     let picked = pick_render_mode(&facade, job, &info)?;
@@ -1055,14 +1081,27 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
     if reads_only {
         return Err(super::statics::not_run(&state.url_info.target_screen.location));
     }
+    // the rows of one view of a list alone: a second render of the page the user has, which changes nothing
+    let rows_asked = (state.render_mode == "qvt")
+        .then(|| super::list_rows::asked(job.parameters))
+        .flatten();
+    let _only_reads = rows_asked.as_ref().map(|asked| {
+        state.list_rows.ask(asked.clone());
+        crate::entity::fence::enter_firm(format!("the {} view of a list", asked.view))
+    });
     // a qvue asked for as its bundle: the text the render writes is compiled in its place, so it is kept whole
     let bundle = state.render_mode == "qvue" && super::qvue_bundle::asked(job.request);
-    if !bundle {
+    if !bundle && rows_asked.is_none() {
         arm_stream(job, &facade, &state);
+    }
+    if let Some(reading) = &reading {
+        reading.announce(web::shows_once());
     }
     let begin = state.url_info.begin_transaction;
     let timeout = state.url_info.transaction_timeout;
     in_transaction(begin, timeout, || render_screens(&state, &facade))?;
+    super::list_rows::answer(&state);
+    watch(reading);
     // a response sent as it was written got these headers when its head went (arm_stream)
     if !web::stream::committed() {
         if matches!(state.render_mode.as_str(), "qvue" | "qjs" | "qvt")
@@ -1092,6 +1131,7 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
 /// when the head goes.
 fn arm_stream(job: &Job<'_>, facade: &ScreenFacade, state: &Rc<RenderState>) {
     let streams = job.render_mode.is_none()
+        && !crate::watch::check::checking()
         && !state.binary
         && matches!(state.output_kind, OutputKind::Html | OutputKind::Text)
         && !matches!(state.render_mode.as_str(), "qvue" | "qjs")
@@ -1236,17 +1276,19 @@ fn is_public_island(state: &RenderState) -> bool {
 }
 
 /// A screen the user got goes on the screen history, newest first, with its query, as Java's `saveScreenHistory`: not a
-/// standalone screen, one that says `history="false"`, a fragment asked for with a negative `lastStandalone`, or a
-/// render with no socket. A qvt screen the `/qapps` shell loads counts, as Java counted the vapps fetches.
+/// standalone screen, one that says `history="false"`, a fragment asked for with a negative `lastStandalone`, the rows of
+/// a list's view, or a render with no socket. A qvt screen the `/qapps` shell loads counts, as Java counted the vapps fetches.
 fn record_history(job: &Job<'_>, state: &RenderState) {
     let target = &state.url_info.target_screen;
     if !(job.enforce_request_checks || job.history)
         || !job.method.eq_ignore_ascii_case("get")
         || state.url_info.last_standalone < 0
+        || state.list_rows.asked().is_some()
         || target.standalone
         || !target.history
         || matches!(state.render_mode.as_str(), "qjs" | "qvue")
         || web::output_status() != 200
+        || crate::watch::check::checking()
     {
         return;
     }
@@ -1429,6 +1471,7 @@ pub(super) fn path_items_available(info: &ScreenUrlInfo, count: usize) -> Result
 /// Render the first screen to render, which renders the ones below it through `sri.renderSubscreen`.
 /// The output opens when the first text is written, or here when nothing was.
 fn render_body(state: &RenderState) -> Result<(), Error> {
+    state.list_rows.rendering();
     let is_target = state.url_info.path_defs.len() <= state.screen_path_index.get() + 1;
     script::with_screen_runner(|runner| super::sri::render_active_screen(state, runner, is_target))?;
     if state.binary {
@@ -1781,8 +1824,12 @@ fn redirect_to_login(factory: &ExecutionContextFactory, job: &Job<'_>, info: &Sc
         format!("/{path}")
     };
     // after the sign-in the browser comes back with a GET, which a form's action does not take; a body sent to the page is not
-    // of the page
-    if info.target_transition_name.is_none() || info.transition(Some("get")).is_some() {
+    // of the page. Data that a page's script asks for, as one left open does for its notices, is no page to come back to
+    let fetched = job
+        .request
+        .header("sec-fetch-dest")
+        .is_some_and(|dest| dest.trim() == "empty");
+    if info.target_transition_name.is_none() || (!fetched && info.transition(Some("get")).is_some()) {
         let read = matches!(job.request.method.as_str(), "GET" | "HEAD");
         let of_page = |name: &str| read || job.request.query.iter().any(|(asked, _)| asked == name);
         let parameters = web::parameters().into_iter().filter(|(name, _)| of_page(name));
@@ -2848,12 +2895,12 @@ fn respond(
     let mut parameters = carried;
     for parameter in &response.parameters {
         if let Some(value) = parameter_value(parameter)? {
-            parameters.insert(parameter.name.clone(), moqui_lib::object::to_plain_string(&value));
+            parameters.insert(parameter.name.clone(), crate::l10n::sent_text(&value));
         }
     }
     if let Some(expression) = &response.parameter_map {
         for (name, value) in script::eval_map(expression)? {
-            parameters.insert(name, moqui_lib::object::to_plain_string(&value));
+            parameters.insert(name, crate::l10n::sent_text(&value));
         }
     }
     let mut screen_path = None;

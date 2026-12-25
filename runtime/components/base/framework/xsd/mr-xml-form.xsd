@@ -88,7 +88,8 @@ along with this software (see the LICENSE.md file). If not, see
                 context in place at the time each field is rendered. Defaults to "fieldValues".</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="focus-field" type="xs:string">
-            <xs:annotation><xs:documentation>The name of the field to focus on when the form is rendered.</xs:documentation></xs:annotation>
+            <xs:annotation><xs:documentation>The name of the field to focus on when the form is rendered; can use the ${}
+                syntax to insert values from the context.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="skip-start" type="boolean" default="false">
             <xs:annotation><xs:documentation>Skip the starting rendered elements of the form. When used after a form
@@ -136,6 +137,15 @@ along with this software (see the LICENSE.md file). If not, see
                 once and stays chosen when they cancel. It may be a ${} expression, for a transition that needs one for some
                 records only; a server-static form takes only true, and with an expression asks once the server refused. A
                 terminal does not ask. See docs/security/Recent-Auth.md.</xs:documentation></xs:annotation>
+        </xs:attribute>
+        <xs:attribute name="co-edit" type="xs:string">
+            <xs:annotation><xs:documentation>The record several people may fill this form in for together, each seeing what the
+                others type (docs/logic/Entity-Watch.md, Editing a form together). Unset, or true: the record the map is, when it
+                is an entity value, with the fields that are the record's own. The full name of an entity: its record whose key
+                fields have values in the map or the context, with every field the user may edit; for a form whose map a script
+                makes. While a key field has none (a form that adds a record) nobody shares it. False: never. What nobody but
+                this user may see (a private note, their own hours) says co-edit="false" on its field. A form of a
+                server-static screen is not edited together.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="server-static" type="xs:string">
             <xs:annotation><xs:documentation>See details for the screen.@server-static attribute. Defaults to the screen's value.</xs:documentation></xs:annotation>
@@ -312,7 +322,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="status-type-id" type="xs:string"><xs:annotation><xs:documentation>The status type whose
                     statuses are the columns, when the rows may not show every status.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="status-flow-id" type="xs:string"><xs:annotation><xs:documentation>The status flow whose
-                    transitions tell a dragged card where it may go (the columns outlined and dimmed); Default when not given.
+                    transitions tell a dragged card where it may go (the columns outlined and dimmed); Default when not given,
+                    _NA_ when the rows are of several flows, so every column is outlined.
                     Only the hints: the transition still decides, by the record's own flow.</xs:documentation></xs:annotation></xs:attribute>
                 <xs:attribute name="all-rows" type="xs:boolean" default="false"><xs:annotation><xs:documentation>The board
                     shows every row of the find, not the list's page: while it shows, it asks the screen's form request (the
@@ -496,7 +507,8 @@ along with this software (see the LICENSE.md file). If not, see
         </xs:attribute>
         <xs:attribute name="recent-auth" type="boolean-expandable" default="false">
             <xs:annotation><xs:documentation>As a form-single's, for the form of each row: the browser asks the user to confirm
-                it is them before it sends a row. Not for a multi form. See docs/security/Recent-Auth.md.</xs:documentation></xs:annotation>
+                it is them before it sends a row, and an expression is of the row. Not for a multi form. On a list with CSV
+                or XLSX buttons it is for these too. See docs/security/Recent-Auth.md.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="skip-start" type="boolean" default="false"/>
         <xs:attribute name="skip-end" type="boolean" default="false"/>
@@ -562,8 +574,9 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:attribute name="views" type="xs:string">
             <xs:annotation><xs:documentation>The views of the list the user may switch between (IronStone style-guide §8.2), a comma
                 list of list, board, calendar and tree, the first shown first: board needs a view-board element, calendar a
-                view-calendar and tree a view-tree. A view is a client switch over the same rows, so the filters, sort, saved finds
-                and page apply to each.
+                view-calendar and tree a view-tree. Each view shows the same rows, so the filters, sort, saved finds
+                and page apply to each. The page has the rows of the view it opens with; another view's are read when it is
+                first picked, by a request that runs the screen's actions again and refuses a write in them.
                 The switch is above the list; the choice is kept as the user's LIST_VIEW_ preference for the form, and a view
                 parameter in the URL picks one. Without it, list and the view elements there are.</xs:documentation></xs:annotation>
         </xs:attribute>
@@ -670,6 +683,17 @@ along with this software (see the LICENSE.md file). If not, see
             or where fields-not-referenced is.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="per-row" type="xs:positiveInteger" default="1"><xs:annotation><xs:documentation>How many of them
             share a line of the form's field-layout, up to 4, as in a field-row.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="condition" type="xs:string"><xs:annotation><xs:documentation>An expression: with a false one this
+            render of the form has none of them.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="required-fields" type="xs:string"><xs:annotation><xs:documentation>In a form-single, the fields this
+            render marks as required, beside those defined so: a comma list of keys or names, expanded. The mark is a * in the
+            title; whether a save lacks one is for its service to say, as another choice in the form may ask for other
+            fields.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="read-only-fields" type="xs:string"><xs:annotation><xs:documentation>In a form-single, the fields this
+            render shows as text to a user who may change them: a comma list as in required-fields.</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="type-field" type="name-field"><xs:annotation><xs:documentation>In a form-single, the input that holds
+            the record's type, when it is not named as the entity's field: it shows and hides the fields for some types of
+            record.</xs:documentation></xs:annotation></xs:attribute>
     </xs:complexType></xs:element>
     <xs:element name="field-layout"><xs:complexType>
         <xs:choice minOccurs="0" maxOccurs="unbounded">
@@ -1015,6 +1039,11 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:attribute name="name" type="name-parameter" use="required">
             <xs:annotation><xs:documentation>A unique name for this field. Used for the parameter name, referencing
                 the field in other places, etc.</xs:documentation></xs:annotation>
+        </xs:attribute>
+        <xs:attribute name="co-edit" type="boolean" default="true">
+            <xs:annotation><xs:documentation>False for a field that is not shared with the others who fill in the form
+                together (form-single co-edit): what is about this user alone, such as a private note or their own hours. A
+                password, a file, a hidden field and an ai-opt-out field never are.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="ai-opt-out" type="boolean" default="false">
             <xs:annotation><xs:documentation>True for a field whose text no AI model may read or write, such as a
@@ -1557,7 +1586,8 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:annotation><xs:documentation>Can be any valid HTML input type, but use with caution as some types don't make sense
                 for use with text-line and all except 'text' result in native browser behavior that varies by browser and is
                 sometimes unexpected and problematic. If not specified defaults to 'email' or 'url' when applicable based on
-                validations configured (in target service in parameters) or 'text' otherwise.</xs:documentation></xs:annotation>
+                validations configured (in target service in parameters) or 'text' otherwise.
+                With 'number' the value is the plain number in every locale, and the format is not used.</xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="prefix" type="xs:string">
             <xs:annotation><xs:documentation>Text displayed to the left of the input box, expanded and localized</xs:documentation></xs:annotation>
@@ -1654,10 +1684,25 @@ along with this software (see the LICENSE.md file). If not, see
         <xs:attribute name="maxlength" type="xs:positiveInteger" default="512"/>
     </xs:complexType></xs:element>
     <xs:element name="text-area" substitutionGroup="SubFields"><xs:complexType>
+        <xs:sequence>
+            <xs:element minOccurs="0" maxOccurs="unbounded" ref="depends-on">
+                <xs:annotation><xs:documentation>For default-transition: a field whose value the request has, and whose change
+                    asks again.</xs:documentation></xs:annotation>
+            </xs:element>
+        </xs:sequence>
         <xs:attribute name="cols" type="xs:positiveInteger" default="60"/>
         <xs:attribute name="rows" type="xs:positiveInteger" default="3"/>
         <xs:attribute name="maxlength" type="xs:positiveInteger"/>
         <xs:attribute name="default-value" type="xs:string"/>
+        <xs:attribute name="default-transition" type="xs:string">
+            <xs:annotation><xs:documentation>The transition that answers a text for the area, by the depends-on fields and the
+                parameter-map, such as a template by the type chosen. It is put in when the area is empty or still has the
+                text given before, never over what the user typed. The tui mode asks when a depends-on field changes, the
+                others also as the area is drawn.</xs:documentation></xs:annotation>
+        </xs:attribute>
+        <xs:attribute name="parameter-map" type="xs:string">
+            <xs:annotation><xs:documentation>A Map of parameters for the default-transition.</xs:documentation></xs:annotation>
+        </xs:attribute>
         <xs:attribute name="read-only" default="false" type="boolean"/>
         <xs:attribute name="editor-type" type="xs:string">
             <xs:annotation><xs:documentation>Use a WYSIWYG editor, can be an expanded string expression (with ${}),

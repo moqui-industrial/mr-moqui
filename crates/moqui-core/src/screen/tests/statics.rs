@@ -1051,6 +1051,11 @@ fn hidden_parameters_pass_through_and_all_checked_read_the_scope() {
     assert_eq!(output.status, 200, "{}", output.body_text());
     assert_eq!(header(&output, "X-Moqui-Qvt"), "static-template");
     let html = html_of(factory, "Pass", "/Pass");
+    // the keys of the texts the server makes, without their digests
+    let html = regex::Regex::new("mqPlain_[0-9a-f]+")
+        .unwrap()
+        .replace_all(&html, "mqPlain")
+        .into_owned();
     assert!(
         html.contains("$mq.merge(($scope['mqPassThrough']||{}),{'partyId':$scope['partyId'],'fromStatus':(statusId)},"),
         "{html}"
@@ -1065,11 +1070,11 @@ fn hidden_parameters_pass_through_and_all_checked_read_the_scope() {
         "{html}"
     );
     assert!(
-        html.contains(":row-initial=\"(_ctx) =&gt; ({'rowId':$mq.str($scope['rowId'])})\""),
+        html.contains(":row-initial=\"(_ctx) =&gt; ({'rowId':$mq.dflt($scope['mqPlain'],$mq.str($scope['rowId']))})\""),
         "{html}"
     );
     assert!(
-        html.contains("$mq.merge({'partyId':$scope['partyId']},{'rowId':$mq.str($scope['rowId']),'moquiFormName':'SingleRows','pageIndex':$mq.str($scope['pageIndex']||0)})"),
+        html.contains("$mq.merge({'partyId':$scope['partyId']},{'rowId':$mq.dflt($scope['mqPlain'],$mq.str($scope['rowId'])),'moquiFormName':'SingleRows','pageIndex':$mq.str($scope['pageIndex']||0)})"),
         "{html}"
     );
     assert!(
@@ -1082,7 +1087,7 @@ fn hidden_parameters_pass_through_and_all_checked_read_the_scope() {
         html.contains("$mq.url('/Pass',$mq.merge({},($scope['mqPassThrough']||{})),"),
         "{html}"
     );
-    let plain_at = html.find("Plain").expect("plain link");
+    let plain_at = html.find("'Plain'").expect("plain link");
     let plain_href = &html[html[..plain_at].rfind("<m-link").expect("plain m-link")..plain_at];
     assert!(
         plain_href.contains("$mq.url('/Pass',{},") && !plain_href.contains("mqPassThrough"),
@@ -1365,7 +1370,8 @@ fn a_server_static_template_names_its_client_libraries() {
     .unwrap();
     std::fs::write(
         dir.join("Root/Plain.xml"),
-        "<screen require-authentication=\"false\" server-static=\"qvt\"><widgets><label text=\"plain\"/></widgets></screen>",
+        "<screen require-authentication=\"false\" server-static=\"qvt\"><widgets><label text=\"plain\"/>\
+         <section name=\"Terminal\" condition=\"sri.getRenderMode() === 'tui'\"><widgets><label text=\"typed\"/></widgets></section></widgets></screen>",
     )
     .unwrap();
     let root = dir.join("Root.xml").to_string_lossy().into_owned();
@@ -1389,6 +1395,8 @@ fn a_server_static_template_names_its_client_libraries() {
     let plain = get("/Plain.qvt");
     assert_eq!(header(&plain, "X-Moqui-Qvt"), "static-template");
     assert_eq!(plain.header("X-Moqui-Libraries"), None);
+    // the browser has no render to ask: the mode of a static template is written into its conditions
+    assert!(!plain.body_text().contains("getRenderMode"), "{}", plain.body_text());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

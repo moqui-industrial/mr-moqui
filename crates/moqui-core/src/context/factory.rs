@@ -540,6 +540,7 @@ impl ExecutionContextFactory {
         crate::outbound::install_conf();
         install_session_flush(&factory);
         crate::user::session::install_session_end(&factory);
+        crate::watch::cluster::install(&factory);
         crate::live_settings::install(&factory);
         Ok(factory)
     }
@@ -883,8 +884,8 @@ impl ExecutionContextFactory {
         self.conf().user_facade_attr(child, name)
     }
 
-    /// The `name`s of the `user-facade` `authz` children named `element` (`sealed-permission`, `privileged-group`),
-    /// which components add to the lists of the attributes.
+    /// The `name`s of the `user-facade` `authz` children named `element` (`sealed-permission`, `privileged-group`,
+    /// `recent-auth-job`), which components add to the framework's lists.
     pub fn authz_names(&self, element: &str) -> Vec<String> {
         self.conf().authz_names(element)
     }
@@ -1337,6 +1338,7 @@ impl ExecutionContextFactory {
 
     /// Install the entity facade. `dbresource://` reads and writes through it.
     pub fn set_entity(&self, facade: EntityFacade) {
+        crate::watch::attached(self, &facade);
         *write(&self.entity) = Some(facade);
     }
 
@@ -2545,6 +2547,7 @@ impl ExecutionContextFactory {
         });
         factory.pools.attach(&factory);
         crate::user::session::install_session_end(&factory);
+        crate::watch::cluster::install(&factory);
         crate::live_settings::install(&factory);
         factory.new_context()
     }

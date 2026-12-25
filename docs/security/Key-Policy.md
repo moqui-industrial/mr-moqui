@@ -72,7 +72,11 @@ The keyring holds a versioned key for each purpose (`crates/moqui-core/src/seal/
 
 **Rotation.** `moqui operator rotate PURPOSE` or `all`, or Rotate on System › Security › Keys, which needs the sealed
 `KEY_ROTATE` permission and a recent sign-in. A purpose past `seal@key-rotation-days` (365) is warned of there, and so is an
-encryption key at a quarter of the nonce limit; nothing rotates a purpose by itself.
+encryption key at a quarter of the nonce limit. With `seal@rotate-due-keys` on (`false` as shipped) the daily job
+`rotate_DueKeys_daily` rotates each purpose past either in the same way, on one member of a cluster, where a new version
+waits until every member has it; each is an audit row and a security event, and the administrators are told
+(`crates/moqui-core/src/service/key_age.rs`). A rotation that had stopped once its version was written, so that the version before
+was still active, is finished by the next run. A version it replaces is never destroyed by it.
 
 **Emergency.** `moqui operator rotate PURPOSE --emergency`: the versions before stop verifying at once, on every member;
 one of `session` or `all` ends every session and the SSH connections signed in by a password, one of `xmpp-upload` revokes its addresses, and the command lists the
@@ -90,7 +94,7 @@ more. "By hand" is `moqui operator secret put NAME`, or `secret rm` and a restar
 | Recovery shares | Shamir shares of a 256-bit key | Open the seal; authorize `rekey` and `rotate-root` | Not replaced by either command; made once at `init`, or at a `rekey` off the `dev` seal | - |
 | `entity-facade@crypt-pass`, `@crypt-pass-old` | A pass | Field encryption on a server with no seal; with one, the `field` purpose does it | By hand, with `--force`; the one replaced becomes `crypt-pass-old`, which only opens | Nothing, once the rewrap has run |
 | `entity-facade/datasource@password`, the embedded database's superuser with it | A secret | Signing in to the database | At the database, then by hand | The server until both match |
-| `webapp-list/webapp[webroot]/session-config@cookie-key` | HMAC-SHA256 | Session cookies and the other signatures above, on a server with no keyring | By hand | Sessions, on that server |
+| `webapp-list/webapp[webroot]/session-config@cookie-key` | HMAC-SHA256 | Session cookies and the other signatures above, on a server with no keyring; with or without one, by a label of its own, the key of Entity Watch's names | By hand | Sessions, on that server; on a cluster with a seal, Entity Watch between the members until each has restarted (with none, a member with the new key is refused while one with the old runs) |
 | `ssh-server@host-key`, `@host-key-next` | Ed25519 | The SSH server's identity, for git, SFTP and the terminal | In two steps: `moqui operator ssh-host-key next`, then `switch` | Clients that did not take the coming key warn |
 | `terminal@token-key` | HMAC-SHA256 | The token of a program inside a terminal session | By hand | Tokens of sessions that run |
 | `mail-delivery/dkim@key`, `@key-next` | RSA-3072 for one made here, SHA-256; one set by hand as it is | Signing outgoing mail | In two steps: `roll#DkimKey` `next`, publish the record, `switch` | Nothing once DNS answers |
@@ -112,7 +116,7 @@ more. "By hand" is `moqui operator secret put NAME`, or `secret rm` and a restar
 | `component-deploy@attestation-secret`, `@attestation-secret-previous` | HMAC-SHA256 | Signed deploys | Both ends by hand; the previous one is taken meanwhile | Nothing |
 | `pass-authority/client@secret` and `pass@client-secret` | A bearer secret; the authority may keep its SHA-256 | A PASS node's calls to the authority | Both ends by hand | That node until both match |
 
-**Issued elsewhere**, and changed at the provider first: `user-facade/login@initial-admin-secret` (used once),
+**Issued elsewhere**, and changed at the provider first, then here with `moqui operator secret put` or where it is set: `user-facade/login@initial-admin-secret` (used once),
 `search-facade/cluster@password`, `llm-facade/endpoint@api-key`, `llm-facade/mcp@request-state-key`, `calls/agent@token`,
 `calls/presenter@token`, `database-backup@alert-webhook`, `push/fcm@service-account` (signs with RSA, SHA-256),
 `email-client/oauth-provider@client-secret`, the encrypted fields for mail, git, gateways and trunks
@@ -120,6 +124,32 @@ more. "By hand" is `moqui operator secret put NAME`, or `secret rm` and a restar
 **A managed instance's credentials** are vault items the manager rotates at their age
 ([Rotation](../Run-Deploy.md#rotation)). **The release keys** (the SSH key that signs `SHA256SUMS`, the APK's) are with
 whoever makes the release, on no server ([Release archives](../Build-Test.md#release-archives)).
+
+## When each is replaced
+
+How long each class should be in use at most, and what says that it is past that. MR Moqui is a volunteer-driven open source
+project: these are what the contributors recommend, from what a longer use would give someone who has the key and what a
+replacement costs. They are goals, not commitments, and a deployer whose contracts or risks ask for another time sets it.
+One period is `seal@key-rotation-days` (365).
+
+| Class | Which | Replace after | What warns, or does it |
+| --- | --- | --- | --- |
+| Keyring | Every purpose above | One period; an encryption key earlier, at a quarter of the nonce limit | System › Security › Keys, the check "Age of keys and secrets" in System › Operations › Health, and `seal@rotate-due-keys`, which does both once a day and finishes a rotation that had stopped |
+| Signing keys outside it | `cookie-key`, `token-key`, `media-key`, `lfs-token-key`, `upload@secret`, `scram-decoy-key`, `dialback-secret` | One period | The check in Health |
+| Shared with another party | The database's passwords, `turn-server@auth-secret`, `pass@client-secret`, `attestation-secret`; the ones issued elsewhere, or the provider's own end when that is sooner | One period, and when a person who knew it leaves | The check in Health for one in the server's store. The provider for its own |
+| DKIM | `dkim@key` | One period, in its two steps | The check in Health |
+| Identities another end pins or learned | `ssh-server@host-key`, `acme@account-key`, `cluster-member@tls-key`, `edge@link-key`, `edge/node@key`, `edge/front-node@key`, `web@vapid-key`, `vault@lease-key`; `edge-member-key` and `manage_link_key` | Three periods | The check in Health, but for the last two |
+| The root key and the recovery shares | `seal.json` | Three periods, and when a holder of a share leaves | Nothing |
+| Kept as long as what they protect | `chat@store-key-secret`, the `SecretValue` data key and the keyring key, a person's second factor, vault and chat device keys | Only when someone else may know it: a replacement costs people their stores, or is the person's | Nothing |
+| Certificates | [Below](#certificates) | Before their end | System › Certificates |
+
+**At once**, whatever the class, when someone else may know it: [Incident response](Incident-Response.md) names what to
+replace first.
+
+The check in Health knows when a secret was put only for one in the server's store (`SecretValue`, where the server's own and
+`moqui operator secret put` go). One in the conf files, the environment, `runtime/.env`, `seal.json` (the bootstrap
+secrets, the database's password among them) or an encrypted field of an entity (a mail account's, a gateway's) has no date
+the server knows: a deployer keeps those dates.
 
 ## Certificates
 
@@ -159,6 +189,7 @@ outbound TLS client trusts the system's or Mozilla's roots, or the file its sett
 | PBKDF2-HMAC-SHA256, and -SHA1 | SCRAM sign-in to a database and of XMPP clients; with SHA-1 only as a client of an XMPP server that offers nothing better | Storing an account's password |
 | SHA-256 | Digests of random tokens, pins, content | Passwords |
 | SHA-512/256 | SIP digest, the first offered; then SHA-256 | - |
+| SipHash-1-3, 64 bits | The name of a record in Entity Watch, in memory and between the members of a cluster; the key of a form edited together and the mark that stands for a user at a record, which the page is sent | Anything that proves something: the server takes a form's key only from a tab whose own page showed that form |
 | SHA-1, MD5 | Not as protection: git's object names, WebSocket's handshake, a digest a script asks for. MD5 also in SIP digest with a phone or trunk that knows nothing else, unless `sip-server@md5-digest` is false, and in a Postgres role's own `md5` sign-in, only over TLS or a Unix socket | Anything new |
 | Olm and Megolm (X25519, Ed25519, AES-256-CBC with HMAC-SHA256); SFrame (AES-128-GCM with HKDF-SHA256) | Chat and calls that are end to end encrypted, in the browser and the apps ([Chat-Keys](../interfaces/Chat-Keys.md)) | The server, which cannot open them |
 
@@ -166,7 +197,7 @@ outbound TLS client trusts the system's or Mozilla's roots, or the file its sett
 kept knowingly: the 80-bit tag of AES-128-CM with HMAC-SHA1-80, the one SRTP suite that phones and trunks offer (a forged
 packet passes once in 2^80 tries, and is one packet of sound), MD5 in SIP digest as the table says, and keys that others
 make, which are taken as they come: a sign-in provider's RSA-2048 (112 bits), an operator's certificate, a DKIM key set by
-hand.
+hand. The 64-bit names of Entity Watch (SipHash-1-3 under a 128-bit key) protect nothing by themselves.
 
 **Import only.** These are in data that comes from Moqui Java. The server writes none of them, and refuses the two of
 encrypted fields unless a migration turns `entity-facade@crypt-read-java` on:
@@ -176,6 +207,31 @@ encrypted fields unless a migration turns `entity-facade@crypt-read-java` on:
 | AES-128-CBC with a fixed IV, its key by PBKDF2-HMAC-SHA256 with 10 iterations (`PBEWithHmacSHA256AndAES_128`) | Encrypted fields | `rewrap#EncryptedFields` has moved them to AES-256-GCM |
 | DES-CBC, its key by MD5 (`PBEWithMD5AndDES`) | The same | The same |
 | Salted SHA-256 and SHA-1 | Password hashes | The account's next sign-in with its password, which stores Argon2id |
+
+### Moving to a new algorithm
+
+Where each algorithm is used is the tables above, and every place in the code that calls one is in
+[Crypto-Inventory](Crypto-Inventory.md), which a test holds to the code. What a value was made with is written beside it,
+so a new one can be brought in while the old one still opens or verifies: an encrypted field has the version of its key
+(`v2:field.3:...`), a vault item and `seal.json` their format's version, a password hash its scheme, a signing key of the
+keyring its generation, TLS and SSH their negotiation. The way is the same for each:
+
+1. The new algorithm is added beside the old one, reading both and writing the old one.
+2. Writing the new one becomes the default with a release; `moqui operator rotate` moves what the server signs, and the
+   rewrap job what it sealed. A password moves at its next sign-in.
+3. The old one only reads or verifies, for the lifetimes above, then its code goes.
+
+| What | Today | Against a quantum computer | Next, and when |
+| --- | --- | --- | --- |
+| Key agreement of TLS, SSH, vaults, manager bundles, sealed backups | X25519MLKEM768 first, or X-Wing | Safe where both ends offer it. This goes first, since what is recorded today could be opened later | The classical groups go when the clients in use no longer need them. A phone's or trunk's DTLS follows its library |
+| Encryption and hashes: AES-256-GCM, SHA-256, HMAC, Argon2id | As it is | Safe at these sizes | AES-128 stays in SRTP and TLS as the other end offers it. Another algorithm only if one is broken: the envelopes name their version |
+| Signatures between ends of ours: edge and manager links, member keys, vaults, leases, the release's | Ed25519, ECDSA P-256 | Not safe, but a signature is forged only while it is still believed, so nothing recorded today is lost | ML-DSA beside today's key once AWS-LC and rustls offer it without a feature of their own, both ends of a link paired again with both. The goal is before 2030 |
+| Signatures others check: certificates, DKIM, SSH host keys, Web Push, ACME | ECDSA P-256, RSA-3072, Ed25519 | The same | When the authorities, browsers and mail servers take a new one. A certificate's key is new at each renewal, a host or DKIM key has two steps, so nothing here has to change first |
+| Signatures of others we check: sign-in providers, webhooks, passkeys | RS, PS, ES, EdDSA | The same | A new name is added to the list in `sso.rs` when a provider signs with it |
+| What only old software needs: MD5 in SIP, HMAC-SHA1 in TURN, authenticator apps and Twilio, SHA-1 in DTLS-SRTP suites | Named above | - | Off when the other end no longer asks; SIP's MD5 has a switch today |
+
+The dates are goals of volunteers, as everything here. So is looking at the lists again once a year, and when AWS-LC, NIST
+or the ASVS changes what it recommends.
 
 TLS, SSH and DTLS suites are those of rustls, russh and str0m on AWS-LC; where a weak one is still offered the gap is
 in [V11](proofs/V11-Cryptography.md) and [V12](proofs/V12-Secure-Communication.md).
@@ -191,10 +247,10 @@ chat device or age keys above. No signing key encrypts, and no key of the server
 
 The software makes no choice on these, and says so here rather than imply one:
 
-- **How often each key outside the keyring is replaced.** Nothing warns of their age. The commands are in the table;
-  after a breach, [Incident response](Incident-Response.md) names what to replace.
-- **Whether a year is right** for the keyring (`seal@key-rotation-days`, 0 for no warning), and when to rotate: it
-  warns and does not act.
+- **Whether the times above are right**, by its own threats and contracts: `seal@key-rotation-days` is the period, 0
+  warns of nothing. The commands are in the tables.
+- **Whether the keyring rotates by itself** (`seal@rotate-due-keys`). Off, someone rotates it when the server warns.
+- **The dates of the secrets the server has none for**, and changing those at their providers.
 - **Who holds** the recovery shares, `KEY_ROTATE` (seeded on `ADMIN_ADV`) and the operator group.
 - **When old backups are destroyed**, which is when the keys in their recovery bundles stop mattering.
 

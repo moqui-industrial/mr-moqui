@@ -303,6 +303,11 @@ what is not built ([Edge-Node2 §3](../plans/archive/Edge-Node2.md#3-topologies)
   no one uses it ([optional services](#optional-services)).
 - **Malware scan**: off until `resource-facade/malware-scan@address` names a clamd you run. Turn it on where files come from
   people outside, by public shares, PASS or mail ([malware scan](#malware-scan)).
+- **Response headers**: over https the server sends `Strict-Transport-Security` with `includeSubDomains`, so a browser that has
+  seen it uses only https for every host below this one, for a year: where one of them has http alone, set the header without
+  it first. The `Content-Security-Policy` takes scripts from this server only: add the host of a script your own pages load
+  from elsewhere (a tag manager, a chat widget) to `script-src`. Both are `response-header` elements of the webroot webapp,
+  `screen-secure` and `screen-render`.
 - **CORS**: leave `webapp-list/webapp[webroot]@allow-origins` empty. The dev conf names `localhost,127.0.0.1` (this machine on any port);
   `*` is never sent with credentials.
 - **Lock-down**: the full list is in [Attack-Surface.md, Heavy lock-down](security/Attack-Surface.md#heavy-lock-down).
@@ -839,6 +844,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `webapp-list/webapp[webroot]@client-ip-header` | empty | The header those proxies put the client address in |
 | `webapp-list/webapp[webroot]@status-ips` | `127.0.0.1` | Addresses, besides loopback, that `/health`, `/metrics` and `/status` answer; a pattern such as `10.0.0.*` too. Monitors only: never the address of a proxy or a container bridge, which all of its clients come from |
 | `webapp-list/webapp[webroot]@static-types-append` | empty | More types of file (`csv,zip`) served from beside a screen than those a page loads; any other type there is a 404 ([Attack-Surface-Routes](security/Attack-Surface-Routes.md#static-files-under-a-screen)) |
+| `webapp-list/webapp[webroot]@leave-notice` | `false` | `true` asks before a link in the browser client goes to another site, naming its host |
 | `webapp-list/webapp[webroot]@show-version` | `true` | `false` takes the version of MR Moqui out of the account menu and of what the browser and desktop clients are given |
 | `webapp-list/webapp[webroot]@csp-append` | empty | Directives added to every Content-Security-Policy, such as `report-uri https://reports.example.com/csp`, where browsers then report what the policy refused, each report with the page's address |
 | `client-lan@enabled` | `true` | The apps' LAN path: on the HTTPS listener a client offering the ALPN `moqui-lan/1` gets the certificate of `edge@link-key`, whose pin and the local addresses `/qapps/clientConfig` gives a signed-in app, so the desktop and mobile apps reach this server on the LAN when its name cannot be reached ([Desktop-Client](ui/Desktop-Client.md#reaching-the-server-on-the-lan)); `false` keeps them on the name. Read when HTTPS starts |
@@ -880,6 +886,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `llm-facade/constitution@compact-below-tokens` | `49152` | A model whose context window is under this gets the Constitution's rule titles in its prompt and reads a rule with the `rule` tool ([Constitution](ai/Constitution.md#agent-runs)); `0` always writes the whole text |
 | `llm-facade/limits@max-steps`, `llm-facade/limits@user-max-steps`, `llm-facade/limits@max-run-seconds`, `llm-facade/limits@user-daily-tokens`, `llm-facade/limits@user-daily-cost` | `100`, `400`, `1800`, `10000000`, `20` | An agent run's turns (its steps, and a standard model's tool calls) when its agent sets none; the most a user's Turns allowed may give their drawer and terminal runs (0 none); a run's working seconds; a user's tokens a day and their calls' cost a day at the models' prices, when no `LlmQuota` row applies (0 none). A drawer or terminal run at a limit asks whether to go on ([Assist, Turns and the window](ai/Assist.md#turns-and-the-window)) |
 | `llm-facade/limits@worker-answer-remind-hours`, `llm-facade/limits@worker-answer-days` | `24`, `7` | When a user is reminded of the answer of a local worker that waits for their decision, and when the time to decide is over and its manager is told only that it is done (0: never) ([Assist, Workers](ai/Assist.md#workers)) |
+| `llm-facade/agent-watch@enabled`, `@quiet-seconds`, `@longest-quiet-seconds`, `@hours`, `@max-hours`, `@max-per-user`, `@wakes-per-hour`, `@wakes-unattended` | `true`, `5`, `60`, `24`, `168`, `50`, `6`, `20` | What agents watch for changes ([Assist](ai/Assist.md#watching-for-changes)): how long nothing else may come before a change is told, and at most; how long a watch lasts that says nothing, and at most; how many one user's agents may have; how many turns changes may start in a conversation in an hour, and in a row with no word of its user (`0` starts none) |
 | `llm-facade/retention@private-days` | `7` | A conversation its user made private is deleted this long after its last message, or after it was made private when that is later ([Assist](ai/Assist.md#private-conversations)); `0` keeps it as any other |
 | `llm-facade/self-audit@days` | `365` | A self audit is deleted this long after it started, its findings and reports with it; `0` keeps them ([Self audit](ai/Self-Audit.md)) |
 | `llm-facade/self-audit@issue-url`, `@security-address` | the project's issues, its private list | Where a person files the reports of a self audit; the server sends nothing there |
@@ -968,6 +975,10 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `resource-facade/malware-scan@timeout-seconds` | `60` | The longest the scan of one file takes; with no answer by then the file is refused |
 | `resource-facade/malware-scan@max-bytes` | `104857600` | The largest file sent to the scanner (100 MiB), no more than clamd's own `StreamMaxLength` |
 | `resource-facade/malware-scan@over-size` | `refuse` | What becomes of a file over `max-bytes`: `refuse`, or `allow`, which lets it through unscanned and names it in the log |
+| `resource-facade/uploads@refuse-archive-links` | `false` | `true` refuses a zip, tar or gzipped tar that holds a symbolic or hard link, that cannot be read, or that unpacks to over 1 GB (with the others of its request), as it arrives by a form, WebDAV, SFTP or PASS, or is given to a service as text or Base64 |
+| `resource-facade/uploads@remove-image-metadata` | `false` | `true` takes the place, device, author and time out of a JPEG, PNG or WebP as it arrives; one it cannot be taken out of, or of over 128 MB, is refused, and other kinds of files are kept as they came ([Attack-Surface-Files](security/Attack-Surface-Files.md#what-is-asked-of-a-file-as-it-arrives)) |
+| `resource-facade/uploads@personal-drive-max-bytes`, `personal-drive-max-files` | empty | The most each user's own drive (My files) holds, also when the drive's own limits are higher; empty is the drive's alone. Whole numbers: with anything else (`10g`) those drives take nothing more, and the log says why |
+| `entity-facade@csv-formula-guard` | `false` | `true` puts a `'` before a cell that a spreadsheet would run as a formula in the CSV of entities' rows that a browser is given (Tools › Data › Export, entity REST); the file then loads back with the mark |
 | `resource-facade@trash-days` | `30` | How long a `dbresource://` file or folder a user deleted waits in its trash (the root's or a drive's) before `purge_ResourceTrash_daily` deletes it for good (0 keeps it until emptied) ([Revision-Management](data/Revision-Management.md#trash)) |
 | `resource-facade@script-heap-cap-mib` | `64` | Each thread's script runtime's heap cap in MiB (1 to 65536), read once; a script past it fails with `out of memory`. `moqui.script.heap_peak` ([Monitoring](tools/Monitoring.md)) gives each ServiceJob run's peak |
 | `resource-facade@script-recheck` | `false` | `true` has a production server check its script files' modified times as a development one does, so a deploy of script files only needs no restart |
@@ -1039,7 +1050,8 @@ conf's `resource-watch` element:
 
 An empty value turns that level off; an attribute left out keeps its default, and a conf reload applies a change. The
 memory the server may use is its container's or service unit's limit (the cgroup's `memory.max`) when one is set
-below the machine's memory, else the machine's.
+below the machine's memory, else the machine's. [Entity Watch](logic/Entity-Watch.md#settings), which tells open browser tabs of
+changed records, takes at most about 1% of it.
 
 The levels are in the status map (`ec.factory.getStatusMap()`, its `Resources`), which the System app shows, and the
 attention list of the System home names every reading that is not `ok`
@@ -1202,6 +1214,28 @@ email templates `FACTOR_RECOVERY_LINK`, `_NOTICE`, `_CODE` and `_DONE` (Admin's 
 sites offer it to no customer), a `webHostName` or link base URL for the notices' Cancel link, and two administrators where
 accounts hold sealed permissions.
 
+### Account notices
+
+The owner of an account is told of suspicious sign-in attempts, of changed sign-in details and of credentials that end soon, in
+the application and by mail ([Account-Notices](security/Account-Notices.md)). It is on. For the mails give the email template
+`ACCOUNT_NOTICE` a From address and a mail server that sends, and a `webHostName` where the server's own link base URL is not
+the address people use; Admin's Readiness says when they cannot be sent. The attributes of `user-facade/account-notices`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `enabled` | `true` | `false` tells nothing of these; the notice of a sign-in from a new device stays |
+| `attempt-hours` | 24 | The hours in which one mail of a kind of attempt goes to an account; more are counted and told together after them |
+| `failures-before` | 3 | How many failed attempts before a sign-in are told of |
+| `change-minutes` | 15 | The minutes in which one mail of a kind of change goes to an account |
+| `prior-address-days` | 30 | The days after a changed email address in which the one before it is told of other changes too, up to 179; `0` tells it of the change of the address alone |
+| `address-mails-per-day` | 8 | The most of these mails in a day to one address: over all accounts for one an account was given in the last 30 days, else from the account itself; no limit for an address its owner verified or proved as a second factor |
+| `lock-mails-per-hour` | 500 | The most mails of locked accounts the server sends in an hour; more go out as the hour has room, and are told in the application at once. `0` sends none |
+| `reminder-days` | `30,7,1` | How many days before a password, printed code, access token, SSH key or program's key ends its owner is reminded; empty for never |
+| `site-service` | | A component's service that answers the site of a customer's account (Mantle's, for PASS) |
+
+Two jobs belong to it: `account_notices` (every 5 minutes: what waited, and failed mails again) and `account_expiry_reminders`
+(daily). Attempts are read from the sign-in history (`login@history-store`).
+
 ### Session limits
 
 How long a sign-in lasts and how many an account may have at once. All but the last are attributes of
@@ -1281,8 +1315,8 @@ embeds it.
 
 ### Logs that grow
 
-Three jobs keep the largest logs in bounds. The first two keep everything until someone with `ADMIN_OPERATION_MANAGE` sets
-their parameters (System, Jobs), and the third runs once it is no longer paused:
+Four jobs keep the largest logs in bounds. The first two keep everything until someone with `ADMIN_OPERATION_MANAGE` sets
+their parameters (System, Jobs), and the others run once they are no longer paused:
 
 - `purge_Visit_daily` removes visits older than `daysToKeep` that no order, payment, login or other record refers to.
 - `purge_EntityAuditLog_daily` removes audit log rows older than `daysToKeep`, of the entities in `entityNames` only.
@@ -1291,6 +1325,9 @@ their parameters (System, Jobs), and the third runs once it is no longer paused:
   lines had, and once they are purged the discounts and charges under its lines are copied at 0.
 - `purge_AccessRecords_daily`, which ships paused, removes sign-ins and refused uses after 365 days and authorization changes
   and vault events after 1095. Each period is a parameter, and 0 keeps everything; each account's last own sign-in stays.
+- `purge_EventRecords_daily`, which ships paused too, removes calls and the runs of entity syncs and data loads after 365 days, and
+  resolved incidents, looks at others' conversations and deployments after 1095. A call with a recording, transcript or
+  voicemail stays until that is gone.
 
 On Postgres a DBA may instead partition a log table by time, with a key in the database wider than the model's
 (`PRIMARY KEY (audit_history_seq_id, changed_date)`), and drop old partitions: the table check, finds, updates and deletes by
@@ -2250,7 +2287,9 @@ System › Security › Keys shows the inventory: each purpose's versions, the a
 `seal@key-rotation-days`, 365 by default), the values sealed under each version of an encryption key (warned of at a
 quarter of the nonce limit), the conf's other generated keys, which are replaced by hand, and the credentials issued
 elsewhere. Rotate and Emergency there need the sealed `KEY_ROTATE` (seeded on `ADMIN_ADV`) and a recent sign-in, and
-write an audit row with no value. `component-deploy@attestation-secret-previous` takes attestations under the secret
+write an audit row with no value. System › Operations › Health warns of the same, and of a secret in the server's own store past
+the time its class has ([Key policy](security/Key-Policy.md#when-each-is-replaced)). With `seal@rotate-due-keys` set to `true`
+(it ships `false`) a daily job rotates each keyring key past its age or near the nonce limit and tells the administrators. `component-deploy@attestation-secret-previous` takes attestations under the secret
 before while the source changes to the new one; empty it once the source has. The keys the keyring does not hold yet
 (the TURN secret, the chat store key, the edge link keys, the cluster's TLS pair) are rotated by hand as the key
 inventory in docs/security/Attack-Surface-Data.md says. The DKIM key is rolled under a second selector:
@@ -3340,7 +3379,8 @@ node](#a-local-cluster-with-an-edge-node).
 cluster certificate), Postgres `LISTEN`/`NOTIFY` (`notify`, for members that cannot connect to each other), or its SSH
 server (`ssh`). On the cluster port `cluster-member@protocol` picks gRPC on HTTP/2 (the default) or HTTP/1.1 only (`rest`).
 Members on different settings, or of different builds, still reach each other: the HTTP/1.1 POST is always there. The
-values are in the conf's comments.
+values are in the conf's comments. With `notify` a form is filled in together only by users on one member, as what they type
+is not sent through the database ([Entity-Watch](logic/Entity-Watch.md#in-a-cluster)).
 
 ### What is shared and what is not
 

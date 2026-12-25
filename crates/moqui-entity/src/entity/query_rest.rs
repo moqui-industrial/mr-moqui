@@ -1699,7 +1699,7 @@ fn blank_view(entity_name: &str) -> EntityDefinition {
 /// Run a built view. With `authorize`, reading it needs `view` authorization on each member entity, and the entity
 /// filters of each authorizing record apply, as a find of each member would.
 fn run_view(facade: &EntityFacade, built: &BuiltView, authorize: bool) -> Result<Vec<BTreeMap<String, Value>>, Error> {
-    let prepared = prepare_view(facade, built, authorize)?;
+    let mut prepared = prepare_view(facade, built, authorize)?;
     let rows = query_tx(&prepared.tx, &prepared.sql, &prepared.params)?;
     after_statement(facade, &prepared.tx, false);
     let mut out = Vec::with_capacity(rows.len());
@@ -1716,13 +1716,18 @@ struct PreparedView {
     params: Vec<Value>,
     columns: Vec<(std::sync::Arc<str>, String)>,
     tx: crate::transaction::TransactionManager,
+    /// What is noted of the rows for the tab that shows them ([`super::watch`]).
+    watch: Option<super::watch::rows::RowWatch>,
     _artifacts: Vec<EntityArtifact>,
 }
 
 impl PreparedView {
     /// A database row as the view's fields, read as a find reads them.
-    fn row(&self, facade: &EntityFacade, row: crate::driver::DbRow) -> Result<BTreeMap<String, Value>, Error> {
+    fn row(&mut self, facade: &EntityFacade, row: crate::driver::DbRow) -> Result<BTreeMap<String, Value>, Error> {
         let mapped = map_row(&self.columns, row);
+        if let Some(watch) = &mut self.watch {
+            watch.note(&mapped);
+        }
         let row = field_rw::after_read(facade, &self.view, mapped)?;
         Ok(row.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
     }
@@ -1775,7 +1780,9 @@ fn prepare_view(facade: &EntityFacade, built: &BuiltView, authorize: bool) -> Re
         )
     })?;
     let columns = view_columns(&view);
+    let watch = super::watch::rows::RowWatch::of_view(facade, &view);
     Ok(PreparedView {
+        watch,
         view,
         sql: statement.sql,
         params: statement.params,
@@ -1798,15 +1805,15 @@ pub(crate) fn each_code_view_row(
     body: &mut dyn FnMut(BTreeMap<String, Value>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let built = code_view_built(facade, code, condition, order, page)?;
-    let prepared = prepare_view(facade, &built, false)?;
-    let tx = &prepared.tx;
+    let mut prepared = prepare_view(facade, &built, false)?;
+    let tx = prepared.tx.clone();
     let scope = if tx.in_transaction() {
         None
     } else {
         Some(tx.scope(None)?)
     };
     tx.with_own_connection(|conn| conn.open_stream(&prepared.sql, &prepared.params))?;
-    after_statement(facade, tx, false);
+    after_statement(facade, &tx, false);
     let read = (|| loop {
         match tx.with_own_connection(|conn| conn.next_row())? {
             Some(row) => body(prepared.row(facade, row)?)?,
@@ -2044,10 +2051,21 @@ fn xml_record_count(node: &RecordNode) -> u64 {
         .sum::<u64>()
 }
 
-/// One field as a CSV cell: base64 for bytes, ISO text for a date or time when `iso`, the CSV quoting.
-pub(crate) fn csv_cell(out: &mut String, value: Option<&Value>, iso: bool) {
+/// One field as a CSV cell: base64 for bytes, ISO text for a date or time when `iso`, the CSV quoting, and with `guard` no
+/// start of a formula.
+pub(crate) fn csv_cell(out: &mut String, value: Option<&Value>, iso: bool, guard: bool) {
     let text = value.map(|value| scalar_string(value, iso)).unwrap_or_default();
-    write_csv_field(out, &text);
+    if guard {
+        write_csv_field(out, &moqui_lib::string::csv_formula_guarded(&text));
+    } else {
+        write_csv_field(out, &text);
+    }
+}
+
+/// Whether an entity CSV that is sent to the caller is written so that no cell starts a formula: the conf's `entity-facade`
+/// `csv-formula-guard`, off by default, as the file is a data format to load back.
+fn formula_guard_on() -> bool {
+    (crate::hooks::get().conf_setting)("entity-facade", "csv-formula-guard").trim() == "true"
 }
 
 fn write_xml_node(out: &mut String, node: &RecordNode, element: &str, level: usize, prefix: &str, iso: bool) {
@@ -2281,6 +2299,7 @@ fn write_json_value(out: &mut String, value: &Value) {
 }
 
 fn render_csv(snap: &EntitySnap, records: &[BTreeMap<String, Value>], iso: bool) -> String {
+    let guard = formula_guard_on();
     let mut out = String::new();
     out.push_str(&snap.full_name);
     out.push_str(",export");
@@ -2301,11 +2320,7 @@ fn render_csv(snap: &EntitySnap, records: &[BTreeMap<String, Value>], iso: bool)
             if index > 0 {
                 out.push(',');
             }
-            let text = record
-                .get(name)
-                .map(|value| scalar_string(value, iso))
-                .unwrap_or_default();
-            write_csv_field(&mut out, &text);
+            csv_cell(&mut out, record.get(name), iso, guard);
         }
         out.push('\n');
     }

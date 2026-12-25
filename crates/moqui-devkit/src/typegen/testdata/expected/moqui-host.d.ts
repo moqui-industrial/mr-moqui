@@ -708,6 +708,19 @@ interface MoquiEntityFacade {
     getValueListFromPlainMap(graph: MoquiMap, entityName: string): EntityList;
     /** The `database-list` name of the database the entity's group is on (`postgres` for the embedded cluster). */
     getDatabaseConfName(entityName: string): string;
+    /**
+     * MR Moqui: the part of the page being made now shows this record, for Entity Watch: its tab is told when it changes.
+     * With `focus` it is what the screen is about, so those who have it open see each other, unless `viewers` is false.
+     * `pk` is a map, or the one value of a one-key entity. False when nothing is watched here.
+     */
+    watchRecord(entityName: string, pk: MoquiMap | string | number, options?: { focus?: boolean; viewers?: boolean } | null): boolean;
+    /** MR Moqui: tell the tabs that show this record that it changed, after a write with SQL of your own. */
+    noteChanged(entityName: string, pk: MoquiMap | string | number, fieldNames?: string[] | null): void;
+    /** MR Moqui: the open tabs whose screen is about this record. Their users are not checked: decide who may see them. */
+    getWatchers(entityName: string, pk: MoquiMap | string | number): { userId: string; tabId: string | null; visible: boolean; editing: boolean; mark: string | null }[];
+    getLastChange(entityName: string, pk: MoquiMap | string | number): { userId: string; millisAgo: number } | null;
+    /** MR Moqui: drop the watches of a session, of a user, or of one tab or part of a tab of a user. The tabs dropped. */
+    clearWatches(options: { sessionId?: string; userId?: string; tabId?: string; scope?: string }): number;
     /** The next id of a sequence name, as text. No stagger is 0, no bank size 50. */
     sequencedIdPrimary(seqName: string, staggerMax?: number | null, bankSize?: number | null): string;
     /** Pin the next primary ids of an entity or sequence name to `nextSeqNum` through `nextSeqNum + bankSize`, factory wide. For tests. */
@@ -943,6 +956,8 @@ interface MoquiResourceFacade {
     getTreeSize(location: string): number;
     /** The same for a page that shows it: null when they were not counted in maxMillis, or are too many. */
     getTreeSize(location: string, maxMillis: number | null): number | null;
+    /** How many files are under a location; more than are counted (a million) throw. */
+    getTreeFileCount(location: string): number;
     /** What the storage names a file's content by (`location#versionName`: that version's), to pin a revision: the tag
      * and size to give sendPinnedResourceResponse. Null for a file on disk or nothing there. */
     getContentAddress(location: string): { kind: "git-lfs" | "git-object" | "content-blob" | "digest"; id: string; size: number; tag: string } | null;
@@ -1136,8 +1151,8 @@ interface MoquiUserFacade {
     getVisitUserId(): string | null;
     /** Whether the login key logged its user in; a key that does not adds an error message. With `scope` (`git`), a key made for that scope logs in too, and a key of another scope does not. */
     loginUserKey(loginKey: string, scope?: string): boolean;
-    /** The old password of a password change, behind the login gate: password when it is the current password, resetPassword when it is a reset password still in date. A null or unknown userId, a locked or terminated account, an address outside ipAllowed and a wrong password are all null and take as long; a wrong one counts as a failed login. */
-    checkOldPassword(userId: string | null, oldPassword: string | null): "password" | "resetPassword" | null;
+    /** The old password of a password change, behind the login gate: password when it is the current password, resetPassword when it is a reset password still in date. A null or unknown userId, a locked or terminated account, an address outside ipAllowed and a wrong password are all null and take as long; a wrong one counts as a failed login. givenName is what the caller named the user by: guesses for a name with no account wait for each other as those of an account do. */
+    checkOldPassword(userId: string | null, oldPassword: string | null, givenName?: string | null): "password" | "resetPassword" | null;
     /** The user this web session may take the step for by what it proved in the last minutes, while the account's password is the same: signIn, the code that finishes a sign-in; passwordChange, the code that stands in for the old password; enrol, the first code of the factor that a recovery sets up (thirty minutes). */
     preAuthenticated(step: "signIn" | "passwordChange" | "enrol"): { userId: string; username: string; proof: "signIn" | "password" | "resetPassword" | "factorRecovery" } | null;
     /** Keep in the session what checkOldPassword answered, for the code the password change asks for next. */
@@ -1215,6 +1230,9 @@ interface MoquiUserFacade {
     /** The agent this execution context works for: the `AgentDefinition` of the run (an MCP or A2A call, a drawer, chat or job run) whose tool called the service or rendered the screen, and the run's async work; null for a person's own request. */
     readonly agentId: string | null;
     getAgentId(): string | null;
+    /** Whose agent's work this is: `agentId`, or `_NA_` where the session is narrowed by what the user turned off for agents and no agent is named; null for a person's own work, by an access token too. */
+    readonly agentAtWork: string | null;
+    getAgentAtWork(): string | null;
     /** The `moqui.server.Visit` id of this session, null outside one. */
     readonly visitId: string | null;
     getVisitId(): string | null;
@@ -1529,6 +1547,8 @@ declare function agentTools(path: string): {
 /** In a spec: the answer of a screen's tool for agents run as the current user, or with `preview` what it would change;
  * with `inverse` {value, inverse, messages}, and with `takeBack` the call undone by that inverse. */
 declare function agentTool(path: string, name: string, parameters?: MoquiMap | null, options?: { preview?: boolean; inverse?: boolean; takeBack?: unknown }): unknown;
+/** In a spec: the entity filters that failed closed while `fn` ran, each entity and reason once. */
+declare function closedFilters(fn: () => unknown): { entityName: string; message: string }[];
 
 /** `ec.transaction`: the transaction of the default entity group, as Java's `TransactionFacade`. */
 interface MoquiTransactionFacade {
@@ -2125,6 +2145,13 @@ interface MoquiScreenRenderer {
     isAgentRender(): boolean;
     /** The screen rendering now stands at a preview's proposed text (a dev-aide change set, a screen-xml canvas): the macros write a placeholder for its render-mode text, qvt and templates. */
     isOverlaid(): boolean;
+    /** The screen is about this record, for Entity Watch: those who have it open see each other, unless `viewers` is false. */
+    watchRecord(entityName: string, id: string, viewers: boolean): void;
+    /** The form and the view whose rows a request asks for on their own; null in any other render. */
+    getListRows(): { formId: string; view: string } | null;
+    /** What is written from here to `endListRows` is the answer to a request for the rows of a view. */
+    startListRows(): void;
+    endListRows(): void;
     doBoundaryComments(): boolean;
     encodeHtml(text: unknown): string;
     getActiveScreenDef(): MoquiScreenDefInfo;
@@ -2147,7 +2174,8 @@ interface MoquiScreenRenderer {
     getSingleFormMap(map: string | MoquiMap | null): MoquiMap;
     getFieldValue(field: MoquiElement, defaultValue?: string | null): unknown;
     getFieldValueString(widgetOrField: MoquiElement, defaultValue?: string | null, format?: string | null, type?: string | null): string;
-    getFieldValuePlainString(field: MoquiElement, defaultValue?: string | null): string;
+    /** The value as plain text; with `sent`, as a hidden input sends it: a number the user's locale reads as the same one. */
+    getFieldValuePlainString(field: MoquiElement, defaultValue?: string | null, sent?: boolean): string;
     getFieldValueClass(field: MoquiElement): string;
     getNamedValuePlain(name: string, form: MoquiElement): string;
     getFieldEntityValue(widget: MoquiElement): string;

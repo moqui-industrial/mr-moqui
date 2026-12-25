@@ -31,9 +31,12 @@ use crate::context::{conf_env, Error, ExecutionContext};
 use crate::entity::{EntityFacade, EntityValue, FieldMap};
 use moqui_entity::hooks::{OutsideWrite, WriteCheck, WriteFilters};
 
+mod closed;
 mod maps;
 mod through;
 
+use closed::note_closed;
+pub use closed::{begin_closed_filters, end_closed_filters, ClosedFilter};
 pub(crate) use maps::note_entity_read;
 use maps::Maps;
 use through::Rules;
@@ -359,34 +362,6 @@ fn log_closed(target: &Target<'_>, err: &Error) {
     note_closed(name, &format!("entity filter failed closed on {name}: {err}"));
 }
 
-/// The most reasons counted at a time; past it the counts start again.
-const MAX_CLOSED: usize = 1_000;
-
-/// Log that a filter which cannot be computed closed a find or a write: an error the first time for an entity and reason
-/// since the authorization records changed, again at each tenfold with the count, and at debug level between, so a rule
-/// that is wrong on a busy entity does not fill the log.
-fn note_closed(entity_name: &str, message: &str) {
-    static CLOSED: Mutex<(u64, BTreeMap<String, u64>)> = Mutex::new((0, BTreeMap::new()));
-    let times = {
-        let mut closed = moqui_lib::sync::lock(&CLOSED);
-        let now = generation();
-        if closed.0 != now || closed.1.len() >= MAX_CLOSED {
-            *closed = (now, BTreeMap::new());
-        }
-        let times = closed.1.entry(format!("{entity_name}\u{1}{message}")).or_default();
-        *times += 1;
-        *times
-    };
-    // the entity and the reason in the message, which the console log shows without the fields
-    if times == 1 {
-        tracing::error!(entity = %entity_name, "{message}");
-    } else if times.checked_ilog10().is_some_and(|power| 10_u64.pow(power) == times) {
-        tracing::error!(entity = %entity_name, times, "{message} ({times} times)");
-    } else {
-        tracing::debug!(entity = %entity_name, times, "{message}");
-    }
-}
-
 /// Run `body` with the `ec.user.context` values as its whole context, as Java pushes the user context to evaluate apply
 /// conditions and filter maps. The context below is hidden: a name the user context lacks is not found, rather than
 /// read from the screen or service that runs the find, where a preview's proposed text may have set it
@@ -518,7 +493,7 @@ fn unheld_member(
     scoped: &BTreeSet<&str>,
 ) -> Result<Option<String>, moqui_lib::error::Error> {
     // whether the join holds each key field of `whole` in a key field of `part`: (field of whole, field of part)
-    let part_of = |whole: &str, part: &str, joined: &[(&str, &str)]| -> Result<bool, moqui_lib::error::Error> {
+    let part_of = |whole: &str, part: &str, joined: &[(String, String)]| -> Result<bool, moqui_lib::error::Error> {
         let part_key = key_fields(facade, part)?;
         let within = key_fields(facade, whole)?.iter().all(|field| {
             joined
@@ -533,7 +508,7 @@ fn unheld_member(
         }
         let from = member.join_from_alias.as_deref().and_then(|alias| view.member(alias));
         let held = if let Some(from) = from {
-            let joined: Vec<(&str, &str)> = join_fields(member).collect();
+            let joined = facade.with_model(|model| model.join_pairs(member));
             let one = key_fields(facade, &member.entity_name)?
                 .iter()
                 .all(|field| joined.iter().any(|(_, related)| related == field));
@@ -548,7 +523,8 @@ fn unheld_member(
                 if whole.join_from_alias.as_deref() == Some(member.entity_alias.as_str())
                     && scoped.contains(whole.entity_name.as_str())
                 {
-                    let joined: Vec<(&str, &str)> = join_fields(whole).map(|(from, to)| (to, from)).collect();
+                    let pairs = facade.with_model(|model| model.join_pairs(whole));
+                    let joined: Vec<_> = pairs.into_iter().map(|(from, to)| (to, from)).collect();
                     held = part_of(&whole.entity_name, &member.entity_name, &joined)?;
                 }
             }
@@ -640,14 +616,6 @@ fn by_key(entity: &EntityDefinition, relationship: &Relationship) -> bool {
 /// A relationship to one record that the entity's own definition states, not the reverse of another entity's.
 fn to_one(relationship: &Relationship) -> bool {
     !relationship.is_auto_reverse && relationship.relationship_type.starts_with("one")
-}
-
-/// A member's join, as (field of the member it is joined from, field of its own).
-fn join_fields(member: &MemberEntity) -> impl Iterator<Item = (&str, &str)> {
-    member.key_map.iter().map(|key| {
-        let from = key.field_name.as_str();
-        (from, key.related.as_deref().unwrap_or(from))
-    })
 }
 
 /// `ec.artifactExecution.getFindFiltersForUser(entityName)`: the `EntityFilter` records that apply to a find on
@@ -1173,7 +1141,11 @@ fn conditions_for(
                 if let Some(held) = map.condition(entity, Relation::OneMember(&member.entity_alias), allow_missing)? {
                     // a sub-select or an aggregate gives no row to tell a member that is not there by
                     let told = !member.sub_select.is_on() && !names_aggregate(entity, &held);
-                    parts.push(if told { or_no_member(member, held) } else { held });
+                    parts.push(if told {
+                        or_no_member(map.model, member, held)
+                    } else {
+                        held
+                    });
                 }
             }
             return Ok(join_conditions(parts, false));
@@ -1195,12 +1167,11 @@ fn names_aggregate(view: &EntityDefinition, condition: &Condition) -> bool {
 }
 
 /// `held` of the rows of `member`, or no row of it where the view may have none.
-fn or_no_member(member: &MemberEntity, held: Condition) -> Condition {
-    match member.key_map.first().filter(|_| member.join_optional) {
+fn or_no_member(model: &EntityModel, member: &MemberEntity, held: Condition) -> Condition {
+    match model.join_pairs(member).first().filter(|_| member.join_optional) {
         // a joined row always has a value in the column it is joined by
-        Some(key) => {
-            let joined_by = key.related.as_deref().unwrap_or(&key.field_name);
-            let none = Condition::is_null(FieldRef::aliased(member.entity_alias.as_str(), joined_by));
+        Some((_, joined_by)) => {
+            let none = Condition::is_null(FieldRef::aliased(member.entity_alias.as_str(), joined_by.as_str()));
             Condition::or(vec![none, held])
         }
         None => held,
@@ -1223,7 +1194,7 @@ fn document_conditions(
             continue;
         }
         if let Some(held) = map.condition(entity, Relation::Columns(&member.entity_alias), false)? {
-            parts.push(or_no_member(member, held));
+            parts.push(or_no_member(map.model, member, held));
         }
     }
     Ok(join_conditions(parts, false))
@@ -1488,7 +1459,8 @@ fn comparison_enum(operator: &str) -> Result<String, moqui_lib::error::Error> {
 
 /// View aliases that read `field` of the member entity `member_name`, of the one member with entity alias `only` when
 /// it is given. `aliases` already holds what each `alias-all` expands to. An aggregate of the field (a count of a key) is
-/// no value of a row to compare, so it is given only where nothing else reads the field, and the find is then refused.
+/// no value of a row to compare, so it is given only where nothing else reads the field: as the alias where a sub-select
+/// computes it, and else as the member's own column, so the aggregate is of the records the filter lets through.
 fn member_aliases(entity: &EntityDefinition, member_name: &str, field: &str, only: Option<&str>) -> Vec<FieldRef> {
     let (mut names, mut aggregates) = (Vec::new(), Vec::new());
     for alias in &entity.aliases {
@@ -1501,17 +1473,18 @@ fn member_aliases(entity: &EntityDefinition, member_name: &str, field: &str, onl
         let Some(member) = entity.member(entity_alias) else {
             continue;
         };
-        if member.entity_name != member_name {
+        if member.entity_name != member_name || alias.field_name() != field {
             continue;
         }
-        let source = alias.field.as_deref().unwrap_or(alias.name.as_str());
-        if source == field {
-            let list = if alias.function.is_some() {
-                &mut aggregates
-            } else {
-                &mut names
-            };
-            list.push(FieldRef::new(alias.name.as_str()));
+        if alias.function.is_none() && !alias.aggregates() {
+            names.push(FieldRef::new(alias.name.as_str()));
+        } else if alias.aggregates() && !member.sub_select.is_on() {
+            let column = FieldRef::aliased(entity_alias, field);
+            if !aggregates.contains(&column) {
+                aggregates.push(column);
+            }
+        } else {
+            aggregates.push(FieldRef::new(alias.name.as_str()));
         }
     }
     if names.is_empty() {

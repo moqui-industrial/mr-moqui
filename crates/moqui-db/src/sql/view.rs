@@ -109,6 +109,26 @@ pub fn select_view_with(
     Ok(out.finish())
 }
 
+/// The aliases of the members a find of `view` reads: those of what it selects, its conditions and its order, and the
+/// joins between them. A column of any other member would join that one too, which may give other rows.
+///
+/// # Errors
+///
+/// Returns an error as [`select_view_with`] does for a find it cannot write.
+pub fn view_members_read(
+    view: &EntityDefinition,
+    model: &EntityModel,
+    dialect: &Dialect,
+    values: &dyn ConditionValues,
+    condition: Option<&Condition>,
+    order_by: &[OrderBy],
+    options: &SelectOptions,
+) -> Result<HashSet<String>, Error> {
+    let renderer = Renderer::new(view, model, dialect, values)?;
+    let query = renderer.query(condition, options, order_by)?;
+    renderer.used_members(&query)
+}
+
 /// View-entity count. With a `GROUP BY` or a distinct select, the count is over a sub-select,
 /// as Java `makeCountFunction` does.
 pub fn count_view(
@@ -1041,7 +1061,7 @@ impl<'a> Renderer<'a> {
             out.push("1=1");
             return Ok(out.finish());
         }
-        let pairs = self.join_keys(member)?;
+        let pairs = self.model.join_pairs(member);
         for (index, (field, related)) in pairs.iter().enumerate() {
             if index > 0 {
                 out.push(" AND ");
@@ -1080,33 +1100,6 @@ impl<'a> Renderer<'a> {
             out.push("1=1");
         }
         Ok(out.finish())
-    }
-
-    /// Key map pairs: join-from field to member field. A `related` that is not a member field
-    /// falls back to the member's single primary key when there is one key map, as Java
-    /// `appendJoinConditions` does.
-    fn join_keys(&self, member: &MemberEntity) -> Result<Vec<(String, String)>, Error> {
-        let entity = self.member_entity(member)?;
-        // The fallback applies only with one key map and one primary key.
-        let fallback_pk = match (entity.pk_field_names().as_slice(), member.key_map.len()) {
-            (&[pk], 1) => Some(pk),
-            _ => None,
-        };
-        Ok(member
-            .key_map
-            .iter()
-            .map(|key| {
-                let mut related = key
-                    .related
-                    .clone()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| key.field_name.clone());
-                if let Some(pk) = fallback_pk.filter(|_| !entity.has_field(&related)) {
-                    related = pk.to_string();
-                }
-                (key.field_name.clone(), related)
-            })
-            .collect())
     }
 
     /// The table, view sub-select, or member sub-select, and the member alias.
@@ -1150,7 +1143,7 @@ impl<'a> Renderer<'a> {
             .get(&member.entity_alias)
             .cloned()
             .unwrap_or_default();
-        let pairs = self.join_keys(member)?;
+        let pairs = self.model.join_pairs(member);
         let join_from = member.join_from_alias.as_deref();
         // A member used only by a pushed-down condition still needs a select list.
         // Its join keys preserve the member's rows (and a nested view's grouping)

@@ -36,6 +36,7 @@ use moqui_core::extension::RustServiceFn;
 use moqui_core::rust_service;
 use moqui_core::screen::agent_tools::{self, for_agent};
 use moqui_core::service::call::{sync_checked, CallOptions};
+use moqui_core::watch::names;
 use moqui_core::workbook;
 use moqui_lib::error::Error as LibError;
 use moqui_lib::json::{from_json, to_json};
@@ -191,6 +192,7 @@ pub(crate) fn register(map: &mut BTreeMap<&'static str, RustServiceFn>) -> Resul
     rust_service!(map, get_calc_ranges)?;
     rust_service!(map, get_calc_room)?;
     rust_service!(map, take_back_calc_edit)?;
+    rust_service!(map, check_calc_agent_read)?;
     Ok(())
 }
 
@@ -788,6 +790,28 @@ fn kept_from_agents(facade: &EntityFacade, sheets: &[DataSheet]) -> Option<Strin
     })
 }
 
+/// Whether agents may have the saved document of `definitionId` at all ([`kept_from_agents`]): `keptReason` when not. That the
+/// caller may read it is another question (`check#DefinitionRead`).
+fn check_calc_agent_read(parameters: &BTreeMap<String, Value>, facade: &EntityFacade) -> Out {
+    let row = facade
+        .find("moqui.report.ReportDefinition")?
+        .eq("definitionId", Value::string(text(parameters, "definitionId")))
+        .disable_authz()
+        .one()?;
+    let of = |field: &str| {
+        let value = row.as_ref().and_then(|row| row.get(field));
+        value.map(to_plain_string).unwrap_or_default()
+    };
+    let reason = if of("definitionType") == DEFINITION_TYPE {
+        let body: Json = serde_json::from_str(&of("bodyJson")).map_err(|err| LibError::new(err.to_string()))?;
+        kept_from_agents(facade, &data_sheets(&body))
+    } else {
+        Some("It is not a saved CalcGrid document".to_string())
+    };
+    let reason = reason.map(|reason| ("keptReason".to_string(), Value::string(reason)));
+    Ok(reason.into_iter().collect())
+}
+
 /// The caller's user id, for the rooms and the log.
 fn user_id() -> String {
     moqui_core::user::current_user_id().ok().flatten().unwrap_or_default()
@@ -1095,18 +1119,12 @@ fn get_calc_cells(parameters: &BTreeMap<String, Value>, facade: &EntityFacade) -
             let selection = parameters
                 .get("selection")
                 .map_or(Json::Null, |selection| together::place_of(&to_json(selection)));
-            presence.set(
-                &key,
-                &client,
-                &user,
-                &together::display_name(facade, &user),
-                Some(sheet),
-                selection,
-            );
-            out.insert(
-                "peers".to_string(),
-                Value::List(presence.peers(&key, &client).iter().map(from_json).collect()),
-            );
+            presence.set(&key, &client, &user, &names::public(&user), Some(sheet), selection);
+            let peers = presence.peers(&key, &client);
+            names::ask(&user, peers.iter().filter_map(|peer| peer["userId"].as_str()));
+            let peers = json!({ "peers": peers });
+            let peers = names::told(&user, &peers).unwrap_or(peers);
+            out.insert("peers".to_string(), from_json(&peers["peers"]));
             // the view's own user, to tell its user's other clients among the peers
             out.insert("userId".to_string(), Value::String(user));
         }
@@ -1394,7 +1412,8 @@ fn revert_calc_document(parameters: &BTreeMap<String, Value>, facade: &EntityFac
     open_document_with(&again, facade, access)
 }
 
-/// `export#CalcDocument`: the workbook as it is in the room, data and calculated values, as an `.xlsx`.
+/// `export#CalcDocument`: the workbook as it is in the room, data and calculated values, as an `.xlsx`. With the Tools
+/// app's access its data sheets are any entity's, so it asks what the data grid's export does: a recent sign-in.
 fn export_calc_document(parameters: &BTreeMap<String, Value>, facade: &EntityFacade) -> Out {
     let Some(access) = Access::of(parameters, facade) else {
         return Ok(BTreeMap::new());
@@ -1402,6 +1421,9 @@ fn export_calc_document(parameters: &BTreeMap<String, Value>, facade: &EntityFac
     let Some(room) = room_of(parameters, &access, facade) else {
         return Ok(BTreeMap::new());
     };
+    if matches!(access, Access::Tools) && !moqui_core::service::require_recent_auth() {
+        return Ok(BTreeMap::new());
+    }
     let room = moqui_lib::sync::lock(&room);
     let written = if room.charts.is_empty() {
         workbook::model_xlsx(room.model())
