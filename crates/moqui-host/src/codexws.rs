@@ -130,8 +130,11 @@ pub(crate) async fn upgrade(
     };
     let factory = Arc::clone(&state.factory);
     let lookup = session_id.clone();
+    // the session is bound to the client it was opened from, as on the terminal's socket
+    let client = site.client_text();
+    let from = client.clone();
     let loaded = tokio::task::spawn_blocking(move || -> Result<Option<(String, bool)>, CoreError> {
-        let Some(user_id) = session_user(Arc::clone(&factory), lookup)? else {
+        let Some(user_id) = session_user(Arc::clone(&factory), lookup, from)? else {
             return Ok(None);
         };
         let permitted = permitted(&factory, &user_id)?;
@@ -155,7 +158,7 @@ pub(crate) async fn upgrade(
     let shutdown = state.shutdown.clone();
     let factory = Arc::clone(&state.factory);
     ws.max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| run_socket(socket, factory, session_id, user_id, shutdown))
+        .on_upgrade(move |socket| run_socket(socket, factory, session_id, client, user_id, shutdown))
 }
 
 /// Whether `user_id` holds the Workbench permission, read on the request pool with authz off.
@@ -528,6 +531,7 @@ async fn run_socket(
     mut socket: WebSocket,
     factory: Arc<ExecutionContextFactory>,
     session_id: String,
+    client: String,
     user_id: String,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -600,8 +604,8 @@ async fn run_socket(
                 let _ = upstream.send(UpMessage::Ping(Vec::new().into())).await;
             }
             _ = check.tick() => {
-                let lookup = (Arc::clone(&factory), session_id.clone());
-                let current = tokio::task::spawn_blocking(move || session_user(lookup.0, lookup.1)).await;
+                let lookup = (Arc::clone(&factory), session_id.clone(), client.clone());
+                let current = tokio::task::spawn_blocking(move || session_user(lookup.0, lookup.1, lookup.2)).await;
                 // a pool that is busy or a read that fails is not a logout; only another user, or none, is
                 if let Ok(Ok(current)) = current {
                     if current.as_deref() != Some(user_id.as_str()) {
