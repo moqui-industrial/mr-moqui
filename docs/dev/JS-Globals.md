@@ -66,7 +66,8 @@ The engine is quickjs-oxide. It has the ECMAScript built-ins: `Object`, `Array`,
 `Iterator`, the typed arrays, `ArrayBuffer`, `DataView`, the error classes, `encodeURIComponent` and the rest, and
 explicit resource management (`using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`,
 `Symbol.dispose`). Strings have `normalize(form)` (`"NFC"` by default, `"NFD"`, `"NFKC"`, `"NFKD"`), and a regular
-expression with the `u` flag has the Unicode properties (`\p{L}`, `\p{M}`, `\p{Nd}`). The framework adds these (`script/oxide/builtins.rs`), which a script may replace as it may any
+expression with the `u` flag has the Unicode properties (`\p{L}`, `\p{M}`, `\p{Nd}`). One match takes 200 million steps at most, about a
+second, and then throws an `InternalError`; a pattern somebody else wrote belongs in `StringUtilities.regexTest`. The framework adds these (`script/oxide/builtins.rs`), which a script may replace as it may any
 built-in:
 
 | Built-in | |
@@ -285,6 +286,8 @@ Keep `const L = text => ec.l10n.localize(text)` in each file: a table of `L("...
 | `textOrNull(v)` | Trimmed text, null when blank: for a field to write or a parameter to leave out |
 | `dec(v)` | A decimal, 0 for null and `""`; other text that is not a number throws. Not for checking input |
 | `yes(v)` | `true`, `"true"` or `"Y"`, and nothing else (not `basicConvert`'s rule, where `1` and `"y"` are true) |
+| `maskedAddress(v)` | An email address or phone number as shown before its owner signed in: `a•••@example.com`, `•••23` |
+| `maskedAddresses(list)` | Each of the addresses a choice is made of, masked and told apart: a little more of those that read the same (`ann•••@example.com`), then a number |
 | `likeText(v)` | A `like` pattern that finds the text anywhere, its `\`, `%` and `_` escaped. A new search uses the `contains` operator ([JS-Core-API, Conditions](JS-Core-API.md#conditions)) |
 | `unique(list)` | The distinct values in their first order, without null and `""` |
 | `quantityText(v)` | `#,##0.###` in the session's locale; `""` for null and `""` |

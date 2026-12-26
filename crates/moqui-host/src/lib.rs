@@ -81,11 +81,11 @@ mod conf_cmd;
 // `moqui models`: the built-in engine's catalog, store and hardware report (plans/archive/Machine-Learning.md §2.3)
 mod detach;
 mod devtools_cmd;
-#[cfg(any(unix, all(windows, feature = "vault")))]
-mod echo;
 #[cfg(feature = "tui")]
 #[doc(hidden)]
 pub mod devtools_remote;
+#[cfg(any(unix, all(windows, feature = "vault")))]
+mod echo;
 pub mod edge;
 #[cfg(feature = "edge")]
 pub mod edge_link;
@@ -195,8 +195,11 @@ pub mod tui_remote;
 // `moqui term`: read and drive terminal sessions on a running server (plans/archive/Terminal-Fancy2.md §4.3)
 #[cfg(all(feature = "devtools", feature = "tui"))]
 mod term_cli;
+// `moqui watch`: wait until a page, a sheet, a screen or a record of a running server changes
 pub mod types;
 pub mod usage;
+#[cfg(all(feature = "devtools", feature = "tui"))]
+mod watch_cli;
 // The request-worker handoff of the SSH server, the SMTP listener, the XMPP server, the edge link, the SIP engine,
 // the notification socket and the terminal.
 #[cfg(any(feature = "axum", feature = "ssh", feature = "xmpp", feature = "edge"))]
@@ -258,6 +261,8 @@ mod listeners;
 mod llm;
 #[cfg(feature = "axum")]
 mod notws;
+#[cfg(feature = "axum")]
+mod oldest_client;
 // the listener list and its busy ports; the check itself runs only where a server boots
 mod port_check;
 #[cfg(feature = "rtc")]
@@ -495,6 +500,22 @@ impl Server {
             let _ = name;
             None
         }
+    }
+
+    /// The TCP ports of every listener of the startup report that is bound now, as the listener registry last published
+    /// them; none once the server stops. Not those of a program the server started, such as its database.
+    #[must_use]
+    pub fn tcp_ports(&self) -> Vec<u16> {
+        #[cfg(all(feature = "axum", any(feature = "postgres", feature = "mysql")))]
+        {
+            self.factory
+                .as_ref()
+                .and_then(|factory| factory.extension_if_present::<listeners::Addresses>())
+                .map(|addresses| addresses.tcp_ports())
+                .unwrap_or_default()
+        }
+        #[cfg(not(all(feature = "axum", any(feature = "postgres", feature = "mysql"))))]
+        Vec::new()
     }
 
     /// The SSH server's address while it runs (`ssh-server@enabled` true and bound; it binds again and stops while the
@@ -916,13 +937,18 @@ pub fn main() {
 /// it and answer its exit status, else `None`. `term-exec` becomes the program of a host session on its pty, and
 /// answers only when it could not; `term-hold` is the holder of host sessions (`term::hold`), which outlives the
 /// server; `browser-worker` runs the presenter's browsers (plans/archive/Assist-Presenter.md §2.2); `calc-try` tries an
-/// agent's edit of a sheet, where it can be ended (`moqui_calc::apart`). Every binary that
-/// hosts a server calls this before anything else: [`main`], and the Desktop app's, whose node in process starts its
+/// agent's edit of a sheet, where it can be ended (`moqui_calc::apart`); `parse` reads one file that someone else wrote
+/// (`moqui_core::apart`). Every binary that hosts a server calls this before anything else: [`main`], and the Desktop app's, whose node in process starts its
 /// own executable. It takes no conf and starts no runtime.
 pub fn terminal_helper(args: &[String]) -> Option<i32> {
     #[cfg(feature = "xlsx")]
-    moqui_calc::apart::offer();
+    {
+        moqui_calc::apart::offer();
+        moqui_calc::book::offer_apart();
+    }
+    moqui_core::apart::offer();
     match args.first().map(String::as_str) {
+        Some(moqui_core::apart::MODE) => Some(moqui_core::apart::serve()),
         #[cfg(feature = "xlsx")]
         Some(moqui_calc::apart::MODE) => Some(moqui_calc::apart::serve()),
         #[cfg(all(feature = "tui", feature = "devtools", unix))]
@@ -1217,6 +1243,24 @@ where
                 let _ = rest;
                 Err(moqui_lib::error::Error::new(
                     "moqui term is not built into this host: it is in the Maximal (default) and Debug packages (the \
+                     devtools feature)",
+                ))
+            }
+        }
+        [command, rest @ ..] if command == "watch" => {
+            #[cfg(all(feature = "devtools", feature = "tui"))]
+            {
+                let code = watch_cli::dispatch(rest)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(None)
+            }
+            #[cfg(not(all(feature = "devtools", feature = "tui")))]
+            {
+                let _ = rest;
+                Err(moqui_lib::error::Error::new(
+                    "moqui watch is not built into this host: it is in the Maximal (default) and Debug packages (the \
                      devtools feature)",
                 ))
             }

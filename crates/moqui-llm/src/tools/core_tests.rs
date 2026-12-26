@@ -111,7 +111,7 @@ fn tree(name: &str) -> PathBuf {
     );
     write(
         "Apps/ToolTest/Things.xml",
-        r#"<screen require-authentication="false" default-menu-title="Things">
+        r#"<screen require-authentication="false" default-menu-title="Things" description="Every thing, to find one by its text">
             <actions>
                 <entity-find entity-name="moqui.basic.Enumeration" list="enumList">
                     <search-form-inputs default-order-by="enumId"/>
@@ -341,12 +341,13 @@ fn search_finds_screens_actions_and_palette_rows_with_alias_words() {
                 tool("s1", "search", json!({"text": "things"})),
                 tool("s2", "search", json!({"text": "gadget", "groups": ["Screens"]})),
                 tool("s3", "search", json!({"text": "widget board"})),
+                tool("s4", "search", json!({"text": "tool", "groups": ["Screens"]})),
             ]),
             fake::Reply::text("Found them."),
         ],
         RunState::Completed,
     );
-    assert_eq!(results.len(), 3, "{results:?}");
+    assert_eq!(results.len(), 4, "{results:?}");
     let things = &results[0];
     assert!(
         things.contains("Screens: Things (Tool Test) → /apps/tooltest/Things"),
@@ -373,6 +374,13 @@ fn search_finds_screens_actions_and_palette_rows_with_alias_words() {
         "{}",
         results[2]
     );
+    // of several screens, each says what its author wrote it is for
+    let several = &results[3];
+    assert!(
+        several.contains("Screens: Things (Tool Test): Every thing, to find one by its text → /apps/tooltest/Things"),
+        "{several}"
+    );
+    assert!(several.contains("Widget Board (Tool Test) → "), "{several}");
 }
 
 #[test]
@@ -413,12 +421,17 @@ fn data_reads_a_screen_list_by_pages_with_a_filter_and_the_row_link() {
                     json!({"path": "/apps/tooltest/Things", "limit": 10, "offset": 40}),
                 ),
                 tool("d9", "data", json!({"path": "/shellData"})),
+                tool(
+                    "d10",
+                    "data",
+                    json!({"path": "/apps/tooltest/Things", "where": {"descriptoin": "%number 7 %"}}),
+                ),
             ]),
             fake::Reply::text("Here they are."),
         ],
         RunState::Completed,
     );
-    assert_eq!(results.len(), 9, "{results:?}");
+    assert_eq!(results.len(), 10, "{results:?}");
     let first: Vec<&str> = results[0].lines().collect();
     assert_eq!(
         first[0], "ThingList on /apps/tooltest/Things (showing 10 of 30)",
@@ -448,6 +461,14 @@ fn data_reads_a_screen_list_by_pages_with_a_filter_and_the_row_link() {
         "{filtered}"
     );
     assert!(filtered.contains("E07 | Thing number 7 "), "{filtered}");
+    assert!(!filtered.contains("not applied"), "{filtered}");
+    // a filter the list does not know leaves every row, and says so
+    assert!(
+        results[9].starts_with("ThingList on /apps/tooltest/Things (showing 25 of 30)")
+            && results[9].contains("probably not applied: descriptoin. Its fields: description"),
+        "{}",
+        results[9]
+    );
     assert!(results[3].starts_with("{\"error\":\"no_list\""), "{}", results[3]);
     assert!(results[3].contains("\"did_you_mean\":[\"Notes\"]"), "{}", results[3]);
     assert!(results[4].starts_with("{\"error\":\"no_screen\""), "{}", results[4]);
@@ -533,6 +554,12 @@ fn data_reads_basic_entities_directly_and_refuses_the_rest() {
                     "data",
                     json!({"entity": "moqui.test.TestCustom", "order": "-customFields"}),
                 ),
+                // grep is for an earlier result: a table read without it would pass for the rows with the text
+                tool(
+                    "e13",
+                    "data",
+                    json!({"entity": "moqui.basic.Enumeration", "grep": "TestType"}),
+                ),
             ]),
             fake::Reply::text("Done."),
         ],
@@ -582,6 +609,11 @@ fn data_reads_basic_entities_directly_and_refuses_the_rest() {
     for refused in &results[8..12] {
         assert!(refused.starts_with("{\"error\":\"unknown_field\""), "{refused}");
     }
+    assert!(
+        results[12].starts_with("{\"error\":\"grep_without_artifact\"") && results[12].contains("%TestType%"),
+        "{}",
+        results[12]
+    );
 
     // an administrator of the custom fields sees each, though no filter takes them all
     {

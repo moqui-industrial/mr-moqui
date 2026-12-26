@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The helper with no server to configure it (plans/Candle-Vulkan.md §6, RH3; docs/interfaces/Ml-Helper.md,
+//! The helper with no server to configure it (plans/archive/Candle-Vulkan.md §6, RH3; docs/interfaces/Ml-Helper.md,
 //! Standalone): its own settings, the framework's scripts and catalog carried in the binary, and model downloads.
 //!
 //! - [`settings`]: the TOML settings file and the flags over it.
@@ -193,7 +193,7 @@ impl Standalone {
         }
         let engine = self.settings.engine.clone();
         let configure = Configure {
-            kernel_cache: Some(engine.models_location.join(".kernels")),
+            kernel_cache: moqui_ml_meta::kernels::dir(&engine.models_location, self.settings.own_kernels.as_deref()),
             lib_roots: vec![scripts.dir.clone()],
             script_roots: vec![scripts.dir.clone()],
             spill: None,

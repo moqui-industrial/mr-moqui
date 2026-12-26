@@ -49,6 +49,11 @@ along with this software (see the LICENSE.md file). If not, see
             </xs:documentation></xs:annotation>
         </xs:attribute>
         <xs:attribute name="default-menu-title" type="xs:string"/>
+        <xs:attribute name="description" type="xs:string"><xs:annotation><xs:documentation>
+            What the screen is for, in a phrase of at most 120 characters. An agent's search shows it beside the title
+            when it finds several screens, so give one to screens whose titles are easily taken for each other. It is
+            for agents, not shown to people, and not localized.
+        </xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="default-menu-index" type="xs:nonNegativeInteger"/>
         <xs:attribute name="default-menu-group" type="xs:string"><xs:annotation><xs:documentation>
             The group this screen is in, in its parent's menu, when the subscreens-item that mounts it has no menu-group
@@ -580,6 +585,12 @@ along with this software (see the LICENSE.md file). If not, see
                 a link to it is an anchor, and its authz-action defaults to view. A transition with method="get"
                 is read-only whatever this says, and so is one with no actions.</xs:documentation></xs:annotation>
         </xs:attribute>
+        <xs:attribute name="allow-extra-path" type="boolean" default="false">
+            <xs:annotation><xs:documentation>The transition reads the path names after its own
+                (sri.getScreenUrlInfo().extraPathNameList), however many, as a REST or a map tile transition does.
+                Without it a request may name one for each path-parameter, and a request that names more is answered 404,
+                so no cache takes the transition's answer for a file such as [transition]/none.css.</xs:documentation></xs:annotation>
+        </xs:attribute>
         <xs:attribute name="require-session-token" default="true" type="boolean"><xs:annotation><xs:documentation>
             If not false (default true) moquiSessionToken (from ec.web.sessionToken) must be passed to this
             transition for all requests in a session after the first.</xs:documentation></xs:annotation></xs:attribute>
@@ -773,6 +784,7 @@ along with this software (see the LICENSE.md file). If not, see
             <xs:element ref="same-organization"/>
             <xs:element ref="fill-source"/>
             <xs:element ref="custom-field-screens"/>
+            <xs:element ref="world-source"/>
         </xs:choice>
     </xs:complexType></xs:element>
     <xs:attributeGroup name="provider-attributes">
@@ -846,6 +858,15 @@ along with this software (see the LICENSE.md file). If not, see
         that the user may see; given partyId, that one record, or none when the user may not see it. Each record
         {partyId, label, fullName, organization, email, phone, address1, address2, city, region, postalCode, country,
         countryCode}. With no provider only the user's own account (name and email) is offered.</xs:documentation></xs:annotation></xs:element>
+    <xs:element name="world-source"><xs:annotation><xs:documentation>A reading of the app's data, or an act on it, for a place
+        outside the app's own screens (the village of IronStone THREE). The caller's own grant says nothing of the app, so each
+        names the screen that guards it: one with no screen is refused, one whose screen the user may not view is left out as
+        if it were not there, and the service runs as that screen, with its grant (view only, say) and entity filters. The
+        component that asks says what the service takes and answers.</xs:documentation></xs:annotation><xs:complexType>
+        <xs:attributeGroup ref="provider-attributes"/>
+        <xs:attribute name="screen" type="xs:string" use="required"><xs:annotation><xs:documentation>The screen that guards it:
+            a path under the apps root, in the app that declares it (Warehouse/Receiving).</xs:documentation></xs:annotation></xs:attribute>
+    </xs:complexType></xs:element>
     <xs:element name="custom-field-screens" type="provider-type"><xs:annotation><xs:documentation>The screens of the app whose
         custom fields the current user manages (org.moqui.impl.CustomFieldServices.get#ManagedScreens, called by
         find#CustomField and store#CustomField): screenList, each {screenPath, label, entityNames}, and groupList, the groups
@@ -1720,6 +1741,10 @@ along with this software (see the LICENSE.md file). If not, see
             [[path|text]] are links to wiki:path.</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="copy" type="boolean" default="false"><xs:annotation><xs:documentation>An icon button in the
             top right corner that copies the markdown text (qvt).</xs:documentation></xs:annotation></xs:attribute>
+        <xs:attribute name="live" type="boolean" default="false"><xs:annotation><xs:documentation>Others may be writing the
+            text while it is shown: in the body of a dynamic-container the terminal client shows what they change by itself, with
+            the reader where they are, at most every two seconds and only when one of the records the body read was changed
+            (tui).</xs:documentation></xs:annotation></xs:attribute>
         <xs:attribute name="condition" type="xs:string"/>
         <xs:attribute name="style" type="xs:string"/>
     </xs:complexType></xs:element>

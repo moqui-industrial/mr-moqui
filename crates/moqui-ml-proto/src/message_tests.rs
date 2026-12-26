@@ -198,6 +198,7 @@ fn calls() -> Vec<Body> {
             timings: json!({"words": [{"text": "Good", "start": 0.0}]}),
         }),
         Body::Chunk(Chunk::Token { token: json!("Hel") }),
+        Body::Taken { chunks: u64::MAX },
         Body::Done(Response::Embeddings {
             vectors: vec![vec![0.1, 0.2, 0.3], vec![], vec![-4.5]],
         }),
@@ -401,6 +402,7 @@ fn every_message_round_trips() {
             }],
             memory,
             devices: vec![device],
+            held: Some("held to its directories".to_string()),
         }),
         Body::Log(LogRecord {
             level: LogLevel::Warn,
@@ -594,17 +596,18 @@ fn the_handshake_refuses_versions_that_do_not_meet() {
 /// A helper of each version this side speaks is agreed with at its own, and what it does is told by the version.
 #[test]
 fn a_helper_of_an_older_version_is_agreed_with_at_its_own() {
-    assert_eq!(PROTOCOL, (1, 6));
+    assert_eq!(PROTOCOL, (1, 7));
     let current = Hello::new("0.0.1");
     assert_eq!(current.engine, EngineName::Candle);
-    assert_eq!(agree(&current), Ok(crate::MAKES_IMAGES));
+    assert_eq!(agree(&current), Ok(crate::PACES_CHUNKS));
     assert!(reads_files_locations(&current));
-    // a helper of version 4 says its status once ready (plans/Candle-Vulkan.md V6); one welcomed before it does not
+    // a helper of version 4 says its status once ready (plans/archive/Candle-Vulkan.md V6); one welcomed before it does not
     assert!(says_ready_status(crate::READY_STATUS) && !says_ready_status(crate::FILES_LOCATIONS));
     // one of version 4 takes no images
     assert!(takes_images(crate::IMAGES) && !takes_images(crate::READY_STATUS));
     // and one of version 5 makes none
     assert!(makes_images(crate::MAKES_IMAGES) && !makes_images(crate::IMAGES));
+    assert!(paces_chunks(crate::PACES_CHUNKS) && !paces_chunks(crate::MAKES_IMAGES));
     // a helper of version 2 does not read the files locations
     let two = Hello {
         protocol: (1, 2),
@@ -845,6 +848,12 @@ fn a_spilled_file_of_a_refused_message_is_removed() {
         Vec::new(),
     );
     assert!(error.to_string().contains("too large"), "{error}");
+    let over = super::MAX_FILE_PAYLOAD / 4 + 1;
+    let error = refused(
+        json!({"call": 6, "body": push, "blob": {"kind": "f32", "len": over, "file": file}}),
+        Vec::new(),
+    );
+    assert!(error.to_string().contains("of samples are over"), "{error}");
     let error = refused(
         json!({"call": 5, "body": {"teleport": {}}, "blob": {"kind": "f32", "len": 2, "file": file}}),
         Vec::new(),

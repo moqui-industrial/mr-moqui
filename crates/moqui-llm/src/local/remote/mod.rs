@@ -48,17 +48,19 @@ mod link;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use moqui_helper::process::{Backoff, CommandSpawn, Spawn, Supervisor};
-use moqui_lib::sync::lock;
+use moqui_lib::sync::{lock, wait_timeout};
 use moqui_ml_meta::catalog::{extension, FileLoad};
 use moqui_ml_meta::hardware::{self, Gpu, GpuVendor, Hardware};
 use moqui_ml_meta::store::checked::CheckedFile;
 use moqui_ml_meta::store::need::{device_class, need_of_files_on, HeldOn, LoadOn, Need};
-use moqui_ml_proto::message::{Body, Configure, DeviceInfo, Envelope, Hello, Status, CUDA_CACHE_ENV, CUDA_KERNELS};
+use moqui_ml_proto::message::{
+    Body, Configure, DeviceInfo, Envelope, Hello, Status, CHUNKS_AHEAD, CHUNK_BYTES_AHEAD, CUDA_CACHE_ENV, CUDA_KERNELS,
+};
 use moqui_ml_proto::types::{
     Chunk, DeviceKind, EngineConfig, ErrorKind, Fit, FitReport, LoadedModel, Mode, ModelSpec, Request, Response,
     SessionError,
@@ -66,7 +68,7 @@ use moqui_ml_proto::types::{
 use serde_json::Value as Json;
 
 pub use choose::{built_helper, choose, installed, probe, Chosen, CPU_HELPER, CUDA_HELPER};
-use link::{NotReady, Reply, Unready, Wire};
+use link::{Answers, NotReady, Reply, Unready, Wire};
 
 /// How long a helper has to say hello (a GPU's driver starting, its probe's kernels compiled).
 pub const HELLO_WAIT: Duration = Duration::from_secs(60);
@@ -784,7 +786,7 @@ impl RemoteEngine {
                     return Ok(Arc::new(CommandSpawn {
                         program: chosen.program.clone(),
                         // read by CUDA's driver as it starts, before the configure
-                        env: kernel_cache(&inner.config)
+                        env: kernel_cache(&inner.config.models_location, &inner.conf.runtime)
                             .map(|cache| (CUDA_CACHE_ENV.to_string(), cache.join(CUDA_KERNELS)))
                             .into_iter()
                             .collect(),
@@ -805,11 +807,7 @@ impl RemoteEngine {
                     "the ML helper is still being chosen (ml@helper auto probes the GPU helpers installed)",
                 ));
             }
-            choice = inner
-                .chose
-                .wait_timeout(choice, (until - now).min(GIVE_UP_POLL))
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            choice = wait_timeout(&inner.chose, choice, (until - now).min(GIVE_UP_POLL)).0;
         }
     }
 
@@ -826,7 +824,7 @@ impl RemoteEngine {
             engine: inner.config.clone(),
             lib_roots: inner.conf.lib_roots.clone(),
             script_roots: inner.conf.script_roots.clone(),
-            kernel_cache: kernel_cache(&inner.config),
+            kernel_cache: kernel_cache(&inner.config.models_location, &inner.conf.runtime),
             spill: Some(inner.conf.spill.clone()),
             files_locations: checked_again(
                 &lock(&inner.files_locations),
@@ -848,10 +846,10 @@ impl RemoteEngine {
     }
 }
 
-/// Where the helper's GPU backends keep what they compile; none for a models location that is not resolved.
-fn kernel_cache(config: &EngineConfig) -> Option<PathBuf> {
-    let models = &config.models_location;
-    models.is_absolute().then(|| models.join(".kernels"))
+/// Where the helper's GPU backends keep what they compile: beside the `models`, or in the `runtime`'s `ml-kernels` where
+/// that cannot be written; none for a models location that is not resolved.
+pub fn kernel_cache(models: &std::path::Path, runtime: &std::path::Path) -> Option<PathBuf> {
+    moqui_ml_meta::kernels::dir(models, Some(&runtime.join("ml-kernels")))
 }
 
 /// What [`RemoteEngine::set_files_locations`] did: whether the locations changed, and the helper it took off, stopped
@@ -1036,7 +1034,17 @@ fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 fn unexpected(body: &Body) -> String {
     match body {
         Body::Error { message } => format!("the ML helper: {message}"),
-        other => format!("the ML helper answered {other:?}"),
+        // which message it is, with none of what it holds
+        other => {
+            let said = serde_json::to_value(other).unwrap_or_default();
+            let name = said
+                .as_str()
+                .or_else(|| said.as_object()?.keys().next().map(String::as_str));
+            format!(
+                "the ML helper answered with a message of the kind {}",
+                name.unwrap_or("unknown")
+            )
+        }
     }
 }
 
@@ -1053,7 +1061,7 @@ pub fn held_on(kind: DeviceKind, hello: Option<&Hello>) -> HeldOn {
 /// The GPU of `hello` a session on `kind` loads on: the one named, or for `auto` the first GPU there as the helper's
 /// `auto` takes it (its hello lists CUDA's GPUs,
 /// then Vulkan's, discrete first, then Metal's): an integrated one only when it won its probe against the CPU
-/// (`DeviceInfo::beats_cpu`, plans/Candle-Vulkan.md VK4), as it can be slower than the CPU; none for the CPU or a GPU
+/// (`DeviceInfo::beats_cpu`, plans/archive/Candle-Vulkan.md VK4), as it can be slower than the CPU; none for the CPU or a GPU
 /// the hello does not name.
 fn gpu_of(hello: &Hello, kind: DeviceKind) -> Option<&DeviceInfo> {
     // a GPU of a kind this side knows (the hello lists only those that opened)
@@ -1223,7 +1231,7 @@ pub fn hardware_of(hello: Option<&Hello>) -> Hardware {
 }
 
 /// `hello`'s GPUs that are not discrete with their probe against the CPU as the record in `kernel_cache` keeps it for
-/// the helper's revision (plans/Candle-Vulkan.md VK4): for a reader that did not configure the helper and so got no
+/// the helper's revision (plans/archive/Candle-Vulkan.md VK4): for a reader that did not configure the helper and so got no
 /// ready status (`moqui models`), so it takes the GPU `auto` takes. A GPU the record has no such probe of is left as
 /// not weighed.
 pub fn take_recorded_probes(hello: &mut Hello, kernel_cache: &std::path::Path) {
@@ -1305,6 +1313,9 @@ impl RemoteSession {
             call,
             answers,
             done: false,
+            taken: 0,
+            told: 0,
+            bytes_untold: 0,
             until: Instant::now() + self.timeout + ANSWER_SLACK,
         }
     }
@@ -1348,8 +1359,12 @@ impl Drop for RemoteSession {
 pub struct RemotePending<'s> {
     session: &'s RemoteSession,
     call: u64,
-    answers: Result<Receiver<Reply>, SessionError>,
+    answers: Result<Answers, SessionError>,
     done: bool,
+    /// Its chunks taken, and what the helper was told of them: how many, and the bytes taken since.
+    taken: u64,
+    told: u64,
+    bytes_untold: u64,
     /// Past the call's deadline and the slack: answered without the helper.
     until: Instant,
 }
@@ -1358,6 +1373,18 @@ impl RemotePending<'_> {
     /// Stops this call and those of its session before it (and none sent after it).
     pub fn stop(&self) {
         self.session.wire.cancel(self.call, false);
+    }
+
+    /// A chunk of `bytes` was taken: the helper is told every quarter of what it sends ahead, so it need not wait.
+    fn took(&mut self, bytes: u64) {
+        self.taken += 1;
+        self.bytes_untold += bytes;
+        if self.taken - self.told >= CHUNKS_AHEAD / 4 || self.bytes_untold >= CHUNK_BYTES_AHEAD / 4 {
+            self.told = self.taken;
+            self.bytes_untold = 0;
+            let session = self.session;
+            session.wire.taken(self.call, self.taken, Some(session.generation));
+        }
     }
 
     /// The answer, after any chunks (dropped).
@@ -1388,7 +1415,10 @@ impl Iterator for RemotePending<'_> {
         let wait = self.until.saturating_duration_since(Instant::now());
         let event = match answers.recv_timeout(wait) {
             Ok(Reply::Message(envelope)) => match envelope.body {
-                Body::Chunk(chunk) => return Some(Event::Chunk(chunk)),
+                Body::Chunk(chunk) => {
+                    self.took(chunk.payload_bytes());
+                    return Some(Event::Chunk(chunk));
+                }
                 Body::Done(response) => Event::Done(Ok(response)),
                 Body::Failed(error) => Event::Done(Err(error)),
                 other => Event::Done(Err(self.session.closed(&unexpected(&other)))),

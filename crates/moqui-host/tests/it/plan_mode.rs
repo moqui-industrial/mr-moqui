@@ -75,6 +75,10 @@ fn table() -> Vec<(&'static str, Does)> {
             Does::Writes(vec![lazy("make_video", json!({"prompt": "A fox runs"}))]),
         ),
         (
+            "cancel_video",
+            Does::Writes(vec![lazy("cancel_video", json!({"llmVideoId": "NONE"}))]),
+        ),
+        (
             "page",
             Does::Elsewhere("it reads, points and goes in the user's own page: moqui-llm run/page_tests.rs"),
         ),
@@ -205,6 +209,8 @@ fn table() -> Vec<(&'static str, Does)> {
             "task_wait",
             Does::Elsewhere("an agent's with workers: it pauses until their tasks ended, and writes nothing"),
         ),
+        // a start keeps a row of its own, which says what to tell the agent of, and changes nothing else
+        ("watch", Does::Reads(lazy("watch", json!({"action": "list"})))),
         ("write_ui", Does::Writes(vec![json!({"run": "saveIt"})])),
     ]
 }

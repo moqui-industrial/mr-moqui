@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! The built binary's serve mode (plans/Candle-Vulkan.md §6, RH2): `moqui-ml-helper serve` under its sandbox
+//! The built binary's serve mode (plans/archive/Candle-Vulkan.md §6, RH2): `moqui-ml-helper serve` under its sandbox
 //! (Landlock and seccomp on Linux), over HTTPS with a key, answering a chat; refused a model's files that came after it
 //! was confined (Landlock holding it); serving off loopback only confined; and refusing to start off loopback without
 //! keys. A standalone helper (RH3) serving from its TOML settings, writing out the scripts it carries, listing its
@@ -374,6 +374,26 @@ fn the_binary_serves_off_loopback_only_confined() {
     assert_eq!(status, 405, "{answer}");
 }
 
+/// A stop signal is handled, not left to its default, which the first process of a container does not have.
+#[cfg(unix)]
+#[test]
+fn the_binary_ends_by_itself_when_told_to_stop() {
+    let dir = Scratch::new("stop");
+    let (mut child, port, _lines, _log) = start(&dir, "127.0.0.1:0", &[]);
+    assert_eq!(post(connect(port), "/v1/models", &json!({})).0, 405);
+    let told = Command::new("kill").arg(child.0.id().to_string()).status().unwrap();
+    assert!(told.success());
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let ended = loop {
+        if let Some(ended) = child.0.try_wait().unwrap() {
+            break ended;
+        }
+        assert!(std::time::Instant::now() < until, "it did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(ended.code(), Some(0), "{ended:?}");
+}
+
 #[test]
 fn the_binary_will_not_serve_off_loopback_without_keys() {
     let dir = Scratch::new("open");
@@ -386,7 +406,7 @@ fn the_binary_will_not_serve_off_loopback_without_keys() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--keys is required"));
 }
 
-/// A standalone helper (plans/Candle-Vulkan.md §6, RH3) serves from its TOML settings alone, its listener and keys
+/// A standalone helper (plans/archive/Candle-Vulkan.md §6, RH3) serves from its TOML settings alone, its listener and keys
 /// read from there: a catalog of its own beside the framework's, with a script directory of its own, under its
 /// sandbox.
 #[test]

@@ -22,11 +22,12 @@ mod autostart;
 mod entries;
 mod handlers;
 mod instance;
-mod links;
+pub(crate) mod links;
 pub(crate) mod sandbox;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
+use moqui_lib::sync::MutexGuard;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Manager, Url};
@@ -161,11 +162,20 @@ pub(crate) fn opened(app: &AppHandle, links: Vec<Url>) {
         }
         // the app's own webview, which with web tabs open is one of the main window's several
         if let Some(main) = app.get_webview("main") {
-            if let Err(err) = main.navigate(page.clone()) {
-                tracing::warn!("Could not open {page} for {link}: {err}");
+            if let Err(err) = main.eval(shell_script(&page)) {
+                tracing::warn!("A {}: link did not open: {err}", link.scheme());
             }
         }
     }
+}
+
+/// What the app's page runs to go to `page`: a page with the shell goes there through it, as by a link in it, so a call
+/// goes on; any other (the login page) loads it.
+pub(crate) fn shell_script(page: &Url) -> String {
+    format!(
+        "((page) => window.moqui && moqui.openLink ? moqui.openLink(page) : location.assign(page))({})",
+        serde_json::json!(page.as_str())
+    )
 }
 
 /// The file in the app's config directory that says the user was told the app goes on when its window is closed.

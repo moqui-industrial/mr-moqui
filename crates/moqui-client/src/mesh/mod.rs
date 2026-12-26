@@ -436,6 +436,8 @@ pub fn set_radio(client: &Arc<Client>, account: &str, setting: Option<RadioSetti
                             .to_string(),
                     );
                 }
+                // asked now that the radio is added, as the phone's other radios' permissions are
+                crate::local_network::person_connects(setting.host.trim()).map_err(|err| err.to_string())?;
             }
             _ => return Err("A radio needs its port or device, or its host and port".to_string()),
         }
@@ -644,7 +646,9 @@ pub fn path_down(ip_reached: bool, radio_up: bool, server_heard_ms: Option<i64>,
 
 /// The radio of an account as the shell shows it: `{available, configured, setting, connected, link, radioName,
 /// radioKey, linked, chatAddressId, commandKey, keyKept, batteryMv, serverHeardMs, lastError, directMax, follows
-/// {chatRoomId: tag}, peerRooms, down}`; `down` ([`path_down`]) `network` or `server` while IP fails, else null.
+/// {chatRoomId: tag}, peerRooms, sharedPrefixMs, contactsError, down}`; `sharedPrefixMs` when a line was last left out
+/// because its sender's prefix begins the keys of two of the radio's contacts, `contactsError` why the contacts are not
+/// read, `down` ([`path_down`]) `network` or `server` while IP fails, else null.
 pub fn status(client: &Client, account: &str) -> Value {
     let setting = moqui_lib::sync::lock(client.accounts())
         .get(account)

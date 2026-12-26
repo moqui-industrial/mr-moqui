@@ -113,7 +113,28 @@ fn services_of(facade: &EntityFacade, host: &EntityValue, verb: &str) -> Result<
 
 /// Calls a service by name; its message errors are taken and returned as an error.
 pub(crate) fn call(name: &str, parameters: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, LibError> {
-    let answer = moqui_core::service::sync(name, parameters);
+    call_with(name, parameters, &moqui_core::service::call::CallOptions::default())
+}
+
+/// [`call`] as a part of an action whose caller was checked: a nested call checks its own authorization unless the
+/// call itself says not to.
+pub(crate) fn call_inside(
+    name: &str,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, LibError> {
+    let options = moqui_core::service::call::CallOptions {
+        disable_authz: true,
+        ..Default::default()
+    };
+    call_with(name, parameters, &options)
+}
+
+fn call_with(
+    name: &str,
+    parameters: &BTreeMap<String, Value>,
+    options: &moqui_core::service::call::CallOptions,
+) -> Result<BTreeMap<String, Value>, LibError> {
+    let answer = moqui_core::service::call::sync_with(name, parameters, options);
     let errors = ExecutionContext::with_current(|ec| {
         let text = ec.message().errors().join("; ");
         ec.message().clear_errors();
@@ -188,26 +209,23 @@ pub fn act(
             call(service, &parameters)?;
             report.push(format!("{service} ran"));
         }
-        Ok(())
+        if verb == "remove" {
+            return crate::link::close_removed(facade, instance_id);
+        }
+        let desired = if verb == "stop" { "IdsStopped" } else { "IdsRunning" };
+        let mut row = crate::plan::own(facade, instance_id)?;
+        row.set("desiredStateEnumId", Value::string(desired));
+        row.update(facade)
     };
     let ran = match &opened.lease_id {
         Some(lease_id) => moqui_vault_server::lease::run_under(lease_id, || body(&mut report)),
         None => body(&mut report),
     };
     actions::end_lease(facade, registry, &opened);
-    if ran.is_ok() {
-        let desired = match verb {
-            "stop" => "IdsStopped",
-            "remove" => "IdsRemoved",
-            _ => "IdsRunning",
-        };
-        let mut row = crate::plan::own(facade, instance_id)?;
-        row.set("desiredStateEnumId", Value::string(desired));
-        row.update(facade)?;
-        if verb == "remove" {
-            // Monitor's registration goes with it: its ingest key revoked, its scrape target removed (§4.8)
-            report.extend(crate::monitor::unregister(facade, instance_id));
-        }
+    if ran.is_ok() && verb == "remove" {
+        report.extend(crate::removal::lock_after(facade, instance_id));
+        // Monitor's registration goes with it: its ingest key revoked, its scrape target removed (§4.8)
+        report.extend(crate::monitor::unregister(facade, instance_id));
     }
     crate::provision::finish(facade, &action_id, &opened, ran, report)
 }
@@ -300,11 +318,18 @@ pub fn stop_container(facade: &EntityFacade, instance_id: &str) -> Result<Option
 }
 
 /// The `docker` host type's remove: the container (on Podman with its secrets), and its volumes, which hold its data,
-/// only when asked. The instance's row stays, with no container.
+/// only when asked. The instance's row stays, with no container. One whose container is gone already goes on, so a
+/// removal that failed after that is finished by asking for it again.
 pub fn remove_container(facade: &EntityFacade, instance_id: &str, remove_volumes: bool) -> Result<(), LibError> {
-    let (row, container) = container_of(facade, instance_id)?;
+    let row = instance(facade, instance_id)?;
+    let container = field(&row, "instanceUuid");
+    if container.is_empty() && !remove_volumes {
+        return Ok(());
+    }
     let host = connect_host(&host_of(facade, &row)?)?;
-    host.remove_container(&container, false)?;
+    if !container.is_empty() {
+        host.remove_container(&container, false)?;
+    }
     if remove_volumes {
         for volume in rows(facade, INSTANCE_VOLUME, "appInstanceId", instance_id)? {
             let name = field(&volume, "volumeName");

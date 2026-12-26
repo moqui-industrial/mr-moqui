@@ -22,8 +22,8 @@ JavaScript test APIs are in [JS-Testkit](dev/JS-Testkit.md) (the server specs of
 
 Prerequisites: Rust 1.99 or newer (`rustc --version`; quickjs-oxide declares 1.99, and `rust-toolchain.toml` pins
 1.100.0) and bash, on Linux, macOS, or Windows ([Windows](#windows) has what a Windows build needs). A build with
-embedded Postgres embeds the 18.6.0 archive that `scripts/pg-payload.sh strip` downloads once and strips of psql (it
-links GPL readline); `./moq build` runs that when the archive is missing. A fresh checkout needs Node 22.13 or later (22 or 24 LTS) and its bundled npm for `./moq build-js`; the CI image uses Node
+embedded Postgres embeds the 18.7.0 archive that `scripts/pg-payload.sh strip` downloads once and strips of psql (it
+links GPL readline), Python, LLVM and Berkeley DB (the server uses none of them); `./moq build` runs that when the archive is missing. A fresh checkout needs Node 22.13 or later (22 or 24 LTS) and its bundled npm for `./moq build-js`; the CI image uses Node
 24.22.3 and npm 11.19.1.
 The two npm projects install from exact locks with lifecycle scripts disabled. Each build checks the installed assets against
 the reviewed manifest. `./moq verify-js` rebuilds independently. `audit-js` checks the lockfiles and the dependency
@@ -165,7 +165,7 @@ builds it too:
 - **The default helper**, `moqui-ml-helper`, with the package's profile: `cargo build --profile <profile> -p
   moqui-ml-helper`, so it lands beside moqui at `target/<package>/moqui-ml-helper`, where the server looks first. It
   computes on the CPU, with Metal and Accelerate on macOS, and elsewhere on a GPU through candle's Vulkan
-  ([Candle-Vulkan](../plans/Candle-Vulkan.md) VK2, VK3) when `glslc` is found:
+  ([Candle-Vulkan](../plans/archive/Candle-Vulkan.md) VK2, VK3) when `glslc` is found:
   - **glslc** compiles candle's Vulkan shaders when the helper builds, as `nvcc` does CUDA's kernels. The build looks
     for it as candle's build does: `GLSLC` when it is set (a path, or a name on the `PATH`; only it), else `glslc` on
     the `PATH`. It must run and compile a compute shader: the build compiles a small one with it first. Found, the
@@ -224,7 +224,7 @@ of them: it is optional, built where the GPU and its toolkit are and installed b
 ([Built-in models, The helper process](ai/Built-In-Models.md#the-helper-process)), or taken from its download (below).
 Lite has none: it has no built-in engine.
 
-**The helpers' downloads.** A release also ships each helper on its own ([Candle-Vulkan](../plans/Candle-Vulkan.md)
+**The helpers' downloads.** A release also ships each helper on its own ([Candle-Vulkan](../plans/archive/Candle-Vulkan.md)
 §6, RH5): for a machine that runs it alone and serves a server on another ([Ml-Helper,
 Standalone](interfaces/Ml-Helper.md#standalone)), or to put beside a server built without `glslc`, so few need to
 build it. `./moq archive --ml-helper-downloads` (with a runtime archive or `--binary`) writes them in the archive's
@@ -392,7 +392,8 @@ its checks of the builds (test-all needs no Node).
   variable set too. `.github/workflows/windows.yml` sets it and runs `cargo lint`,
   `cargo test -p moqui-host --lib test_cmd::` and the dev-aide's path confinement and git layer
   (`cargo test -p dev-aide --lib -- confine:: vcs:: git::`) on `windows-latest`, which is what compiles
-  `#[cfg(windows)]`.
+  `#[cfg(windows)]`. A second job runs `scripts/check-windows-print.ps1`: the desktop app's print adapter, against
+  queues that print to files.
 
 ### Native code and C libraries
 
@@ -430,7 +431,7 @@ with 0.8.5.
 
 | Crate | Fork and branch (`pr/` branch) | Change |
 |---|---|---|
-| candle-core, candle-nn 0.11.1 (moqui-ml) | [moqui/candle](https://github.com/moqui/candle) `main`, upstream's `main` merged into it as it moves, by `[patch.crates-io]` | For Qwen4 (`crates/moqui-ml/src/ops/qwen4`): the IQ4_NL and IQ4_XS quantizations, which current GGUFs use for embeddings and experts; the grid quantizations below 4 bits (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS and IQ1_M), read from files on the CPU and Metal, with no quantizer; Q8_0 weights' activations quantized at Q8_0 (a scale per 32) on the x86 repack path, which took them at Q8_K and lost precision on outliers, and a partial last tile there; CPU paths for `QTensor::indexed_moe_forward` and a whole SwiGLU mixture of experts (`moe_swiglu_cpu`), so stacked experts run on the CPU too, with an expert-major AVX-512 kernel for a prompt's tokens (`moe_x86`); activations quantized to Q8_0 and Q8_K with AVX2 where the CPU has it (`quantize_x86`, byte for byte as the portable loops, which call `roundf` per value in a generic x86-64 build); and fused ops for the gated delta rule, hyper-connections, decoder steps and gated attention (`candle_nn::gated_delta_net`, `hyper_connection`, `fused`; one launch each on CUDA and on Metal, whose kernels are `candle-metal-kernels`' `fused.metal`); on Metal also IQ4 products, a prompt's experts grouped once a layer (`moe_grouped_forward`, beside upstream's `indexed_moe_forward`), products of short rows and of a few inputs, fp8 (e4m3) tensors, i32 and i16 casts and fills, and a GGUF's tensors read from its mapped pages with no copy (as on the CPU; upstream's #4061 and #3785, ported). Each is to be offered upstream. candle-kernels and candle-metal-kernels come from the fork's workspace |
+| candle-core, candle-nn 0.11.1 (moqui-ml) | [moqui/candle](https://github.com/moqui/candle) `main`, upstream's `main` merged into it as it moves, by `[patch.crates-io]` | For Qwen4 (`crates/moqui-ml/src/ops/qwen4`): the IQ4_NL and IQ4_XS quantizations, which current GGUFs use for embeddings and experts; the grid quantizations below 4 bits (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS and IQ1_M), read from files on the CPU and Metal, with no quantizer; Q8_0 weights' activations quantized at Q8_0 (a scale per 32) on the x86 repack path, which took them at Q8_K and lost precision on outliers, and a partial last tile there; CPU paths for `QTensor::indexed_moe_forward` and a whole SwiGLU mixture of experts (`moe_swiglu_cpu`), so stacked experts run on the CPU too, with an expert-major kernel for a prompt's tokens (`moe_rows`: the K-quants and i-quants on AVX-512, the i-quants on arm64); activations quantized to Q8_0 and Q8_K with AVX2 where the CPU has it (`quantize_x86`, byte for byte as the portable loops, which call `roundf` per value in a generic x86-64 build); and fused ops for the gated delta rule, hyper-connections, decoder steps and gated attention (`candle_nn::gated_delta_net`, `hyper_connection`, `fused`; one launch each on CUDA and on Metal, whose kernels are `candle-metal-kernels`' `fused.metal`); on Metal also IQ4 products, a prompt's experts grouped once a layer (`moe_grouped_forward`, beside upstream's `indexed_moe_forward`), products of short rows and of a few inputs, fp8 (e4m3) tensors, i32 and i16 casts and fills, and a GGUF's tensors read from its mapped pages with no copy (as on the CPU; upstream's #4061 and #3785, ported). Each is to be offered upstream. candle-kernels and candle-metal-kernels come from the fork's workspace |
 | huskarl 0.11.11 (with huskarl-core and the crypto crates) | none: upstream's own [huskarl-rs/huskarl](https://github.com/huskarl-rs/huskarl) `main` at `35639c15`, by `rev` | jiff 1 (upstream #398), so the graph has one jiff, ahead of the release upstream's #393 prepares. It also brings #392 (an explicit `null` in a registered JWT claim is refused) and #394 (a callback's `iss` must match the flow's issuer, and a flow with none, a plain OAuth 2 one, refuses a callback that carries one). Back to crates.io at that release |
 | mysql 28.0.4 | [moqui/rust-mysql-simple](https://github.com/moqui/rust-mysql-simple) `moqui/28.0.4-no-webpki` (`pr/no-webpki-0.22`) | `rustls` no longer pulls webpki 0.22 (unmaintained, links ring) for two error types: `TlsError::InvalidDnsName` holds rustls's own error, and the unused `TlsError::Pki` is gone |
 | stun-proto, stun-types 2.0.5 (through turn-server-proto) | [moqui/stun-proto](https://github.com/moqui/stun-proto) `main` (`moqui-nonce-bound`), by `[patch.crates-io]` | A change to `LongTermServerAuth`'s nonce handling, to be offered upstream. Both crates come from the fork's workspace so the graph has one stun-types |
@@ -675,7 +676,7 @@ own ([Built-in runtime files](Run-Deploy.md#built-in-runtime-files)). How much i
   or the task stops (SEC-OUT-14); a branch's archive moves, so it is not checked. `--cache-only` fills the cache without touching `runtime/`, and
   `./moq build` gets a missing one; `MOQUI_OPENSEARCH_ARCHIVE` and `MOQUI_CHROMIUM_ARCHIVE` name others for a plain
   cargo build. The OpenSearch version is `.cargo/config.toml`'s `MOQUI_OPENSEARCH_VERSION`. They are large (OpenSearch
-  3.4.0 with its JDK about 270 MB, a Linux Chromium about 225 MB), each separate from the other and from the runtime
+  3.10.1 with its JDK about 250 MB, a Linux Chromium about 225 MB), each separate from the other and from the runtime
   level. OpenSearch is Apache-2.0; Chromium is BSD-3-Clause with the third-party licences of its credits page
   (`chrome://credits`), which a distribution of the binary carries as it would the downloaded build.
 - **Why only for delivery.** The runtime files are read from the binary in place, sealed in it; the programs are
@@ -723,6 +724,28 @@ Podman, the archive of 7e48e1a69): the offline release build in about 8 minutes,
 cargo job, 84 minutes in all; its browser proofs need the Chromium named in
 [Remaining-Work](../plans/Remaining-Work.md#tests).
 Set `MOQUI_BUILD_IMAGE` to use another locally installed build image.
+
+### Mirror sets
+
+`runtime/components/base/framework/git-mirrors.xml` lists the git repositories MR Moqui is built from, in sets the
+System application adds as read-only mirrors ([Git-Hosting](interfaces/Git-Hosting.md)). Any component can have such a
+file at its root (`framework/xsd/mr-git-mirrors.xsd`). Most sets are written by hand. One with a `generated` element
+(`rust-crates`, `javascript`) comes from the lock files that element names, and `./moq mirror-sets [component...]`
+writes its `repository` lines:
+
+- Run it after a dependency is added or removed, and commit the file with the lock. It looks up only the packages no
+  line names yet: a crate's repository by `cargo metadata`, offline, an npm package's in the npm registry, and the
+  address each new repository is served at from its own git server, since a mirror's fetch follows no redirect. No
+  hosting service's API is used.
+- A line whose package is still locked stays as it is, so to correct one, edit its `url`. To give a package with no
+  repository one (the `generated` element's `none` names them), add a line with the package in `for`. To have a line
+  looked up again, delete it and run the task.
+- `--check` compares by package name, offline: the locked packages in no line, and the lines no locked package needs.
+  `./moq release-audit` reports the same as a warning. No test does, so adding a crate fails nothing.
+- `--check-urls` tries every address, four at a time, and names those that fail or redirect.
+
+A package or address that fails is named and the others are done. A lock that is not there (the GPL helper's, with no
+clone) is named too, and then no line is dropped.
 
 ### Instance archive
 
@@ -865,11 +888,14 @@ Prerequisites, beyond those of the server build:
   `./moq desktop` downloads CMake 4.4.4 and Ninja 1.13.2 into `%USERPROFILE%\.moqui` when they are not on
   `PATH` (`MOQUI_CMAKE` or `MOQUI_NINJA` is a directory that contains the executable, or the executable itself, and
   nothing is downloaded). The C++ compiler stays the Visual Studio Build Tools workload ([Windows](#windows)).
+- **macOS:** the app runs on macOS 13.0 and later (`bundle.macOS.minimumSystemVersion`), which the CEF framework in it
+  needs ([README](../crates/moqui-desktop/README.md)).
 - **Linux:** the GTK 4 development packages and pkg-config (gtk4-sys); `patchelf` for the AppImage; and `cc`, which
   quick-sharun uses while bundling.
 - **Network on the first build and for each AppImage:** the first build downloads the CEF binary distribution, about
   1 GB, into the `tauri-cef` cache (`~/.cache/tauri-cef` on Linux, `~/Library/Caches/tauri-cef` on macOS,
-  `%LOCALAPPDATA%\tauri-cef` on Windows; `CEF_PATH` for another). The AppImage step downloads quick-sharun.sh, sharun
+  `%LOCALAPPDATA%\tauri-cef` on Windows; `CEF_PATH` for another), and checks it by its pinned SHA-256 before the app is
+  built. Which build of CEF, and how to take a newer one: [the patches](../crates/moqui-desktop/patches/README.md). The AppImage step downloads quick-sharun.sh, sharun
   and appimagetool each time. On Linux and Windows cef-dll-sys places the runtime files
   beside the executable. On Linux the app's build script removes an unusable copy of `chrome-sandbox` so a development
   run can use an installed setuid helper.
@@ -907,7 +933,8 @@ with no updater; `./moq help desktop` lists them:
 - **Updates:** `MOQUI_DESKTOP_UPDATER_PUBKEY` (the public key of `cargo tauri signer generate`, or its file) and
   `MOQUI_DESKTOP_UPDATER_ENDPOINT` (https URLs, separated by spaces) add `plugins.updater` and
   `createUpdaterArtifacts` to the config; both or neither. `TAURI_SIGNING_PRIVATE_KEY` (the key or its file) and
-  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` sign the artifacts.
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` sign the artifacts. An AppImage, a macOS app and a Windows installer update in
+  place; an app installed from a `.deb` or `.rpm` opens the release page instead, whatever the build has.
 
 On Linux, `./moq desktop build` sets `STRACE_MODE=0` so quick-sharun does not start a node and its Postgres to
 discover libraries while bundling. The bundler creates the AppImage, and `./moq` makes it again without the bundler's
@@ -1014,7 +1041,7 @@ its own commit, and a release notes the ones the build machine chose (the NDK, t
 | Android SDK platform | compile and target 37, min 26 | `gen/android/app/build.gradle.kts` |
 | NDK | the newest under the SDK's `ndk/` (or `ANDROID_NDK_HOME`): record it | not pinned |
 | JDK | `JAVA_HOME`, else the `javac` on the PATH: record it | not pinned |
-| CEF (desktop) | the archive `tauri-runtime-cef` names, checked by SHA-256 | `crates/moqui-desktop/cef-archives.sha256` |
+| CEF (desktop) | the build `patches/download-cef` takes for the `cef` crate's, checked by SHA-256 | `crates/moqui-desktop/cef-archives.sha256` |
 
 Firebase (native push) is in a build only with `gen/android/app/google-services.json` ([moqui-mobile
 README](../crates/moqui-mobile/README.md)); a release for users wants it.
@@ -1031,27 +1058,46 @@ In the Play Console, once:
   with a short video or description of the incoming call, and the foreground service of type `location`
   (`FOREGROUND_SERVICE_LOCATION`, `LocationShareService`): a live location share the user starts in Maps with its
   audience and end, sent while it lasts with a notification and Stop, started only from the app in front, with a short
-  video of a share started, its notification and Stop. The app asks for no `ACCESS_BACKGROUND_LOCATION`, so Play's
-  background location declaration does not apply ([Mobile-Client, Live location](ui/Mobile-Client.md#live-location)).
+  video of a share started, its notification and Stop. The app declares `ACCESS_BACKGROUND_LOCATION` and asks for it
+  only after a share has started, so that the share goes on after the phone or the service restarts: Play's background
+  location declaration applies, with a video of that request ([Mobile-Client, Live
+  location](ui/Mobile-Client.md#live-location)).
 - **Privacy policy:** [docs/Privacy.md](Privacy.md), at its GitHub address, which the app's account menu and sign-in
   open (plans/archive/Security-Review.md SEC-CLI-122).
-- **Data safety**, from the merged manifest's permissions (`app/build/intermediates/merged_manifest/release/`, which has
-  the libraries' too): the app keeps on the device, not shared with anyone but the user's own server, chat messages and
-  mail (each account's store, for offline use), contacts' names in them, files attached, and a device key (a
-  credential, sealed by the Android Keystore); it records audio (and video) in calls only, sent to the user's server;
-  photos and videos the user takes or picks to send, and the precise or approximate location of a place the user
-  shares, go to the user's server; location is collected while a live share the user started is on, also with the app
-  in the background under its notification, and sent to the user's server, which shows it to the people the user chose
-  for that share until its end (shared: with them, by the user's act; not kept by the server past the share unless the
+- **Data safety**, from the merged manifest's permissions (`app/build/intermediates/merged_manifest/release/`, which
+  has the libraries' too): the app keeps on the device, not shared with anyone but the user's own server, chat
+  messages and mail (each account's store, for offline use), contacts' names in them, files attached, and a device key
+  (a credential, sealed by the Android Keystore); the microphone (`RECORD_AUDIO`) records calls and voice notes, sent
+  to the user's server, and dictation, turned into text on the phone where the user downloaded a model for it and
+  otherwise sent to the user's server for that; the camera (`CAMERA`) is for video calls and the photos and videos the
+  user takes; photos and videos the user takes or picks to send, and the precise or approximate location of a place
+  the user shares, go to the user's server; location (`ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION`,
+  `ACCESS_BACKGROUND_LOCATION`) is collected while a live share the user started is on, also with the app in the
+  background under its notification, and sent to the user's server, which shows it to the people the user chose for
+  that share until its end (shared: with them, by the user's act; not kept by the server past the share unless the
   user keeps its trail): precise location for an exact share, approximate for an approximate share (the app asks for
   approximate location only for it; where the user allowed precise location, for an exact share or a chat place, the
   phone's fix is precise, and the server rounds it to about 1 km before it is stored or shown, so declare precise
-  location as collected whenever precise is asked for at all); the device's name in the user's device list and as a chat encryption device, which
-  room members see, is the phone's model; the phone's contacts are read on the phone to search the dialer and never
-  sent; it shows notifications; with Firebase, the FCM token goes to the user's server and Google; with a UnifiedPush
-  distributor, that app gets an endpoint for each account under a random name; pushes are sealed to the account's keys.
-  The WebView sends no metrics (`MetricsOptOut`) and keeps Android's Safe Browsing. Data in transit is encrypted
-  (TLS); the user can delete it by signing out on a shared device or removing the account. No backup is made
+  location as collected whenever precise is asked for at all); the device's name in the user's device list and as a
+  chat encryption device, which room members see, is the phone's model; the phone's contacts (`READ_CONTACTS`) are
+  read on the phone to search the dialer and to name and picture who texts or calls, and are not sent for that (a
+  number the user picks to text or call is); only when the user turns the contacts sync on, the app writes the contact
+  books of the user's server to the phone under an account of its own (`WRITE_CONTACTS`) and sends what is added,
+  changed or deleted under that account back to the user's server (names, numbers, addresses, photos: declare contacts
+  as collected, optional), never the phone's other contacts; `READ_PHONE_NUMBERS`, on Android 12 to 14 alone, tells
+  the app whether its calling account is turned on: it reads no phone number with it and sends nothing; a mesh radio
+  of the user's own (`BLUETOOTH_SCAN`, declared `neverForLocation`, and `BLUETOOTH_CONNECT`; before Android 12 a scan
+  needs `ACCESS_FINE_LOCATION`) is looked for and connected to when the user adds one: what the scan finds stays on
+  the phone, and with no network the text of chat messages goes by the radio to the server's radio, or to the other
+  person's in a chat of two, encrypted by the radios and not by TLS; with Send my position as this radio's advert on
+  (off by default), the position of a live share goes out by the radio too, to every radio in reach; it shows
+  notifications (`POST_NOTIFICATIONS`); from Android 17 it asks to use the local network (`ACCESS_LOCAL_NETWORK`, of the
+  Nearby devices group) when the user signs in to a server there, adds a Wi-Fi mesh radio, or the server's internet name
+  cannot be reached and the app looks for it on the network: what it finds there stays on the phone but for the
+  connection to the user's own server or radio; with Firebase, the FCM token goes to the user's server and Google; with a
+  UnifiedPush distributor, that app gets an endpoint for each account under a random name; pushes are sealed to the
+  account's keys. The WebView sends no metrics (`MetricsOptOut`) and keeps Android's Safe Browsing. Data in transit is
+  encrypted (TLS); the user can delete it by signing out on a shared device or removing the account. No backup is made
   (`allowBackup` off).
 - **Remote code:** the app shows the user's server's screens in its WebView; whether that is fine under Play's device
   and network abuse policy is a decision for the release ([Mobile-Desktop §9](../plans/archive/Mobile-Desktop.md), Android,
@@ -1191,9 +1237,10 @@ its own version:
   against both lists of its `AUTHORS.md` ([Contributions, At a release](dev/Contributions.md#at-a-release)); the
   versions (the framework, the app crates, each `component.xml` and its `depends-on`, `addons.xml`); the licenses
   (each repository's, cargo deny's licenses, bans and sources, and every crate of the locks and library of the
-  components' `MANIFEST.json` by the Contribution Policy: permissive or weak copyleft, never GPL or AGPL); and each
-  repository's `ReleaseNotes.md` section for its version, then the entity compatibility of step 3 below as the
-  report's last section. Needs cargo-deny.
+  components' `MANIFEST.json` by the Contribution Policy: permissive or weak copyleft, never GPL or AGPL); each
+  repository's `ReleaseNotes.md` section for its version; the lists of the [mirror sets](#mirror-sets) against the locks
+  (a warning when they are out of date); then the entity compatibility of step 3 below as the report's last section.
+  Needs cargo-deny.
 - `./moq advisories --release` fails when any advisory is left; without `--release`, as CI's nightly pipeline runs it, it
   lists each vulnerability with the day that is the goal for its fix (critical 14 days, high 30, from its publication) and
   fails, as a reminder, on one past it (`crates/moqui-release/src/advisories.rs`). The times are goals of a volunteer
@@ -1532,8 +1579,8 @@ Acceptance tests can be deleted freely, since nothing depends on them.
   and the ML helper's Vulkan) fails on the night one is
   published, and `./moq advisories` when one is past its patching goal (neither runs on a push). `#[cfg(windows)]` is
   compiled on `windows-latest` by `.github/workflows/windows.yml` (`cargo lint`,
-  `cargo test -p moqui-host --lib test_cmd::` and `cargo test -p dev-aide --lib -- confine:: vcs:: git::`), on a
-  push to master and on a pull request. A component's own
+  `cargo test -p moqui-host --lib test_cmd::` and `cargo test -p dev-aide --lib -- confine:: vcs:: git::`, and the
+  desktop app's print adapter), on a push to master and on a pull request. A component's own
   repository needs no file and gets `./moq test <component> --junit` as its built-in pipeline. The same rules hold
   there: budgets are not raised, and acceptance is never part of a push's checks. The engine's own opt-in test, one
   container on a real Docker or Podman socket, is `cargo test -p moqui-git --test ci_docker` with

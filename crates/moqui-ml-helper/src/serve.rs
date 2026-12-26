@@ -42,14 +42,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use moqui_ml::catalog::Mode;
 use moqui_ml::session::{Engine, EngineHooks, ErrorKind, Event, Session, SessionError};
 use moqui_ml::wire;
 use moqui_ml_proto::message::{
-    check_welcome, read_message, says_ready_status, write_message, Body, Configure, DeviceInfo, Envelope, LogRecord,
-    Queued, Status,
+    check_welcome, paces_chunks, read_message, says_ready_status, write_message, Body, Configure, DeviceInfo, Envelope,
+    LogRecord, Queued, Status, CHUNKS_AHEAD, CHUNK_BYTES_AHEAD,
 };
 use moqui_ml_proto::types as w;
 use moqui_ml_proto::{ProtoError, EXIT_VERSION};
@@ -164,14 +164,12 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
         }
     };
     let spill = configure.spill.clone();
-    if options.confine {
-        confine(&configure);
-    }
+    let held = options.confine.then(|| confine(&configure));
     let (out, writer) = Out::start(output, spill.clone());
     let hooks = options.hooks.unwrap_or_else(|| own_hooks(&out));
-    // a probe of a GPU against the CPU is kept for this build's revision (plans/Candle-Vulkan.md VK4)
+    // a probe of a GPU against the CPU is kept for this build's revision (plans/archive/Candle-Vulkan.md VK4)
     moqui_ml::device::set_build_revision(&options.revision);
-    let engine = Engine::new(configure.engine.clone().into(), hooks);
+    let engine = Engine::new(wire::engine_config(&configure), hooks);
     tracing::info!(
         device = %configure.engine.device.name(),
         "the engine is ready"
@@ -184,10 +182,13 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
         engine,
         out,
         devices,
+        held,
         lost_gpu: options.lost_gpu,
         steps: steps.clone(),
         sessions: Mutex::new(HashMap::new()),
         calls: Mutex::new(HashMap::new()),
+        paced: paces_chunks(welcomed),
+        room: Condvar::new(),
         opens: Mutex::new(HashMap::new()),
         next_session: AtomicU64::new(1),
     });
@@ -253,17 +254,30 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
     code
 }
 
-/// Holds the process to the configure's directories and to the sockets it has, saying how.
-fn confine(configure: &Configure) {
-    match crate::sandbox::confine(configure) {
-        Ok((true, how)) => tracing::info!("held to its directories by Landlock: {how}"),
-        Ok((false, how)) => tracing::warn!("not held to its directories by Landlock: {how}"),
-        Err(error) => tracing::warn!("not held to its directories by Landlock: {error}"),
-    }
-    match crate::sandbox::no_new_sockets() {
-        Ok(()) => tracing::info!("no new socket (seccomp)"),
-        Err(error) => tracing::warn!("new sockets are not refused (seccomp): {error}"),
-    }
+/// Holds the process to the configure's directories and to the sockets it has; how, logged and for the status.
+fn confine(configure: &Configure) -> String {
+    let directories = match crate::sandbox::confine(configure) {
+        Ok((true, how)) => {
+            let said = format!("held to its directories by Landlock: {how}");
+            tracing::info!("{said}");
+            said
+        }
+        Ok((false, how)) => not_held(format!("not held to its directories by Landlock: {how}")),
+        Err(error) => not_held(format!("not held to its directories by Landlock: {error}")),
+    };
+    let sockets = match crate::sandbox::no_new_sockets() {
+        Ok(()) => {
+            tracing::info!("no new socket (seccomp)");
+            "no new socket (seccomp)".to_string()
+        }
+        Err(error) => not_held(format!("new sockets are not refused (seccomp): {error}")),
+    };
+    format!("{directories}; {sockets}")
+}
+
+fn not_held(said: String) -> String {
+    tracing::warn!("{said}");
+    said
 }
 
 /// The helper's own hooks: a script's log lines to the server; the host's memory.
@@ -469,6 +483,26 @@ struct CallState {
     seq: Option<u64>,
     /// A cancel that came before it was sent (`ask` or not).
     cancel: Option<bool>,
+    /// A cancel came: its chunks wait for no one.
+    canceled: bool,
+    /// Its chunks sent, and those the server says its caller took.
+    sent: u64,
+    taken: u64,
+    /// The bytes of the chunks sent and not taken, the oldest first.
+    ahead: VecDeque<u64>,
+}
+
+impl CallState {
+    /// Whether another chunk may go: the caller is not too far behind ([`CHUNKS_AHEAD`], [`CHUNK_BYTES_AHEAD`]).
+    fn has_room(&self) -> bool {
+        self.canceled
+            || ((self.ahead.len() as u64) < CHUNKS_AHEAD && self.ahead.iter().sum::<u64>() < CHUNK_BYTES_AHEAD)
+    }
+
+    fn took(&mut self, chunks: u64) {
+        self.taken = self.taken.max(chunks);
+        while self.sent - (self.ahead.len() as u64) < self.taken && self.ahead.pop_front().is_some() {}
+    }
 }
 
 /// A session the server holds.
@@ -500,11 +534,17 @@ struct Served {
     engine: Engine,
     out: Out,
     devices: Vec<DeviceInfo>,
+    /// How the process holds itself ([`confine`]); none where it was told not to.
+    held: Option<String>,
     /// [`Options::lost_gpu`].
     lost_gpu: fn() -> Option<String>,
     steps: SyncSender<Step>,
     sessions: Mutex<HashMap<u64, Arc<Held>>>,
     calls: Mutex<HashMap<u64, CallState>>,
+    /// Whether the server says what its callers took ([`moqui_ml_proto::PACES_CHUNKS`]).
+    paced: bool,
+    /// A call's chunks were taken, or it or its session is not to be waited for.
+    room: Condvar,
     /// The opens waiting, by call: set when the server gives one up.
     opens: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     next_session: AtomicU64,
@@ -551,6 +591,13 @@ impl Served {
             ) => self.open(call, spec, caller, options, bounds),
             (Body::Call { request, timeout }, Some(call), Some(session)) => self.call(call, session, request, timeout),
             (Body::Cancel { ask }, Some(call), _) => self.cancel(call, ask),
+            (Body::Taken { chunks }, Some(call), _) => {
+                // none waits for a call answered already
+                if let Some(state) = lock(&self.calls).get_mut(&call) {
+                    state.took(chunks);
+                    self.room.notify_all();
+                }
+            }
             (Body::Close, _, Some(session)) => self.close(session),
             (Body::AskFit { model, need }, Some(call), _) => {
                 self.reply(Some(call), Body::Fit(self.engine.fit(&model, &need).into()));
@@ -691,7 +738,12 @@ impl Served {
             if let Some(ask) = cancel {
                 held.session.stop_call(seq, ask);
             }
+            // past the call's own deadline its script has ended, and what it sent before is let go at once
+            let until = Instant::now().checked_add(timeout);
             for event in pending {
+                if let Event::Chunk(_) = &event {
+                    self.wait_for_room(held, call, until);
+                }
                 let done = matches!(event, Event::Done(_));
                 let failed = match &event {
                     Event::Done(Err(error)) => Some(error.clone()),
@@ -700,10 +752,16 @@ impl Served {
                 if done {
                     lock(&self.calls).remove(&call);
                 }
-                if !self
-                    .out
-                    .send(Envelope::on_session(Some(call), held.id, wire::event_body(event)))
-                {
+                let body = wire::event_body(event);
+                if let (Body::Chunk(chunk), true) = (&body, self.paced) {
+                    if let Some(state) = lock(&self.calls).get_mut(&call) {
+                        state.sent += 1;
+                        state.ahead.push_back(chunk.payload_bytes());
+                        // the server may have said it wants no more held back
+                        state.took(0);
+                    }
+                }
+                if !self.out.send(Envelope::on_session(Some(call), held.id, body)) {
                     // the writer has ended: the server is gone
                     held.session.stop();
                 }
@@ -714,6 +772,29 @@ impl Served {
                     break;
                 }
             }
+        }
+    }
+
+    /// Waits until the server's caller has taken enough of `call`'s chunks for another to go, so that a slow caller
+    /// slows the script (whose own chunks wait for this thread) and not the server's memory: until then, or a cancel,
+    /// the session's close, or `until`. A server from before [`moqui_ml_proto::PACES_CHUNKS`] is not waited for.
+    fn wait_for_room(&self, held: &Held, call: u64, until: Option<Instant>) {
+        if !self.paced {
+            return;
+        }
+        let mut calls = lock(&self.calls);
+        while !held.closed.load(Ordering::SeqCst) && calls.get(&call).is_some_and(|state| !state.has_room()) {
+            let left = until.map_or(Duration::from_secs(60), |until| {
+                until.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return;
+            }
+            calls = self
+                .room
+                .wait_timeout(calls, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -761,6 +842,7 @@ impl Served {
             .iter_mut()
             .filter(|(number, state)| state.session == session && **number <= call)
         {
+            state.canceled = true;
             match state.seq {
                 Some(seq) => running = running.max(Some(seq)),
                 // stopped as it is sent; a stop is not taken back by a later ask
@@ -768,6 +850,7 @@ impl Served {
             }
         }
         drop(calls);
+        self.room.notify_all();
         if let Some(seq) = running {
             if let Some(held) = lock(&self.sessions).get(&session) {
                 held.session.stop_call(seq, ask);
@@ -780,7 +863,12 @@ impl Served {
         let Some(held) = lock(&self.sessions).remove(&session) else {
             return;
         };
-        held.closed.store(true, Ordering::SeqCst);
+        {
+            // under the calls' lock, so a thread about to wait for room sees it or is woken
+            let _calls = lock(&self.calls);
+            held.closed.store(true, Ordering::SeqCst);
+        }
+        self.room.notify_all();
         held.session.stop();
         lock(&held.calls).take();
     }
@@ -806,6 +894,7 @@ impl Served {
             // as admission reads it: less the mapped weights of loaded models
             memory: self.engine.host_memory(),
             devices: self.devices(),
+            held: self.held.clone(),
         }
     }
 
@@ -839,6 +928,7 @@ fn body_kind(body: &Body) -> &'static str {
         Body::Opened => "opened",
         Body::Call { .. } => "call",
         Body::Chunk(_) => "chunk",
+        Body::Taken { .. } => "taken",
         Body::Done(_) => "done",
         Body::Failed(_) => "failed",
         Body::Cancel { .. } => "cancel",

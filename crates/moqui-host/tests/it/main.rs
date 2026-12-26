@@ -114,6 +114,7 @@ mod landing;
 mod listener_control;
 mod llm;
 mod load_feed;
+mod local_helper_container;
 mod lock_then_insert;
 #[cfg(all(feature = "devtools", feature = "tui"))]
 mod lsp;
@@ -184,6 +185,7 @@ mod tool_components;
 mod tools_screens;
 mod tools_services;
 mod tui_remote;
+mod tui_watch;
 mod types;
 mod user_status;
 mod vector_field;

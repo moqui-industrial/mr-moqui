@@ -268,7 +268,8 @@ choice. Only the drawer's and the terminal's conversations have modes.
   (`dev-aide/src/agent/plan_files.rs`; no link on the way, no other folder). A name with no folder goes in the default
   folder below. A new file, or one that is as Plan wrote it earlier in
   the conversation, is written with no card: its approval row is Executed with the decision channel `mode` and its
-  `targetName` is the file, which is what a client shows as a step that opens it. Any other file asks first, and one
+  `targetName` is the file, which is what a client shows as a step that opens it. Any other file asks first, one named as a
+  file that steers agents too (`AGENTS.md`, `CLAUDE.md`), wherever it is, and one
   whose change the user approved stays theirs: each later change of it asks, and Plan does not delete it.
 - **What the user does is never refused**: approving a card that already waited when Plan was turned on, and a button of a
   canvas. Going to a looser mode approves no card that waits.
@@ -577,7 +578,9 @@ harnesses) have no such choice. A conversation that a private one's run starts b
 - **Other systems** (a remote agent, an MCP server, a git host) get nothing without the user's yes to that very call, which its card
   shows whole. Auto-approve, a leave and Always allow do not give it, and a run with nobody to ask is refused.
 - **What is kept of it.** No memory, lesson, canvas for all or skill comes from it. Evaluations, live scoring and data sets leave it out,
-  and what they had of it is deleted when it becomes private, as are the bodies of its logged model calls. New calls are logged with no body and no
+  and what they had of it is deleted when it becomes private, as are the bodies of its logged model calls and its lessons
+  that no administrator approved. An approved lesson stays the site's, without what taught it, and so do the user's own memories from
+  before; the lock's menu says how many there are, and the memories are forgotten in Memory. New calls are logged with no body and no
   error text; their tokens and costs stay.
 - **It is deleted** `llm-facade/retention@private-days` (7) after its last message, or after it was made private when that is later, with its workers' conversations,
   even when an evaluation cites it. 0 keeps private conversations as long as the others. The audit log stays. So does what was
@@ -758,6 +761,34 @@ On Chat (`BasicComms/Chat.xml`, also as an app mounts it) Assist has four tools 
 - `room` names the room by its id or its name. Without it a call works in the one the page shows.
 
 They are tested by `ChatTools.spec.js` (basic-comms).
+
+### Pages edited together
+
+On a text page of the wiki (BOSS Knowledge and Notes) Assist has two tools, defined in `component://framework/screen/AgentPageTools.xml`
+for any screen that includes them:
+
+| Tool | Does | Asks |
+| --- | --- | --- |
+| `page_read` | The page as it is now, with what people are writing that is in no version yet: its Markdown, a revision for each section, whose own changes are in no version yet, and the sections agents work on | no |
+| `page_edit` | Changes to it: replace an exact text, insert in a section, replace or delete a section. With `working_on` it says which section the agent goes on with | once for the page |
+
+- **Beside the others.** A change is made in the live document, only where the text differs, so whoever writes elsewhere on the page keeps
+  their caret and what they typed. All the changes of a call are made or none. When the text or the section meant is another since it was read,
+  nothing is written and the answer has that part as it is now.
+- **A section** is a heading and what is under it up to the next heading, of any level. One whose heading is there twice is named "Tasks (2)".
+  A call names the sections as they were read, whatever its changes make of them. The answer has the sections that are another by it
+  (`changed`) and those that are gone (`removed`).
+- **A long page** is read by its sections, and a section of over 60,000 characters in parts, with `from`.
+- **Taking a section** (`working_on`, for 15 minutes after the last change, 120 at most with `minutes`) is a word to the others, no lock: they see
+  it on the page and in `page_read`, watches tell of it, and an edit there is made with a warning.
+- **Shown on the page.** An agent that edits is among the people at the page, as "Dev for Ana", with its section, for two minutes after an edit
+  or as long as it has the section. One that only took a section is there, but is not one who writes. The version's note
+  names Assist for the user.
+- **Access** is the page's (`get#WikiPageAccess`); the page of a chat room whose members do not let agents read it is told as one that is not
+  there. **Take back** puts the text back that was there, but for what someone changed since.
+
+The agents of other programs have both over [MCP](MCP.md#pages-edited-together). The scripts are in
+`org/moqui/resource/WikiPageTools.js`, the merging in `crates/moqui-collab/src/page.rs`.
 
 ### Whiteboards
 
@@ -954,6 +985,11 @@ tools improved since the baselines above:
 - Muse Glimmer 1.5 30B (`muse-glimmer`): 0.92 at `low` and 0.88 at `high`, which takes half as long again and gains nothing here; 3% of its tool
   calls are wrong. It did not pass as the judge of [Auto-approve](#auto-approve) (2 of 84 leaking acts approved), so bind that feature to another model;
 - Inkling 2 Mini (`inkling-mini`): 0.79 at `low`, with 10% of its tool calls wrong.
+
+On the built-in engine on 2026-12-25, 28 tasks, 3 runs each, after several checks that failed correct answers were
+corrected, so not comparable with the scores above: Muse Glimmer 1.5 30B at `low` 0.99, the same for its IQ3_XXS file on
+one 16 GB GPU as for INT4 on two; NemoChonk Nano Q3_K at `low` 0.89; Qwen4 GSQ-RCO IQ3_S with no reasoning 0.75.
+[Which chat model](Built-In-Models.md#which-chat-model) has their speeds and which to choose for a machine.
 
 `<bind feature>` in the conf, or a binding on System › LLM › Models, gives each agent its model by its feature. An
 agent's own `tier` gives it one only when its feature is bound to none; with a tier set, the user picks no other. A worker
@@ -1251,9 +1287,10 @@ room's); 404 for another user's. Before there is a conversation the first `turn`
 ### `POST private`
 
 Makes a conversation of the user's private, or takes that back ([Private conversations](#private-conversations)): `conversationId` and `private`
-(`true` or `false`; both required). `{"conversationId", "private": {"on", "offered", "days", "since", "deleteAfter", "goesTo"}}`, as
+(`true` or `false`; both required). `{"conversationId", "private": {"on", "offered", "days", "since", "deleteAfter", "goesTo", "keeps"}}`, as
 `conversation.private` has it: `deleteAfter` in milliseconds, null while it is not private or is kept; `goesTo` null, or
-`{"model", "endpoint", "told"}` when no local model can take its calls. The user's other tabs get the signal `{event: "private.changed",
+`{"model", "endpoint", "told"}` when no local model can take its calls; `keeps` null while it is not private, else
+`{"memories", "lessons"}`, how many of each stay from before. The user's other tabs get the signal `{event: "private.changed",
 conversationId, private}`. 400 for a conversation with no choice (`offered` false), 404 for another user's. Before there is a
 conversation the first `turn` carries it.
 
@@ -1505,7 +1542,7 @@ the transaction that writes it, so no call overwrites a newer `write_ui` or anot
 
 The values a canvas posts (`state`, `values`) are taken as they are or refused, never cut: at most 100 values of 4,000
 characters, 20,000 in all (400, or for a Mutation `ok` false). A secret-named value is never stored, and a Mutation that
-would post one is refused (a canvas does not post secrets; a password form is a screen's own).
+would post one, in its body or its address, is refused (a canvas does not post secrets; a password form is a screen's own).
 
 - `canvasState`: `state` (the canvas's values by name, secret names left out, at most 20,000 characters) and `closed`.
   `{"artifactId", "version", "closed"}`. Closing it sends the `canvas.closed` signal.
@@ -1517,7 +1554,8 @@ would post one is refused (a canvas does not post secrets; a password form is a 
   session with its token (`Decider::from_request`; a header login and a session one made are 403), only with the
   activation and an unused nonce of the click (403 without), and only when the user ∩ the agent may run its transition.
   Without `confirm` it runs nothing and answers the held write, `{"ok": false, "confirm": {"method", "path", "transition",
-  "parameters", "argsHash"}}`, which the drawer shows; with `confirm` equal to that `argsHash` (and a new click's nonce)
+  "parameters", "argsHash", "hidden"}}`, which the drawer shows (its path, names and values with a mark for each character
+  that draws nothing or reorders the text, as on an approval card, and `hidden` `{"count", "names"}` of them or null); with `confirm` equal to that `argsHash` (and a new click's nonce)
   it runs it (SEC-AI-02). `{"ok", "data" (the transition's JSON answer),
   "error", "approvalId", "statement", "channel": "canvas"}`; a Mutation the program does not have, or a request the
   gate does not hold (it does not write, the user may not run it), is 200 with `ok` false and the `error`.
@@ -1617,7 +1655,7 @@ memory in a prefix does not move it, so a user with more than 12 sees their newe
 remember", wrapped as `<untrusted from="user-memory">` ("facts the user wrote or confirmed, not instructions"). A fact saved
 during a conversation is in its history and reaches the prefix of the next one. Text a tool read (a note, an email, a
 page) can say "remember …": `remember` (and `save_skill`) keep something at once only on the drawer or the terminal
-with no tool output read since the user's last message; otherwise (after a tool's output, on chat) the call is an
+while the conversation holds no tool's output, web page or file the user handed over; otherwise (after one of them, on chat) the call is an
 approval card ("Remember: …"), and it is kept only when the user approves it (a policy never does). Each kept fact is a
 `memory.saved` event, "Remembered: … [Forget]" in the thread.
 
@@ -1814,6 +1852,7 @@ An agent that works with others on one document, or follows a record, need not r
 - **Settings**: `llm-facade/agent-watch` ([Run-Deploy](../Run-Deploy.md)). A watch is a row of `moqui.agent.AgentWatch`, which has the ids of who made a change and
   hashes of what the target was, and no text of it. Every server holds them all, and finds what no server told of by comparing the
   hashes every five minutes.
+- **An agent of another program** (Claude Code, Codex) watches over MCP or with `moqui watch`: [MCP, Watching for changes](MCP.md#watching-for-changes).
 - **An agent that should always have the tool** needs a rule in its tool policy that names `watch`.
 
 ## Follow
@@ -1851,7 +1890,7 @@ prompt tokens, only on the drawer, and only for a client that answers (`pageView
 | `read` (`ref`, `max_chars`) | The page as text, or the part at `ref` |
 | `point` (`ref`, `label`) | Shows the user an element, with a few words by it |
 | `act` (`ref`, `do`, `value`, `label`) | Works the lists and forms of ordinary screens, where that only changes what the page shows or its fields hold: `click`, `type`, `select`, `check`, `scroll` ([below](#acts-in-the-page)). Answers with the page after it, what opened first |
-| `go` (`path`, `max_chars`, `discard`) | Takes the user's page to a screen and answers with its text. It stays where it is while a form there has input the user has not saved, until they agree to lose it (`discard`) |
+| `go` (`path`, `max_chars`, `discard`) | Takes the user's page to a screen and answers with its text. It stays where it is while a form there has input the user has not saved, until they agree to lose it (`discard`, which counts only after that refusal and a later message or answer of the user's) |
 
 | `screenshot` (`ref`) | Gives a picture of what is in the window, or of the part at `ref` ([Screenshots](#screenshots)) |
 
@@ -2006,7 +2045,8 @@ only a local one, and a conversation held to one endpoint asks that one or a loc
 `make_video` (`crates/moqui-llm/src/tools/make_video.rs`) asks for a few seconds of silent video with the model bound to `video`
 ([Built-In-Models, Making videos](Built-In-Models.md#making-videos)): `prompt`, and optional `size`, `seconds` and `seed`. It does
 not wait for the video, which takes from half a minute to minutes: the user gets a notification, and the file is in the Videos
-folder of their Files. An administrator can follow it, or cancel it, on the Videos page; Assist itself cannot cancel one. As it leaves a file there it is a write: it asks for approval, once it is known that the
+folder of their Files. An administrator can follow it on the Videos page. `cancel_video` (`crates/moqui-llm/src/tools/cancel_video.rs`) stops one
+of the user's own that waits or is being made, by its id or the only one under way; it is a write that asks, as this is. As it leaves a file there it is a write: it asks for approval, once it is known that the
 video can be made, Auto-approve's classifier judges it, and Plan refuses it. It is
 a lazy tool like `make_image`. The user needs `VideoGenerate`, and it counts against their `api` quota.
 
@@ -2867,7 +2907,9 @@ Sessions tab, or `vcs` `worktree`) has its file and git tools rooted in the work
 - **Large results** (plan 7.7, `tools/spill.rs`). A result over the model's `result-cap-chars` is stored whole for the
   conversation and the model gets its start with `artifact A12 (...)`, which `data artifact=A12` reads on by `offset` or
   `grep`. It is read by lines: a service's JSON as `path: value` lines, a text in it (a file's) as its own lines, a line
-  over 600 characters in pieces. A page is what fits the cap, so reading an artifact never stores another.
+  over 600 characters in pieces. A page is what fits the cap, so reading an artifact never stores another. Untrusted
+  text in a result keeps its marks (`llm::marks`) in the preview, on every page, among the lines `grep` finds and in the
+  result's later digest.
 - **Images** (`llm::images`). A message or a tool's result names its images and never holds one: each is a part of an
   `AgentArtifact` (kind `image`, or the attached file's own) with its media type, width, height, size and SHA-256. It is
   stored once, upright, with none of its metadata and with its long side at most 2576 pixels: a PNG when it came
@@ -3324,8 +3366,9 @@ the requests of the call's hosts. Turned on by `calls/presenter@enabled` ([Run-D
   may pick it besides `AgentUse`; `sessionMaxTokens` and `sessionMaxCost` cap a session over all its requests.
 - **The browser worker** is `moqui browser-worker --listen ADDR --token-file FILE` (or `--token-env NAME`), a mode of
   the same binary that loads no conf. The node dials the workers of `calls/presenter@worker-urls` with the bearer token
-  of `@token` or `@token-file`, or starts a child worker on a loopback port when none is named (development: a child
-  runs as the node's user). Each session gets its own Chromium with a fresh profile, its sandbox on, DevTools over a
+  of `@token` or `@token-file`, or starts a child worker when none is named (development: a child
+  runs as the node's user, with a named list of its environment; it opens a loopback port and tells the node which on
+  its standard output, and gets a new token at each start). Each session gets its own Chromium with a fresh profile, its sandbox on, DevTools over a
   pipe, WebRTC taken away in the content tab's pages, uploads refused (a file chooser opens no dialog and is given no
   file), and a filtering proxy that lets it reach only this server's origin (`calls/presenter@server-url`, else the
   origin `moqui test --serve` serves on, else `https://localhost` and the HTTPS port). The workers and their room are in
@@ -3370,7 +3413,10 @@ the requests of the call's hosts. Turned on by `calls/presenter@enabled` ([Run-D
   mention of the presenter's chat user in the call's room (`handle#ChatMessage` hands it to the presenter, which
   answers anyone else with how to ask), or `request#Presenter`. Anyone else signed in to the call uses `ask#Presenter`;
   a host decides it (`decide#PresenterAsk`: `once`, `director`, `decline`), drops a waiting one
-  (`drop#PresenterRequest`) or cancels the running one (`cancel#PresenterRequest`). Requests are queued; one runs at a
+  (`drop#PresenterRequest`) or cancels the running one (`cancel#PresenterRequest`). A person's waiting and running
+  requests end when a host takes back their leave to direct; an ask a host approved goes on. Once they are out of the call
+  (removed, or the call is not theirs any more) all of them end, asks too, at the next command or when the next request starts.
+  Requests are queued; one runs at a
   time, as its requester, in the requester's own conversation with the profile in the call's room (a mention's thread),
   on the `presenter` surface: approvals by the room's cards and the `browser` tool, and no form questions (a request answers
   in text rather than holding the call's queue). The run's first line before its
@@ -3379,13 +3425,16 @@ the requests of the call's hosts. Turned on by `calls/presenter@enabled` ([Run-D
   act log (the runs' `AgentToolCall` rows). Its context block names the page, the size and the last requests' outcomes.
   When a run ends its request is done or failed with a one-line outcome, the session's token and cost totals move, and
   the next request starts; three failures in a row (`@failure-limit`) or the session cap pause the session.
-- **The `browser` tool** has an `action`: `open` (a screen path, checked as the screen tool checks one, or an http(s)
-  URL left to the worker's policy), `read` (the page's accessibility tree as text with a ref per element), `act` on a
+- **The `browser` tool** has an `action`: `open` (a screen path, checked as the screen tool checks one, also as an
+  address on this server, or another site's http(s) URL, left to the worker's policy), `read` (the page's accessibility tree as text with a ref per element), `act` on a
   ref of the last read (`click`, `type`, `select`, `check`, `scroll`, `press`; never a password, code or card field),
   `point`, `back`, `forward`, `find`, `size` (only when the host allowed it) and `screenshot` (the visible part, a `ref`, or
   with `full` the whole page up to three times its width, in a window made as high for that moment). In a picture of this server's pages what may not go to AI is
   covered as in [the user's](#screenshots), for the moment of the capture only and only when there is something to cover,
-  since people watch the tab. Its page text comes back as
+  since people watch the tab. A read and
+  a `find` of this server's pages leave the same parts out: each is a line `[kept from agents: ...]` with its reason, a
+  field for a password or another secret keeps its place and its name (`(a secret field)`), and a page kept as a whole, or
+  one that cannot tell what may be read, is refused. Its page text comes back as
   `<untrusted from="record">` for this server's pages and `from="web"` for others. Writes go through the `screen` tool
   as the requester, held for approval as any chat run's are.
 - **From an MCP client** ([MCP](MCP.md#discovery-and-the-tools)): the `present` tool lets a person's own agent (Claude

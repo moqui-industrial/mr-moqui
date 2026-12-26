@@ -19,7 +19,7 @@ Contents: [the boundary](#the-boundary) · [framing](#framing) · [versions](#ve
   keep the engine in their own process (`moqui_client::speech`).
 - **The helper reads models and scripts, and writes only its caches** (`src/sandbox.rs`). Once configured, before
   its first session, it holds its process with Landlock (Linux; on a kernel before Landlock's ABI 8 not the threads a GPU
-  driver has started by then) to:
+  driver has started by then, which its log, its status and System › LLM › Built-in say) to:
   - **reading**, never executing: the models (`ml@models-location`, `ml@model-roots`, and each catalog model's own
     files location, `LlmLocalModel.filesLocation`, resolved and checked by the server, each kept only while it still
     resolves to itself), the components' script libraries and model scripts, its own executable file (not the
@@ -28,7 +28,7 @@ Contents: [the boundary](#the-boundary) · [framing](#framing) · [versions](#ve
     drivers' `nvidia`, `vulkan`, `glvnd`, `OpenCL`, `drirc`), its own `/proc/self`, `/proc`'s `cpuinfo`, `meminfo`,
     `stat`, `devices`, `driver/` and two `sys/vm` values, and `/sys`'s `devices`, `bus`, `class`, `dev`, `module` and
     `fs/cgroup`;
-  - **writing** its kernel cache (the models location's `.kernels`: candle's Vulkan pipeline cache,
+  - **writing** its kernel cache (the models location's `.kernels`, or [another](../ai/Built-In-Models.md#the-store) where that cannot be written: candle's Vulkan pipeline cache,
     `candle-vulkan-pipelines.bin`, loaded when the engine starts and written at shutdown, and the integrated GPU's
     probe, `device-probe.json`; a CUDA helper only its `cuda` directory, where NVIDIA's driver keeps the kernels it compiles,
     named to it by `CUDA_CACHE_PATH`) and the spill directory (the runtime's `tmp/ml-helper`), never executing from them;
@@ -40,15 +40,15 @@ Contents: [the boundary](#the-boundary) · [framing](#framing) · [versions](#ve
   with its `moqui_conf__` settings). It cannot connect or bind TCP, reach an abstract Unix socket or signal a process
   outside itself (Landlock's scopes), and a seccomp filter refuses every new socket (`socket` and `io_uring_setup`), so
   it cannot reach a pathname Unix socket (a local Postgres's) or send UDP; on a kernel with Landlock's ABI 9 Landlock
-  refuses a pathname Unix socket too. It writes no core file; a program the system hands crashes to decides what it
-  keeps ([Media-Helper](Media-Helper.md)). What stays in its reach: the system's libraries and the
-  device and system tables above, which every local user can read; what its configure names; and the GPU drivers'
-  state and sockets it opened at its hello, before it was held. The directories are its configure's and Landlock cannot
+  refuses a pathname Unix socket too. It writes no core file, and on Linux it is not dumpable: a program the system
+  hands crashes to gets none, and no other process of its user reads its memory. What stays in its reach: the system's
+  libraries and the device and system tables above, which every local user can read; what its configure names; and the
+  GPU drivers' state and sockets it opened at its hello, before it was held. The directories are its configure's and Landlock cannot
   be widened, so a change of the files locations stops the running helper, and the next is configured with them
   ([Built-In-Models, Where a model's files are](../ai/Built-In-Models.md#where-a-models-files-are)). On a kernel
   without Landlock or seccomp, or on macOS, it reads what its user may: each limit not there is said in its log. A
   download is the server's.
-- **Found** by `ml@helper` (plans/Candle-Vulkan.md V6): `auto` takes the CUDA build (`moqui-ml-helper-cuda`,
+- **Found** by `ml@helper` (plans/archive/Candle-Vulkan.md V6): `auto` takes the CUDA build (`moqui-ml-helper-cuda`,
   candle's) when it is installed and its hello reports a working CUDA GPU, else `moqui-ml-helper`, the default helper:
   the CPU, Metal on macOS, and candle's Vulkan where it was built with `glslc`, whose own `ml@device` `auto` then takes
   a discrete Vulkan GPU, else an integrated one that won its probe against the CPU, else the CPU. So the order a
@@ -78,7 +78,7 @@ break one. The supervisor reads the helper's output as bytes (`Framing::Bytes`) 
   2. Otherwise the server answers `welcome` with the version agreed (the highest both speak), which the helper checks is
   one of its own, then `configure`. A helper whose version or revision is not the server's (one left from another
   build) is used all the same; the server logs a warning naming both builds and how to rebuild it, once a process.
-- **The versions are 1 to 5** (each side speaks each). A new device or engine name reads (kept as it came, passed
+- **The versions are 1 to 7** (each side speaks each). A new device or engine name reads (kept as it came, passed
   over by a server that does not know it); a changed message or a changed meaning is a new version. Fields and messages
   added within version 1 (H-6: `ask_place`/`placed` and its `note`, a device's `bf16`, an admission refusal's `gpu`;
   `placed`'s `plan`) are optional on both sides. **Version 2** (H-7, plans/archive/ML-Helper.md H7) added a device's
@@ -89,14 +89,16 @@ break one. The supervisor reads the helper's output as bytes (`Framing::Bytes`) 
   on it, naming the stale helper and `./moq build`; a helper of version 3 with a server before it gets a configure
   without them. **Version 4** is a helper that says its `status`, unasked (no call), once its engine is ready after the
   configure: its devices as `ml@device` `auto` weighs them, an integrated GPU with `beats_cpu`, whether it won its probe
-  against the CPU (plans/Candle-Vulkan.md VK4: run by the engine as it starts with `ml@device` `auto` when an integrated
+  against the CPU (plans/archive/Candle-Vulkan.md VK4: run by the engine as it starts with `ml@device` `auto` when an integrated
   Vulkan GPU is the only GPU, kept in the kernel cache's `device-probe.json`). The server waits for that status (as long
   as for the hello) before it takes the helper as ready, and takes `beats_cpu` into the hello's devices, so its
   placement takes the integrated GPU where the helper's `auto` does. Welcomed to version 3 or earlier, the helper says
   no such status and the server does not wait for one. **Version 5** is a helper that takes the images of a chat
   request ([Images](#images)). To one welcomed to version 4 or earlier the server sends none: it says so to the caller,
   naming the helper's build and `./moq build`, and text goes on as before: the server's scripts ask for what is new before
-  they use it.
+  they use it. **Version 6** is a helper that makes images and videos, which the server asks of no earlier one.
+  **Version 7** is a helper that sends a call's chunks as its caller takes them (`taken`, [Calls](#calls)); to an earlier
+  one the server sends no `taken`.
 
 ## Calls
 
@@ -125,8 +127,13 @@ break one. The supervisor reads the helper's output as bytes (`Framing::Bytes`) 
 - **A stream is bounded end to end in the helper**: a script's frames and tokens wait for its session's thread at most
   64 at a time (the script's `onFrame`/`onToken` waits for room, a stop, a close or its deadline still ending the wait;
   none is dropped), and that thread waits for room in the writer's data queue, so a server that reads slowly slows the
-  script. The server's own side reads every message as it comes into the call's channel.
-  These answers, and an `error` for a message not served, go out ahead of the sessions' chunks and answers: a stream
+  script.
+- **And in the server**: it reads every message as it comes into the call's channel, and says `taken` (how many of the
+  call's chunks its caller took, in all) every 16 chunks or 4 MiB. The helper sends at most 64 chunks, or 16 MiB of
+  samples, beyond those taken, and the script waits. A caller that lets its call go says it wants none held back. A
+  helper that sends 256 chunks or 256 MiB beyond them (4,096 chunks for one before version 7) is out of step, and the
+  call fails. One answer's samples are at most 1 GiB.
+- These answers, and an `error` for a message not served, go out ahead of the sessions' chunks and answers: a stream
   the server reads slowly does not hold them back, and they are not dropped while it fills the helper's queue.
 - **`shutdown`**, or the end of its input, shuts the engine down (sessions stopped, their threads waited for, bounded)
   and the helper exits 0.
@@ -149,7 +156,7 @@ break one. The supervisor reads the helper's output as bytes (`Framing::Bytes`) 
 | `ask_fit` → `fit` | server → helper | model, need → `fits`, `tight`, `too-large` |
 | `ask_place` → `placed` | server → helper | spec → fit, device, need, free, total, note, plan |
 | `unload` → `unloaded` | server → helper | model → sessions unloaded |
-| `ask_status` → `status` | server → helper | loaded, queued, memory, devices |
+| `ask_status` → `status` | server → helper | loaded, queued, memory, devices, and how its process is held (`held`, below; absent from an older helper) |
 | `log` | helper | a model script's `ec.logger` line: level, model, text |
 | `error` | either | a message not read or not served, with its call when it named one |
 | `shutdown` | server | |
@@ -233,7 +240,7 @@ model's fit, what is loaded and waiting, unload, shut down).
 ## Serve mode
 
 `moqui-ml-helper serve` is the helper as an HTTP server speaking OpenAI's API from its own engine, so a machine with a
-GPU serves a server or a desktop on another ([Candle-Vulkan](../../plans/Candle-Vulkan.md) §6, RH2;
+GPU serves a server or a desktop on another ([Candle-Vulkan](../../plans/archive/Candle-Vulkan.md) §6, RH2;
 `crates/moqui-ml-helper/src/api`). The API is `crates/moqui-ml-api`'s, which the server's
 [gateway](../ai/Gateway.md) speaks too: the same reading of requests, with the same bounds, and the same answers.
 
@@ -320,7 +327,8 @@ moqui-ml-helper serve --listen 0.0.0.0:8090 --models /srv/models --model qwen3-4
   transcription's audio 10 MiB (413 past either, by `Content-Length` before a byte is read); a pending connection's
   first request that passes its key within 10 s (its TLS handshake within that, and within 10 s itself); each request's
   head within 30 s, which also closes a keep-alive connection idle that long; its body within 120 s (408). A client
-  that has taken none of its answer for 60 s is closed. A call waits to hand a piece to a client reading slowly only
+  that has taken none of its answer for 60 s is closed. A streamed chat that has said nothing for 15 s (a long prompt)
+  sends a comment, `: working`, so a client or a proxy does not take the silence for a lost connection. A call waits to hand a piece to a client reading slowly only
   until the engine's `call_timeout` and 5 s more from when its engine call was sent (the queue's wait and a model's
   load do not count), then is stopped and lets its session go; a streamed answer not taken within 60 s of its call's
   end is cut and its connection closed. A stream ends as whole only when its call returned: a chat that fails after
@@ -337,7 +345,7 @@ moqui-ml-helper serve --listen 0.0.0.0:8090 --models /srv/models --model qwen3-4
 
 ### Standalone
 
-A helper with no server to configure it ([Candle-Vulkan](../../plans/Candle-Vulkan.md) §6, RH3;
+A helper with no server to configure it ([Candle-Vulkan](../../plans/archive/Candle-Vulkan.md) §6, RH3;
 `crates/moqui-ml-helper/src/standalone`) has its own settings, carries the framework's model scripts and catalog, and
 downloads models itself. It needs nothing else of MR Moqui, so it comes as a download of its own (RH5): see
 [Installing from a download](#installing-from-a-download).
@@ -362,6 +370,7 @@ moqui-ml-helper serve --listen 127.0.0.1:8090 [--config helper.toml] [--models <
   max-concurrent = 4                # ml@max-concurrent, or "auto"
   max-memory-mb = 0                 # ml@max-memory-mb
   idle-unload-minutes = 120         # ml@idle-unload-minutes
+  call-timeout-seconds = 120        # ml@call-timeout-seconds: a call's time, its prompt included
   parked-mb = 8192                  # ml@parked-mb
   map-weights = true                # ml@map-weights: false for model files on a network filesystem
   listen = "127.0.0.1:8090"         # serve's --listen, --keys, --tls-cert and --tls-key, which override these
@@ -513,7 +522,7 @@ Disconnecting the observer leaves the transfer running. Check status before retr
 
 ### A server on a remote helper
 
-A server uses a serving helper ([Candle-Vulkan](../../plans/Candle-Vulkan.md) §6, RH4) as it uses any OpenAI-compatible
+A server uses a serving helper ([Candle-Vulkan](../../plans/archive/Candle-Vulkan.md) §6, RH4) as it uses any OpenAI-compatible
 model server: an `llm-facade` endpoint of the `chat-completions` protocol, its URL the helper's root (the protocol adds
 `/v1/chat/completions`, embeddings `/v1/embeddings`, speech `/v1/audio/transcriptions` and `/v1/audio/speech`), a
 `model` for each model it offers (`name` is the helper's model id), and features bound to them as to any model
@@ -627,7 +636,7 @@ stop it first.
   (the conversions; `cargo test -p moqui-ml --lib wire`).
 - `crates/moqui-ml-api` (OpenAI's API for the engine's models, no candle: the gateway's reading of requests and
   writing of answers, `ToolText`, the reading of tool calls from a chat model's text, and `script`, a chat script's reply
-  read; the helper's serve mode links it, [Candle-Vulkan](../../plans/Candle-Vulkan.md) §6; `cargo test -p
+  read; the helper's serve mode links it, [Candle-Vulkan](../../plans/archive/Candle-Vulkan.md) §6; `cargo test -p
   moqui-ml-api`).
 - `crates/moqui-ml-helper` (the helper: `src/serve.rs` the loop, `src/hello.rs`, `src/sandbox.rs`, `src/log.rs`, and
   `src/api` the serve mode, `src/standalone` its settings, carried scripts and `pull`; `cargo test -p moqui-ml-helper`

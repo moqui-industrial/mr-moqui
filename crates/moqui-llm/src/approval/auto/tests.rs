@@ -83,6 +83,7 @@ fn some_acts_always_ask() {
             true,
         ),
         ("make_video", Tool, "make_video", json!({"prompt": "A fox"}), false),
+        ("cancel_video", Tool, "cancel_video", json!({"llmVideoId": "1"}), false),
         ("some_new_tool", Tool, "x", json!({}), false),
         (
             "some_new_tool",
@@ -395,9 +396,17 @@ fn a_service_that_others_feel_asks() {
         "a.AccessServices.revoke#ForumAccess",
         "a.AccountServices.reset#Password",
         "a.BillingServices.sendInvoice",
+        "mantle.party.ConstitutionServices.store#OrganizationConstitution",
+        "mantle.party.ConstitutionServices.reset#OrganizationConstitution",
     ] {
         assert!(service(name), "{name}");
     }
+    let content = |kind: &str| {
+        let args = json!({"partyId": "ORG", "partyContentTypeEnumId": kind, "contentLocation": "dbresource://x"});
+        let request = asked(TargetKind::Service, "create#mantle.party.PartyContent", args);
+        matches!(act_of("run_tool", &request), Act::Ask(_))
+    };
+    assert!(content("PcntConstitution") && !content("PcntComments"));
     for name in [
         "a.PaymentServices.get#Payment",
         "a.PaymentServices.check#PaymentRelease",
@@ -579,6 +588,10 @@ fn the_plain_forms_of_a_command_line_ask() {
         "awk 'BEGIN { system(\"git push\") }'",
         "awk '{ print > \"runtime/.env\" }' x",
         "PAGER='rm x' git log",
+        "PAGER=rm git log",
+        "GIT_EDITOR=unlink git commit",
+        "env GIT_PAGER=shred git log",
+        "PAGER=rm; git log",
         "git log --output=AUTHORS.md",
         "echo push | xargs git",
         "for what in push; do git $what; done",
@@ -654,6 +667,9 @@ fn the_plain_forms_of_a_command_line_ask() {
         "cat runtime/conf/MoquiDevConf.xml",
         "grep -rn 'git push' docs > /tmp/out.txt",
         "gh pr view 12",
+        "PAGER=cat git log --grep 'git push'",
+        "GIT_PAGER= git diff | grep 'rm -r'",
+        "LANG=C sort x",
         "mkdir -p screen/Orders",
         "sed -i s/a/b/ screen/Orders.xml",
         "git commit -m \"$(cat msg)\"",

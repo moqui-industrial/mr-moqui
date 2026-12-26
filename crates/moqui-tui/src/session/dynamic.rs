@@ -19,7 +19,7 @@
 //! screen's. It goes into the screen's node, and is kept by the container's id, so a reload of the screen (a page, a
 //! sort, a save) shows the old body until the new one comes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::{shell, Overlay, Session, Timer, SEARCH_MILLIS};
@@ -44,7 +44,30 @@ impl Session {
         );
     }
 
+    /// F5 in a dialog with a body of its own reads that again too, when it is another by now.
+    pub(super) fn reload_changed_bodies(&mut self) {
+        for id in self.watch_changed_dialogs() {
+            self.reread_body(&id);
+        }
+    }
+
+    /// Where the body of a dialog or a container is read, one of the screen's or of the shell's.
+    pub(super) fn body_url(&self, id: &str) -> Option<String> {
+        let dynamic = self.index.dynamic.get(id).map(|info| &info.url);
+        let extra = || self.extras.iter().find(|extra| extra.id == id).map(|extra| &extra.url);
+        dynamic.or_else(extra).filter(|url| !url.is_empty()).cloned()
+    }
+
+    /// Read the body of an open dialog or a container again, with the focus where it is.
+    pub(super) fn reread_body(&mut self, id: &str) {
+        if let Some(url) = self.body_url(id) {
+            self.rereading.insert(id.to_string());
+            self.request_fragment(id, &url);
+        }
+    }
+
     pub(super) fn fragment_reply(&mut self, id: &str, result: Result<ScreenModel, LinkError>) {
+        let again = self.rereading.remove(id);
         let mut nodes = match result {
             Ok(model) => model.c,
             Err(err) => vec![Node::Error {
@@ -53,6 +76,24 @@ impl Session {
             }],
         };
         crate::model::prefix_ids(&mut nodes, &format!("{id}/"));
+        if self.loses_typed(id, &nodes) {
+            // the text stays where it is, to be saved, copied or left; what the server says instead is said
+            let mut said = Vec::new();
+            crate::model::walk(&nodes, &mut |node| {
+                if let Node::Error { text, .. } = node {
+                    said.push(text.clone());
+                }
+            });
+            if said.is_empty() {
+                said.push("What you typed has no place in this part now: it is shown as it was.".to_string());
+            }
+            self.set_message(super::distinct_join(&said), true);
+            if !again && self.dialogs_open().last() == Some(&id) {
+                self.rebuild_focus();
+                self.focus_first_in_scope();
+            }
+            return;
+        }
         if self.extras.iter().any(|extra| extra.id == id) {
             let title = self
                 .extras
@@ -67,7 +108,9 @@ impl Session {
             self.reindex(true);
         }
         // The dialog it fills has the focus.
-        if self.dialogs_open().last() == Some(&id) {
+        if again {
+            self.rebuild_focus();
+        } else if self.dialogs_open().last() == Some(&id) {
             self.rebuild_focus();
             // a keep-open dialog's body starts the next entry on its first field
             if self.index.keep_open.contains_key(id) {
@@ -78,6 +121,33 @@ impl Session {
         }
         // A body's own containers, trees and components load as the screen's do.
         self.load_parts(false, Some(id));
+    }
+
+    /// Whether `nodes`, as the body `id`, would have no field any more for a text that is typed in one which is merged as it is
+    /// saved, in the body or in a dialog of it.
+    pub(super) fn loses_typed(&self, id: &str, nodes: &[Node]) -> bool {
+        let within = |key: &str, id: &str| key.strip_prefix(id).is_some_and(|rest| rest.starts_with('/'));
+        let is_merged = |key: &str| self.index.fields.get(key).is_some_and(crate::forms::is_merged);
+        let typed: Vec<&String> = self
+            .edits
+            .dirty_keys()
+            .filter(|key| within(key, id) && is_merged(key))
+            .collect();
+        if typed.is_empty() {
+            return false;
+        }
+        let mut ids = BTreeSet::new();
+        crate::model::walk(nodes, &mut |node| {
+            let has_place = matches!(
+                node,
+                Node::Field { .. } | Node::DynamicDialog { .. } | Node::DynamicContainer { .. }
+            );
+            if has_place {
+                ids.insert(node.id());
+            }
+        });
+        let has_place = |key: &&&String| ids.iter().any(|id| *id == key.as_str() || within(key, id));
+        !typed.iter().all(|key| has_place(&key))
     }
 
     /// The kept bodies go into their nodes of the levels on screen.
@@ -99,6 +169,7 @@ impl Session {
         let Some(info) = self.index.dynamic.get(id).cloned().filter(|info| info.dialog) else {
             return false;
         };
+        self.rereading.remove(id);
         self.request_fragment(id, &info.url);
         true
     }
@@ -119,6 +190,35 @@ impl Session {
     pub(super) fn typed_search(&mut self, field: &str) {
         let delay = Duration::from_millis(SEARCH_MILLIS);
         self.set_timer(Timer::Suggest(field.to_string()), Instant::now() + delay);
+    }
+
+    /// A drop-down that searches at the server took a value from elsewhere: ask for its label when it is none of the choices.
+    pub(super) fn search_label(&mut self, id: &str) {
+        let value = self.edits.get(id).to_string();
+        let search = matches!(
+            self.field_widget(id),
+            Some(Widget::DropDown {
+                server_search: true,
+                multiple: false,
+                ..
+            })
+        );
+        if !search || value.is_empty() || self.index.choices(id).iter().any(|choice| choice.value == value) {
+            return;
+        }
+        let values = |key: &str| self.edits.get(key).to_string();
+        let Some((url, mut parameters)) = self.index.option_query(id, &values) else {
+            return;
+        };
+        parameters.insert("term".to_string(), value);
+        parameters.insert("pageIndex".to_string(), "0".to_string());
+        // kept over a reload, whose choices are those of the record's own value
+        self.start_loads
+            .entry(id.to_string())
+            .or_insert_with(|| self.index.choices(id).to_vec());
+        self.together_keep(id);
+        self.lanes
+            .push(Purpose::Options(id.to_string()), LinkCall::Options { url, parameters });
     }
 
     /// The fewest characters a server-search drop-down needs before it asks for options: its `min-length`, else 1.
@@ -348,6 +448,8 @@ impl Session {
                     self.edits.set(field, crate::model::clean_text(&plain));
                 }
             }
+            // another chose what it depends on, and their text of it comes too
+            Some(Widget::TextLine { .. } | Widget::TextArea { .. }) if self.together_keeps(field) => {}
             Some(Widget::TextLine { .. }) if !plain.is_empty() => {
                 self.set_buffer(field, crate::model::clean_text(&plain));
             }

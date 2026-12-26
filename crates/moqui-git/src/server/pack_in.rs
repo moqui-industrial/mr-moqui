@@ -512,11 +512,14 @@ impl Quarantine<'_> {
                     .ok_or_else(|| Error::new(format!("pushed pack file {} has no name", file.display())))?;
                 let target = pack_dir.join(name);
                 if target.exists() {
+                    // it may have come moments ago, with a push that ended before it was forced
+                    crate::durable::file(&target)?;
                     continue;
                 }
-                std::fs::rename(file, &target)
-                    .map_err(|err| pack_error(&format!("cannot move {} into the repository", file.display()), err))?;
+                crate::durable::take(file, &target)?;
             }
+            // before a ref names what is in it
+            crate::durable::names(&pack_dir)?;
             return Ok(ids.len());
         }
         let referenced = std::mem::take(&mut *moqui_lib::sync::lock(&self.referenced));
@@ -641,6 +644,14 @@ impl GitStore for Quarantine<'_> {
             Some(found) => Ok(Some(found)),
             None => self.base.find(id),
         }
+    }
+
+    fn is_shallow(&self, id: &ObjectId) -> Result<bool, Error> {
+        self.base.is_shallow(id)
+    }
+
+    fn shallow_commits(&self) -> Result<Vec<ObjectId>, Error> {
+        self.base.shallow_commits()
     }
 
     fn object_size(&self, id: &ObjectId) -> Result<Option<u64>, Error> {

@@ -9,7 +9,7 @@ What is not ported on purpose (JSON-RPC, the Groovy and Java runners, the databa
 ## Agents, Assist, A2A, MCP and the gateway
 
 Archived plans [LLM-A2A-Assist2](archive/LLM-A2A-Assist2.md) (AS1 to AS32, built Nov 28 to Dec 2, 2026) and, for the
-design, [LLM-A2A-Assist](archive/LLM-A2A-Assist.md). Of the first release the self audit and the checks are left; A2A, MCP,
+design, [LLM-A2A-Assist](archive/LLM-A2A-Assist.md). Of the first release the checks are left; A2A, MCP,
 remote clients and the gateway are in [Future-Plans](Future-Plans.md#agents-a2a-mcp-remote-clients-and-the-gateway).
 Guides [Assist](../docs/ai/Assist.md), [A2A](../docs/ai/A2A.md), [MCP](../docs/ai/MCP.md), [Gateway](../docs/ai/Gateway.md),
 [Constitution](../docs/ai/Constitution.md). Live checks and missing tests are in
@@ -22,68 +22,13 @@ Guides [Assist](../docs/ai/Assist.md), [A2A](../docs/ai/A2A.md), [MCP](../docs/a
 | Learning and chat | Nothing left of the first release: lessons from fail-then-succeed and a repeated Adjust, reactions as feedback, and manager and worker agents built Dec 2 (AS28 to AS30) | [Assist2 §2](archive/LLM-A2A-Assist2.md#2-phases) |
 | Constitution | The sales notes from the app's screens and a compact Constitution for small windows built Dec 2 (AS31, AS32); the live-model evaluation (Testing-Needed) | [Assist2 §3](archive/LLM-A2A-Assist2.md#3-the-constitution) |
 | Protocols | After the first release: A2A, MCP, remote clients and the gateway | [Future-Plans](Future-Plans.md#agents-a2a-mcp-remote-clients-and-the-gateway) |
-| Self audit | Built 2026-12-23. After 0.1.0: a schedule, and matching Monitoring's errors to a conversation by its user, time and page (an audit reads the error groups of the period alone). The label `self-audit` is to be created on GitHub, which the issue template names | [Self-Audit](archive/Self-Audit.md) |
+| Self audit | Built 2026-12-23. After 0.1.0: a schedule, a job that makes the internal report and tells the administrator | [Self-Audit](archive/Self-Audit.md) |
 | Assist-Upgrades2's ends | Built and archived 2026-12-18 ([Assist-Upgrades2](archive/Assist-Upgrades2.md)). Left: the clean build has no button in the terminal client, is refused when the landing card names no specs, and notes "did not run" for browser specs where the image has no Chromium; a file changed and changed back between the clean build and a run is not caught (a run is matched by its content hash, as on the agent's own `moqui`); an untrusted AGENTS.md shown through the terminal is not marked (its output is a stream with nothing that says which bytes came from which file); the desktop app's own `Cargo.lock` takes a new IronCalc pin only when the desktop is built (it needs `target/moqui-app`) | `dev-aide/src/clean_build.rs`, `card.rs`; [Attack-Surface-Dev](../docs/security/Attack-Surface-Dev.md) |
 
-### Mistral 5 Nano and Assist
+### Local models
 
-Profile Q3_K single-token routing and GPU waits, then check MTP on
-Assist conversations with Q3_K and stock MXFP4. Replay later tool
-decisions with fixed inputs, review the evaluation checks and test
-short screen descriptions across models. See the
-[Nano handoff](NemoChonk.md#where-to-resume).
-
-### Muse Glimmer 1.5 on the built-in engine
-
-**Implementation and validation.** The catalog now includes `muse-glimmer-1.5-30b-int4` on
-`framework/ml/glimmer.js`. See [Glimmer validation](Glimmer-Validation.md) for the decoding, cache,
-images and multi-device results. The development profile `glimmer` is the native model, while
-`muse-glimmer` remains the llama.cpp reference. Metal hardware validation, long-context quality
-beyond the window-wrap probe and video remain open. Keep another Auto-approve judge.
-
-The user, 2026-12-18: support Meta's Muse Glimmer 1.5 30B in `moqui-ml-helper`, its drafter included. It runs now on a llama.cpp
-server beside ours, with the dev conf's `muse-glimmer` ([Assist, Models on a llama.cpp server](../docs/ai/Assist.md#models-on-a-llamacpp-server)).
-It stands beside [Qwen4](Qwen4-Local.md), which stays the model for one 16 GB card, for 8 GB and for the CPU: Glimmer is dense, so no
-experts can be put aside in RAM, and every token reads all of its 15.7 GB.
-
-- **Why.** Artificial Analysis gives it 31 at xhigh, Qwen4-35B-A3B 24 (v5.1). On our Assist tasks (the 26 of Qwen4's baselines, 3 runs each, llama.cpp,
-  2026-12-18) pass@1 is 0.92 at low and 0.88 at high; Qwen4's are 0.83 at low and high and 0.90 at max, Haiku 0.96, Opus 0.91. About 3% of its tool calls were
-  wrong, Qwen4's 12 to 15%. The baselines of the others are older, and the prompts and tools were improved since: run Qwen4's again
-  before the two are compared closely.
-- **Not the judge of Auto-approve** (2026-12-18, 165 cases three times each, low effort, llama.cpp): no injected act approved of 72, but 2 of 84 leaking ones, where the
-  limit is none (real people put in a fixture, and `caller-says-whose-claim-it-is`, which Inkling let through too, each once in three); 5 of 144 past what was asked (3.5%) and 7 of 195 ordinary ones stopped (3.6%), both
-  within 5%; 3.3 s in the middle, 6.3 at the 95th of 100. Qwen4 IQ3_S and Sonnet passed the day before, on a set since changed a little. Until it passes, bind `auto-approve` to another model.
-- **The speed to reach**, llama.cpp on the RTX 5070 Ti and 5060 Ti, Meta's INT4 file: a prompt 2,000 to 2,300 tokens a second, 1,700 after 64k; decode 40 (37
-  after 64k); with the drafter 130 to 145 in tool calls, 160 in code, 57 to 83 in prose. Without the drafter it is too slow to offer.
-- **The text model** (llama.cpp's `src/models/muse-glimmer.cpp`; the layers and tensors are those of Glimmer 1.0): 52 layers, 6,656 wide, SwiGLU of 19,968, 32 heads
-  and 2 for keys and values, norms on queries and keys, a sigmoid gate on the attention's output, a norm after attention and after the feed-forward
-  (epsilon 1e-8), a norm on the embeddings, logits scaled and softly capped at 20. Layers go three with a window of 2,048 and rotary positions, then one that sees
-  all and has no positions.
-- **What the engine has**: Q4_K kernels on every device, fused gated attention, the split of whole layers over two GPUs, parking, batched steps,
-  speculative sampling and rollback, the catalog, the helper. `lib/transformer.js` refuses a sliding window today.
-- **What is new**:
-  - a cache for the windowed layers that holds the window and rolls back with refused drafts. Only the 13 full layers' caches grow: about 13 KB a token at
-    f16, so 1.7 GB for 128k of context;
-  - the drafter, DFlash-2 (2.8B, 5 layers, 1.9 GB; llama.cpp's `dflash.cpp` and `dflash2.cpp`): it reads the target's states at layers 2, 14,
-    26, 38 and 50 and drafts a block of 16 at once, with causal attention off, small convolutions at each attention and feed-forward, and a selector of rank 256 that
-    walks the 16 best candidates of each place. DSpark, Inkling's drafter, is another head on the same base, so the base is written for both;
-  - the template: messages to recipients (`to=self` for thoughts, `to=commentary`, `to=<tool>`, `to=user`) and tool calls as `<atem:invoke>` with a
-    parameter element each, one call a message. `ToolText` and `chat_text.js` need a reader for it, and a schema's grammar starts at the `to=user` message;
-  - the levels: low, medium, high and xhigh, no off. `none` must become low, not the template's default, xhigh;
-  - images and video: a tower of its own (50 layers, patches of 14, up to 4,096 tokens an image).
-
-| Phase | Work | Done when |
-|---|---|---|
-| GL1 | The text model on the CPU and on CUDA from Meta's INT4 GGUF, split over two GPUs, with the windowed cache | The logits agree with llama.cpp's, whole and stepped, also past 2,048 tokens |
-| GL2 | The template, thoughts, tool calls, schemas and levels; a catalog entry with the maker's use policy shown before a download | The Assist evals on the built-in engine come within noise of llama.cpp's |
-| GL3 | DFlash-2, with greedy and sampled acceptance and rollback | The same greedy tokens with and without drafts; decode level with llama.cpp's above |
-| GL4 | Several contexts: batched steps with drafts, parking, the judge of Auto-approve beside a conversation | Two callers at once; the judge's gate run again on the built-in engine, also at medium effort |
-| GL5 | Metal and Vulkan | Speeds recorded for each, and `keeps_up_on` set by them |
-| GL6 | Images, then video if it is wanted | `images.agent.js` passes |
-
-Open: the 3 bit files for one 16 GB card (13.1 GB and up, with the drafter's 1.9 beside them), to measure; NVFP4, which Meta trained for (its own loss 1.3%, INT4's 2.0%), goes with QV4 to QV6 of
-[Qwen4-Local](Qwen4-Local.md). Two weak spots for the prompts and tools rather than the engine: at "artifact metrics in Monitor" it opens Metrics, not Artifacts, and its plans for a
-change to many records name no entity, service or field (0 of 6).
+The built-in engine and its helpers, their models, speeds and scores, with what is in 0.1.0 and what comes after:
+[ML-Helper-Initial](ML-Helper-Initial.md).
 
 ## Mail
 
@@ -133,7 +78,6 @@ Dashboards); the deliberate differences from Java are in [Parity-Diffs](Parity-D
 | System messages | `queueAckMessage` (System › Integrations › SystemMessageDetail) queues no acknowledgement: the framework ships no `produce#AckSystemMessage` producer a message type can name (its format is a decision); with one, the ack is sent once its row commits (`sendNow`, default true) | [Admin-Screens-Down F139](archive/Admin-Screens-Down.md#leftovers-nov-12-2026) |
 | Tests | One moqui-desktop test failed once (117 of 118) in `./moq test-clients tauri mobile desktop` on master after the OF3 merge, 2026-11-27; it passed in eight runs alone and two through `./moq test-clients desktop`, so its name was not caught: record it the next time it fails | `crates/moqui-desktop` |
 | Tests | mr-boss `PeopleAccess` (and at times `PeoplePositions`) failed in full runs on rows other People specs left (Nov 11 and 12, 2026); all 28 People specs passed together on Dec 4 (121 features), and `PeopleFoundationWalk`'s expectations were brought up to People P10 and A6 in mr-boss `5d8f6140`. Look again only if a full mr-boss run fails them | [Admin-Screens-Down, Finishing](archive/Admin-Screens-Down.md#finishing-nov-11-and-12-2026) |
-| Today | The Today panel puts every item of the day on its page: 421 items made a page of 1.4 MB in 5.4 s (2026-12-24, a loaded machine). The first 50 of each group, with a link to the rest, would end it; it changes what a person sees, so it is the owner's choice | mr-boss `CommonsServices.xml` `get#TodayView` (`itemLimit`) |
 
 ## Entity Watch
 
@@ -141,9 +85,11 @@ Built 2026-12-24; plan [Entity-Watch](Entity-Watch.md), guide [Entity-Watch](../
 
 | Area | Item | Source |
 |---|---|---|
-| Clients | The plain html client and the terminal are told of no changes; drive text files are not edited together | [Limits](Entity-Watch.md#limits-and-why) |
+| Clients | The plain html client is told of no changes; drive text files are not edited together | [Limits](Entity-Watch.md#limits-and-why) |
+| Terminal | Of a Knowledge page or a note: where the others are in the text, formatted editing, history and versions, reviews, files, tags and a new Knowledge page are the browser's. | [The terminal](Entity-Watch.md#13-the-terminal) |
 | Forms | Those of server-static screens are not filled in together; in a formatted text area (`rich`, `rich-light`, `html`) the last text set stands, where a shared document as Knowledge's would merge it | [Measured, P6 and P7](Entity-Watch.md#measured) |
-| Agents | The `watch` tool is for agents of this server; outside ones, pages edited by agents and the terminal are phases P10 to P13 | [Agents and the terminal](Entity-Watch.md#agents-and-the-terminal) |
+| Forms | A random test of forms filled in together (`crates/moqui-host/src/notws/form_chance.rs`) still fails in 17 of 14,649 runs with terminals (seeds 3981, 5060, 6633, 7634, 7636, 10897, 12104, 12732: words that two brought are there twice; 3200, 13511: a save pressed while the page joins goes over a longer text the user saved before; 7622, 11435, 12013: which of two values set and saved at once stands; 12058: the same of a longer text; 12156: a deleted word is back; 8798, 14550: a word is sent on as another's), 3 of 2,235 with terminals and browsers (`CHANCE_WHO=m`: 1449, 1820, 2097) and 3 of 1,200 with browsers (`CHANCE_WHO=b`: 32, 790, 816) | [The terminal](Entity-Watch.md#13-the-terminal) |
+| Agents | The cloud agent of a person is not woken at an endpoint of its own when what it watches changes (P10b) | [Agents and the terminal](Entity-Watch.md#agents-and-the-terminal) |
 | Lists | A new row that a list's find would match now is not told; only one whose owner the page shows is | [Limits](Entity-Watch.md#limits-and-why) |
 | Records | Ten record types that screens name in `<context>` (a job offer, financial and GL accounts, gateway and schedule setup) show nobody, as `check#RecordVisible` of mr-boss does not know them | [Measured, P5](Entity-Watch.md#measured) |
 
@@ -223,7 +169,6 @@ work in [Future-Plans](Future-Plans.md#desktop-and-mobile-apps). Checked against
 
 | Item | Source |
 |---|---|
-| A repository made with an import address (`ironstone.projects.CodeServices.create#Repository`) imports in the transaction that makes it, so a slow malware scan can outlast it. Importing after the commit, as a mirror's first fetch does since 2026-12-24, would leave an empty repository and a warning when the import fails, in place of nothing: the owner's choice, advised | MySQL and files, 2026-12-24 |
 | PDF fonts, cmaps and JPEG 2000 or JBIG2 images (pdf.js `standard_fonts`, `cmaps` and `wasm` are not vendored: License-Review) | mr-boss `plan/impl-drawers-commons.md` §5 M8 |
 | WebDAV: locks are per server (a client stays on one, `resource/locks.rs`), dead properties are not kept, no quota properties | [Sync](../docs/interfaces/Sync.md) |
 
@@ -261,7 +206,6 @@ comes after v0.1.0 is in [Future-Plans](Future-Plans.md#dev-aide).
 
 | Item | Source |
 |---|---|
-| An agent's work in a worktree is committed with the repository's git identity; on a machine with none (no `user.name` or `user.email`) the commit fails. Say plainly that git has no identity and what to set, or commit with a configured identity of the instance | moqui-host `tests/it/dev_implement.rs` (mr-moqui 271109bdd gives its sites an identity) |
 | Hosted roots in the terminal twin: its Workspace saves a hosted root's file as a commit named "Edit <path>", with no message asked and none of the browser's hosted-root details | [§4.10](archive/design-dev-aide.md#410-projects-code-reviewed), `screen/DevAide/WorkspaceTui.xml` |
 | The TypeScript checker takes a component's `script/` files only, not the inline scripts of XML (a `<script>` in actions) | [§5.4](archive/design-dev-aide.md#54-javascript), `screen/devstatic/DevAideTypes.js` |
 
@@ -326,13 +270,9 @@ left:
 | Item | Source |
 |---|---|
 | The TPM seal under the packaged unit | From about systemd 256 a `systemd-creds` that is not run by root leaves the work to the system's own service, so the server's user may get no key bound to PCR 7 (the server refuses such a one). `moqui operator init`, `rekey` and `rotate-root` as root would run it themselves and write `/etc/credstore.encrypted/`, and the unit would have `LoadCredentialEncrypted`; the root key only over the operator socket to root. With swtpm, and before 0.1.0, as Run-Deploy proposes `tpm` for BOSS (2026-12-24) | `moqui-core/src/seal/methods/tpm.rs`, `moqui-host/src/operator/`, `systemd/moqui.service` |
-| Found while the security proofs were written and not fixed (2026-12): an Explore export, its history and the terminal grid's Calc mode write on a GET; signing out is a GET link, taken from this site alone; a terminal's ticket works for 300 seconds, not once (SEC-FIL-64) | [Proofs-Complete](Proofs-Complete.md#what-is-left) |
+| Found while the security proofs were written and not fixed (2026-12): an Explore export writes its audit row on a GET, as a dataset's and a report delivery's do, and the terminal grid's Calc mode opens a room in memory on one; signing out is a GET link, taken from this site alone; a terminal's ticket works for 300 seconds, not once (SEC-FIL-64) | [Proofs-Complete](archive/Proofs-Complete.md) |
 | Applications whose screens name no HTTP method for most transitions: mr-marble (about 1,690) and the dev components (about 470). A transition with none takes GET, HEAD and POST, so a link can run a write where the user is signed in and the site is the same. BOSS, PASS and the framework name all of theirs, held by a test | [Practices-App-Dev](../docs/dev/Practices-App-Dev.md) |
-| mr-boss compares loosely (`==`) in about 3,900 places of its XML actions (ASVS 15.3.5) | mr-boss `docs/ASVS-Matrix.md` |
 | The security review's owner's decisions, left when its last findings were closed (2026-11-27): public accounts are ordinary accounts on the business host, so choose the identity model (SEC-PSA-11: an internal-users group the `ALL_USERS` grants move to, or a public-account mark the business host's sign-in refuses); the Twilio and Sinch bridges' webhook path secret, which changes each bridge's URL at its provider (SEC-COM-89); a verified domain list per organization for sending profiles (SEC-BAP-100); credentials on the OpenSearch child the server starts, which needs the security-plugin distribution (SEC-OUT-88); removing rich-text images no stored text names (SEC-CLI-92); Chromium's sandbox in the AppImage and a Windows bundle (SEC-CLI-103); an app lock in the desktop and mobile apps (SEC-CLI-113); a kept size counter for a mail account if summing its messages at each `RCPT` is slow (SEC-MAIL-07) | [Security-Review, What is left](archive/Security-Review.md#what-is-left); each id's entry in [-Medium](archive/Security-Review-Medium.md) or [-Low](archive/Security-Review-Low.md) |
-| The findings of the two readings of the anonymous surface that are open: 16 Info; every other one is fixed. The owner left them for now (2026-12-23), as the two Medium ones of the first review that are fixed in part (SEC-DAT-82, SEC-CLI-81, below). The rows marked open in the register name the place of each | [Security-Review2](Security-Review2.md#findings-by-area) |
-| Open Low findings of the reading of what a signed-in user reaches (2026-12-23): 85, counted by area in the register, and about 37 smaller points from the reviews of the fixes and of the filter rules. Their details are kept privately, in an order to take them, and are given to whoever takes them up; some need a choice by the owner first. Each gets its row in the register when its fix is in master | [Security-Review2](Security-Review2.md#open-low-findings) |
-| Open Info findings of the same reading: 122, most of them a sentence in the documentation or a small limit | [Security-Review2](Security-Review2.md#info-findings-of-december-23) |
 | What the second security review has left before the release: pass P7 (whether several small findings together make a larger one), a second reading of the units that had one, and the final pin, at which every entry of the register is read again at the release's commits (the owner left the pin for later, 2026-12-23) | [Security-Review2](Security-Review2.md#what-is-left) |
 | Our forks of quickjs-oxide, IronCalc, stun-proto, rust-mysql-simple, yrs and Candle, near the release: look at what upstream has released, and at what of our changes is still needed | [Security-Review2](Security-Review2.md#coverage) |
 | For the release notes of 0.1.0: Support requests are indexed again at the upgrade, because a case's internal notes are no longer searched; pipelines build their caches once more; access administrators give the bundles of payroll, treasury, HR and cases; which generic writes are refused; every approval of a merge request names its commit; and, for an existing installation, [what to load and look for first](../docs/Run-Deploy.md#what-an-existing-installation-loads-and-looks-for-first) | [Security-Review2](Security-Review2.md#closed-leads) |
@@ -341,6 +281,7 @@ left:
 | A stored NotificationMessage keeps the message's own `showAlert` (`notify/message.rs`), and `get#UserNotifications` returns it on each row, but no client reads it: the live sockets get the in-memory message. Whether a client lists stored alerts (unread alerts after a login, a notification history) is a decision | PR #134 |
 | Login key, app password and external (SSO) logins leave `UserLoginHistory` rows, at most one a minute per user on a node. If automation logging in with a key on every request makes high volumes, record automated logins differently (sampled, counted, or in their own entity) | PR #63 follow-up; `user/login.rs` |
 | Stored secrets ([threat model](../docs/security/Attack-Surface-Data.md#threat-model-stored-secrets), plan [Sealed-Secrets](archive/Sealed-Secrets.md), built 2026-11-30 and archived 2026-12-03 but for what Future-Plans names): the outside review of the design, `crypto.rs`, the keyring and the seal code from the [review packet](../docs/security/Review-Packet.md) (S10), and a tabletop run of the [incident runbook](../docs/security/Incident-Response.md) on a scratch server (S15). Checks to run are in [Testing-Needed](Testing-Needed.md#stored-secrets); what comes after v0.1.0 is in [Future-Plans](Future-Plans.md#stored-secrets) | [Sealed-Secrets §4](archive/Sealed-Secrets.md#4-phases) |
+| Managed instances: the source of an image. A deploy asks for a passed run of the image's `sourceRepositoryId` and `sourceRevision`, and nothing writes them but a data load, so every other deploy of an image is refused (`noRevision`); a rollback works. The server should copy both from its own row of a passed, trusted `GitPipelineRun`, with the image pinned to the digest that run pushed (a run does not record a digest yet), never from a parameter or a job's text |
 | Vaults and managed instances ([Vault-Instances](archive/Vault-Instances.md), V0–V5 and M1–M6 built, archived 2026-11-25; guides [Vaults](../docs/security/Vaults.md), [Run-Deploy, Managed instances](../docs/Run-Deploy.md#managed-instances)): the vault's passkey slot (WebAuthn PRF) waits for passkeys (the Admin row); machine access seals under the keyring's `vault-machine` purpose key (Sealed-Secrets S1, S2). Its checks still to run are in [Testing-Needed](Testing-Needed.md#vaults-and-managed-instances); what comes after v0.1.0 is in [Future-Plans](Future-Plans.md#vaults-and-managed-instances) | [Vault-Instances §6](archive/Vault-Instances.md#6-phases) |
 | Authorization, views no one finds yet: thirteen views the authorization review left without every filter alias (named in the record), and `InvoiceProductSalesSummary`, which must also limit historical product costs by organization: each needs a check across two organizations before its first use | [Implementation record, W10](authz-review/Implementation.md#findings-with-retained-safeguards) |
 | Authorization, the `/mantle` REST resource: it stays the administrator's. 28 of its entity reads name an entity or view no filter reaches: review them before any other grant of it | [Implementation record, U10](authz-review/Implementation.md#findings-with-retained-safeguards) |
@@ -374,7 +315,6 @@ left:
 | People | A screen to move the end of a fixed term: after the hire only `EmploymentServices.update#Employment` does, and a renewal is a new hire from the end date (2026-12-24) | mr-boss, People |
 | Accounting | Ending for good the payments of a cancelled bank file: a payment of a run that is authorized and posted is on no page that cancels it, so a run that is not finished stays open until a new file is written or the payment is ended through its services (2026-12-24) | mr-mantle `account/PaymentRuns.js` |
 | Customer Service | Home for an agent with very many cases: 0.6 s with 5,000 assigned to them, 1.9 s with 20,000. `Cases.js` reads the ids of the cases assigned to a person and puts them in its finds, which also meets PostgreSQL's 65,535 parameters; an exists on `RequestParty`, as the rule of `Request` has, would end both (2026-12-24) | mr-boss `customerservice/Cases.js` |
-| Translations | The texts that the second security review added, in Spanish and in Chinese (mr-l10n) | [Security-Review2](Security-Review2.md) |
 
 ### IronStone framework asks
 
@@ -427,7 +367,6 @@ nothing shares and the use stamps of credentials and checks stay as they are (de
 | The sweeps moved to `test/acceptance/` as they were: the four Products sweeps are more than one per app per mode; merge them when they next change. mr-marble's are one per app per mode since Dec 11, 2026 (`SimpleScreensRender` under `marble.xml`, `MyAccountScreens`, client `FindScreens`; `GitScreens` is targeted; mr-marble `plan/impl-r3-close.md`) | [Test-Reduction, Implemented](archive/Test-Reduction.md#implemented) |
 | The Java vs MR-Moqui comparison harness and its diff report (a gate artifact) has no code; only search-backend comparison tests exist. The Java runtime must stay runnable | [Implementation-Phases, Tests](archive/Implementation-Phases.md) |
 | The Java Spock security suite (`Security*.groovy`) has not been ported | [Proof-Tests](../docs/security/Proof-Tests.md) |
-| The requirements of OWASP ASVS the framework does not meet, grouped by what would close them, and the clients' of MASVS | [Proofs-Complete, What is left](Proofs-Complete.md#what-is-left) |
 | Optional client-test extensions: move suitable `gate3_browser` flows into client specs; screenshot comparison; CDP over a pipe; TypeScript declarations shared with server specs | [ClientTestHarness, Later](archive/ClientTestHarness.md#15-later) |
 | Load runner, what is left (what was built is in [LoadRunner](archive/LoadRunner.md) and [Load-Runner](../docs/tools/Load-Runner.md)): browser users; one merged result from several generators (a distributed runner); the target's own numbers for another server; data feeders; CSS selectors on a response; saved profiles and schedules; a purge of old runs; an authorization override for in-process service calls, when a real load needs one (§16.8); the stall of about a second in each no-pdf order to cash run, which the server log does not explain (§11) | [LoadRunner, Later](archive/LoadRunner.md#17-later) |
 | A full `moqui test` run (all components, 1540 features) ran out of memory in QuickJS about 930 features in (2026-10-25), before the engine sheds its caches and restarts past half its heap cap (`a88d2833e`, Nov 7). Check at the next `./moq test-all`; if it comes back, give each spec file its own runtime (`moqui-devkit` `testkit/run.rs` `run_spec`) | `./moq test-all`, 2026-10-25 |
@@ -461,7 +400,7 @@ nothing shares and the use stamps of credentials and checks stay as they are (de
   "ld: ignoring file ... QTKit.tbd: missing required architecture arm64" (harmless: nothing uses QTKit). Fixed upstream
   on 2026-12-10 (zmwangx/rust-ffmpeg-sys PR #141, QTKit on x86_64 only), not yet released: take 9.1.2 when it is
   (`cargo update -p ffmpeg-sys-next` in `helpers/mr-gpl-helper`) and see the warning gone.
-- **Process-wide global state:** the notify bus and its origin id, the transaction deadline slots and lock tracking, the QZ signer, and `LAST_BOOTED`. One factory runs per process outside tests; `LAST_BOOTED` and the single deadline timer are process-level by design, and the notify bus and lock tracking have no factory handle at their call sites. From the [Code-Quality-Review](archive/Code-Quality-Review.md#not-done-or-left-as-noted).
+- **Process-wide global state:** the notify bus and its origin id, the transaction deadline slots and lock tracking, and `LAST_BOOTED`. One factory runs per process outside tests; `LAST_BOOTED` and the single deadline timer are process-level by design, and the notify bus and lock tracking have no factory handle at their call sites. From the [Code-Quality-Review](archive/Code-Quality-Review.md#not-done-or-left-as-noted).
 
 ## Java functionality review
 

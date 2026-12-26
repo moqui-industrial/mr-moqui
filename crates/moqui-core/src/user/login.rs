@@ -46,8 +46,8 @@ const USER_APP_PASSWORD: &str = "moqui.security.UserAppPassword";
 /// SSH; git over HTTP; XMPP; the LLM gateway, A2A and MCP; the user's CardDAV address books alone (the phone's contacts
 /// sync, plans/archive/Comms-Messaging2.md §4). A row with no scope is taken by none of them.
 pub const APP_PASSWORD_SCOPES: [&str; 6] = ["dav", "ssh", "git", "xmpp", "ai", "carddav"];
-/// The scope of an XMPP sign-in ([`login_verified_app_password`]).
-const XMPP_SCOPE: &str = "xmpp";
+/// The scope of an XMPP sign-in ([`login_verified_app_password`]), and of every call its session makes after it.
+pub const XMPP_SCOPE: &str = "xmpp";
 
 /// Whether an app password's row may be used where `scope` is asked (none: anywhere, for a check before the login that
 /// asks its own): a row with no scope is refused everywhere, and a `dav` row is taken where `carddav` is asked too (the
@@ -1216,6 +1216,23 @@ fn failures_counted(username: &str) -> Option<i64> {
     field_i64(&account, "successiveFailedLogins")
 }
 
+/// [`internal_login_user`] for one piece of work of a session or connection that signed in earlier by a narrow
+/// credential of `scope` (an XMPP session, a channel opened with an app password, a terminal session opened with a key
+/// made for it): what the work may do is what that credential may, and the async, queued and agent work it starts
+/// carries the scope ([`session::set_narrow_scope`]). `None` or empty: the sign-in was whole, and so is the login.
+///
+/// # Errors
+///
+/// As [`internal_login_user`].
+pub fn internal_login_scoped(username: &str, scope: Option<&str>) -> Result<(), Error> {
+    internal_login_user(username)?;
+    if let Some(scope) = scope.filter(|scope| !scope.is_empty()) {
+        session::set_app_password_login("");
+        session::set_narrow_scope(Some(scope));
+    }
+    Ok(())
+}
+
 /// [`internal_login_user`] for work a request of the user queued and a worker now runs as them (an async service call, a
 /// job run): the one login a display account passes ([`is_display_account`]), since a device's request may queue work
 /// as any request does. It signs nobody in: there is no client, and the worker's context ends with the work.
@@ -1728,7 +1745,8 @@ fn check_login_key(key: &str, session_user: Option<&str>, scopes: &[&str]) -> Re
         session::set_scoped_key(Some(hashed.clone()));
     }
     // a device's key shows when it was last used, in the user's device list (plans/archive/Mobile-Desktop.md, MD3)
-    if !text_field(&row, "deviceName").is_empty() {
+    // which a terminal's look for changes is not, as it is asked by nobody and may write nothing
+    if !text_field(&row, "deviceName").is_empty() && !crate::watch::check::checking() {
         note_key_used(&facade, &row, &hashed);
     }
     Ok(())
@@ -1927,7 +1945,7 @@ fn check_app_password(username: &str, password: &str, scope: &str) -> Result<(),
         return Err(refused_credential(Credential::AppPassword, username));
     }
     recorded_login(&account_username, false, Credential::AppPassword)?;
-    session::set_app_password_login(true);
+    session::set_app_password_login(&text_field(&row, "appPasswordId"));
     session::set_narrow_scope(Some(scope));
     note_app_password_used(&facade, &row);
     Ok(())
@@ -2038,7 +2056,7 @@ pub fn login_verified_app_password(username: &str, app_password_id: Option<&str>
         None => None,
     };
     recorded_login(username, false, Credential::AppPassword)?;
-    session::set_app_password_login(true);
+    session::set_app_password_login(app_password_id.unwrap_or_default());
     session::set_narrow_scope(Some(XMPP_SCOPE));
     if let Some(row) = row {
         let _authz = without_authz();
@@ -3750,8 +3768,12 @@ fn link_visit(facade: &EntityFacade, user_id: &str) -> Result<(), Error> {
 
 /// Ask where the address of the visit that signed in is, on a service worker, as Java's `MoquiShiroRealm` after a login:
 /// with `server-stats@visit-ip-info-on-login`, and only for a visit not known to be anywhere yet. The service the
-/// framework has asks nobody; a component's of the same name may.
+/// framework has asks nobody; a component's of the same name may. A look for changes signs in by its key too, asked by
+/// nobody, and may start nothing.
 fn look_up_visit_address(facade: &EntityFacade) -> Result<(), Error> {
+    if crate::watch::check::checking() {
+        return Ok(());
+    }
     let asked = ExecutionContext::with_current(|ec| {
         ec.factory().conf_setting("server-stats", "visit-ip-info-on-login") != "false"
     });

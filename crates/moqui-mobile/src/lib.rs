@@ -205,6 +205,7 @@ pub fn run() {
             commands::contacts_sync_disable,
             commands::location_allow,
             commands::location_share_start,
+            commands::location_share_extended,
             commands::location_share_stop,
             commands::location_share_status,
             commands::web_request,
@@ -325,6 +326,11 @@ fn start(app: &AppHandle, files: Box<dyn tauri::Assets<tauri::DynRuntime>>) -> R
     #[cfg(target_os = "android")]
     if !moqui_client::lan::set_multicast_hold(Box::new(android::lan_multicast_hold)) {
         log::debug!("LAN: the multicast hold was set already");
+    }
+    // the local network, which Android 17 opens to the app only once the person allowed it (LocalNetwork.kt)
+    #[cfg(target_os = "android")]
+    if !moqui_client::local_network::set_ask(Box::new(android::local_network_ask)) {
+        log::debug!("The local network's ask was set already");
     }
     core.warm();
     shell_webview(app, &host)?;

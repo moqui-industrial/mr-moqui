@@ -25,6 +25,9 @@
 //! asks the others for theirs, and each server says again now and then whom it has. An editor who only came to follow what
 //! others write (`follows` in the join) is one like the others from their first change on. A frame's `name` is the one
 //! anyone may see; each socket is given the name its own user is told ([`names`]).
+//!
+//! An agent that works on a page (`moqui_collab::agents`) has no socket: its rows are read now and then, and it is told to
+//! the editors as a peer with `agent`, what it is called, beside whom it works for ([`Agents`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -127,6 +130,74 @@ fn edited_elsewhere() -> BTreeSet<String> {
     asked.retain(|_, at| at.elapsed() < ANSWERED_IN);
     edited.extend(asked.keys().cloned());
     edited
+}
+
+/// The agents at the documents open here, by the document, as their editors were told of them last.
+type Agents = HashMap<String, Vec<Json>>;
+
+fn agents() -> &'static Mutex<Agents> {
+    static AGENTS: OnceLock<Mutex<Agents>> = OnceLock::new();
+    AGENTS.get_or_init(Mutex::default)
+}
+
+/// How often the agents at the open documents are looked for: each server reads the rows itself.
+const AGENTS_EVERY: Duration = Duration::from_secs(3);
+
+fn agent_peer(one: &moqui_collab::agents::AgentHere) -> Json {
+    json!({"client": format!("agent:{}", one.agent_key), "userId": one.user_id, "name": names::public(&one.user_id),
+        "agent": one.agent, "section": one.section, "taken": one.taken, "awareness": null, "canEdit": true,
+        // one that only said which section it works on writes nothing: who reads the page goes on reading it
+        "follows": !one.edits, "legId": null})
+}
+
+/// Tell the editors here of the agents that came to their pages, went on to another section or are done. On a request
+/// worker.
+fn look_for_agents() {
+    let open: Vec<String> = lock(members()).keys().cloned().collect();
+    let found = match moqui_collab::agents::at(open.iter().map(String::as_str)) {
+        Ok(found) => found,
+        Err(err) => {
+            return tracing::warn!(
+                "co-editing: the agents at the open pages were not read: {}",
+                err.message()
+            )
+        }
+    };
+    let now: Agents = found
+        .into_iter()
+        .map(|(doc, list)| {
+            for viewer in users_of(&doc) {
+                names::ask(&viewer, list.iter().map(|one| one.user_id.as_str()));
+            }
+            (doc, list.iter().map(agent_peer).collect())
+        })
+        .collect();
+    let was = std::mem::replace(&mut *lock(agents()), now.clone());
+    for frame in agent_news(&was, &now) {
+        let doc = frame["topic"].as_str().unwrap_or_default();
+        broadcast(doc.trim_start_matches("collab:"), None, &frame);
+    }
+}
+
+/// The frames that tell what is another between two looks.
+fn agent_news(was: &Agents, now: &Agents) -> Vec<Json> {
+    let mut frames = Vec::new();
+    for (doc, list) in now {
+        let known = was.get(doc).map_or(&[][..], Vec::as_slice);
+        for peer in list.iter().filter(|peer| !known.contains(peer)) {
+            let mut frame = peer.clone();
+            frame["topic"] = json!(topic(doc));
+            frame["type"] = json!("peer");
+            frame["joined"] = json!(true);
+            frames.push(frame);
+        }
+    }
+    for (doc, list) in was {
+        let there = now.get(doc).map_or(&[][..], Vec::as_slice);
+        let left = |peer: &&Json| !there.iter().any(|one| one["client"] == peer["client"]);
+        frames.extend(list.iter().filter(left).map(|peer| gone_frame(doc, peer)));
+    }
+    frames
 }
 
 /// How often a server says whom it has, and how long one it says nothing more of is taken to be there.
@@ -288,7 +359,15 @@ pub(super) async fn handle(
     }
     match kind {
         "join" => join(factory, slot, doc, client, &message, scope),
-        "update" => update(factory, slot, &doc, &client, &message),
+        // a large board takes a while to check, and another's save may hold the room: not on the sockets' own threads. The
+        // socket's next frame waits for it, so its updates stay in order
+        "update" => {
+            let (factory, slot) = (Arc::clone(factory), Arc::clone(slot));
+            let ran = tokio::task::spawn_blocking(move || update(&factory, &slot, &doc, &client, &message));
+            if let Err(err) = ran.await {
+                tracing::error!("co-editing: an update was not handled: {err}");
+            }
+        }
         "awareness" => awareness(factory, slot, &doc, &client, &message),
         "leave" => leave(factory, slot.id, &doc, Some(&client)),
         _ => error(slot, &doc, &client, 400, &format!("unknown collab message {kind}")),
@@ -424,10 +503,12 @@ fn server_update(doc: &str, update: &[u8]) -> Json {
 /// Ask what `user_id` is told those in `doc` are called, and they of `user_id`.
 fn ask_names(doc: &str, user_id: &str) {
     let here = users_of(doc);
-    let there: Vec<String> = lock(remote())
+    let mut there: Vec<String> = lock(remote())
         .get(doc)
         .map(|list| list.iter().map(|one| user_of(&one.peer)).collect())
         .unwrap_or_default();
+    // and those whom the agents there work for, who need not be there
+    there.extend(lock(agents()).get(doc).into_iter().flatten().map(user_of));
     names::ask(user_id, here.iter().chain(&there).map(String::as_str));
     for viewer in &here {
         names::ask(viewer, [user_id]);
@@ -464,6 +545,7 @@ fn admit(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, member: Memb
         if let Some(elsewhere) = lock(remote()).get(doc) {
             peers.extend(elsewhere.iter().map(|one| one.peer.clone()));
         }
+        peers.extend(lock(agents()).get(doc).into_iter().flatten().cloned());
         if member.follows {
             moqui_collab::follows(doc, true);
         }
@@ -537,6 +619,16 @@ fn deliverable(
 /// Refused updates in a row past which a socket's clients leave the page.
 const REFUSED_IN_A_ROW: u32 = 5;
 
+/// Updates a minute that the document's rules may refuse before the socket's clients leave the page: after each the server
+/// makes its copy of a board anew.
+const REFUSED_A_MINUTE: u32 = 20;
+
+/// Whether one more update of the socket may be refused by the document's rules this minute.
+fn may_be_refused(slot_id: u64) -> bool {
+    static REFUSALS: OnceLock<Mutex<HashMap<u64, super::Bucket>>> = OnceLock::new();
+    super::take(REFUSALS.get_or_init(Default::default), &slot_id, REFUSED_A_MINUTE)
+}
+
 /// Whether the socket may send one more update (`update`) or awareness frame this minute: a token bucket per socket
 /// (`PresenceCaps`, SEC-TLS-113).
 fn within_rate(caps: &super::PresenceCaps, slot_id: u64, update: bool) -> bool {
@@ -575,6 +667,17 @@ fn refuse_rate(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, client
     leave(factory, slot.id, doc, None);
 }
 
+/// An update that the document refused: told why, and past [`REFUSED_A_MINUTE`] by its rules the one frame says to join
+/// again, as a client goes by the first it gets, and the socket's clients leave.
+fn refused(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, client: &str, refusal: &moqui_collab::Refusal) {
+    if !matches!(refusal.code, 400 | 413 | 422) || may_be_refused(slot.id) {
+        return error(slot, doc, client, refusal.code, &refusal.message);
+    }
+    let why = "too many updates were refused; join the page again";
+    error(slot, doc, client, 429, why);
+    leave(factory, slot.id, doc, None);
+}
+
 fn update(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, client: &str, message: &Json) {
     let Some(member) = member(doc, client, slot.id) else {
         return error(slot, doc, client, 409, "join the document first");
@@ -583,20 +686,18 @@ fn update(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, client: &st
         return refuse_rate(factory, slot, doc, client);
     }
     let encoded = message.get("update").and_then(Json::as_str).unwrap_or_default();
-    let frame = json!({"topic": topic(doc), "type": "update", "client": client, "update": encoded});
-    let remote = match remote_message(json!({"doc": doc, "frame": frame})) {
-        Ok(message) => message,
-        Err(err) => return error(slot, doc, client, 413, err.message()),
-    };
+    let frame_of = |update: &str| json!({"topic": topic(doc), "type": "update", "client": client, "update": update});
+    // one that is too large to go to the other servers is refused before any of it is applied
+    if let Err(err) = remote_message(json!({"doc": doc, "frame": frame_of(encoded)})) {
+        return error(slot, doc, client, 413, err.message());
+    }
     let Ok(update) = b64().decode(encoded) else {
         return error(slot, doc, client, 400, "update is not base64");
     };
-    if let Err(refusal) = moqui_collab::apply(doc, &member.actor_key(), &update) {
-        return error(slot, doc, client, refusal.code, &refusal.message);
-    }
-    if let Some(facade) = factory.entity() {
-        moqui_core::watch::document_changed(&facade, doc, &member.actor_key());
-    }
+    let taken = match moqui_collab::apply(doc, &member.actor_key(), &update) {
+        Ok(taken) => taken,
+        Err(refusal) => return refused(factory, slot, doc, client, &refusal),
+    };
     lock(refused_in_a_row()).remove(&(slot.id, doc.to_string()));
     if let Some(id) = message.get("id") {
         send(
@@ -604,8 +705,17 @@ fn update(factory: &ExecutionContextFactory, slot: &Slot, doc: &str, client: &st
             &json!({"topic": topic(doc), "type": "ack", "client": client, "id": id}),
         );
     }
+    // the update as the room took it, not the sender's bytes: every page then holds what the server's document does
+    if taken.is_empty() {
+        // as when a page comes back and sends what it has: no change of anyone's
+        return;
+    }
+    if let Some(facade) = factory.entity() {
+        moqui_core::watch::document_changed(&facade, doc, &member.actor_key());
+    }
+    let frame = frame_of(&b64().encode(&taken));
     broadcast(doc, Some(client), &frame);
-    publish_message(factory, &remote);
+    publish_remote(factory, json!({"doc": doc, "frame": frame}));
     if member.follows {
         moqui_collab::follows(doc, false);
         change(factory, slot.id, doc, client, |member| member.follows = false);
@@ -681,7 +791,13 @@ fn count_out(doc: &str, member: &Member) {
     if member.follows {
         moqui_collab::follows(doc, false);
     }
-    moqui_collab::leave_as(doc, Some(&member.actor_key()));
+    // the room of a co-edited file is asked for the leave itself, which waits for an update in it: not on a socket's thread
+    let (doc, actor) = (doc.to_string(), member.actor_key());
+    if moqui_collab::text::is_key(&doc) && tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(move || moqui_collab::leave_as(&doc, Some(&actor)));
+    } else {
+        moqui_collab::leave_as(&doc, Some(&actor));
+    }
 }
 
 fn gone_frame(doc: &str, peer: &Json) -> Json {
@@ -730,7 +846,15 @@ fn deliver_remote(message: &TopicMessage) {
         .and_then(Json::as_str)
         .and_then(|text| b64().decode(text).ok())
     {
-        moqui_collab::apply_remote(doc, &update);
+        // to this server's editors as its room took it; they wait for one it refuses as the room does, which has it from
+        // the stored row at a later tick
+        let taken = moqui_collab::apply_remote(doc, &update);
+        if !taken.is_empty() {
+            let mut frame = message.body["frame"].clone();
+            frame["update"] = json!(b64().encode(&taken));
+            broadcast(doc, None, &frame);
+        }
+        return;
     }
     if let Some(frame) = message.body.get("frame") {
         if frame["type"] == "peer" && frame["joined"] == false {
@@ -929,6 +1053,7 @@ pub(crate) fn install(factory: &Arc<ExecutionContextFactory>, mut shutdown: toki
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(1));
         let mut said = Instant::now();
+        let mut looked: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = every.tick() => {}
@@ -942,15 +1067,23 @@ pub(crate) fn install(factory: &Arc<ExecutionContextFactory>, mut shutdown: toki
                 // nobody here edits anything
                 lock(heard()).clear();
                 lock(remote()).clear();
+                lock(agents()).clear();
                 continue;
             }
             let say = said.elapsed() >= SAY_EVERY;
             if say {
                 said = Instant::now();
             }
+            let look = looked.is_none_or(|at| at.elapsed() >= AGENTS_EVERY);
+            if look {
+                looked = Some(Instant::now());
+            }
             let job_factory = Arc::clone(&factory);
             match super::on_pool(&factory, move || {
                 take_heard(&job_factory, say);
+                if look {
+                    look_for_agents();
+                }
                 moqui_collab::tick_beside(&edited_elsewhere());
                 Ok(moqui_collab::take_events())
             })
@@ -966,6 +1099,36 @@ pub(crate) fn install(factory: &Arc<ExecutionContextFactory>, mut shutdown: toki
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_editors_of_a_page_are_told_of_agents_that_come_go_on_and_leave() {
+        let one = |section: &str, edits: bool| moqui_collab::agents::AgentHere {
+            document_key: "WikiPage:1".into(),
+            agent_key: "k".into(),
+            user_id: String::new(),
+            agent: "Dev".into(),
+            section: section.into(),
+            taken: true,
+            edits,
+            until: 0,
+        };
+        let at = |section: &str| Agents::from([("WikiPage:1".to_string(), vec![agent_peer(&one(section, true))])]);
+        let none = Agents::new();
+        let told = |was: &Agents, now: &Agents| {
+            let frames = agent_news(was, now);
+            let said = |frame: &Json| (frame["joined"] == true, frame["section"].as_str().map(str::to_string));
+            assert!(frames
+                .iter()
+                .all(|frame| frame["client"] == "agent:k" && frame["topic"] == "collab:WikiPage:1"));
+            frames.iter().map(said).collect::<Vec<_>>()
+        };
+        assert_eq!(told(&none, &at("Tasks")), [(true, Some("Tasks".to_string()))]);
+        assert_eq!(told(&at("Tasks"), &at("Tasks")), []);
+        assert_eq!(told(&at("Tasks"), &at("Notes")), [(true, Some("Notes".to_string()))]);
+        assert_eq!(told(&at("Notes"), &none), [(false, None)]);
+        assert_eq!(agent_peer(&one("Notes", true))["follows"], false);
+        assert_eq!(agent_peer(&one("Notes", false))["follows"], true, "it writes nothing");
+    }
 
     #[test]
     fn an_editor_on_another_server_is_known_here_and_named_as_each_may_see_them() {
@@ -1093,6 +1256,50 @@ mod tests {
         let small = remote_message(json!({"doc":"document", "frame":{"type":"update", "update":"AAAA"}})).unwrap();
         assert!(small.body.get("update").is_none(), "the update is carried once");
         assert_eq!(small.body["frame"]["update"], "AAAA");
+    }
+
+    /// Each update that the document refuses is answered with why; the one past those of a minute is answered with one frame,
+    /// that the page is to be joined again, and the socket's clients have left.
+    #[test]
+    fn the_update_refused_past_a_minutes_count_gets_one_frame_that_says_to_join_again() {
+        let context = ExecutionContextFactory::test_context();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let slot = Arc::new(Slot {
+            id: super::super::NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            user_id: "editor".into(),
+            session_id: "session".into(),
+            topics: Mutex::new(Default::default()),
+            tx,
+            overflow: tokio::sync::Notify::new(),
+        });
+        let doc = "refused-often-regression";
+        let member = Member {
+            slot: Arc::downgrade(&slot),
+            slot_id: slot.id,
+            client: "client".into(),
+            user_id: "editor".into(),
+            name: "Editor".into(),
+            awareness: Json::Null,
+            can_edit: true,
+            follows: false,
+            meeting: None,
+        };
+        lock(members()).insert(doc.into(), vec![member]);
+        let refusal = moqui_collab::Refusal {
+            code: 413,
+            message: "too large".into(),
+        };
+        let mut codes = Vec::new();
+        for _ in 0..=REFUSED_A_MINUTE {
+            refused(context.factory(), &slot, doc, "client", &refusal);
+            while let Ok(push) = rx.try_recv() {
+                codes.push(serde_json::from_str::<Json>(&push.text).unwrap()["code"].clone());
+            }
+        }
+        let mut expected = vec![json!(413); REFUSED_A_MINUTE as usize];
+        expected.push(json!(429));
+        assert_eq!(codes, expected);
+        assert!(!lock(members()).contains_key(doc));
     }
 
     /// A co-edited file's room is one server's: another server's frame of one is neither applied nor passed on, and

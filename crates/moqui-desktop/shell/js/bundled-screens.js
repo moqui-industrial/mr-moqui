@@ -279,15 +279,15 @@ module.exports = {
             const room = this.rooms.find((item) => item.chatRoomId === payload.chatRoomId);
             if (!room) { this.scheduleRooms(); return; }
             room.lastEventSeq = Math.max(Number(room.lastEventSeq || 0), Number(event.eventSeq));
-            // a bridge's old message (backfill, a SIM import) is not the last when the room has a newer one, and dates the room
-            // only up to itself, as the server does (append#Event)
-            const older = event.backfill && room.lastMessage && Number(room.lastMessage.sentDate || 0) > Number(event.sentDate || 0);
+            // a message a bridge brings late with its own time (a SIM import, a network's archive) is not the last when the room has a newer one,
+            // and dates the room only up to itself, as the server does (append#Event)
+            const older = event.late && room.lastMessage && Number(room.lastMessage.sentDate || 0) > Number(event.sentDate || 0);
             if (event.type === 'message' && event.threadRootEventSeq == null && !older) {
                 const text = String(event.bodyText || '').replace(/\s+/g, ' ').trim();
                 room.lastMessage = { eventSeq: event.eventSeq, senderUserId: event.senderUserId, senderName: event.senderName, sentDate: event.sentDate,
                     snippet: event.encrypted ? null : (text.length > 140 ? text.slice(0, 139) + '…' : text) || (event.attachments || []).map((file) => '📎 ' + file.fileName).join(', '),
                     redacted: false, encrypted: !!event.encrypted };
-                room.lastEventDate = event.backfill ? Math.max(Number(room.lastEventDate || 0), Number(event.sentDate || 0)) : event.sentDate;
+                room.lastEventDate = Math.max(Number(room.lastEventDate || 0), Number(event.sentDate || 0));
             } else if (event.type === 'redaction' || event.type === 'membership' || event.type === 'system') this.scheduleRooms();
         },
         measure() {
@@ -1269,6 +1269,7 @@ const unsentItems = (found) => {
 module.exports = {
     name: 'DesktopShell',
     props: { state: Object, config: Object, shellData: Object, offline: Boolean, chatPath: String, commsPath: String },
+    emits: ['reconnected'],
     provide() {
         // the screen shown, as m-qapps-root provides it: the comms screen's path and query, else the bundled ChatPanel's (its
         // path is the server's, so its requests go to the comms app's Chat transitions)
@@ -1288,7 +1289,11 @@ module.exports = {
             // as m-qapps-root: what the client's components read of their $root
             appRootPath: '', basePath: '/apps', linkBasePath: '/qapps',
             userId: this.config.userId, username: this.config.username,
-            notificationClient: null, socketState: null,
+            notificationClient: null, socketState: null, socketDropped: false,
+            // the oldest version of this app the server takes, once it takes this one no more (js/shell.js noteRefusal)
+            outdated: '',
+            // the server's key is not one the app was built for (js/shell.js noteRefusal)
+            wrongKey: false,
             apps: Array.isArray(data.apps) ? data.apps : [],
             shellCounts: moqui.isPlainObject(data.counts) ? data.counts : {},
             chatPanel: moqui.bundledComponent(this.chatPath),
@@ -1404,6 +1409,16 @@ module.exports = {
             const status = this.meshStatus || {};
             if (status.connected) return t('Connected') + (status.radioName ? ': ' + status.radioName : '');
             return t('Not connected') + (status.lastError ? ': ' + status.lastError : '');
+        },
+        // the radio's contacts were not read, so who sent a message is not known and it is left out; none once they were
+        meshContactsText() {
+            return fill(t('The radio did not give its contacts ({why}), so a message to it was left out: disconnect the radio, connect it again, and ask for the message once more.'),
+                { why: (this.meshStatus || {}).contactsError });
+        },
+        // two of the radio's contacts could have sent a message (their keys begin alike), so it was left out
+        meshSharedText() {
+            return fill(t('A message was left out at {when}, as two of the radio\'s contacts could have sent it: remove the one you do not need from the radio, in the app you set the radio up with.'),
+                { when: this.when((this.meshStatus || {}).sharedPrefixMs) });
         },
         meshLinkedText() {
             const status = this.meshStatus || {};
@@ -1688,18 +1703,25 @@ module.exports = {
         },
         serverName() { return (this.config.server && this.config.server.name) || (this.config.shell && this.config.shell.title) || 'MR Moqui'; },
         userName() { return this.config.userFullName || this.config.username || ''; },
-        // the shell's counts as m-qapps-root shows them (its keys chat, email, messages, notifications), each opening its
-        // screen: here when the shell shows it (setUrl), else in an app window
+        // the header's counts: chat, mail with messages, and notifications of the shell's counts (m-qapps-root has more buttons, in
+        // an order of its own), each opening its screen: here when the shell shows it (setUrl), else in an app window. As
+        // there, one button is for mail and messages where the theme has both screens: it opens the mail screen, the unified
+        // inbox, its badge is the two counts added up and its label tells each. With one of the two the button is that one's
         countItems() {
             const shell = (this.shellData && this.shellData.shell) || {};
             const commsRoot = String((this.config.calls && this.config.calls.appRoot) || '/qapps/BasicComms');
-            const items = [
-                { key: 'chat', icon: 'sym_o_chat', label: t('Chat'), link: commsRoot + '/Chat' },
-                { key: 'email', icon: 'sym_o_mail', label: t('Mail'), link: shell.mailScreen || commsRoot + '/Inbox' },
-                shell.messagesScreen ? { key: 'messages', icon: 'sym_o_forum', label: t('Messages'), link: shell.messagesScreen } : null,
-                { key: 'notifications', icon: 'sym_o_notifications', label: t('Notifications'), link: commsRoot }
+            const count = (key) => countOf(this.shellCounts, key);
+            const counted = (key, label) => (count(key) ? label + ': ' + count(key) : label);
+            const item = (key, icon, label, link) => ({ key, icon, label, link, count: count(key), name: counted(key, label) });
+            const both = counted('email', t('Mail')) + ', ' + counted('messages', t('Messages'));
+            return [
+                item('chat', 'sym_o_chat', t('Chat'), commsRoot + '/Chat'),
+                shell.mailScreen && shell.messagesScreen
+                    ? { key: 'mail', icon: 'sym_o_mail', label: both, link: shell.mailScreen, count: count('email') + count('messages'), name: both }
+                    : shell.messagesScreen ? item('messages', 'sym_o_forum', t('Messages'), shell.messagesScreen)
+                        : item('email', 'sym_o_mail', t('Mail'), shell.mailScreen || commsRoot + '/Inbox'),
+                item('notifications', 'sym_o_notifications', t('Notifications'), commsRoot)
             ];
-            return items.filter((item) => item).map((item) => Object.assign(item, { count: countOf(this.shellCounts, item.key) }));
         }
     },
     watch: {
@@ -1729,7 +1751,11 @@ module.exports = {
         // screen shown reads again itself). With a start screen there is no panel to read again: the server's start page
         // held back opens instead (startOnline), the one way it opens once the server answers.
         socketState(state) {
+            if (state === 'closed') this.socketDropped = true;
             if (state !== 'open') return;
+            // the server may have other settings since (shell.js asks for them again)
+            if (this.socketDropped) this.$emit('reconnected');
+            this.socketDropped = false;
             if (this.startPath) this.startOnline();
             else if (this.offline && !this.view) location.reload();
         },
@@ -1745,19 +1771,32 @@ module.exports = {
     },
     methods: {
         // the desktop app's side panel (plans/archive/Autofill-Tools.md §3.3): beside a web tab this shell is a 400 px column; a
-        // count's badge names its comms view (chat, mail), which opens; the whole window again, the view it left comes back
+        // count's badge names its comms view (chat, mail), which opens; the whole window again, the view it left comes back,
+        // or the home. A message left in Compose comes back as the draft it was saved as, once that save is answered
         onBrowse(event) {
             const detail = (event && event.detail) || {};
             if (detail.column) {
-                const item = detail.tab ? this.commsItems.find((one) => one.key === detail.tab) : null;
+                // the counts of mail and of messages are the mail view's, together (mail) or each alone; the missed calls the Dialer's
+                const key = { email: 'mail', messages: 'mail', calls: 'dialer' }[detail.tab] || detail.tab;
+                const item = key ? this.commsItems.find((one) => one.key === key) : null;
                 if (item && this.view !== item.view) {
-                    if (this.browseLeft == null) this.browseLeft = this.view ? location.pathname + location.search : '';
+                    if (this.browseLeft == null) {
+                        this.browseLeft = { url: this.view ? this.currentLinkUrl : '', compose: this.view === 'compose' ? this.$refs.view : null };
+                    }
                     this.setUrl(item.link);
                 }
             } else if (this.browseLeft != null) {
-                const back = this.browseLeft;
+                const { url, compose } = this.browseLeft;
                 this.browseLeft = null;
-                if (back) this.setUrl(back);
+                // the server's start page is not opened again for this (goHome), but for one that still waits
+                if (!url) { this.goHome(this.startWaiting); return; }
+                if (!compose) { this.setUrl(url); return; }
+                const now = this.currentLinkUrl;
+                Promise.resolve(compose.leaving).then(() => {
+                    if (this.currentLinkUrl !== now) return;
+                    const id = compose.mode === 'email' && !compose.sent ? compose.draft.emailMessageId : null;
+                    this.setUrl(id ? this.commsLink + '/Inbox/Compose?emailMessageId=' + encodeURIComponent(id) : url);
+                });
             }
         },
         // a web tab's page as the context of quick create (the desktop app's chrome, plans/archive/Autofill-Tools.md §3.10): the kind
@@ -2034,8 +2073,8 @@ module.exports = {
         },
         // the home: the chat panel, or the build's start screen, in place or as the server's page. The server's page waits
         // while the server is out of reach (its load would fail, with no way back to the shell): the shell says so, and
-        // opens it when the server answers again (startOnline).
-        goHome() {
+        // opens it when the server answers again (startOnline). open false: the home as it is, without that page opened again.
+        goHome(open = true) {
             this.view = null; this.currentPathList = []; this.currentParameters = {}; this.backStack = []; this.activeContainers = {};
             this.startReplaced = null;
             if (this.isOffline && this.mapsOn && isMapsApp({ path: this.startPath })) {
@@ -2044,7 +2083,7 @@ module.exports = {
                 return;
             }
             this.startWaiting = !!this.startPath && !this.route(this.startPath) && this.isOffline;
-            if (this.startPath && !this.startWaiting) this.setUrl(this.startPath, null, null, false);
+            if (this.startPath && !this.startWaiting && (open || this.route(this.startPath))) this.setUrl(this.startPath, null, null, false);
         },
         // the server answers again (the socket open, or a request of the shell's answered by it): the server's start page
         // that waited opens, once; startWaiting is the one guard of every way here, and the offline start's reload waits
@@ -2852,41 +2891,77 @@ module.exports = {
                                       _: 1
                                     }))
                                   : _createCommentVNode("", true),
-                              (_ctx.updateNeeded)
+                              (_ctx.outdated)
                                 ? (_openBlock(), _createBlock(_component_q_chip, {
                                     key: 4,
                                     dense: "",
                                     square: "",
-                                    color: "warning",
-                                    "text-color": "black",
-                                    icon: "sym_o_system_update"
+                                    color: "negative",
+                                    "text-color": "white",
+                                    icon: "sym_o_system_update",
+                                    class: "m-shell-outdated-chip"
                                   }, {
                                     default: _withCtx(() => [
-                                      _createTextVNode(_toDisplayString(_ctx.t('The server is newer than this app: update the app')), 1)
+                                      _createTextVNode(_toDisplayString(_ctx.t('This server needs a newer app: update the app')), 1)
                                     ]),
                                     _: 1
                                   }))
-                                : (_ctx.socketState === 'closed')
+                                : (_ctx.wrongKey)
                                   ? (_openBlock(), _createBlock(_component_q_chip, {
                                       key: 5,
                                       dense: "",
                                       square: "",
-                                      color: "grey-7",
+                                      color: "negative",
                                       "text-color": "white",
-                                      icon: "sym_o_sync_problem"
+                                      icon: "sym_o_gpp_bad",
+                                      class: "m-shell-wrong-key"
                                     }, {
                                       default: _withCtx(() => [
-                                        _createElementVNode("span", { class: "gt-xs" }, _toDisplayString(_ctx.t('Reconnecting')), 1),
+                                        _createElementVNode("span", { class: "gt-xs" }, _toDisplayString(_ctx.t('Server not trusted')), 1),
                                         _createVNode(_component_q_tooltip, null, {
                                           default: _withCtx(() => [
-                                            _createTextVNode(_toDisplayString(_ctx.t('Reconnecting')), 1)
+                                            _createTextVNode(_toDisplayString(_ctx.t('The server\'s key is not one this app was built for, so the app does not connect to it: something may be between this device and the server. Try another network; if it stays so, ask who gave you the app for a newer one.')), 1)
                                           ]),
                                           _: 1
                                         })
                                       ]),
                                       _: 1
                                     }))
-                                  : _createCommentVNode("", true),
+                                  : (_ctx.updateNeeded)
+                                    ? (_openBlock(), _createBlock(_component_q_chip, {
+                                        key: 6,
+                                        dense: "",
+                                        square: "",
+                                        color: "warning",
+                                        "text-color": "black",
+                                        icon: "sym_o_system_update"
+                                      }, {
+                                        default: _withCtx(() => [
+                                          _createTextVNode(_toDisplayString(_ctx.t('The server is newer than this app: update the app')), 1)
+                                        ]),
+                                        _: 1
+                                      }))
+                                    : (_ctx.socketState === 'closed')
+                                      ? (_openBlock(), _createBlock(_component_q_chip, {
+                                          key: 7,
+                                          dense: "",
+                                          square: "",
+                                          color: "grey-7",
+                                          "text-color": "white",
+                                          icon: "sym_o_sync_problem"
+                                        }, {
+                                          default: _withCtx(() => [
+                                            _createElementVNode("span", { class: "gt-xs" }, _toDisplayString(_ctx.t('Reconnecting')), 1),
+                                            _createVNode(_component_q_tooltip, null, {
+                                              default: _withCtx(() => [
+                                                _createTextVNode(_toDisplayString(_ctx.t('Reconnecting')), 1)
+                                              ]),
+                                              _: 1
+                                            })
+                                          ]),
+                                          _: 1
+                                        }))
+                                      : _createCommentVNode("", true),
                               _createVNode(_component_q_btn, {
                                 flat: "",
                                 dense: "",
@@ -2915,7 +2990,7 @@ module.exports = {
                                   dense: "",
                                   "no-caps": "",
                                   icon: item.icon,
-                                  "aria-label": item.count ? item.label + ': ' + item.count : item.label,
+                                  "aria-label": item.name,
                                   onClick: $event => (_ctx.setUrl(item.link))
                                 }, {
                                   default: _withCtx(() => [
@@ -2943,7 +3018,7 @@ module.exports = {
                                 }, 1032, ["icon", "aria-label", "onClick"]))
                               }), 128)),
                               (_ctx.assistOn)
-                                ? (_openBlock(), _createBlock(_component_m_assist_button, { key: 6 }))
+                                ? (_openBlock(), _createBlock(_component_m_assist_button, { key: 8 }))
                                 : _createCommentVNode("", true),
                               _createVNode(_component_q_btn, {
                                 flat: "",
@@ -3778,8 +3853,34 @@ module.exports = {
                                             _: 1
                                           }))
                                         : _createCommentVNode("", true),
-                                      (_ctx.meshDownText)
+                                      (_ctx.meshStatus.contactsError)
                                         ? (_openBlock(), _createBlock(_component_q_item, { key: 3 }, {
+                                            default: _withCtx(() => [
+                                              _createVNode(_component_q_item_section, { class: "text-warning m-shell-mesh-contacts" }, {
+                                                default: _withCtx(() => [
+                                                  _createTextVNode(_toDisplayString(_ctx.meshContactsText), 1)
+                                                ]),
+                                                _: 1
+                                              })
+                                            ]),
+                                            _: 1
+                                          }))
+                                        : _createCommentVNode("", true),
+                                      (_ctx.meshStatus.sharedPrefixMs)
+                                        ? (_openBlock(), _createBlock(_component_q_item, { key: 4 }, {
+                                            default: _withCtx(() => [
+                                              _createVNode(_component_q_item_section, { class: "text-warning m-shell-mesh-shared" }, {
+                                                default: _withCtx(() => [
+                                                  _createTextVNode(_toDisplayString(_ctx.meshSharedText), 1)
+                                                ]),
+                                                _: 1
+                                              })
+                                            ]),
+                                            _: 1
+                                          }))
+                                        : _createCommentVNode("", true),
+                                      (_ctx.meshDownText)
+                                        ? (_openBlock(), _createBlock(_component_q_item, { key: 5 }, {
                                             default: _withCtx(() => [
                                               _createVNode(_component_q_item_section, { class: "text-warning m-shell-mesh-down" }, {
                                                 default: _withCtx(() => [
@@ -3916,7 +4017,7 @@ module.exports = {
                                     ? (_openBlock(), _createElementBlock("div", {
                                         key: 0,
                                         class: "text-caption text-warning m-shell-lan-unpinned"
-                                      }, _toDisplayString(_ctx.t('Not used yet: the app learns the server\'s key the next time it reaches it by its name.')), 1))
+                                      }, _toDisplayString(_ctx.t('Not used now: the app learns the server\'s key the next time it reaches it by its name.')), 1))
                                     : _createCommentVNode("", true)
                                 ]),
                                 _: 1
@@ -10573,14 +10674,15 @@ const chatRoom = {
             if (event.type === 'message') {
                 const person = this.members.find((item) => item.userId === event.senderUserId);
                 // a member who turned read receipts off has no marker to move
-                if (person && person.lastReadEventSeq != null) person.lastReadEventSeq = Math.max(Number(person.lastReadEventSeq || 0), seq);
-                if (event.senderUserId === me) this.myLastRead = Math.max(this.myLastRead, seq);
+                // (nor does a message that came late: its sender may not have seen what came before it, append#Event)
+                if (person && person.lastReadEventSeq != null && !event.late) person.lastReadEventSeq = Math.max(Number(person.lastReadEventSeq || 0), seq);
+                if (event.senderUserId === me) { if (!event.late) this.myLastRead = Math.max(this.myLastRead, seq); }
                 else {
                     this.maybeMarkRead();
                     const mentioned = (event.mentions || []).includes(me);
                     const level = (this.member && this.member.notificationLevelEnumId) || 'CnlAll';
                     const wants = mentioned || (level === 'CnlAll' && !(this.member && this.member.isMuted));
-                    if (wants && this.prefs.sounds !== false && !(moqui.chat && moqui.chat.quiet()) && document.visibilityState !== 'visible') chime();
+                    if (wants && !event.backfill && this.prefs.sounds !== false && !(moqui.chat && moqui.chat.quiet()) && document.visibilityState !== 'visible') chime();
                 }
             }
             // the timer changed (by anyone): an encrypted room's next message here starts a new key, so no session spans two
@@ -13470,15 +13572,15 @@ module.exports = {
             if (!room) { this.scheduleRooms(); return; }
             const me = this.me.userId;
             room.lastEventSeq = Math.max(Number(room.lastEventSeq || 0), Number(event.eventSeq));
-            // a bridge's old message (backfill, a SIM import) is not the last when the room has a newer one, and dates the room
-            // only up to itself, as the server does (append#Event)
-            const older = event.backfill && room.lastMessage && Number(room.lastMessage.sentDate || 0) > Number(event.sentDate || 0);
+            // a message a bridge brings late with its own time (a SIM import, a network's archive) is not the last when the room has a newer one,
+            // and dates the room only up to itself, as the server does (append#Event)
+            const older = event.late && room.lastMessage && Number(room.lastMessage.sentDate || 0) > Number(event.sentDate || 0);
             if (event.type === 'message' && event.threadRootEventSeq == null && !older) {
                 const text = String(event.bodyText || '').replace(/\s+/g, ' ').trim();
                 room.lastMessage = { eventSeq: event.eventSeq, senderUserId: event.senderUserId, senderName: event.senderName, sentDate: event.sentDate,
                     snippet: event.encrypted ? null : (text.length > 140 ? text.slice(0, 139) + '…' : text) || (event.attachments || []).map((file) => '📎 ' + file.fileName).join(', '),
                     redacted: false, encrypted: !!event.encrypted };
-                room.lastEventDate = event.backfill ? Math.max(Number(room.lastEventDate || 0), Number(event.sentDate || 0)) : event.sentDate;
+                room.lastEventDate = Math.max(Number(room.lastEventDate || 0), Number(event.sentDate || 0));
             } else if (event.type === 'edit' && room.lastMessage && Number(event.editsEventSeq) === Number(room.lastMessage.eventSeq)) {
                 room.lastMessage.snippet = String(event.bodyText || '').replace(/\s+/g, ' ').trim();
             } else if (event.type === 'redaction' && room.lastMessage && Number(event.relatesToEventSeq) === Number(room.lastMessage.eventSeq)) {
@@ -35179,7 +35281,7 @@ module.exports = {
     name: 'Dialer',
     inject: { mScreen: { default: null } },
     data() {
-        return { loaded: false, data: { callerIdList: [], recentList: [], phoneActive: false }, text: '', number: null, results: [],
+        return { loaded: false, loadFailed: false, data: { callerIdList: [], recentList: [], phoneActive: false }, text: '', number: null, results: [],
             fromNumber: null, hideCallerId: false, hideFromCode: false, busy: false, keys: KEYS, timer: null, seq: 0,
             // the phone APK's: its SIMs, the lines offered for this call and the one chosen, the person picked, Recents
             phone: false, sims: [], lineList: [], lineKey: null, lineSeq: 0, pickedUserId: null,
@@ -35252,8 +35354,27 @@ module.exports = {
                 this.fromNumber = this.data.callerIdList.length ? this.data.callerIdList[0].phoneNumber : null;
                 this.hideCallerId = !!json.hideCallerId || this.hideFromCode;
                 this.loaded = true;
+                this.loadFailed = !!json.errors;
                 this.loadLines();
-            }, (err) => { this.loaded = true; if (!(moqui.unreachable && moqui.unreachable(err))) moqui.handleAjaxError(err); });
+            }, (err) => { this.loaded = this.loadFailed = true; if (!(moqui.unreachable && moqui.unreachable(err))) moqui.handleAjaxError(err); });
+        },
+        // The shell's refresh of the tray (a shellCounts push, the poll while the socket is down): the recent numbers, and whether
+        // and from which numbers the user can call now (a provider turned on, a number given or taken, a first load that
+        // failed). What the user typed and chose stays, and so does the focus: the number to call from changes only when it is
+        // not theirs (any more), and Hide my number takes the user's setting only when no load brought it yet. The phone app
+        // shows its own Recents and lines, not these.
+        shellRefresh() {
+            if (this.phone || this.noConnection || !this.loaded) return Promise.resolve();
+            return moqui.request(this.url('dialerData'), { params: {} }).then((result) => {
+                const json = result.json || {};
+                if (json.errors || !Array.isArray(json.callerIdList)) return;
+                this.data = Object.assign({ recentList: [] }, json);
+                if (!json.callerIdList.some((n) => n.phoneNumber === this.fromNumber)) {
+                    this.fromNumber = json.callerIdList.length ? json.callerIdList[0].phoneNumber : null;
+                }
+                if (this.loadFailed) this.hideCallerId = this.hideCallerId || !!json.hideCallerId;
+                this.loadFailed = false;
+            }, () => null);
         },
         press(key, event) {
             // the click that may follow a 1 the pointer typed or a long 1 types nothing; a keyboard's or switch access's click

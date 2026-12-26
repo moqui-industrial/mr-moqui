@@ -275,6 +275,11 @@ release is in [Remaining-Work](Remaining-Work.md#desktop-and-mobile-apps), and t
   - Bookmarks, a reading list and "send this tab to my phone" in Commons, record recognition, a tab shared into a
     call, "Save to Files" for downloads, an operational vault's lease for an admin page, capture for the installed web
     app ([§8](archive/Autofill-Tools.md#8-later-and-not-in-scope)).
+- **Left by Layout-Print** ([archived 2026-12-25](archive/Layout-Print.md), L1 to L7 and P1 to P5 built):
+  - A screen's documentation in a floating window beside the work it explains, and a list's detail preview pinned to one
+    record while another is compared ([Commons/Comms and other windows](archive/Layout-Print.md#commonscomms-and-other-windows)).
+  - Desktop printing for other screens than Marble's shipments: the host accepts the paths of Marble's shipment documents
+    and labels only (`Request::parse` in `crates/moqui-desktop/src/printing/mod.rs`), so BOSS prints on network printers.
 
 ## Services and ports
 
@@ -343,6 +348,23 @@ design of each is in the plan's section named.
 - **Drop the Moqui Java field formats?** (S1, §3.2): the `:`, `<iv>:`, hex and DES forms are refused by default and read
   only for a migration (`entity-facade@crypt-read-java`), which moves them to `v2` by `rewrap#EncryptedFields`. Whether to
   take the code out, with the setting, once no Java database is left to move.
+
+## Security proofs
+
+The requirements of OWASP ASVS 5.0.0 the framework does not meet; each row of the [matrix](../docs/security/proofs/README.md) has what is
+met, what is not and its size. The clients' of MASVS are in [their matrix](../docs/security/proofs/clients/README.md).
+
+| What it needs | Requirements |
+| --- | --- |
+| Put off by the owner (2026-12-24): authorization requests pushed first, certificate revocation, each cluster member with keys of its own | 10.4.13, 12.1.4, 11.1.1 |
+| A second cipher for stored fields, which touches every reader of them for little gain today | 11.2.2 |
+| A larger feature, or one a library blocks: Encrypted Client Hello, an isolated module for keys, secrets cleared from memory after use, device and risk checks for administrators | 12.1.5, 13.3.3, 11.7.2, 8.4.2 |
+| What a deployment or the other end of a link does: short keys and old digests of others, backends that take a password, secrets with no end date | 11.2.3, 12.3.5, 13.2.1, 13.3.4 |
+| Kept as they are: chat keys stay in a browser after a sign-out, and a sign-in page may answer the window that opened it | 14.3.1, 3.4.8 |
+
+- **The clients:** the store encrypted under a key the device's lock guards, an app lock, builds that anyone can reproduce, and the end of
+  support for Android 8 and 9.
+- **The documents as a site:** whether the matrix and the proofs are published as one, for certifiers who do not read a repository.
 
 ## Vaults and managed instances
 
@@ -427,39 +449,14 @@ From [Machine-Learning](archive/Machine-Learning.md), built through M11 on 2026-
 transcripts, speech on the desktop and Android, small chat models and the gateway's chat for them. Burn's engine beside
 candle was removed on 2026-12-13 once candle had Vulkan ([ML-Burn-Engine](archive/ML-Burn-Engine.md) names the last
 commit with it, and Burn's main is on the branch `burn-update-0-23`). Moved here on 2026-12-09:
-- **A 30B class model for Assist** (D26, [§2.11](archive/Machine-Learning.md#211-chat-models); since 2026-12-11
-  Qwen4-35B-A3B on one GPU and the CPU, [Qwen4-Local](Qwen4-Local.md)). Assist's main model
-  stays on an endpoint until one is measured against llama.cpp as §2.11's small models were. It needs a
-  mixture-of-experts architecture in `weights/hf.rs` and `ml/lib/transformer.js` (Qwen3-30B-A3B is `qwen3moe`), and
-  either a GPU of 24 GB or more (this machine's RTX 5070 Ti has 16) or a model split across devices (below).
-- **A model split between the GPU and the CPU.** A script can move a tensor (`x.to('cuda')`), but a load's weights
-  are on the session's device; loading a range of layers on another device is the lever for a model larger than the
-  GPU.
-- **The CPU's repacked weights in admission.** candle 0.11 on a CPU with AVX-512 VNNI repacks a Q4_K or Q8_0 linear
-  weight into x86 tiles at its first multiply and keeps them beside the blocks (5.7 GB for 8B Q4_K_M's layers,
-  [§2.11](archive/Machine-Learning.md#211-chat-models)); admission counts a GGUF by its file, and a q8_0 speech load
-  by its 8-bit copy. Count the tiles where candle makes them (`store/need.rs`), or ask candle upstream for a mode that
-  keeps only the tiles once made.
-- **Quantized checkpoints straight from safetensors** (the user, 2026-12-13; [Qwen4-Local](Qwen4-Local.md) §7,
-  QV5). Today the loader reads dense safetensors (F8_E4M3 among the dtypes), but a quantized model must be a GGUF. Read
-  compressed-tensors' and ModelOpt's formats (NVFP4, FP8 with its scales, MXFP8; AWQ and GPTQ int4 later) as
-  published, each tensor's scheme from the checkpoint's config, with no conversion or file written. Qwen4's NVFP4
-  releases and Qwen's own FP8 one come first.
-- **Built since in [ML-Helper](archive/ML-Helper.md)** (archived 2026-12-10): the engine in helper binaries (a CPU
-  helper, optional candle CUDA and Burn Vulkan ones; Burn since removed), the 1.7B speech models as the GPU default,
-  GPU memory in admission, a cheaper end of a live turn and the gateway's cache key. What it left:
-- **The server's side of a helper's stream bounded.** The engine holds a call's chunks to 64 (a slow reader slows
-  the script), but the server's link queues each call's chunks without a bound; bounding it needs credit-based flow
-  control in the helper protocol ([Ml-Helper](../docs/interfaces/Ml-Helper.md)).
-- **Hardware detection on Windows** beyond logical cores and SIMD features (§2.4, M5a).
+- **The engine, its helpers and its larger models** are in [ML-Helper-Initial](ML-Helper-Initial.md#after-010). Below are the
+  speech ideas, the training strategy and Inkling.
 - **Diarization**: several people around one microphone (D36); each leg is one speaker today.
 - **Captions in an end-to-end encrypted call**, made on each device from its own microphone and shared in the
   encrypted room.
 - **Translated captions.**
 - **The iOS app's speech**, when the iOS app is built.
 - **Voice cloning and a person's own voice for Assist**: consent and misuse need their own design first.
-- **Image models** for mr-home's photo search and tags (CLIP-like) and OCR: a plan of their own on this engine. Making
-  images is [Image-Generation](Image-Generation.md).
 - **Training and fine-tuning: left to specialists, by strategy** (the user, 2026-12-13). `ec.ml` has no autograd, and
   none is planned.
   - *Context before weights.* Assist's answers come from careful context construction: skills, memories, the screens
@@ -477,10 +474,7 @@ commit with it, and Burn's main is on the branch `burn-update-0-23`). Moved here
       engine);
     - checking it with its own evals before it serves anything.
   - Upstream candle's training work (backward passes and optimizers) is therefore not followed
-    ([Candle-Upstream](Candle-Upstream.md)).
-- **Upstream candle's open work** for our targets and later models (correctness, mapped weights, arm64 kernels, FP8
-  and MXFP4, vision, image generation, the `wax` kernel compiler): [Candle-Upstream](Candle-Upstream.md), a watch
-  list.
+    ([Candle-Upstream](archive/Candle-Upstream.md)).
 
 ### Inkling 2 Mini, a USA-based model
 
@@ -489,7 +483,7 @@ all as a local judge for Auto-approve that lets them use remote models at all. I
 26.4B parameters, 3.4B active in a pass and 5.4B with its loops, text and images in, 1M tokens of context.
 
 - **Behind Muse Glimmer 1.5** (the user, 2026-12-18): Meta's model, USA-based too, came out that day with 31 (34 on the index's version before,
-  where Inkling has 20), and is the one to support first ([Remaining-Work](Remaining-Work.md#muse-glimmer-15-on-the-built-in-engine)). What speaks for Inkling still: its
+  where Inkling has 20), and is the one to support first ([Remaining-Work](archive/Glimmer-Validation.md)). What speaks for Inkling still: its
   experts, so it needs less memory bandwidth a token and could leave some in RAM on a smaller GPU.
 - **Why this one.** Artificial Analysis gives it 20, Qwen4-35B-A3B 25 (23 at low effort). By its maker's card the other USA models of the
   size were far behind (Nemotron 3.5 Super VL 13.6, Muse Glimmer 30B 1.0 6.3, Gemma 4 31B 4.4); gpt-oss-120b does not fit two 16 GB GPUs.
@@ -515,7 +509,7 @@ all as a local judge for Auto-approve that lets them use remote models at all. I
   build 13146 does, at 71 tokens a second on an RTX 5070 Ti and a 5060 Ti (19.6 GB with 32k of context). The levels go as
   `chat_template_kwargs.reasoning_effort`; `none` still thinks.
 - **What the built-in engine has**: experts split over GPUs and the CPU, batching, parking, sampling, schemas after a thought, the
-  catalog and the helper, all from Qwen4; NVFP4 would come with QV4 and QV5 of [Qwen4-Local](Qwen4-Local.md), or an IQ4_XS file first.
+  catalog and the helper, all from Qwen4; NVFP4 would come with QV4 and QV5 of [Qwen4-Local](archive/Qwen4-Local.md), or an IQ4_XS file first.
 - **What is new**, from the GGUF's header and tensors (what they do is to be checked against the reference code):
   - 24 stored layers that run as 48: layers 6 to 17 three times, with a low-rank (64) gate on attention, keys, values and the
     feed-forward of the later passes. The file counts 48 blocks, so most likely each pass keeps keys and values of its own.
@@ -707,7 +701,8 @@ archived plan:
   requester before a request that is not a GET or a form submit leaves (`Fetch.requestPaused`, with a
   `@confirm-seconds` setting again, 120), Safe Browsing as [Autofill-Tools](archive/Autofill-Tools.md) §7.4 decides, a bot
   check or CAPTCHA detected in the worker (today only the prompt says to stop), and a check that an untrusted page
-  cannot reach the content tab's WebRTC. It waits for [Release-Checks](Release-Checks.md) RC1's watch of the server's
+  cannot reach the content tab's WebRTC, a refusal of downloads, a limit on how deep a page is read, and a page's own error
+  texts marked as from outside. It waits for [Release-Checks](Release-Checks.md) RC1's watch of the server's
   Chromium and a Stable or distribution Chromium (a snapshot misses Stable's security merges).
 - **AP6, vision** (§2.7, D7): image input and the `browser` tool's `screenshot` are built
   ([Assist-Upgrades](archive/Assist-Upgrades.md) E and H). Left: a provider's computer-use tool, acts by coordinates, and a
@@ -867,7 +862,7 @@ member working ([Build-Test, Changing the model after 0.1.0](../docs/Build-Test.
 
 ## Custom fields
 
-From [Order-Task-Screens](Order-Task-Screens.md) (part B). The user held this for later on 2026-12-23.
+From [Order-Task-Screens](archive/Order-Task-Screens.md) (part B). The user held this for later on 2026-12-23.
 
 - **Carrying values to a record of another kind.** A copy of the same kind of record keeps its custom fields; a record made from one of
   another kind starts with none. There are many cases: an order to its invoice, shipment, return or payment, and the lines of each; a
@@ -881,7 +876,7 @@ From [Order-Task-Screens](Order-Task-Screens.md) (part B). The user held this fo
 
 ## Answering a work item's notice by mail
 
-From [Order-Task-Screens](Order-Task-Screens.md) (C.4, T12). A person answers the mail of a notice and the answer becomes a comment, with optional
+From [Order-Task-Screens](archive/Order-Task-Screens.md) (C.4, T12). A person answers the mail of a notice and the answer becomes a comment, with optional
 command lines. It is built and not merged: branch `otc/commands` in mr-moqui, mr-mantle, mr-boss and mr-l10n. The user moved it past 0.1.0 on
 2026-12-24, when its fifth review found another way to pass a person's rights on. Commit commands are merged and do not need it. Its entities
 are new ones (`WorkItemReplyToken`, `WorkItemReply`), so adding them after the release costs no migration.
@@ -899,7 +894,7 @@ copy, a true answer held without telling its sender, and four small ones. Before
 
 ## Small points left by the order and task work
 
-From [Order-Task-Screens](Order-Task-Screens.md), found in its reviews in December 2026. None is new with that work unless it says so.
+From [Order-Task-Screens](archive/Order-Task-Screens.md), found in its reviews in December 2026. None is new with that work unless it says so.
 
 - **Specs with the organization filters on.** Specs run with authorization off, so they do not show what the filters hide; run once with them on, they
   showed six faults. A mode of the test kit (`moqui test --filters`) would sign in the users of a component as its data has them. All of mr-mantle takes
@@ -926,15 +921,15 @@ From [Order-Task-Screens](Order-Task-Screens.md), found in its reviews in Decemb
 - **Late charges and discounts** (new). A purchase's late charge is not billed by itself, and a late discount alone blocks a return until it is reversed.
   A late charge under a line already credited in part is not credited. A supplier's returned piece worth less than the smallest coin cannot be settled
   alone; with the next piece it can.
-- **A capture by hand on a cancelled order** charges a released card again without a word, for who may edit payments or the order, over REST or on a stale
-  page of Marble's. Refusing it once the order has ended is advised; the owner's choice.
 - **An order line written directly** (entity REST, a script), not by Mantle's services, can deadlock with a rule of its order. A shipment made while its
   order is invoiced and packed at once may fail to pack; pressed again it goes.
+- **Two older cancel services**, `cancel#InvoiceAndPayments` and `cancel#PaymentAndInvoices`, are called by specs alone, now that a person's cancel goes
+  through `change#InvoiceState` and `cancel#PaymentWithInvoices`. They may go.
 - **The order page after a cancel** shows a released authorization until it is reloaded, as the release runs after the commit.
 
 ## One day for everyone on an order
 
-From [Order-Task-Screens](Order-Task-Screens.md). The ship-by, required-by and promised days of an order are entered and shown in each
+From [Order-Task-Screens](archive/Order-Task-Screens.md). The ship-by, required-by and promised days of an order are entered and shown in each
 user's own time zone, so users in different zones can see different days for one order, and an order can be late for one of them and not
 yet for another. The seller's day for everyone (the time zone of the selling organization, or of the facility it ships from) would be one
 day in every app, for the customer too. It has to change every order screen, list, form, alert and email together, with the days already

@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-// Qwen4 (Qwen4-35B-A3B), mode `chat` (plans/Qwen4-Local.md §5): the model runs whole in Rust (ec.ml.Qwen4), placed by
+// Qwen4 (Qwen4-35B-A3B), mode `chat` (plans/archive/Qwen4-Local.md §5): the model runs whole in Rust (ec.ml.Qwen4), placed by
 // its own plan over the session's GPU, a second GPU and the RAM; this script renders the prompt, keeps a
 // conversation's context between turns and decodes, a step at a time, with the multi-token prediction block drafting.
 // The contract is chat.js's (its header), with these differences:
@@ -24,7 +24,8 @@
 //   `kv_cache` (`auto`, `f32`, `f16`, `fp8`), `second_device` (`auto` for another CUDA or discrete Vulkan GPU,
 //   `none`, `cuda:N` or `vulkan:N`), `prefill_chunk`, `cpu_expert_layers`, `engram_cache_mb`, `reserve_mb`, `reserve_others_mb`
 //   (what contexts the plan chooses leave on each GPU for the other models, 8192), `decode_threads`,
-//   `mtp_drafts` (tokens the block drafts a step, 2; 0 loads no block), and `contexts` (conversations held on the
+//   `mtp_drafts` (the most tokens the block drafts a step, 3, as many as pay by what the model kept of the reply's drafts
+//   so far; 0 loads no block), and `contexts` (conversations held on the
 //   device at once, each with its caches for the whole context; when not set, as many as the plan finds room for
 //   beside the weights, 1 to 8). The model says them as `contexts`, the sessions the engine shares it among.
 // - **Room for other models.** `held(model)` says what the model holds now: `mapped_bytes`, its body's mapped pages (the
@@ -112,7 +113,7 @@ function load(weights, conf) {
     const body = file_of(weights, c.body, /-00001-of-00002\.gguf$/, "body")
     const engram = file_of(weights, c.engram, /-00002-of-00002\.gguf$/, "engram")
     const context = pick("max_tokens", {}, c, 8192)
-    const drafts = pick("mtp_drafts", {}, c, 2)
+    const drafts = pick("mtp_drafts", {}, c, 3)
     const asked = pick("contexts", {}, c, null)
     const mmproj = c.vision === false ? undefined : Object.keys(weights.files || {}).find(n => MMPROJ.test(n))
     const q = new ec.ml.Qwen4(body, engram, {
@@ -642,13 +643,14 @@ function lay_out(model, job) {
 }
 
 // Refuses a call whose images the tower, on a CPU, would not be done with in the time the call has (`time_ms`): told now,
-// not when that time has passed.
+// not when that time has passed. One image is always tried, and its time is what the next are told by.
 function in_time(model, job) {
     if (!model.q.vision_seconds || !given(job.o.time_ms)) return
     const ahead = job.images.filter(i => i.start >= job.common)
+    if (ahead.length < 2) return
     const takes = ahead.reduce((sum, i) => sum + (model.q.vision_seconds(i.image.tokens) || 0), 0)
     const left = (job.o.time_ms - (Date.now() - job.started)) / 1000
-    if (takes > left)
+    if (takes > Math.max(0, left))
         throw refused(
             `${ahead.length} images take about ${Math.ceil(takes)} s here, where the vision tower runs on the CPU, and the ` +
                 `call has ${Math.max(0, Math.floor(left))} s left: send fewer or smaller ones`
@@ -712,6 +714,13 @@ function step(model, jobs) {
 // Whether a call is taken a token at a time: a grammar holds its reply, or will once its thought ends.
 const one_by_one = j => !!j.r.grammar || j.r.schema_waits
 
+// The drafts of a call's next step: as many as pay, within the setting and the room left (a helper from before the count
+// followed them has no `drafts`: the setting itself).
+function drafts_of(j) {
+    const most = Math.max(0, Math.min(j.drafts, j.room - j.produced - 1))
+    return j.ctx.drafts ? j.ctx.drafts(most) : most
+}
+
 function stepped(model, jobs) {
     if (jobs.length > 1) for (const j of jobs) j.together = true
     const outs = new Map()
@@ -743,7 +752,7 @@ function stepped(model, jobs) {
     if (free_ones.length) {
         const got = model.q.step(
             free_ones.map(j => j.ctx),
-            free_ones.map(j => Object.assign({drafts: Math.max(0, Math.min(j.drafts, j.room - j.produced - 1))}, j.sampling))
+            free_ones.map(j => Object.assign({drafts: drafts_of(j)}, j.sampling))
         )
         free_ones.forEach((j, i) => outs.set(j, got[i]))
     }

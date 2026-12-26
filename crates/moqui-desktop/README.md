@@ -20,6 +20,10 @@ The `client` mode is configuration 3, a client of a remote server with no node h
 offline use ([Client of a server](#client-of-a-server)). The checks on installed apps that close MD1 to MD4 are in
 [Mobile-Desktop-Exit-Checks](../../plans/Mobile-Desktop-Exit-Checks.md).
 
+On macOS the app needs 13.0 or later: `bundle.macOS.minimumSystemVersion` in `tauri.conf.json`, which is what the CEF 156
+framework in the bundle is built for. A new CEF release may need more: `otool -l` on its `Chromium Embedded Framework`
+says so (`minos`).
+
 The crate is not a member of the repository's workspace, so Tauri and CEF stay out of the server builds. It depends on
 `target/moqui-app`, the crate `./moq` generates to link the framework and the component crates.
 
@@ -139,6 +143,11 @@ uses Windows PowerShell, the system PDF renderer, GDI and the RAW spooler. Check
 driver before printing. Test Label uses 4 × 6 inches. Enable ZPL II only for a compatible raw queue.
 A carrier label that uses unsupported printer commands must be downloaded.
 
+Documents name no paper size: they are fitted to the default paper of the Main queue, so a Letter
+document on a queue set to A4 prints on A4. Set the queue's default to the paper that is loaded. A
+label prints at the size its label type names, such as `PDF_4x6`. `scripts/check-windows-print.ps1`
+checks the Windows adapter with queues that print to files.
+
 The node and a signed-in remote app window get `moquiDesktop.printing` with `settings`, `configure`,
 `setDestination` and `submit`. Only the active account can authorize a queue or automatic printing.
 The host fetches each allowed shipment file with the account's credentials. PNG needs the physical
@@ -248,7 +257,7 @@ origin, or typed). An account's tabs close when it signs out. On macOS the rende
 helper apps, whose executable is `cef-helper/`, the bundler's helper with the patch's renderer half (no `window.ipc` in
 a tab), which the bundle step builds in place of the bundler's (`scripts/cef-helper-cargo.sh`, SEC-CLI-132). The layout (`browser::layout`)
 covers the app's webview under the tab in front, never hides it, or shows it as a 400 px column (the shell hears
-`moqui-browse` and opens its tray). Links of the app's pages to the web (`lib.rs stays_in_app`, `client/windows.rs
+`moqui-browse` and opens its tray, or the screen of a count, and goes back when the column ends). Links of the app's pages to the web (`lib.rs stays_in_app`, `client/windows.rs
 stays_on`) open in the system browser unless the setting says a tab (off by default, with a warning beside it: the
 tabs' Chromium can fall behind its security releases). History, bookmarks and the settings are JSON
 under `browser/` in the config folder (`browser/store.rs`). No tabs where Chromium's sandbox is off
@@ -347,7 +356,8 @@ bundles are unsigned (the macOS app signed ad hoc) and the app has no updater.
 - **Updates:** `MOQUI_DESKTOP_UPDATER_PUBKEY` (from `cargo tauri signer generate`) and `MOQUI_DESKTOP_UPDATER_ENDPOINT`
   (https URLs), with `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` to sign the artifacts. When
   the release check finds a newer release the feed is asked; installing stops the node first, replaces the app and its
-  sidecar, and restarts (`src/updates.rs`).
+  sidecar, and restarts (`src/updates.rs`). An app installed from a `.deb` or `.rpm` does not replace itself: it opens
+  the release page.
 - **The release check** is in every build: the tray's "Check for updates…" and "Check for updates daily" (on by
   default) compare the app's version with the latest `v*` tag of the release repository
   (`moqui_client::release_check`, [Privacy](../../docs/Privacy.md)). A newer release is notified once, and the tray

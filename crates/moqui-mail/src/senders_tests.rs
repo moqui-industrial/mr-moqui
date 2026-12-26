@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -722,7 +722,7 @@ fn webroot() -> std::path::PathBuf {
 
 /// The session cookie key a request needs, for the life of a test, under the lock of the process properties.
 struct Env {
-    _lock: MutexGuard<'static, ()>,
+    _lock: moqui_lib::sync::MutexGuard<'static, ()>,
 }
 
 impl Env {
@@ -932,7 +932,7 @@ fn rest_login_with_an_email_code_sends_it_and_verify_otp_takes_it_once() {
     // No factor of his own, so the code goes to the account email.
     let sendable = &info["sendableFactors"][0];
     assert_eq!(sendable["factorId"], "UserAccountEmail", "{info}");
-    assert_eq!(sendable["factorOption"], "bob-otp@example.com", "{info}");
+    assert_eq!(sendable["factorOption"], "b•••@example.com", "{info}");
 
     let sink = SharedSinkGuard::install();
     let response = flow.post("/rest/sendOtp", "factorId=UserAccountEmail", &mut session);

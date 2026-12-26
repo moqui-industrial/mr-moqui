@@ -15,11 +15,12 @@
 //! A fetch that denies internal addresses (SEC-TLS-08): its https client resolves through `PublicOnly`, and its ssh
 //! command is pinned to the address checked, the host's name kept for its host key.
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::{
     deny_internal, fetch, fetched_from, guarded_options, network_scheme, operator_ssh, pin_ssh, pinned_ssh_command,
-    remote_of, ssh_command_of, Credentials, FsStore, DENY_INTERNAL,
+    remote_of, ssh_command_of, Credentials, FsStore, MirrorOptions, DENY_INTERNAL, PACK_SILENCE,
 };
 
 fn repo(name: &str) -> (std::path::PathBuf, gix::Repository) {
@@ -56,15 +57,17 @@ fn remote(url: &str) -> moqui_lib::remote_url::RemoteUrl {
 #[test]
 fn an_https_fetch_gets_the_public_only_client_and_an_ssh_one_a_pinned_command() {
     let (dir, mut repo) = repo("pins");
-    let https = guarded_options(&repo, "https://git.example.com/r.git", true, None).unwrap();
+    let https = guarded_options(&repo, "https://git.example.com/r.git", true, None, PACK_SILENCE).unwrap();
     let options = https
         .expect("options for an https remote")
         .downcast::<gix::protocol::transport::client::blocking_io::http::Options>()
         .expect("http options");
     assert!(options.backend.is_some(), "the client is configured");
-    assert!(guarded_options(&repo, "git@git.example.com:org/r.git", true, None)
-        .unwrap()
-        .is_none());
+    assert!(
+        guarded_options(&repo, "git@git.example.com:org/r.git", true, None, PACK_SILENCE)
+            .unwrap()
+            .is_none()
+    );
 
     pin_ssh(&mut repo, &remote("ssh://git@93.184.216.34/org/r.git"), true).unwrap();
     let command = repo
@@ -73,7 +76,7 @@ fn an_https_fetch_gets_the_public_only_client_and_an_ssh_one_a_pinned_command() 
         .map(|value| value.to_string());
     assert_eq!(
         command.as_deref(),
-        Some("ssh -o HostName=93.184.216.34 -o 'HostKeyAlias=93.184.216.34' -o CheckHostIP=no")
+        Some("ssh -o BatchMode=yes -o HostName=93.184.216.34 -o 'HostKeyAlias=93.184.216.34' -o CheckHostIP=no")
     );
     assert!(
         pin_ssh(&mut repo, &remote("git@127.0.0.1:org/r.git"), true).is_err(),
@@ -81,6 +84,39 @@ fn an_https_fetch_gets_the_public_only_client_and_an_ssh_one_a_pinned_command() 
     );
     pin_ssh(&mut repo, &remote("https://git.example.com/r.git"), true).unwrap();
     assert!(pinned_ssh_command("ssh", "a b", 22, "93.184.216.34".parse().unwrap()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that is silent for a while is waited for as long as was said, not as long as the HTTP client would by itself.
+#[test]
+fn a_silent_server_is_waited_for_as_long_as_was_said() {
+    let (dir, repo) = repo("silence");
+    let asked = |silence: Duration| {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/r.git", server.local_addr().unwrap());
+        let late = std::thread::spawn(move || {
+            answer(&server, |_| {
+                std::thread::sleep(Duration::from_millis(600));
+                "404 Not Found".to_string()
+            })
+        });
+        let options = guarded_options(&repo, &url, false, None, silence).unwrap().unwrap();
+        let failed = repo
+            .remote_at(url.as_str())
+            .unwrap()
+            .connect(gix::remote::Direction::Fetch)
+            .unwrap()
+            .with_transport_options(options)
+            .ref_map(gix::progress::Discard, gix::remote::ref_map::Options::default())
+            .err()
+            .map(|err| super::error_text(&err))
+            .unwrap_or_default();
+        let _ = late.join();
+        failed
+    };
+    let (soon, late) = (asked(Duration::from_millis(150)), asked(Duration::from_secs(10)));
+    assert!(soon.contains("timed out"), "{soon}");
+    assert!(late.contains("404"), "{late}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -147,7 +183,7 @@ fn a_fetch_goes_to_the_address_checked_whatever_the_git_configuration_rewrites()
         &format!("{base}r.git"),
         "main",
         &Credentials::default(),
-        true,
+        Some(&MirrorOptions::default()),
         None,
         &|| Ok(()),
     )
@@ -306,10 +342,18 @@ fn with_internal_addresses_allowed_a_fetch_reaches_no_link_local_one() {
     let dir = std::env::temp_dir().join(format!("moqui-git-link-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let fetched = |url: &str| {
-        fetch(&dir, url, "main", &Credentials::default(), true, None, &|| Ok(()))
-            .err()
-            .map(|err| err.to_string())
-            .unwrap_or_default()
+        fetch(
+            &dir,
+            url,
+            "main",
+            &Credentials::default(),
+            Some(&MirrorOptions::default()),
+            None,
+            &|| Ok(()),
+        )
+        .err()
+        .map(|err| err.to_string())
+        .unwrap_or_default()
     };
     for url in [
         "https://169.254.169.254/r.git",
@@ -418,7 +462,7 @@ fn under_the_guard_only_a_network_address_is_fetched() {
             "file:///srv/r.git",
             "main",
             &Credentials::default(),
-            true,
+            Some(&MirrorOptions::default()),
             None,
             &|| Ok(()),
         )
@@ -487,7 +531,7 @@ fn a_fetch_error_says_not_found_or_unauthorized() {
             username: None,
             token: token.map(str::to_string),
         };
-        let err = fetch(&dir, url, branch, &credentials, false, None, &|| Ok(())).expect_err("the fetch fails");
+        let err = fetch(&dir, url, branch, &credentials, None, None, &|| Ok(())).expect_err("the fetch fails");
         let _ = std::fs::remove_dir_all(&dir);
         (err.kind(), err.to_string())
     };
@@ -606,7 +650,7 @@ fn a_fetch_past_its_time_or_size_is_told_to_stop() {
         time: None,
         bytes: Some(50),
     };
-    let stopped = |interrupt: &std::sync::atomic::AtomicBool| {
+    let stopped = |interrupt: &AtomicBool| {
         let end = Instant::now() + Duration::from_secs(10);
         while !interrupt.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
@@ -614,17 +658,23 @@ fn a_fetch_past_its_time_or_size_is_told_to_stop() {
         interrupt.load(std::sync::atomic::Ordering::SeqCst)
     };
     // the packs that were there do not count
-    let (out, passed) = super::within_limits(&dir, None, limits, |interrupt| {
+    let (out, passed) = super::within_limits(&dir, None, limits, &crate::watched::Stop::default(), |interrupt| {
         std::fs::write(packs.join("new.pack"), vec![0; 50]).unwrap();
         interrupt.load(std::sync::atomic::Ordering::SeqCst)
     });
     assert!(!out && passed.is_none());
-    let (out, passed) = super::within_limits(&dir, None, limits, |interrupt| {
+    let (out, passed) = super::within_limits(&dir, None, limits, &crate::watched::Stop::default(), |interrupt| {
         std::fs::write(packs.join("newer.pack"), vec![0; 51]).unwrap();
         stopped(interrupt)
     });
     assert!(out && passed.unwrap().contains("remote-fetch-max-bytes"));
-    let (out, passed) = super::within_limits(&dir, Some(Instant::now()), limits, stopped);
+    let (out, passed) = super::within_limits(
+        &dir,
+        Some(Instant::now()),
+        limits,
+        &crate::watched::Stop::default(),
+        stopped,
+    );
     assert!(out && passed.unwrap().contains("remote-fetch-max-seconds"));
     let _ = std::fs::remove_dir_all(&dir);
 }

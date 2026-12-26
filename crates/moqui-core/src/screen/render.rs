@@ -999,7 +999,8 @@ fn run_job_now(factory: &Arc<ExecutionContextFactory>, job: &Job<'_>) -> Result<
     let _frames = push_request_values(job.parameters, &info, info.transition(Some(job.method)))?;
 
     // the records this request reads, for the tab it is of (watch.rs); a render within it is not what the tab shows
-    let (reading, _paused) = if job.enforce_request_checks {
+    let own = || crate::watch::link_request() && job.request.header(crate::watch::TAB_HEADER).is_some();
+    let (reading, _paused) = if job.enforce_request_checks || own() {
         (crate::watch::reading(job.request, factory.entity()), None)
     } else if job.options.noted {
         (None, None)
@@ -1516,13 +1517,16 @@ fn wrap_json_envelope(state: &RenderState) {
     }
     let raw = web::with_body(<[u8]>::to_vec);
     let nodes = json_root_array(&raw, &state.url_info);
-    let envelope = json_envelope(
+    let mut envelope = json_envelope(
         &state.url_info,
         nodes,
         envelope_parameters(),
         &state.focus.borrow(),
         envelope_messages(),
     );
+    if let Some(ago) = crate::watch::ago_words() {
+        envelope["ago"] = ago;
+    }
     web::replace_body(envelope.to_string().into_bytes());
 }
 
@@ -2050,9 +2054,8 @@ enum Step {
 }
 
 /// Why a request to a transition is refused at its path, or `None` (SEC-WEB-81): through the FOP servlet (`/fop`), whose
-/// renders are screens, or with extra path names that a transition with no `path-parameter` would ignore, which paths a
-/// rule or a limit of the host's web protection would not match. A read-only transition (the REST and menu-data ones,
-/// which read the extra path as their own resource path) and one under a screen with `allow-extra-path` keep it.
+/// renders are screens, or with path names after its own that it does not take ([`TransitionDef::takes_path_names`]). One
+/// under a screen with `allow-extra-path` keeps them.
 fn refused_transition_path(job: &Job<'_>, info: &ScreenUrlInfo) -> Option<&'static str> {
     info.target_transition_name.as_ref()?;
     if job.render_mode == Some("xsl-fo") {
@@ -2062,7 +2065,7 @@ fn refused_transition_path(job: &Job<'_>, info: &ScreenUrlInfo) -> Option<&'stat
         return None;
     }
     let transition = info.transition(Some(job.method))?;
-    (!transition.read_only && transition.path_parameters.is_empty()).then_some("screen path not found")
+    (!transition.takes_path_names(info.extra_path.len())).then_some("screen path not found")
 }
 
 /// The paths the host's web protection is asked about for a request that reached `info` (SEC-WEB-81): its reached path

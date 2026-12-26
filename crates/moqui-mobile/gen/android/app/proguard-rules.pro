@@ -101,11 +101,15 @@
 -keep class org.moqui.mobile.LanMulticast {
     public static boolean hold(android.content.Context, boolean);
 }
+# ... and the local network's permission (src/android.rs local_network_ask)
+-keep class org.moqui.mobile.LocalNetwork {
+    public static boolean ask(android.content.Context, java.lang.String);
+}
 # Asked for by name (Push.kt) in a build with Firebase.
 -keep class org.moqui.mobile.FcmPush { *; }
 # The sign-in to a known web site, called only through JNI (src/android.rs site_sign_in, SiteSignIn.kt).
 -keep class org.moqui.mobile.SiteSignIn {
-    public static void start(android.content.Context, java.lang.String);
+    public static void start(android.content.Context, java.lang.String, java.lang.String);
 }
 
 # WorkManager (FlushWorker.kt): Room makes WorkManager's database by reflection on its no-argument constructor, which

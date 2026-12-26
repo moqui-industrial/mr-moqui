@@ -167,7 +167,9 @@ fn recovery_decides_waits_for_approval_acts_through_its_adapters_and_verifies() 
     let context = factory.new_context();
     let _entered = context.enter();
     moqui_core::user::internal_login_user("john.doe").unwrap();
+    // half past a minute: the metrics are counted by the minute, and one written on its edge may be of the one before
     let now = jiff::Timestamp::now().as_millisecond();
+    let now = now - now % MINUTE - MINUTE / 2;
     let released = now - 40 * MINUTE;
 
     // shop 2.0 fails on shop-a only; cart 2.0 and pay 2.0 fail on both their instances.
@@ -348,7 +350,8 @@ fn recovery_decides_waits_for_approval_acts_through_its_adapters_and_verifies() 
     // Two minutes on, the service is healthy: verified, and the incident is watched.
     let later = now + 3 * MINUTE;
     let mut healthy = Vec::new();
-    for step in 0..4 {
+    // every minute up to the pass, as the action took effect at the time of day, at any second of its minute
+    for step in -1..4 {
         for instance in ["shop-b", "shop-c"] {
             healthy.extend(minute("shop", "2.0", instance, later - step * MINUTE, 200, 0));
         }

@@ -30,7 +30,8 @@ fn runtime(label: &str, conf: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("db")).unwrap();
     std::fs::write(dir.join("MoquiConf.xml"), conf).unwrap();
-    dir
+    // as the factory names it: the seals open in this process are kept by directory, and a Mac's temporary one is a link
+    std::fs::canonicalize(dir).unwrap()
 }
 
 /// With no server: `status` and `init` over a runtime's dev seal (the rekey off it, with its recovery shares) and
@@ -83,6 +84,7 @@ fn the_seal_commands_run_on_the_files_and_the_server_ones_say_they_need_it() {
         refused.to_string()
     };
     assert!(reset(false).contains("--accept"), "{}", reset(false));
+    // it opens the runtime, whose seal is still open in this process from the `init` above, and then the database
     assert!(reset(true).contains("there is no database"), "{}", reset(true));
     // end-links and secret accept work on the runtime's database, which this runtime has none of, and make none
     for request in [

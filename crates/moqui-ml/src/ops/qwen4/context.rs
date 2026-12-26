@@ -34,7 +34,7 @@
 //! [`Parked::resume`] writes it back into a context's caches (see the `park` module).
 //!
 //! **A prompt in pieces.** A prompt given to [`Context::queue`] runs a piece at each [`Context::step_many`] in the same
-//! call of the main model as the other contexts' tokens (plans/Qwen4-Local.md §6, "A long prompt holds up the others'
+//! call of the main model as the other contexts' tokens (plans/archive/Qwen4-Local.md §6, "A long prompt holds up the others'
 //! replies"): a step's prompt rows are the model's prefill chunk less the others' rows, so the others keep getting a
 //! token about every chunk's time, and a context alone runs its prompt in the chunks [`Context::prefill`] would.
 //!
@@ -49,6 +49,7 @@ use super::mtp::{DraftStats, MtpSeq, MtpState};
 use super::positions::{common_prefix, HeldImage, Images};
 use super::vision::{check_held, check_spans, ImageSpan};
 use crate::error::{Error, OpContext, Result};
+use crate::ops::draft_count::DraftCount;
 use crate::ops::sample::{
     draw_sparse, penalized, sparse_probabilities, sparse_probabilities_of, speculate, SampleOptions, Sampler,
 };
@@ -101,6 +102,8 @@ pub struct Context {
     rng: Sampler,
     max_len: usize,
     stats: DraftStats,
+    /// How this reply's drafts fare.
+    draft_count: DraftCount,
     /// Names the attention caches, which snapshots share ([`Parked`]).
     caches: u64,
 }
@@ -180,6 +183,7 @@ impl Qwen4 {
             rng: Sampler::new(seed),
             max_len,
             stats: DraftStats::default(),
+            draft_count: DraftCount::default(),
             caches: park::new_caches(),
         })
     }
@@ -323,9 +327,15 @@ impl Context {
         self.stats
     }
 
-    /// The draws from here on seeded by `seed`.
+    /// The drafts for the next step that pay, at most `most` ([`DraftCount`]).
+    pub fn drafts(&self, most: usize) -> usize {
+        self.draft_count.next(most)
+    }
+
+    /// A new reply, its draws seeded by `seed`.
     pub fn reseed(&mut self, seed: u64) {
         self.rng = Sampler::new(seed);
+        self.draft_count = DraftCount::default();
     }
 
     /// This context as it stands, to go on from later (see the module's notes: only one of them goes on at a time).
@@ -773,6 +783,7 @@ impl Context {
                     draw_sparse(&p, self.rng.next_f64())
                 };
                 self.decide(model, token)?;
+                self.draft_count.saw(0, 0);
                 return Ok(vec![token]);
             }
         };
@@ -808,6 +819,7 @@ impl Context {
         self.stats.steps += 1;
         self.stats.drafted += drafts;
         self.stats.accepted += kept;
+        self.draft_count.saw(drafts, kept);
         self.tokens.push(pending);
         self.tokens.extend_from_slice(&drafted[..kept]);
         // Each decided token's pair: the residual of the token before it (the pending token's for the first).

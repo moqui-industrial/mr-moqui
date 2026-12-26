@@ -131,11 +131,13 @@ Each repository is a `moqui.resource.GitRepository` row, edited under System, Re
 |---|---|
 | `repositoryId` | The first segment of the location |
 | `repositoryKind` | `db`, `local`, or `remote` (below) |
-| `branch` | The branch read and written; `main` when empty |
+| `branch` | The branch read and written; `main` when empty, and for `remote` the remote's default branch, from its first fetch |
 | `localPath` | The bare repository of a `local` or `remote` kind: a name under `runtime/git`, or an absolute path under a root `git-server@repository-roots` lists; `runtime/git/<repositoryId>` when empty. Set by a holder of `GIT_REPOSITORY_ADMIN` |
 | `remoteUrl` | Fetched from by `remote`; the default source of `import#GitRepository` |
-| `username`, `accessToken` | HTTPS credentials for a fetch; the token is an encrypted field, and the screen leaves it unchanged when its field is empty |
+| `username`, `accessToken` | HTTPS credentials for a fetch; the token is an encrypted field, and the screen leaves it unchanged when its field is empty. A fetch from another server, or as another user, needs the token given again: the stored one is cleared (a repository renamed or moved on its server keeps it) |
 | `fetchIntervalMinutes` | For `remote`: how often the fetch job fetches it; never when empty |
+| `fetchDepth`, `fetchRefPattern` | For `remote`: the last commits kept of each branch and tag ([Mirrors with a depth](../interfaces/Git-Hosting.md#mirrors-with-a-depth)), and which of them are fetched (`main, refs/tags/v*`, `HEAD` for the default branch); all when empty |
+| `mirrorSetId` | The [mirror set](../interfaces/Git-Hosting.md#mirror-sets) that made it; empty for one a person made |
 | `lastFetchDate`, `lastFetchError`, `headCommitId` | Written by fetches and commits, on the repository's state (`GitRepositoryState`, with `lastUpdateDate`, `objectCount`, `storedBytes`, `lastGcDate`, `lastGcResult`), not its row; `GitRepositoryAndState` reads both |
 
 - **`db`**: objects and refs are `GitObject` and `GitRef` rows, an object kept as a pack keeps it: the zlib stream of
@@ -160,7 +162,7 @@ an error in the message facade, as for any service.
 | Service | |
 |---|---|
 | `fetch#GitRepository(repositoryId)` | Fetch a `remote` repository now. Needs the delete right on it, or authorization disabled. A fetch from another server, an import's too, ends with an error after `git-server` `remote-fetch-max-seconds` (7200) or once its pack passes `remote-fetch-max-bytes` (8 GiB); 0 is no limit. It has no transaction, as the network and a malware scan take their time, but for the one that records its outcome; a second fetch while one runs is refused at once |
-| `fetch#AllGitRepositories` | Fetch each `remote` repository whose `fetchIntervalMinutes` has passed; a failure is recorded on that row and logged, and the others are still fetched. The `fetch_AllGitRepositories_frequent` ServiceJob runs it every 5 minutes |
+| `fetch#AllGitRepositories` | Fetch each `remote` repository whose `fetchIntervalMinutes` has passed, then those of the mirror sets at each set's pace; a failure is recorded on that row and logged, the repository is tried again after 15 minutes and then after twice as long each time, and the others are still fetched. The `fetch_AllGitRepositories_frequent` ServiceJob runs it every 5 minutes |
 | `init#GitRepository(repositoryId, contentRepository)` | Create a `local` bare repository; fetch a `remote` one; nothing for `db`. With `contentRepository`, `setup#GitLfs` too, with its update right |
 | `setup#GitLfs(repositoryId, patterns)` | Keep files matching `patterns` (images, video, audio, PDFs and archives when empty) in Git LFS: a commit of `.gitattributes`. A `git://` write of such a file stores it as a content blob behind an LFS pointer, and reads give the content ([Git-Hosting](../interfaces/Git-Hosting.md#large-files-git-lfs)) |
 | `gc#GitRepositories(repositoryId, dryRun)`, `fsck#GitRepository(repositoryId)` | Collect and repack `db` repositories; check every object ([Git-Hosting](../interfaces/Git-Hosting.md#storage-of-db-repositories)) |
@@ -191,7 +193,7 @@ wiki services are below, "Wiki pages".
 - **Transports.** HTTPS is built in (reqwest on rustls). A `file://` or local-path URL in a fetch runs the system
   `git-upload-pack`, and an `ssh://` URL the system `ssh`; import from a local repository directory or another
   `git://` repository needs neither, as it copies objects directly.
-- **Mirrors** fetch every branch and tag and drop the refs the remote dropped; `git://` locations read the row's branch.
+- **Mirrors** fetch every branch and tag, or those `fetchRefPattern` names, and drop the refs the remote dropped; `git://` locations read the row's branch.
 - SHA-1 repositories only. No submodules or signed commits. Git LFS objects are fetched by git-lfs clients from this
   server; a `remote` mirror does not fetch the LFS objects of the repository it mirrors.
 - The `git` cargo feature of `moqui-core` (on by default, off in the browser build) links gitoxide. Without it the
@@ -275,7 +277,17 @@ root location with an owner, members and a quota:
 **Access.** These are `moqui.*` entities, which entity filters never apply to, so the services check every call: a user
 reaches a drive they own or are a current `ResourceDriveMember` of (a user or a user group) with `RdpView`, `RdpEdit` or
 `RdpManage`; a `ResourceShare` to the user, one of their groups or their party grants its permission on its path and
-below (`RspView`, `RspEdit`, or `RspUpload`: files may only be added). A mirror and an archived drive are read only. What
+below (`RspView`, `RspEdit`, or `RspUpload`: files may only be added). A share gives this while the one who made it still
+has the edit right on its path themselves, as a member or by a share that works, and a share an application made with no
+maker always does; nobody shares with themselves. A share with a group or a party is accepted or declined by each member
+for themselves (`ResourceShareDecline`), and the others have it as before. `get#Shares` tells a share's maker and the drive's
+managers the `state` of each share and link: it works, its item is in the trash, or its maker may no longer edit the item (of a
+link: no longer manages the drive), so a manager shares again or ends it. The shares and links of an item in the trash give
+nothing, also when something new is at its path: a restore brings them back, and a delete for good ends them
+(`resource/Shares.js`). A write over a file keeps them: an upload is a new version of it, and a WebDAV move or copy over it,
+as a program that saves by a temporary file makes, leaves them with the path (`keep#ReplacedShares`). A file removed under the
+drive's services, by a git push to the drive's repository or in the file manager on storage other than the database, does not go
+to the trash: its shares stay and give nothing until a file is at the path again, so end those meant for that file alone. A mirror and an archived drive are read only. What
 the user cannot reach is "not found". `get#DriveAccess` answers the level, and every service asks it, so a records drive's
 rule (below) holds for every caller.
 
@@ -357,7 +369,11 @@ value no record folder is reached (logged once), only the map. A path outside th
 "not found"; so is a record the user may not see, through a share too, for reads and writes alike. A hook that answers
 `fileRule` for a record keeps some of its files from some who see the record: it is asked again with `recordFile`, the
 file or folder in the record's own folder that the path goes through, and one it does not answer visible is not found
-either. Managers (the owner,
+either. A change is asked about each path it reaches, not only the one it names: an upload's file names with folders in
+them, a new folder, the place an item is moved, renamed or copied to, and what is in a folder that is renamed, moved,
+trashed, restored or deleted for good. Below the manage level a file of an upload that would land elsewhere fails by itself,
+and a folder of the map, or one with something in it that the user may not see, stays as it is ("Only a manager of the
+drive changes this folder"; `changeReach` in `resource/DrivePaths.js`). Managers (the owner,
 `RdpManage`) and internal work reach every path. `get#DriveAccess` and `get#ResourceInfo` give `recordList`, the records
 of the path, innermost first.
 
@@ -458,34 +474,59 @@ Several people edit a wiki page at once in `m-coedit` (Tiptap over Yjs in the br
 and the server keeps the document with `yrs`, the Rust Yjs (`crates/moqui-core/src/collab/`, the socket side
 `crates/moqui-host/src/notws/collab.rs`). A document is named by its record, `WikiPage:<wikiPageId>`, and stored as
 `moqui.resource.CollabDocument`: the Yjs state, the markdown it renders to, the hash of the page text it was made from or
-last saved as, and the users whose changes are in no version yet.
+last saved as, that text itself, and the users whose changes are in no version yet.
 
 - **Join.** A client sends `{"collab":"join"}` with its state vector on the notification socket; the server checks the
   user's view access (`get#WikiPageAccess`; update access to change it), loads the document (from its row, or seeded from
-  the page's markdown when there is none or the page was changed outside co-editing with no changes open) and answers the
-  update the client lacks. Updates are applied in memory, acknowledged, sent to the other editors and, in a cluster,
+  the page's markdown when there is none, with a change made outside co-editing taken in) and answers the update the
+  client lacks. Updates are applied in memory, acknowledged, sent to the other editors and, in a cluster,
   published on the topic `collab-update` for the editors on the other servers; presence (Yjs awareness) goes the same way
   and is not kept.
 - **Markdown.** The document is the editor's structure: the `default` XML fragment in y-prosemirror's encoding, with
   Tiptap's node and mark names (`collab/markdown.rs`). The server writes it from the markdown and the markdown from it, so
-  nothing depends on a browser being open; HTML and wiki links stay as written, and the markdown is normalized once (`-`
-  bullets, `**` and `*`, fenced code).
-- **A write from outside.** A change made while the page is open with edits not saved yet is written over by the next
-  save, so a service that adds to an open page goes through its document: `CollabServices.append#CollabMarkdown`
+  nothing depends on a browser being open. HTML and wiki links stay as written. A document has one way to write its markdown
+  (`-` bullets, `**` and `*`, fenced code) and does not hold all of it (the alignment of a table's columns, the title of a
+  link, front matter as such), so a version keeps each block that nobody changed byte for byte as the file has it, and
+  in a list, a table or a quote each item, row and paragraph (`markdown_keep.rs`). Only a changed one is written as the
+  document writes it, such as a wrapped paragraph in one line, after the mark or number that the file's list has. When what stood
+  between two lists goes, the second gets the other mark (`*` after `-`), or they would be read as one.
+- **Adding to an open page.** `CollabServices.append#CollabMarkdown`
   appends a markdown text to the page open on this server (the user's right to change it checked), gives its update to
-  the editors and keeps it for the next save; `appended` false tells the caller to write the page itself. A capture
+  the editors and keeps it for the next save, with no version of its own; `appended` false tells the caller to write the page itself
+  (**Outside changes**, below, has what becomes of the others' edits then). A capture
   from the desktop app does this (`WikiServices.capture#WikiPage`, [Autofill-Tools §3.10](../../plans/archive/Autofill-Tools.md#310-capture-and-the-commons-tools)).
 - **Versions.** The page's text is written only as a version (`update#WikiPage`, as an editor): on Save with a note
   (`org.moqui.resource.CollabServices.save#CollabDocument`), after two minutes without an edit on database files, and when the
   last who edits leaves, though others still look on (a note names the editors). The state is written a second and a half after an edit, merged with what
-  another server wrote. A save tells the editors (`saved`).
+  another server wrote, and at the latest five seconds after the first edit while typing goes on. A save tells the editors (`saved`).
+  What is written is the document as it is once `update#WikiPage` holds the page, with what others wrote until then, and the
+  document's row is stored in the same transaction. The page keeps the name and place it has then.
 - **Lost updates.** An update relayed to another server once can be lost on the way. Every second each server reads the
   stamps of its open documents' rows in one query, merges the state another server stored since it last read or wrote
   it, and sends its editors what their room lacked (an `update` from `server`); a version is saved with the stored state
   merged first, so it has every edit that reached any server's row.
-- **Outside changes.** A page saved with the markdown text area, restored or moved while no co-edited changes are open is
-  read again at the next join; with changes open, the co-edited text is kept (logged) and the next save writes over the
-  change, which stays in the page's history.
+- **Outside changes.** A page written by anything but its document (the markdown text area, a restore, a service of an app) goes
+  into the document too: `update#WikiPage` merges what it writes with the changes that are in no version yet, line by line, and the
+  editors see it. When both changed the same lines the write is refused, with the names of those who edit.
+  What a text has of theirs already, as one made from the page as an agent reads it, is not put in again.
+- **Who writes a page twice.** When `update#WikiPage` wrote more than it was given it answers that text as `mergedText`. A caller that
+  writes the page again from its own copy, as a text area that saves while its user types, goes on from that text, or gives as `baseText`
+  the text its own was made from: what the page has beyond that stays. A text without either takes the others' words out, as
+  one who saw them and deleted them. BOSS' `KnowledgeServices.save#Page` passes both on, and to an editor that does not know of
+  them it answers the former version, so its next save is told of a conflict.
+- **Conflicts.** With `baseVersionName`, the version a text was made from, `update#WikiPage` refuses the text once another version was
+  written, also when that was while it waited for the page. This, and a change of lines that others changed, is an error with
+  `conflict` true. Any other error is one a caller may try again after, with the same `baseText`.
+- **A file changed past the services** (a git pull, a file copied) is merged into the document by the next agent that reads or edits
+  the page, by the next to open it when nobody has it open, and at the latest by the next version. Those who have it open see it
+  then. No one can be asked there, so where both changed the same lines both are in the page, one after the other, a block of code or HTML
+  with all its lines. A folder on disk and a git repository keep what a save wrote though its transaction fails after that; the
+  document then takes that text for its own. Only when the server itself ends just there does it find the text as someone
+  else's change, and a line changed again since is in the page twice, as it was and as it is.
+- **Agents.** `CollabServices.get#CollabPage` reads the text as it is now with a revision for each section, and `edit#CollabPage`
+  changes it, open or not, all of a call or nothing ([Assist](../ai/Assist.md#pages-edited-together)). An edit is stored in the row
+  at once, under the row's lock. The agents at a page are rows of `moqui.resource.CollabDocumentAgent`, which each server looks
+  at every three seconds for the documents open there.
 
 IronStone's Knowledge and Notes use it when the page exists and the page has its notification socket, and the markdown
 text area otherwise or when the editor cannot start (`fallback`).

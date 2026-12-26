@@ -8,7 +8,7 @@ LLM embedder). The design is [plans/archive/LLM-A2A-Assist.md](../../plans/archi
 
 The code: `crates/moqui-llm/src/gateway/mod.rs` (routes, auth, aliases, admission, the pass-through),
 `crates/moqui-ml-api` (OpenAI's API as the built-in engine's models speak it, which the helper's serve mode shares
-([Candle-Vulkan](../../plans/Candle-Vulkan.md) §6): the allowlists and the reading of requests, the writing of answers
+([Candle-Vulkan](../../plans/archive/Candle-Vulkan.md) §6): the allowlists and the reading of requests, the writing of answers
 and streams, the reading of tool calls from a model's text), `crates/moqui-llm/src/embed.rs` (embeddings and
 `LlmEmbedder`), the host adapter
 `crates/moqui-host/src/llm/gateway.rs`, and the embedder choice in `crates/moqui-host/src/search.rs`. Tests: the unit
@@ -126,7 +126,9 @@ client.chat.completions.create(model='fast', messages=[{'role': 'user', 'content
   on as it comes, each write taken within the endpoint's `idle-timeout` and the call's deadline: a caller that goes
   away or stops reading is gone, the upstream request is dropped (and with it the endpoint slot it held), and the call
   is logged as canceled. A stream the model server cuts, or that fails or times out, ends with an error frame
-  (`data: {"error": ...}`), not `[DONE]`.
+  (`data: {"error": ...}`), not `[DONE]`. An error the server tells in its stream ends it the same way: the caller gets
+  the gateway's own words for its kind, as for an error with a status, and the server's own are in the log and the
+  `LlmCall`.
 - **Whole calls** a caller leaves are canceled too: the gateway stops waiting, logs the call as canceled and drops the
   upstream request. Every upstream request (a stream, a whole call, an embedding) is sent abortably
   (`RestClient::open_abortable`): within moments of a cancel its connection is closed, before the response headers or
@@ -360,8 +362,11 @@ a node, 16 of one user; one more is 503 or 429). The endpoint's `max-concurrent`
 it as they limit an agent's calls. Each upstream request is one `LlmCall` row of source `gateway` with the user, the
 client (`clientId`), the alias's feature, the tokens and the cost, and the content only with `content-log`; the daily
 rollup and the usage screens count it as any call. When the model's usage did not come (a stream cut or left before
-its usage chunk), the tokens are estimated (the prompt from its text, the output from what was passed on) and the row
-says `usageEstimated="Y"`; the quotas count them as any usage.
+its usage chunk, or a call that was sent and whose caller left, or whose time ran out, before an answer began), the
+tokens are estimated (the prompt from its text, the output from what was passed on) and the row says
+`usageEstimated="Y"`; the quotas count them as any usage. A call that was not sent (its caller left while it waited for
+a slot, or no connection was made) and one the server answered with an error count nothing. An agent's own call that is
+stopped or breaks off is counted the same way.
 
 ## Admin screens
 

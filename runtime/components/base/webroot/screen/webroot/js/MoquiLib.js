@@ -19,11 +19,14 @@
     "use strict";
 
     // Full-height screens fill from their own top to the bottom of the page or floating screen. Measure as
-    // if scrolled to the start. A float or a reserved page scrolls locally, independently of the document.
+    // if scrolled to the start. A float, a reserved page or a framed one scrolls locally, independently of the document.
+    // The page as its own scroller: room reserved for windows beside it (floats.layout), or framed over what a
+    // component draws behind the shell (body.m-page-framed).
+    moqui.scrollingPage = ".m-layout-open .m-layout-page, .m-page-framed .m-layout-page";
     const contentParent = (el) => el.closest && el.closest(".m-float-screen, .m-float-body, .q-page");
     moqui.contentHeight = (el, minimum = 0, bottom = root.innerHeight) => {
         const parent = contentParent(el);
-        const local = parent && parent.matches(".m-float-screen, .m-float-body, .m-layout-open .m-layout-page");
+        const local = parent && parent.matches(".m-float-screen, .m-float-body, " + moqui.scrollingPage);
         const top = el.getBoundingClientRect().top + (local ? parent.scrollTop : root.scrollY || 0);
         if (local) bottom = Math.min(bottom, parent.getBoundingClientRect().bottom);
         return Math.max(local ? 0 : minimum, bottom - top);
@@ -69,6 +72,15 @@
         if (values === undefined || values === null) return localized;
         return String(localized).replace(/\{(\w+)\}/g, (match, key) => (!Object.prototype.hasOwnProperty.call(values, key) || values[key] == null ? "" : String(values[key])));
     };
+    // An agent and whom it works for, as the user here is told: by name (null for one they may not see), or themself (own).
+    // agentParts has the agent's own name, which it gave itself, apart from what the server says around it.
+    moqui.agentParts = (agent, name, own) => {
+        const mark = "\u0000";
+        const text = own ? moqui.t("{agent} for you", { agent: mark }) : name ? moqui.t("{agent} for {name}", { agent: mark, name }) : mark;
+        const at = text.indexOf(mark);
+        return at < 0 ? ["", agent, " " + text] : [text.slice(0, at), agent, text.slice(at + 1)];
+    };
+    moqui.agentLabel = (agent, name, own) => moqui.agentParts(agent, name, own).join("");
 
     // A quick range's name in the viewer's language ("Last 7 days"), or null for a range that is not one; a missing
     // thru is now.
@@ -1083,12 +1095,12 @@
 
         // ---- notifications ----
 
-        // A link a message or notification may follow, cleaned as a browser reads it (tabs and line breaks dropped,
-        // leading controls and spaces cut): a path, or an http, https, mailto or tel URL; else null, never javascript:,
-        // data: or another scheme that runs script or carries a document (SEC-CLU-06).
+        // A link a message or notification may follow, the spaces around it cut: a path, or an http, https, mailto or
+        // tel URL; else null, never javascript:, data: or another scheme that runs script or carries a document
+        // (SEC-CLU-06), nor a link with a control character anywhere, which each reader treats in its own way.
         followableLink: (link) => {
-            const text = String(link == null ? "" : link).replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "").trim();
-            if (!text) return null;
+            const given = String(link == null ? "" : link), text = given.trim();
+            if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(given)) return null;
             const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
             return !scheme || ["http", "https", "mailto", "tel"].includes(scheme[1].toLowerCase()) ? text : null;
         },

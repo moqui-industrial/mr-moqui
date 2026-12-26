@@ -2,12 +2,12 @@
 
 Some actions need the user to have signed in a moment ago, not just to hold a signed-in session: resetting their chat
 identity, starting or deleting a key backup (or its keys, or giving it another public key), removing a device that
-holds encryption keys, issuing single use codes, adding or ending a second factor, making an SSH key, an access token
-or an app password, connecting their iMessage or a JMP account on another server, starting a command on their JMP
+holds encryption keys, issuing single use codes, adding or ending a second factor, making an SSH key, an access token,
+an app password or a desk or soft phone's password, connecting their iMessage or a JMP account on another server, starting a command on their JMP
 account, getting a code that links a mesh radio, and changing the account's own email address (where a password reset is
 mailed) or its provider link (`externalUserId`). An administrator's actions on another account need it too: setting its
 password, issuing its codes, adding or ending its factors, changing its email address or provider link, revoking its keys
-and Login as. So do uploading and importing a data snapshot, which writes any record, and making or downloading one,
+and Login as. So do registering a shared device and showing its code, uploading and importing a data snapshot, which writes any record, and making or downloading one,
 which holds any; the operations of [an administrator's tools](#administrators-tools): data exports, backups, the SQL
 Runner, the command line and the server's terminals, component deploys, conf edits, settings and grants of access; approving
 [an agent's action](#an-agents-action) that is one of these; and [money](#money): payment runs, payroll and bank accounts. A
@@ -68,7 +68,8 @@ services go through `org.moqui.impl.UserServices.check#AccountAction` with `rece
 on the user's own account, and `update#UserAccount` when it changes the user's own `emailAddress`, or as an account
 administrator the `externalUserId` or `externalAuthFlowId` (a cleared value counts); `user_keys.rs` calls
 `require_recent_auth` for `create#UserSshKey`, `create#UserAccessToken` and `create#UserAppPassword`;
-`MeshServices.create#LinkCode` calls `require#RecentAuth`, and an app's request for a code (`/qapps/meshLinkCode`) is
+`create#SipDevice` and `rotate#SipDeviceCredential` ask by `require#RecentAuth`, and `DeviceServices.register#Device` and
+`issue#DeviceCode` by `assertRecentAuth()`; `MeshServices.create#LinkCode` calls `require#RecentAuth`, and an app's request for a code (`/qapps/meshLinkCode`) is
 checked by its transition, which answers `reasonCode` `reauthRequired` for the app to ask.
 
 An administrator's actions on another account are guarded too, after the permission and the check of the access that
@@ -156,11 +157,14 @@ mr-mantle asks where the operation is done, so BOSS, Marble, REST and a script a
 | Bank accounts, of a person, a supplier, a customer, an organization or a payroll (`RecentAuth.eecas.xml`, `RecentAuthRules.js`, `store#CustomerBankAccount`): one made, its number, bank or NACHA setup changed, its owner, purpose or start changed (the one that started last is paid), one taken up again after its end, on Settings › Payment methods too (`store#PaymentMethod`) | each | ending or removing one, its label, balances and next check number |
 
 | Two parties made one (`merge#Parties`) where either has a bank account, as the bills of both are then paid there | each | a merge with no bank account; a user's own personal contact, unless it has one itself |
+| The whole number of a card, a bank account, a financial account, an identity document or a work permit shown, which every other answer has masked (`get#PaymentMethodNumber`, `get#FinancialAccountNumber`, `get#QualificationNumber`) | each | its masked form; a bank file and a check, which carry it |
+
 | A payment run, a pay run or a pay adjustment set to approved by a write of its row, as in Tools' Edit (`RecentAuth.eecas.xml`) | each | any other status; hours and salary, which are approved as they are made |
 
-A shopper's cards, subscriptions and payments at a PASS site, and cards everywhere, are not asked. Nor are the approval of
-one payment by itself, a bank file made or sent by itself outside a payment run, and an organization's own accounting
-settings.
+| A shopper's saved cards at a PASS site: one added or ended, and the card that a subscription renews with changed (`ShopCustomer.js`, `ShopSubscriptions.js`) | each | a payment, a new subscription, a renewal cancelled or tried again, and the way back from the provider's page where a card was given |
+
+Cards everywhere else are not asked. Nor are the approval of one payment by itself, a bank file made or sent by itself
+outside a payment run, and an organization's own accounting settings.
 
 **Approvals from the notifications.** `NotificationTopic.approveRecentAuth` says that a topic's approve service asks (a pay
 run, a pay adjustment), so BOSS's and Marble's lists ask before an Approve is sent, and Approve selected asks once, before it

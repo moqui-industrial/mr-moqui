@@ -28,6 +28,8 @@ mod access_tests;
 #[cfg(test)]
 mod ci_tests;
 #[cfg(test)]
+mod disk_tests;
+#[cfg(test)]
 pub(crate) mod hosting_tests;
 mod job_fetch;
 pub mod lfs;
@@ -47,6 +49,8 @@ pub(crate) mod review;
 pub(crate) mod scan;
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod shallow_tests;
 pub(crate) mod smart_http;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -117,6 +121,8 @@ pub(crate) struct Advertised {
     /// The heads of the merge requests that are not hidden (`refs/merge-requests/<n>/head`): never advertised,
     /// listed by protocol v2 for a prefix that names them, and fetched by id.
     pub review: Vec<AdvertisedRef>,
+    /// Where the repository's own history was cut ([`GitStore::shallow_commits`]): a mirror with a depth.
+    pub shallow: Vec<ObjectId>,
 }
 
 fn peel_tag(store: &dyn GitStore, id: &ObjectId) -> Result<Option<ObjectId>, Error> {
@@ -164,6 +170,7 @@ pub(crate) fn advertised(
             .map(|reference| reference.id),
         branch_ref,
         refs,
+        shallow: store.shallow_commits()?,
     })
 }
 
@@ -1403,6 +1410,7 @@ impl Session<'_> {
             pack_bytes,
             review_push: false,
             merge: None,
+            no_events: false,
         };
         let refs: Vec<events::RefUpdate> = {
             let view: &dyn GitStore = match &quarantine {
@@ -1647,7 +1655,7 @@ impl Session<'_> {
             }
         }
         match head {
-            Some(head) => self.provider.remember_head(&definition.id, head, None),
+            Some(head) => self.provider.remember_head(&definition.id, head),
             None => self.provider.remember_update(&definition.id),
         }
         if definition.kind != RepositoryKind::Db {

@@ -658,7 +658,7 @@ impl EntityFacade {
     /// made; so the node is read again after and the oldest taken.
     fn make_directory(&self, parent: Option<&str>, name: &str) -> Result<Node, Error> {
         let lately_made = self.made_directories();
-        let mut held: Option<std::sync::MutexGuard<'_, Vec<MadeDirectory>>> = None;
+        let mut held: Option<moqui_lib::sync::MutexGuard<'_, Vec<MadeDirectory>>> = None;
         let made =
             self.transactions_for(DB_RESOURCE)?
                 .run(crate::transaction::TransactionAttribute::ForceNew, None, || {
@@ -700,6 +700,14 @@ impl EntityFacade {
             // made, or made lately by another thread, but not seen by this transaction (a snapshot from before it)
             (None, Ok((id, _))) => Ok(Node { id, is_file: false }),
             (None, Err(error)) => Err(error),
+        }
+    }
+
+    /// Have the next find of a file kept in the database read it there: a transaction with a cache answers a find by the
+    /// whole key from the row it read before, which another may have written since. Its own writes stay.
+    pub fn forget_files_read(&self) {
+        for entity in [DB_RESOURCE, DB_FILE] {
+            crate::entity::cache::forget_frame_reads(self, entity);
         }
     }
 

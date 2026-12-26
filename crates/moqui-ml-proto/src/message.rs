@@ -54,8 +54,16 @@ use crate::types::{
 };
 use crate::{image, ProtoError, PROTOCOL};
 
-/// The most bytes of samples a file may hold (a whole transcription's input is about 115 MB).
-pub const MAX_FILE_PAYLOAD: u64 = 4 * 1024 * 1024 * 1024;
+/// The most bytes of samples a file may hold, which are read into memory whole: a whole transcription's input is about
+/// 115 MB (half an hour), and all 121 frames of a video of 1280 by 704 at once are 327 MB. More frames go in parts.
+pub const MAX_FILE_PAYLOAD: u64 = 512 * 1024 * 1024;
+
+/// The chunks of a call a helper sends beyond those its caller has taken ([`Body::Taken`]): about 5 s of speech.
+pub const CHUNKS_AHEAD: u64 = 64;
+
+/// The bytes of samples in the chunks sent beyond those taken, past which no other is sent: a few of a video's
+/// frames. A chunk larger than this goes alone.
+pub const CHUNK_BYTES_AHEAD: u64 = 16 * 1024 * 1024;
 
 /// A message: its body, the call it belongs to and the session it is about.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +105,9 @@ pub enum Body {
     },
     /// Helper: a chunk of a call's response.
     Chunk(Chunk),
+    /// Server: the caller of a call has taken `chunks` of its chunks so far, or wants no more of them held back
+    /// (`u64::MAX`: it let the call go). To a helper of [`crate::PACES_CHUNKS`] or later.
+    Taken { chunks: u64 },
     /// Helper: a call's response.
     Done(Response),
     /// Helper: an open or a call failed.
@@ -227,7 +238,7 @@ pub struct DeviceInfo {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated: Option<bool>,
-    /// An integrated GPU's probe against the CPU (plans/Candle-Vulkan.md VK4): whether it won, so `ml@device` `auto`
+    /// An integrated GPU's probe against the CPU (plans/archive/Candle-Vulkan.md VK4): whether it won, so `ml@device` `auto`
     /// takes it. Said in the status once the engine is ready ([`crate::READY_STATUS`]); absent where it was not
     /// weighed (a discrete GPU, an integrated one beside a better GPU or with `ml@device` named), and in the hello.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +253,10 @@ pub struct Status {
     pub queued: Vec<Queued>,
     pub memory: Memory,
     pub devices: Vec<DeviceInfo>,
+    /// How the system holds the helper to its directories and from new sockets, in words for an administrator; absent
+    /// from a helper before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +309,12 @@ pub fn makes_images(protocol: u32) -> bool {
 /// ([`crate::READY_STATUS`]); one before it does not, and the server takes it as ready once the configure is sent.
 pub fn says_ready_status(protocol: u32) -> bool {
     protocol >= crate::READY_STATUS
+}
+
+/// Whether a helper welcomed to `protocol` sends a call's chunks as its caller takes them
+/// ([`crate::PACES_CHUNKS`]).
+pub fn paces_chunks(protocol: u32) -> bool {
+    protocol >= crate::PACES_CHUNKS
 }
 
 fn agree_range(theirs: (u32, u32)) -> Result<u32, ProtoError> {
@@ -644,7 +665,7 @@ impl Envelope {
                     };
                     if bytes.len() as u64 > MAX_FILE_PAYLOAD {
                         return Err(refused(format!(
-                            "{} bytes of samples are over {MAX_FILE_PAYLOAD}",
+                            "{} bytes of samples are over the {MAX_FILE_PAYLOAD} of one message; send them in parts",
                             bytes.len()
                         )));
                     }
@@ -869,7 +890,8 @@ impl Spilled {
         }
         let mut bytes = Vec::new();
         std::fs::File::open(&self.real)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
+            // no further than it was measured to be, however much is written to it meanwhile
+            .and_then(|file| file.take(expected.saturating_add(1)).read_to_end(&mut bytes))
             .map_err(|e| fail(e.to_string()))?;
         if bytes.len() as u64 != expected {
             return Err(fail(format!(

@@ -162,7 +162,8 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="purge" noun="EntityAuditLog" type="rust" location="moqui_core::service::secret_access::purge_entity_audit_log"
             authenticate="false" allow-remote="false" transaction="ignore">
         <description>Delete the audit log rows (moqui.entity.EntityAuditLog) of the entities in entityNames that are more than
-            daysToKeep days old, a chunk at a time, each committed on its own; no chunk begins after maxSeconds. With no
+            daysToKeep days old, a chunk at a time, each committed on its own; no chunk begins after maxSeconds. One that
+            fails is left for the next run, the others go on, and the call is an error. With no
             entityNames or daysToKeep 0, the defaults, every row is kept: applications read the audit log as data (a
             document's status history, who submitted it, the stock at a date), so name only entities whose history nothing
             needs. The job purge_EntityAuditLog_daily runs it; a signed-in caller needs ADMIN_OPERATION_MANAGE.</description>
@@ -217,12 +218,33 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script>ec.context.putAll(ec.resource.script('component://framework/service/org/moqui/admin/AccessRecords.js').purgeEvents(context))</script></actions>
     </service>
     <!-- hemp: framework:process/NightlyClean -->
+    <service verb="purge" noun="OldContent" authenticate="false" allow-remote="false" transaction="ignore">
+        <description>Remove what people sent, received and stored once it is past its days, one at a time in transactions of
+            their own: voicemail that came more than voicemailDays ago, with its audio and transcript; mail of every account,
+            and what the server sent itself, more than mailDays old by the last of its dates, also on the outside server it is
+            synced with, but not a draft or a message still to be sent; and files of people's own and shared drives not
+            changed for driveFileDays, into the drive's trash. What a record of any component names by an id, a location or
+            a path in a drive is kept, and so is a file that is shared, or anything while that cannot be asked (OldContent.js). 0, the default of
+            each, keeps all. The job purge_OldContent_daily runs it, paused until a deployer who has a period to keep to turns
+            it on; a signed-in caller needs ADMIN_OPERATION_MANAGE and gives the job's own days.</description>
+        <in-parameters>
+            <parameter name="voicemailDays" type="Integer" default="0"/>
+            <parameter name="mailDays" type="Integer" default="0"/>
+            <parameter name="driveFileDays" type="Integer" default="0"/>
+            <parameter name="maxSeconds" type="Integer" default="1800"/>
+        </in-parameters>
+        <out-parameters><parameter name="recordsRemovedMap" type="Map"><description>How many went, by entity name; the files
+            of drives by moqui.resource.ResourceDrive</description></parameter></out-parameters>
+        <actions><script>ec.context.putAll(ec.resource.script('component://framework/service/org/moqui/admin/AccessRecords.js').purgeContent(context))</script></actions>
+    </service>
+    <!-- hemp: framework:process/NightlyClean -->
     <service verb="purge" noun="SecretAccessLog" type="rust" location="moqui_core::service::secret_access::purge_secret_access_log"
             authenticate="false" allow-remote="false" transaction="ignore" transaction-timeout="600">
         <description>Delete the rows of the decrypt log and the use log of secrets (moqui.security.SecretAccessLog) older
-            than seal@secret-access-retention-days (365 by default; 0 keeps them), a page at a time in transactions of
-            their own: a page that fails is logged and left for the next run. The job purge_SecretAccessLog_daily runs
-            it.</description>
+            than seal@secret-access-retention-days (365 by default; 0 keeps them), each chunk in a transaction of its
+            own: one that fails is logged and left for the next run, and
+            the call is an error. The log is create-only, so nothing else deletes from
+            it. The job purge_SecretAccessLog_daily runs it.</description>
         <out-parameters><parameter name="purgedCount" type="Long"/></out-parameters>
     </service>
 </services>

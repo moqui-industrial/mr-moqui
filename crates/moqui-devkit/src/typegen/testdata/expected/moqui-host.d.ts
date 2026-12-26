@@ -977,7 +977,7 @@ interface MoquiResourceFacade {
     /** One sheet of an xlsx, xlsb or ods as a CSV's rows of text, with each row's row in the sheet: each cell its saved value (a formula never calculated), a date ISO; an xls, or a sheet past a limit, is refused; null when it is not a spreadsheet. */
     readSheet(source: string | Uint8Array | { readAllBytes(): Uint8Array }, options?: { sheetName?: string | null; sheetIndex?: number | null; maxBytes?: number | null; maxRows?: number | null; maxColumns?: number | null; maxCellLength?: number | null; maxChars?: number | null } | null): { sheetNames: string[]; sheetName: string; rows: string[][]; rowNumbers: number[] } | null;
     /** Read-only SQL on a SQLite file (a location, bytes, an uploaded file or a stream) and its optional write-ahead log, in native code; a statement that writes is refused. */
-    readSqlite(source: string | Uint8Array | { readAllBytes(): Uint8Array }, options?: { wal?: string | Uint8Array | { readAllBytes(): Uint8Array } | null; queries?: Record<string, string | { sql: string; params?: unknown[] }>; maxRows?: number | null; maxBytes?: number | null; timeoutSeconds?: number | null } | null): { tables: { name: string; type: string; sql: string | null }[]; userVersion: number; results: Record<string, Record<string, unknown>[]> };
+    readSqlite(source: string | Uint8Array | { readAllBytes(): Uint8Array }, options?: { wal?: string | Uint8Array | { readAllBytes(): Uint8Array } | null; queries?: Record<string, string | { sql: string; params?: unknown[] }>; maxRows?: number | null; maxBytes?: number | null; maxResultBytes?: number | null; timeoutSeconds?: number | null } | null): { tables: { name: string; type: string; sql: string | null }[]; userVersion: number; results: Record<string, Record<string, unknown>[]> };
     /** The text of a PDF, spreadsheet or text file (maxChars, 100000), kept under runtime://tmp/file-text by cacheKey; "" when it has none; null with cacheOnly when not extracted yet; a spreadsheet not read for want of a slot throws and keeps nothing. */
     extractText(location: string, cacheKey: string, maxChars?: number | null, cacheOnly?: boolean | null): string | null;
     /** A zip of the files at the entries' locations, each under its path, deflated or with stored true as it is; an entry that cannot be read is in failures. */
@@ -2196,6 +2196,8 @@ interface MoquiScreenRenderer {
     openFormList(name: string): MoquiFormListInfo;
     startFormListRow(info: MoquiFormListInfo, index: number): void;
     endFormListRow(): void;
+    /** The key fields of the entity whose values the rows are; empty for rows a script made. */
+    formListKeyFields(info: MoquiFormListInfo): string[];
     safeCloseList(info: MoquiFormListInfo): void;
     formListColumnCharWidths(...args: unknown[]): unknown;
     buildUrl(target: string): MoquiScreenUrl;
@@ -2735,6 +2737,8 @@ interface MoquiMlNemoChonk {
 interface MoquiMlNemoChonkContext {
     readonly position: number;
     prefill(ids: ArrayLike<number>, poll: () => boolean | void): MoquiTensor | null;
+    /** The drafts for the next step that pay, by what was kept of this reply's so far. */
+    drafts(most: number): number;
     step(anchor: number, history: ArrayLike<number>, options: MoquiMlSampleOptions & { drafts?: number }): number[];
     snapshot(): MoquiMlNemoChonkContext;
     park(): number;
@@ -2885,6 +2889,8 @@ interface MoquiMlQwen4Context {
     dispose(): void;
     /** Drops the queued tokens (a call stopped in its prompt). */
     drop_queued(): void;
+    /** The drafts for the next step that pay, by what was kept of this reply's so far. */
+    drafts(most: number): number;
     /** Decides the next tokens: one, or the kept drafts and the token after them. */
     step(options?: MoquiMlSampleOptions & { drafts?: number }): number[];
     /** The next token's logits `(vocab,)`, for a caller choosing it. */
@@ -2892,6 +2898,7 @@ interface MoquiMlQwen4Context {
     /** The caller's choice of the next token, after `logits()`. */
     accept(id: number): void;
     drop_pending(): void;
+    /** A new reply: its draws seeded, its drafts counted anew. */
     reseed(seed: number): void;
     /** This context as it stands, sharing its caches: only one of them goes on. */
     snapshot(): MoquiMlQwen4Context;

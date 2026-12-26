@@ -21,9 +21,8 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-channels/src/providers/sinch.rs` | mac, hash | Checks the HMAC-SHA256 of Sinch's webhooks |
 | `crates/moqui-channels/src/providers/telnyx.rs` | sign, hash | Checks the Ed25519 signature of Telnyx's webhooks |
 | `crates/moqui-channels/src/providers/twilio.rs` | mac, hash | Checks the HMAC-SHA1 of Twilio's webhooks, as Twilio defines it |
-| `crates/moqui-client/src/lan.rs` | certificate | The app's TLS to its server on the local network, by the pinned key |
 | `crates/moqui-client/src/mesh/line.rs` | mac, hash | The proof on a line an app sends through a mesh radio (HMAC-SHA256) |
-| `crates/moqui-client/src/socket.rs` | certificate | The TLS of the app's sockets |
+| `crates/moqui-client/src/pins.rs` | certificate | The TLS of the app's requests and sockets to its server, by the OS's trust store and the keys a build may pin |
 | `crates/moqui-core/src/cluster/mod.rs` | certificate, hash | The certificate the members of a cluster share (ECDSA P-256) |
 | `crates/moqui-core/src/google_auth.rs` | sign | Signs a Google service account's token (RSA, SHA-256) |
 | `crates/moqui-core/src/listeners/members.rs` | mac, hash | The MAC of a listener change told to the other members |
@@ -101,6 +100,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-lib/src/signer.rs` | sign, hash, random | RSA signatures with a PEM key |
 | `crates/moqui-lib/src/sigv4.rs` | mac, hash | Signs requests to S3 and AWS KMS (Signature Version 4) |
 | `crates/moqui-llm/src/agent_watch/target.rs` | hash | What a watched page, sheet, record or screen was, to tell that it is another (SHA-256 with the watch's id, 64 bits kept) |
+| `crates/moqui-llm/src/mcp/oauth/proof.rs` | sign, hash | The proofs of an MCP client's key (ES256 and Ed25519, checked alone; SHA-256 for a key's thumbprint and the token a proof names) |
 | `crates/moqui-llm/src/mcp/state.rs` | mac, hash, random | The MCP server's state of a write that waits (HMAC-SHA256) |
 | `crates/moqui-mail/src/auth.rs` | sign, hash | DKIM: signs outgoing mail (RSA or Ed25519, SHA-256), checks incoming |
 | `crates/moqui-mail/src/fake_servers.rs` | sign, random | Tests only: a fake sign-in provider's key |
@@ -178,6 +178,7 @@ tokens, nonces), by directory.
 - `crates/moqui-core/src/screen/statics`: `report.rs` random
 - `crates/moqui-core/src/script/host`: `globals.rs` hash; `sqlite.rs` random
 - `crates/moqui-core/src/script/theme`: `compose.rs` random
+- `crates/moqui-core/src/seal`: `origin.rs` hash
 - `crates/moqui-core/src/seal/methods`: `kms.rs` hash
 - `crates/moqui-core/src/search/postgres`: `mod.rs` random
 - `crates/moqui-core/src/service`: `chat_bridge.rs` hash; `chat_bridge_relay.rs` hash; `chat_link.rs` hash; `images.rs` random; `replay_store.rs` hash; `semaphore.rs` hash; `sip_credential.rs` hash, random; `speech.rs` hash; `sso_app.rs` hash; `user_keys.rs` hash, random; `web_push.rs` hash
@@ -212,7 +213,7 @@ tokens, nonces), by directory.
 - `crates/moqui-host/src/test_client`: `browser.rs` hash; `prelude.js` hash
 - `crates/moqui-host/src/test_client/load`: `pace.rs` random
 - `crates/moqui-host/src/vault_cmd`: `client.rs` random; `mod.rs` random
-- `crates/moqui-instance/src`: `common.rs` random; `deploy.rs` random; `monitor.rs` hash, random; `plan.rs` hash; `provision.rs` hash, random; `ssh.rs` random
+- `crates/moqui-instance/src`: `common.rs` random; `deploy.rs` random; `monitor.rs` hash, random; `plan.rs` hash; `provision.rs` hash, random; `services.rs` hash; `ssh.rs` random
 - `crates/moqui-instance/src/rotate`: `mod.rs` random
 - `crates/moqui-lib/src`: `json.rs` hash; `private_fs.rs` random; `s3.rs` hash; `tls_pin.rs` hash
 - `crates/moqui-lib/src/docker`: `podman.rs` random
@@ -252,6 +253,7 @@ tokens, nonces), by directory.
 - `crates/moqui-vault/src`: `fingerprint.rs` hash; `keyversion.rs` hash; `rng.rs` hash, random; `shamir.rs` hash
 - `crates/moqui-xmpp/src/s2s`: `mod.rs` random; `resolve.rs` random
 - `crates/moqui-xmpp/src/session`: `auth.rs` random; `xml.rs` random
+- `crates/tauri-plugin-sim-dialer/android/src/main/java/org/moqui/simdialer`: `SimInCallService.kt` random
 - `crates/tauri-plugin-sim-sms/android/src/main/java/org/moqui/simsms`: `SimNotifications.kt` random
 - `crates/tauri-plugin-sim-sms/src`: `entry.rs` random; `keys.rs` hash; `share.rs` random; `state.rs` random
 - `runtime/components/base/basic-comms/service/org/moqui/comms`: `ChatScreenServices.xml` hash

@@ -28,7 +28,7 @@
 //!   subject to the same endpoint, model and turn policy as Chat Completions.
 //! - **The stream** ([`open_stream`]): the engine's [`LocalEngine::chat`] runs on a thread of its own within the
 //!   process-wide permits ([`super::with_permit`]), its text read by [`ScriptText`] (moqui-ml-api's `script`, which
-//!   the helper's serve mode shares; plans/Candle-Vulkan.md §6) into the facade's own events, written
+//!   the helper's serve mode shares; plans/archive/Candle-Vulkan.md §6) into the facade's own events, written
 //!   as the fake protocol's event stream (`started`, `text`, `reasoning`, `tool`, `args`, `tool_end`, `usage`,
 //!   `finish`), or a `local_error` event naming the [`LocalError`]'s code. The call's deadline and its abort (a cancel,
 //!   or the caller no longer reading) end the engine's call.
@@ -295,6 +295,10 @@ fn piece_events(pieces: Vec<Piece>, ids: &mut CallIds, replay: bool) -> Vec<u8> 
     bytes
 }
 
+/// How often the reader is told that the engine is at work. A long prompt gives no token for minutes, and the reader
+/// takes a silence of its endpoint's `idle-timeout` for a lost call; the call's own deadline is what ends it.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
 /// Runs the engine's chat, sending its events until it ends or the reader goes.
 fn run(
     engine: &'static dyn LocalEngine,
@@ -321,10 +325,16 @@ fn run(
     let result = std::thread::scope(|scope| {
         // the caller's abort (a cancel, or no longer reading) cancels the engine's call
         scope.spawn(|| {
+            let mut told = Instant::now();
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 if abort.is_aborted() {
                     cancel.cancel();
                     return;
+                }
+                if told.elapsed() >= KEEP_ALIVE {
+                    told = Instant::now();
+                    // a full channel has events the reader has yet to take
+                    let _ = sender.try_send(b": working\n\n".to_vec());
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }

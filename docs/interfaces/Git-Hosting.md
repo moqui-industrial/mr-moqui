@@ -84,9 +84,12 @@ The kinds of repository behave as they do for `git://` locations:
   pack holds them; a clone copies them into its pack as they are ([Storage](#storage-of-db-repositories)). Large files
   are best kept in [Git LFS](#large-files-git-lfs).
 - **`remote`**: a read-only mirror; it can be cloned and fetched, a push is refused. A fetch of the mirror takes every
-  branch and tag and drops the ones the remote dropped. It follows no redirect: the error says where the `remoteUrl`
+  branch and tag, or those its `fetchRefPattern` names, and drops the ones the remote dropped. Its default branch is the
+  remote's until its row names another. It follows no redirect: the error says where the `remoteUrl`
   redirects to, to store that one. An ssh remote is read as a component's is
-  ([Component-Deploy](../tools/Component-Deploy.md#deploying-from-git)).
+  ([Component-Deploy](../tools/Component-Deploy.md#deploying-from-git)). With a `fetchDepth` it keeps only the last commits
+  of each branch and tag ([Mirrors with a depth](#mirrors-with-a-depth)). Lists of them are kept as
+  [mirror sets](#mirror-sets).
 
 A repository is created on the Git Repositories tools screen (System, Resources), by
 `mantle.work.GitServices.create#ProjectRepository` from a project's Repositories tab, or as a `GitRepository` row.
@@ -270,6 +273,12 @@ fetches, edit pushes new refs and fast-forwards on a drive that is not read only
   killed process left is removed at start and by `gc#GitRepositories` once nothing in it changed for an hour and its
   process is not
   running here (with no `/proc` to see processes, the age alone decides).
+- **A power cut.** What a repository on the disk (`local`, `remote`) is given is forced onto the disk before the push, write or
+  fetch is answered, in git's order: the pack or the loose objects, then the refs. So a push that was answered is there after a
+  power cut, and a ref is where it was or where it was moved, never at an object that is not there. A push waits for the disk
+  about seven times: 2 ms in all on a fast SSD, about 25 ms on a busy, slower one. More than 32 files at once are forced with
+  everything else of their file system (`syncfs`, on Linux). A `db` repository has its database's own guarantee. On Windows
+  neither the names in a directory nor a pack, which is read only, can be forced.
 - Clones and pushes run on a pool of their own (`git-server` `max-concurrent`, 4, and `git-server` `max-queued` waiting), not on the
   request workers of the screens, and are exempt from `webapp-list/webapp[webroot]/web-protection/requests@request-timeout`; `git-server` `idle-timeout` (120 seconds) of
   silence in a request body ends it. Limits: `git-server` `max-request` (64 MB) for a fetch request, `git-server` `max-push-size` (2 GB),
@@ -593,7 +602,7 @@ node, or the first merge request hidden there, counts at once.
   repository, for the commits the caller reads by id: `pusherList`, each `commitId`, `userId`, `username`,
   `updateId` and `pushDate`, from `moqui.resource.GitCommitPush` by its key. A row is the user of the first push or
   write (a `GitUpdate` with a user) whose refs reached the commit, written with the change's events, for at most
-  `eca-max-commits` commits a change. A commit that came by a mirror fetch or an import, or before this was kept,
+  `eca-max-commits` commits a change (a `GitUpdate` that brought more has `pushersLeftOut`). A commit that came by a mirror fetch or an import, or before this was kept,
   has none.
 
 ### Refs, compare and merge
@@ -758,7 +767,11 @@ error (`fs::fetch_error_kind`).
 A `GitBranchRule` protects refs of a repository: `refPattern` (one that starts with `refs/` is matched against the full
 ref name, any other against a branch's name; `*` is any run of characters), `allowForcePush`, `allowDelete`,
 `requireMergeRequest`, `requiredApprovals`, `dismissStaleApprovals` (a new head of the source sets its approvals back
-to requested), `requiredStatusContexts`, `allowedMergeMethods` and `pushUserGroupId` (only its members push directly,
+to requested), `excludePusherApprovals` (off by default: the approval of a user who pushed commits the merge would bring
+counts only once another reviewer whose approval counts has approved a head that holds these commits; use it with
+`dismissStaleApprovals`, without which an approval of an earlier head still counts for commits pushed after it; who pushed
+a commit is `GitCommitPush`'s user, or read from the change itself where that note is not whole; nobody pushed one of a
+mirror or an import), `requiredStatusContexts`, `allowedMergeMethods` and `pushUserGroupId` (only its members push directly,
 and only they merge a merge request while no rule of the ref asks for an approval; with `requiredApprovals` 1 or more
 anyone with the update right merges one that has its approvals).
 The git server enforces them before a pushed ref moves (the refusal shows on the client, `protected branch: main changes
@@ -946,6 +959,89 @@ authorization disabled):
   most 1 MiB, 30 minutes for the whole command (each read at most 120 seconds), and at most 64 KiB of its stderr kept.
   Refused in sim mode.
 
+### Mirror sets
+
+A component lists git repositories worth having a copy of in `git-mirrors.xml` at its root
+(`mr-git-mirrors.xsd`). Each list is a **mirror set**: the System application shows those of every component (System,
+Resources, Mirror Sets), and adding one makes a `remote` repository of each entry. The framework's file has what MR Moqui is
+built from: its own repositories and forks, the sources of its crates and browser libraries, PostgreSQL, Chromium, the Rust and
+Node.js toolchains and others. It mirrors source repositories, not package registries: `cargo` and `npm` still download from
+theirs.
+
+```xml
+<git-mirrors xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-git-mirrors.xsd">
+    <mirror-set name="postgres" title="PostgreSQL" fetch-interval-minutes="10080" description="The database and its vector extension.">
+        <repository url="https://github.com/postgres/postgres"/>
+        <repository url="https://github.com/pgvector/pgvector"/>
+    </mirror-set>
+</git-mirrors>
+```
+
+The lists that come from lock files are written by `./moq mirror-sets` ([Build-Test](../Build-Test.md#mirror-sets)). A file that does not
+parse is logged and named on the screen, and the others are used.
+
+The set's options are chosen when it is added and can be changed later. An entry's `depth`, `refs`, `wait-seconds` and
+`fetch-interval-minutes` are what they start with:
+
+| Option | |
+|---|---|
+| Refresh every | How often each repository is fetched again; never: once only |
+| Wait between fetches | Seconds from the end of one fetch to the start of the next (10), for refreshes too |
+| Depth | The last commits kept of each branch and tag; the full history when empty. A `repository` of the file with a `depth` or `refs` has those, whatever the set's |
+| Branches and tags | Patterns as a push mirror's (`main`, `refs/tags/v*`), and `HEAD` for the remote's default branch; all when empty |
+| Directory | Where the clones go, as `<directory>/<host>/<owner>/<name>.git`: `runtime/git`, or an absolute path under a root of `git-server@repository-roots`, such as a larger disk. It stays as it was when the set was added |
+| Keep free | No fetch starts while the disk of the clones has less free (20 GB); the set says so |
+
+- **The fetches** are the `fetch_AllGitRepositories_frequent` job's, every 5 minutes, and one starts when a set is added. Each
+  pass fetches the mirrors people made first, then the sets', one at a time across all sets and taking turns between them,
+  those never fetched first. It starts fetches for `git-server` `queue-pass-seconds` (300) and leaves the rest due, for the
+  pass that starts within a minute of its end, so a long list goes on after a restart. What a fetch cut short left (a pack
+  half written, or not whole after a power cut) is removed by the repository's next. A failed fetch is tried again after 15
+  minutes, then after twice as long each time, up to the interval.
+- **What one repository is in.** A URL that two sets name is one repository, in both. One that a person mirrored before is
+  in the set and stays as they made it.
+- **Their ids and paths.** `MIRROR_<number>`, and `mirror/<host>/<owner>/<name>`, so a machine takes its clones from here with
+  one line for each host:
+
+  ```bash
+  git config --global url."https://git.example.com/git/mirror/github.com/".insteadOf "https://github.com/"
+  ```
+
+- **Who sees them.** Administrators. To let a user group clone them, give it `view` on the artifact group
+  `GitMirrorSetRepositories`. `find#GitRepositories`, and the lists built on it, leave them out unless asked
+  (`includeMirrorSets`, `mirrorSetId`).
+- **No rules run.** A fetch of a set's repository raises no gitECA events: the commits of thousands of strangers are no work of
+  the users here. A mirror made by hand raises them.
+- **Following the file.** Each day `sync#MirrorSets` adds the repositories a set's file gained and marks those it lost, which stay
+  and are still fetched. To leave one repository out of a set, archive it: one that is deleted is made again.
+- **Removing a set** keeps its repositories as mirrors like any other, or deletes them when asked: never one a person made, and
+  one that another set has goes to that set. A clone outside the runtime directory stays on the disk, and a set added again
+  over its old directory takes the clones up, so they outlive the database.
+
+`org.moqui.git.GitMirrorSetServices` (`MirrorSets.js`), each for a holder of `GIT_REPOSITORY_ADMIN`:
+
+| Service | |
+|---|---|
+| `find#MirrorSets` | → `mirrorSetList`, `problemList`: every set, those in use with their options and counts |
+| `get#MirrorSet` | `mirrorSetId`, or `componentName` and `setName` → `mirrorSet`, `repositoryList` |
+| `store#MirrorSet` | The same, with the options → `mirrorSetId`, `addedCount`, `problemList`: add a set or change its options. An option left out is the file's, or stays; 0 (for the patterns `*`) is none |
+| `fetch#MirrorSet`, `pause#MirrorSet` | `mirrorSetId`: fetch each repository now, at the set's pace; stop the fetches or let them go on (`paused`) |
+| `sync#MirrorSets` | The daily job → `addedCount`, `droppedCount` |
+| `delete#MirrorSet` | `mirrorSetId`, `deleteRepositories` → `deletedCount`, `keptCount`, `directoryKeptList` |
+
+A first fetch larger than `git-server` `remote-fetch-max-bytes` (8 GiB) or longer than `remote-fetch-max-seconds` (7200) ends
+with an error: raise them for it, or give the set, or that repository alone in the set's file, a depth, and
+`refs="HEAD"` when its branches have little in common. One whose server sends
+nothing for 5 minutes ends too. The log has what was under a fetch that failed.
+
+#### Mirrors with a depth
+
+A mirror whose `fetchDepth` is N keeps the last N commits of each branch and tag, as `git fetch --depth N` does, and is kept at N
+by each fetch. A clone of it is shallow too, over every protocol version. When the mirror's history was cut anew since a clone was
+made, that clone fetches with `git fetch --update-shallow`. Another depth is taken with the next fetch, and none makes the
+history whole. A lower one, or a pattern that names fewer branches, frees no disk until the clone is deleted and fetched again,
+as mirrors are not collected. A repository with a depth has no push mirrors, since other servers refuse history with a cut.
+
 ### Fetching refs
 
 `GitServices.fetch#GitRefs` (`repositoryId*`, `remoteUrl*`, `username`, `password`, `refMap*`: remote ref → local
@@ -1131,7 +1227,8 @@ remote:   https://moqui.org/moqui/mr-moqui/-/merge-requests/12
   `-o description=<text>`, `-o draft`. With no title a new merge request has its first commit's summary, and that
   commit's message body as its text.
 - `-o moqui-agent`, on any push, says that an agent made it: the rules then run as an agent's work, which may do less than
-  the user's own and never more. Dev AIDE's agents push with it.
+  the user's own and never more. Dev AIDE's agents push with it. A push by an app password or an access token starts its
+  rules with that credential's limits too: they have no sealed permission but its own (`GitUpdate.narrowScope`).
 - **Nothing else.** A user with no push right is refused every other ref of the push (`permission denied`), and
   uploads no LFS objects. A branch that is not there (`GitNoSuchRef`), and a push that brings nothing the branch does
   not have, are refused.
@@ -1376,9 +1473,9 @@ are kept for all repositories. `import#GitRepository` and `export#GitRepository`
 `gc#GitRepositories` (the `gc_GitRepositories_daily` job, 03:30) collects each `db` repository, holding its lease
 (`gcLeaseOwner`) so only one run rewrites its rows:
 
-1. It marks what the refs reach, and what may still be needed: the tips of a change whose gitECA events have not run,
-   the old and new ids of the changes of the last `git-server` `gc-reflog-days` (30) days (a force push can be undone), and every
-   row written or referenced again in the last `git-server` `gc-prune-days` (14) days. A ref that reaches a missing object stops
+1. It marks what the refs reach, and what may still be needed: the tips of a change whose gitECA events have not run
+   or whose pushers are read from them (`pushersLeftOut`), the old and new ids of the changes of the last `git-server` `gc-reflog-days`
+   (30) days (a force push can be undone), and every row written or referenced again in the last `git-server` `gc-prune-days` (14) days. A ref that reaches a missing object stops
    the run: a damaged repository is never swept (`fsck#GitRepository` names what is wrong).
 2. It deletes the other rows, deepest delta first, each only while it is still that old: a push that reuses an old
    object while the run goes refreshes its stamp, and keeps it.
@@ -1392,12 +1489,13 @@ The same job repacks each `local` repository on disk, where each push leaves a p
 objects, as `git repack -a -d` does. One with one pack and fewer than 100 loose objects is passed over. Under the
 repository's writer lock it reads the refs and the roots above and lists its packs and loose objects; then, without the
 lock, it writes what those roots reach into one new pack (packed deltas copied as they are) and moves it in, pack before
-index. An unreachable object written in the last `gc-prune-days` is kept loose with what it reaches; an object in a
-pack is as old as its pack (git's rule: git has no time for each packed object), so one that is kept is written loose
-with its pack's time and ages from there. Under the lock again it deletes only the packs and loose objects it listed
-(an index before its pack; one that cannot be deleted is logged and the rest go on): a push or write since then
-stays, and a ref that moved onto an object it would delete stops the deletes. A pack with a `.keep` file is left alone.
-The open repository is then forgotten, so the next use opens the packs as they are.
+index, both forced onto the disk before what they take the place of is deleted. An unreachable object written in the
+last `gc-prune-days` is kept loose with what it reaches; an object in a pack is as old as its pack (git's rule: git has
+no time for each packed object), so one that is kept is written loose with its pack's time and ages from there. Under
+the lock again it deletes only the packs and loose objects it listed (an index before its pack; one that cannot be
+deleted is logged and the rest go on): a push or write since then stays, and a ref that moved onto an object it would
+delete stops the deletes. A pack with a `.keep` file is left alone. The open repository is then forgotten, so the next
+use opens the packs as they are.
 
 The tools screen of a `db` repository shows its storage and runs a collection (a dry run by default) and the check.
 

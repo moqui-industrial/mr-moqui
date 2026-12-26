@@ -154,6 +154,17 @@ pub enum Chunk {
     },
 }
 
+impl Chunk {
+    /// The bytes of its samples or pixels.
+    pub fn payload_bytes(&self) -> u64 {
+        match self {
+            Chunk::Frame { pcm, .. } => size_of_val(pcm.as_slice()) as u64,
+            Chunk::Pictures { pixels, .. } => pixels.len() as u64,
+            Chunk::Token { .. } | Chunk::Step { .. } => 0,
+        }
+    }
+}
+
 /// What a request answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -195,6 +206,26 @@ pub enum Response {
         stopped: bool,
         result: Value,
     },
+}
+
+impl Response {
+    /// Which answer it is, with none of what it holds: for an error or the log.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Response::Embeddings { .. } => "embeddings",
+            Response::Classification(_) => "a classification",
+            Response::Labels(_) => "labels",
+            Response::Transcript(_) => "a transcript",
+            Response::StreamOpened => "a stream",
+            Response::Speech(_) => "speech events",
+            Response::Voices(_) => "voices",
+            Response::Spoken { .. } => "speech",
+            Response::Info(_) => "its info",
+            Response::Generated { .. } => "a text",
+            Response::Image { .. } => "an image",
+            Response::Video { .. } => "a video",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +402,9 @@ pub enum Isolation {
     Worker,
 }
 
+/// The default of `ml@call-timeout-seconds` and of a standalone helper's `call-timeout-seconds`.
+pub const DEFAULT_CALL_TIMEOUT_SECONDS: u64 = 120;
+
 /// The engine's settings (`moqui_ml::session::EngineConfig`); its defaults are the engine's (a moqui-ml wire test
 /// holds them the same).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -393,6 +427,7 @@ pub struct EngineConfig {
     pub caller_queue_share: usize,
     pub caller_session_share: usize,
     pub queue_timeout: Duration,
+    /// `ml@call-timeout-seconds`: how long a call that brings no deadline of its own may take.
     pub call_timeout: Duration,
     pub load_timeout: Duration,
     pub stop_grace: Duration,
@@ -424,7 +459,7 @@ impl Default for EngineConfig {
             caller_queue_share: 4,
             caller_session_share: 0,
             queue_timeout: Duration::from_secs(60),
-            call_timeout: Duration::from_secs(120),
+            call_timeout: Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECONDS),
             load_timeout: Duration::from_secs(600),
             stop_grace: Duration::from_secs(2),
             heap_floor_mb: 256,
@@ -544,7 +579,7 @@ impl ModelSpec {
 }
 
 /// A model's own settings over its catalog entry's: an `LlmLocalModel` row's on a server, a `[[model]]` of the
-/// standalone helper's settings file (plans/Candle-Vulkan.md §6, RH3).
+/// standalone helper's settings file (plans/archive/Candle-Vulkan.md §6, RH3).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct OwnSettings {
@@ -638,7 +673,7 @@ pub struct FitReport {
     pub total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// For a model that places itself (Qwen4), its own plan at its settings (plans/Qwen4-Local.md §6): added within
+    /// For a model that places itself (Qwen4), its own plan at its settings (plans/archive/Qwen4-Local.md §6): added within
     /// version 1, absent from a helper before it and for every other model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanReport>,
@@ -810,6 +845,38 @@ impl std::fmt::Display for SessionError {
 }
 
 impl std::error::Error for SessionError {}
+
+/// What a script's error begins with that refuses what the request asks for (a voice the model lacks, a text too long), so
+/// that its caller is told why, and not that the model failed.
+pub const REQUEST_REFUSED: &str = "request refused: ";
+
+impl SessionError {
+    /// The line in which the model or its script refuses what it was asked, from its mark on ([`REQUEST_REFUSED`],
+    /// [`crate::image`]): looked for in what a script may say, not in the log's lines that the end of a helper comes with.
+    #[must_use]
+    pub fn refusal_line(&self) -> Option<&str> {
+        let (ErrorKind::Script(said) | ErrorKind::Load(said) | ErrorKind::Contract(said)) = &self.kind else {
+            return None;
+        };
+        refusal_in(said)
+    }
+
+    /// Why the script refuses the request, where that is what [`SessionError::refusal_line`] is.
+    #[must_use]
+    pub fn request_refusal(&self) -> Option<&str> {
+        self.refusal_line()?.strip_prefix(REQUEST_REFUSED)
+    }
+}
+
+/// The line of a script's error `said` that begins with a mark of a refusal.
+#[must_use]
+pub fn refusal_in(said: &str) -> Option<&str> {
+    use crate::image::{BUSY, MAKING_REFUSED, REFUSED};
+    let at = [REFUSED, MAKING_REFUSED, BUSY, REQUEST_REFUSED]
+        .iter()
+        .find_map(|mark| said.find(mark))?;
+    said[at..].lines().next()
+}
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -27,7 +27,11 @@ fn plain_http_is_for_this_machine_only() {
         base_url("https://erp.example.com/moqui/").unwrap(),
         "https://erp.example.com/moqui"
     );
-    assert!(base_url("http://127.0.0.1:8080").is_ok());
+    for local in ["http://127.0.0.1:8080", "http://127.0.0.2:8080", "http://[::1]:8080"] {
+        assert!(base_url(local).is_ok(), "{local}");
+    }
+    // a name that only starts as an address of this machine is not one
+    assert!(base_url("http://127.example.net/x").is_err());
     assert!(base_url("http://erp.example.com").is_err());
     assert!(base_url("ftp://localhost").is_err());
 }
@@ -69,6 +73,14 @@ fn a_new_socket_joins_the_rooms_again_and_frames_are_told_from_notifications() {
     rooms.note(&place);
     rooms.note(&frame("leave", "r2"));
     assert_eq!(rooms.again(), [frame("join", "r1")]);
+    // who fill in a form together wait for what is typed: it is sent sooner while one is joined
+    let form = |kind: &str| serde_json::json!({"form": kind, "key": "aa", "tab": "t1"});
+    let idle = rooms.poll();
+    rooms.note(&form("join"));
+    assert!(rooms.poll() < idle);
+    assert_eq!(rooms.again().len(), 1, "the session joins it again itself");
+    rooms.note(&form("leave"));
+    assert_eq!(rooms.poll(), idle);
     let changed = serde_json::json!({"topic": "calc:r1", "type": "changed", "seq": 4});
     let pushed = crate::tui::socket_push(&changed);
     assert!(pushed.frame && pushed.message == changed);
@@ -301,6 +313,22 @@ fn screen_redirects_keep_session_cookies_in_memory_with_their_scope() {
     assert!(taken
         .iter()
         .all(|request| request.headers.get("login_key").map(String::as_str) == Some("K1")));
+}
+
+/// The server knows a frame of a form filled in together by its first name, whatever its values hold.
+#[test]
+fn a_frame_of_a_form_begins_with_its_kind() {
+    let frame = serde_json::json!({ "field": "a", "form": "set", "value": { "form": "x" } });
+    assert_eq!(
+        socket_text(&frame),
+        r#"{"form":"set","field":"a","value":{"form":"x"}}"#
+    );
+    assert_eq!(
+        socket_text(&serde_json::json!({ "form": "join" })),
+        r#"{"form":"join"}"#
+    );
+    let other = serde_json::json!({ "topic": "calc:1", "a": 1 });
+    assert_eq!(socket_text(&other), other.to_string());
 }
 
 #[test]
