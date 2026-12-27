@@ -1269,6 +1269,28 @@ impl Session {
         }
     }
 
+    /// A text area of one line that grows (`rows="1" autogrow="true"`) in the row editor: a text line that shows all of
+    /// its words, so Enter saves the row as in one, and as in the browser; Shift+Enter breaks the line, where the
+    /// terminal tells it from Enter.
+    pub fn row_line(&self, id: &str) -> bool {
+        self.row_editing().is_some()
+            && matches!(
+                self.field_widget(id),
+                Some(Widget::TextArea {
+                    rows: 1,
+                    autogrow: true,
+                    read_only: false,
+                    ..
+                })
+            )
+    }
+
+    /// Whether Enter breaks a line where the focus is: in a text area, but for one of [`Session::row_line`].
+    pub fn enter_breaks_line(&self) -> bool {
+        let id = self.focus_id();
+        matches!(self.field_widget(id), Some(Widget::TextArea { .. })) && !self.row_line(id)
+    }
+
     /// An `editor-type="md"` text area: its source is drawn styled, and Alt+B, Alt+I and Alt+K wrap the word at the cursor.
     pub fn markdown_field(&self, id: &str) -> bool {
         matches!(self.field_widget(id), Some(Widget::TextArea { editor_type, .. }) if editor_type == "md")
@@ -1342,7 +1364,7 @@ impl Session {
                     .map(|row| {
                         row.cells
                             .iter()
-                            .map(|cell| cell.text().trim())
+                            .map(Cell::plain)
                             .collect::<Vec<_>>()
                             .join("\t")
                     })
@@ -1705,7 +1727,15 @@ impl Session {
                 self.scroll_area(&item.key, if press.key == Key::PageUp { -step } else { step });
                 true
             }
+            FocusKind::Text if *press == KeyPress::plain(Key::Enter) && self.row_line(&item.key) => false,
             FocusKind::Text => {
+                let line_break = KeyPress::plain(Key::Enter);
+                let breaks = press.key == Key::Enter && press.shift && press.is_plain();
+                let press = if breaks && self.row_line(&item.key) {
+                    &line_break
+                } else {
+                    press
+                };
                 let limits = self.limits(&item.key);
                 let mut text = self.buffer(&item.key).to_string();
                 let mut cursor = self.cursor(&item.key);
@@ -2337,11 +2367,15 @@ impl Session {
         let app_changed = app_root(&model.screen.path) != app_root(self.path());
         let path_changed = model.screen.path != self.path();
         // a code editor of the same screen keeps its cursor, scroll and undo; it starts over when its text is not its own
-        // (another file), as Editor::of decides
-        let kept_editors: Vec<(String, crate::components::ComponentState)> = if navigate && !path_changed {
+        // (another file), as Editor::of decides. Lanes whose step was just moved keep the highlight on it
+        let kept_states: Vec<(String, crate::components::ComponentState)> = if navigate && !path_changed {
             self.components
                 .iter()
-                .filter(|(id, _)| self.index.components.get(*id).is_some_and(|info| info.name == "code"))
+                .filter(|(id, state)| {
+                    self.index.components.get(*id).is_some_and(|info| {
+                        info.name == "code" || (info.name == "lanes" && state.local.get("moved").is_some())
+                    })
+                })
                 .map(|(id, state)| (id.clone(), state.clone()))
                 .collect()
         } else {
@@ -2428,8 +2462,13 @@ impl Session {
                 }
             }
         }
-        for (id, state) in kept_editors {
-            if self.index.components.get(&id).is_some_and(|info| info.name == "code") {
+        for (id, state) in kept_states {
+            if self
+                .index
+                .components
+                .get(&id)
+                .is_some_and(|info| matches!(info.name.as_str(), "code" | "lanes"))
+            {
                 self.components.insert(id, state);
             }
         }

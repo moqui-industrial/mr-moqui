@@ -1,8 +1,9 @@
 # Dev AIDE by HEMP
 
-2026-11-18, design; reviewed for implementation 2026-12-05; implementation started 2026-12-05. Status: every phase, P0 to P7,
-done 2026-12-05 (§11). This plan makes HEMP the structure of
-[Dev AIDE](archive/design-dev-aide.md): its terms, its process as the menu, Coarchy's screens adapted for the
+2026-11-18, design; reviewed for implementation 2026-12-05. Status: built and archived. Every phase, P0 to P7, was done on
+2026-12-05; what they put off (§11, Later) was decided on 2026-12-25 (H35 to H41) and built by 2026-12-27: [§13](#13-what-was-put-off-as-it-was-built)
+says how, and where it departs from the text before it. The guide is [Dev-AIDE](../../docs/tools/Dev-AIDE.md). This plan makes HEMP the structure of
+[Dev AIDE](design-dev-aide.md): its terms, its process as the menu, Coarchy's screens adapted for the
 requirements work, and a diagram-like overview of a site. It adds to the Dev AIDE design and changes its menu (this
 document's §4; the design's menu is the table in its §1); the decisions D1 to D22 cited here are that design's. The
 storage, the Coarchy scope, the overview and the place of agents were decided with the user on 2026-11-18 (H3, §5,
@@ -11,11 +12,11 @@ open questions were answered that day too (H15 to H22). The boards were added on
 of 2026-12-05 checked every citation against the tree and against Coarchy, and added how requirements, designs and
 code are found from one another (H27 to H34, §3.1 to §3.6).
 
-It uses the whiteboard of [Comms-Whiteboard](archive/Comms-Whiteboard.md), which is built (its MW1 on 2026-11-21,
+It uses the whiteboard of [Comms-Whiteboard](Comms-Whiteboard.md), which is built (its MW1 on 2026-11-21,
 the plan archived 2026-11-25). The Boards are an optional tool here (H23 to H26, §7.6): layout sketches beside a
 Screen Outline, design and interview boards, a story or the Screen Flow Diagram opened on a board, and the book's
-figures. Workflow-like editing of a story on a board is later, with the process editing of
-[Comms-Whiteboard §7](archive/Comms-Whiteboard.md#7-process-editing-on-a-board).
+figures. A story is edited as lanes of its own rows (H35), not on a
+bound board as [Comms-Whiteboard §7](Comms-Whiteboard.md#7-process-editing-on-a-board) set out.
 
 Sources. HEMP: "HEMP: An agile approach to analysis and design", David E. Jones, revision 1.0, 2013
 (`~/Dropbox/Business/MyBooks/hemp/HempTheBookv1.0.pdf`; "p." is its printed page) and its back-cover artifact diagram
@@ -55,18 +56,25 @@ Code is cited by function or section name where it has one, since line numbers m
 | H20 | A Functional Wireframe is a prototype: a draft screen made from its outline in the screen builder, with sample data, reviewed by role playing before it is finished. An image may also be attached to an outline, kept beside it and named for it (`outline/Pack.png` with `outline/Pack.xml`, `Pack-2.png` for a second state). | Answered question 6. The book lets a partly functional prototype stand in for a wireframe (p. 50), and here a real screen is quick to make. The image is for a wireframe drawn elsewhere. |
 | H21 | A commit names the activities it delivers in trailers, one a line (`Activity: my-site:story/FulfilOrder#a7k2`, the component always written), which Publish offers from what changed (§3.5). A story row lists its commits from every root's git history, whoever made them: Publish, an agent or a terminal. The dev agent's skill and the pre-commit skill say to add the trailer. Nothing is recorded outside git, and nothing changes on a task source. Commits are a list on the row: they are not walked by the trace and never change a state. | Answered question 7. Tasks often live on another server; git is in every root. Amended 2026-12-05: the reference's form (H27), several trailers, and what a squash on a forge can lose. |
 | H22 | Dev AIDE's own `hemp/` set is the first real one: the book's chapter 2 as its summary story, its screens as the design. Other existing plans stay as prose; HEMP sets are for new work. *Amended 2026-12-22:* a set may also describe what is already built. Dev AIDE's covers all of its screens, under a new summary story (`DevelopSite`) that has the HEMP process as an activity, and framework, tools, basic-comms, webroot, agent-code and demo have sets, as have the application components mr-mantle, mr-marble, mr-boss and mr-pass (§9); the plans themselves stay as prose. | Answered question 8. Chapter 2 is already a process story, and the tool is tested on itself. |
-| H23 | A drawn HEMP artifact is a board: an Excalidraw `.excalidraw` file in `hemp/`, its images in a directory named for it beside it, edited with `m-whiteboard` in file mode ([Comms-Whiteboard §4.2](archive/Comms-Whiteboard.md#42-m-whiteboard)) and saved whole through the save pipeline like any file, so the audit, the lock and the git diff are the ones every save has. A board in file mode is one person's at a time: a shared dev server's co-editing (D19, the design's F15) is of text files. The Boards screen lists a component's boards. | Asked for, 2026-11-21: the whiteboard is built first and HEMP uses it. A board in git is a readable diff by element, and the same file opens in a wiki space. |
+| H23 | A drawn HEMP artifact is a board: an Excalidraw `.excalidraw` file in `hemp/`, its images in a directory named for it beside it, edited with `m-whiteboard` in file mode ([Comms-Whiteboard §4.2](Comms-Whiteboard.md#42-m-whiteboard)) and saved whole through the save pipeline like any file, so the audit, the lock and the git diff are the ones every save has. A board in file mode is one person's at a time: a shared dev server's co-editing (D19, the design's F15) is of text files. The Boards screen lists a component's boards. | Asked for, 2026-11-21: the whiteboard is built first and HEMP uses it. A board in git is a readable diff by element, and the same file opens in a wiki space. |
 | H24 | A board's element may link to a HEMP artifact with a `hemp:` link (`hemp:my-site:story/FulfilOrder#a7k2`, `hemp:my-site:outline/Pack#e3m9`) or to an implementation artifact with an `artifact:` link (`artifact:entity:mantle.order.OrderHeader`), both in the forms of H27. The index reads a board's links as references of the type `hemp-drawn`, so the Trace and References show the boards an item is on, and a link to something gone is a broken link (§8). | Proposed 2026-11-21, settled 2026-12-05 with H27. One store of links (H5); a board is part of the design, not a picture beside it. |
-| H25 | A Board is an optional tool for prototyping and talking about layouts: a **layout sketch** beside the outline (`outline/Pack.excalidraw`, `Pack-2.excalidraw` for a second state), drawn freehand with the wireframe library or started by Draw sketch from the outline's sections and elements, each shape linked to its element. Draw sketch gives the board a skeleton, which the browser turns into shapes; the file exists from the board's first Save. Once the general idea of a screen is known, the Functional Wireframe, the prototype screen of H20, is the recommended form. A sketch is not the Functional Wireframe and does not count in its coverage; it stays as the record of how the layout was worked out. | Asked for, 2026-11-21. A sketch is quicker while a layout is still open, and easier to show others; a prototype with sample data is what role playing walks through (p. 55). Amended 2026-12-05: the whiteboard never sizes shapes on the server. Amended 2026-12-16: but for the shapes an agent draws with a board's tools, where there may be no browser to measure the text: the server sizes those ([Assist-Upgrades2](archive/Assist-Upgrades2.md#j4-whiteboards) J4, E13). Draw sketch stays as it is, a skeleton the browser turns into shapes. |
-| H26 | A derived diagram stays derived: the Screen Flow Diagram and a story's flow are Mermaid made from the files. Open as board puts one on a board as a Mermaid frame that keeps its source ([Comms-Whiteboard §4.5](archive/Comms-Whiteboard.md#45-mermaid-on-a-board)) for a session to mark up, saved under `board/`; Regenerate replaces the frame from the files. Editing a story's activities on a board, workflow-like, waits for process editing ([Comms-Whiteboard §7](archive/Comms-Whiteboard.md#7-process-editing-on-a-board)), which needs a plan of its own, and whose bound board will be `story/<Name>.excalidraw` beside the story; until then a story is edited in its rows, and a board of it is a copy. The Overview stays as H8 decided. | Asked for, 2026-11-21. The files are the truth; process editing is a significant piece of work that the BOSS editors share. |
+| H25 | A Board is an optional tool for prototyping and talking about layouts: a **layout sketch** beside the outline (`outline/Pack.excalidraw`, `Pack-2.excalidraw` for a second state), drawn freehand with the wireframe library or started by Draw sketch from the outline's sections and elements, each shape linked to its element. Draw sketch gives the board a skeleton, which the browser turns into shapes; the file exists from the board's first Save. Once the general idea of a screen is known, the Functional Wireframe, the prototype screen of H20, is the recommended form. A sketch is not the Functional Wireframe and does not count in its coverage; it stays as the record of how the layout was worked out. | Asked for, 2026-11-21. A sketch is quicker while a layout is still open, and easier to show others; a prototype with sample data is what role playing walks through (p. 55). Amended 2026-12-05: the whiteboard never sizes shapes on the server. Amended 2026-12-16: but for the shapes an agent draws with a board's tools, where there may be no browser to measure the text: the server sizes those ([Assist-Upgrades2](Assist-Upgrades2.md#j4-whiteboards) J4, E13). Draw sketch stays as it is, a skeleton the browser turns into shapes. |
+| H26 | A derived diagram stays derived: the Screen Flow Diagram and a story's flow are Mermaid made from the files. Open as board puts one on a board as a Mermaid frame that keeps its source ([Comms-Whiteboard §4.5](Comms-Whiteboard.md#45-mermaid-on-a-board)) for a session to mark up, saved under `board/`; Regenerate replaces the frame from the files. Editing a story's activities on a board, workflow-like, waits for process editing ([Comms-Whiteboard §7](Comms-Whiteboard.md#7-process-editing-on-a-board)), which needs a plan of its own, and whose bound board will be `story/<Name>.excalidraw` beside the story; until then a story is edited in its rows, and a board of it is a copy. The Overview stays as H8 decided. | Asked for, 2026-11-21. The files are the truth; process editing is a significant piece of work that the BOSS editors share. |
 | H27 | One form of reference everywhere: `<component>:<dir>/<Name>#<id>` for a HEMP item, the path under `hemp/` with the component in front (`my-site:story/FulfilOrder#a7k2`), and an implementation artifact by its index id, whole (`service:mysite.PackServices.pack#Shipment`). A HEMP item's index id is its reference with its kind in front (§3.1). | Decided with the user, 2026-12-05. The first draft wrote a link four ways and never said how another component is named. |
 | H28 | Every item a link can name has an id, not only an activity: a letter for its kind and four random characters, unique in its file, never a counter. A duplicate is an error. A deleted item leaves a tombstone. A file's name is its artifact's identity; Rename and Move rewrite every link and tag and leave an alias (§3.2). | Decided with the user, 2026-12-05. Two branches that each add `a6` merge cleanly in git, and every link to `#a6` then names one of two activities. |
-| H29 | The links are a registry (§3.3): for each, its reference type (all prefixed `hemp-`), what it is from and to, the file it is written in, its flow, whether a tag mirrors it and whether a state counts it. The schema, the extractor, the coverage lines and the trace are made from it. | Proposed 2026-12-05. The first draft listed twelve types in a parenthesis, with none for an experience paragraph, a requirement statement or the Screen Flow, and `implements` is already a service interface's reference type. |
+| H29 | The links are a registry (§3.3): for each, its reference type (all prefixed `hemp-`), what it is from and to, the file it is written in, its flow, whether a tag mirrors it and whether a state counts it. The schema, the extractor, the coverage lines and the trace are made from it. | Proposed 2026-12-05, settled with the user 2026-12-25. The first draft listed twelve types in a parenthesis, with none for an experience paragraph, a requirement statement or the Screen Flow, and `implements` is already a service interface's reference type. |
 | H30 | What is built from a design carries a tag: a comment that is `hemp:` and the reference of the design item, in the screen, form, service, ECA rule, entity, field, data file, spec or code file made for it, when that file is in a component the user can write. The HEMP file still holds the link; the check holds the two equal. Usage links (a field's Data Mapping, an overlap's upstream screen) are in the HEMP file only (§3.4). | Decided with the user, 2026-12-05: tags in every implementation artifact, for the built-for links. Rust, `.qvue` and client JavaScript are not in the index, and a file read with no tool at hand should say what it is for. |
-| H31 | From code to its requirements and from a requirement to its code is one query, with no server: `moqui refs <name> --hemp`, the `artifact` tool's `trace`, and the Browser's Trace, all walking the registry's flow in one direction. `moqui check --hemp` reports a broken link or tag, a link without its tag and a tag without its link (§3.5). | Proposed 2026-12-05. The index answered "what references X" one step at a time and only for resolved references; a requirement is three or four steps from a screen. |
-| H32 | A change that breaks a link says so where it is made: a save's problems and a pull's answer list the HEMP links it broke, and the language server's rename rewrites the HEMP links that name the renamed artifact instead of refusing the rename; a tag needs no edit, as it names a HEMP item and stays with its element (§3.5). | Proposed 2026-12-05. Renaming a service in an editor nulls the link silently today, and from the renamed service "no requirements" looks the same as "lost". |
-| H33 | Two directories of §3 are renamed so that they do not echo the component's own: `hemp/data-statement/` (was `data/`) and `hemp/scenario/` (was `test/`). | Proposed 2026-12-05. `my-site:data/Party` read as a data file, and the index has a `data` kind. |
-| H34 | The story editor takes the behaviour of Coarchy's current editor (its "Edit", `EditProcessStoryV3`), in form-lists: edit in the row, add in the last row and below a row, select rows to Cut, Copy, Copy to, Move to and Delete, paste below a row, and restore a deleted activity (its tombstone, H28); with the Full Edit's filters on actor and text. Drag to reorder, which Coarchy's editor has in a `.qvue`, stays later (§5). The Existing System screen takes Coarchy's product evaluation as its precedent: Full Gap, Partial Overlap and Full Overlap for each activity, the product being the upstream components (H11). | Proposed 2026-12-05. The first draft described the two older editors; Coarchy's own gap and overlap record went unnoticed. |
+| H31 | From code to its requirements and from a requirement to its code is one query, with no server: `moqui refs <name> --hemp`, the `artifact` tool's `trace`, and the Browser's Trace, all walking the registry's flow in one direction. `moqui check --hemp` reports a broken link or tag, a link without its tag and a tag without its link (§3.5). | Proposed 2026-12-05, settled with the user 2026-12-25. The index answered "what references X" one step at a time and only for resolved references; a requirement is three or four steps from a screen. |
+| H32 | A change that breaks a link says so where it is made: a save's problems and a pull's answer list the HEMP links it broke, and the language server's rename rewrites the HEMP links that name the renamed artifact instead of refusing the rename; a tag needs no edit, as it names a HEMP item and stays with its element (§3.5). | Proposed 2026-12-05, settled with the user 2026-12-25. Renaming a service in an editor nulls the link silently today, and from the renamed service "no requirements" looks the same as "lost". |
+| H33 | Two directories of §3 are renamed so that they do not echo the component's own: `hemp/data-statement/` (was `data/`) and `hemp/scenario/` (was `test/`). | Proposed 2026-12-05, settled with the user 2026-12-25. `my-site:data/Party` read as a data file, and the index has a `data` kind. |
+| H34 | The story editor takes the behaviour of Coarchy's current editor (its "Edit", `EditProcessStoryV3`), in form-lists: edit in the row, add in the last row and below a row, select rows to Cut, Copy, Copy to, Move to and Delete, paste below a row, and restore a deleted activity (its tombstone, H28); with the Full Edit's filters on actor and text. Drag to reorder, which Coarchy's editor has in a `.qvue`, stays later (§5). The Existing System screen takes Coarchy's product evaluation as its precedent: Full Gap, Partial Overlap and Full Overlap for each activity, the product being the upstream components (H11). | Proposed 2026-12-05, settled with the user 2026-12-25. The first draft described the two older editors; Coarchy's own gap and overlap record went unnoticed. |
+| H35 | A story is edited on a board as a **lanes view** of its own rows: `view-lanes`, a view of any form-list beside `view-board` and `view-tree`, with a lane per actor, the steps in the story's order and arrows drawn from it. Positions come from the story, so there is no `story/<Name>.excalidraw` and no bound board. A note on an interview board becomes an activity with Make activity. Replaces the last part of H26 and §7.6's "Later". | Decided with the user, 2026-12-25. A story is an ordered list with an actor on each row; Excalidraw reports no single edits, and a graph library's ports and routing serve free graphs. |
+| H36 | BOSS Insights flow maps, BOSS Manufacturing routings and status flows use the same view. In Tools only an instance's own status flows change; a shipped one is viewed and copied (`StatusFlow.managedBy` names the component that keeps a flow, empty for an own one). | Decided with the user, 2026-12-25. Four models show the view is general; code relies on the shipped flows, and a data load writes them back. |
+| H37 | A link made from an activity (`designs`, `analysed`, `tests`, `reviews`) carries a **pin**, a short hash of the activity's actors, condition and action. When the activity's text no longer matches, the item is "changed since", with the old text found in the story file's git history and the new beside it; Still fits renews the pin. The activity's state does not change. | Decided with the user, 2026-12-25. A commit id would be lost in a rebase or a squash, and names a file, not an activity. |
+| H38 | Graphic Design (`graphic-design/<Name>.xml`) and the Deployment and Migration Plan (`deployment/<Name>.xml`) are file kinds with a screen each. End User Documentation is the Markdown of a component's `docs/`, linked from stories and outlines (`documents`) and tagged as code is. | Decided with the user, 2026-12-25. The documentation is there already; a second list of it would drift. |
+| H39 | A scenario step shows the last result of the spec feature its tag is above, from local runs (kept in `runtime/tmp/spec-results/`) and agents' runs (kept with the hash of the tree they tested), with its date and whether the files have changed since. A result never changes a state. | Decided with the user, 2026-12-25. |
+| H40 | The server packages carry each component's `hemp/` by default (the small fallback runtime inside the default binary does not). Amends H19 and §9: an application may read the loaded components' stories in production, and Insights makes a flow map from one. | Decided with the user, 2026-12-25. The sets are documentation of what is built, of use beyond Dev AIDE. |
+| H41 | Every ordered HEMP list is reordered by drag, through the framework's `view-tree`, beside the arrows. | Decided with the user, 2026-12-25. The tree view already drags, moves by key and keeps the edits in the row, so no `.qvue` is needed. |
 
 ---
 
@@ -151,7 +159,7 @@ Architect, Software Developer. The Expert User and the QA Technician have no col
   with a slot for an SVG layer, and the card layout the Browser and the entity member diagram share
   (`pure.browserLayout` and `pure.connectorPath` in `DA/screen/devstatic/DevAide.js`). Mermaid is vendored and drawn
   by `markdown-view`.
-- The drawing tool is the whiteboard, built with [Comms-Whiteboard](archive/Comms-Whiteboard.md): `m-whiteboard` on
+- The drawing tool is the whiteboard, built with [Comms-Whiteboard](Comms-Whiteboard.md): `m-whiteboard` on
   Excalidraw (`runtime/components/base/webroot/screen/webroot/js/WebrootWhiteboard.js`) with file mode (`scene`,
   `save-url`, `files-url`), skeletons that the browser turns into shapes, element links with `link-schemes` (a link
   of a declared scheme is shown as a chip and handed to the screen), the wireframe and flowchart libraries, and
@@ -706,7 +714,7 @@ text), and of two rounds that started together the later in file order.
 phone. Relationships follows one artifact through the map below. Coverage shows one measure per phase and opens its
 owning screen. All three retain the selected component and link to the full artifact diagram. The review includes
 the three tabs and the reference views
-([HEMP UI review](ui-review-dev-aide-hemp.md#hemp-01--find-the-work-from-the-overview-and-the-book)).
+([HEMP UI review](../ui-review-dev-aide-hemp.md#hemp-01--find-the-work-from-the-overview-and-the-book)).
 
 **The map.** One page for one component, in the diagram's arrangement: Requirements top left, the gap and overlap
 cards to its right, Design below right, Implementation below left, Business Implementation under it, Test Definition
@@ -858,14 +866,14 @@ never in the repository, made by each Save; a board changed outside its editor s
 - **A story as a board.** Open as board on a story makes a Mermaid frame of its activities in order, a lane per
   actor, each node's id its activity's id, and each node's shapes linked to its activity after the conversion (H26).
   Regenerate replaces the frame after the story changes; marks outside the frame stay. It is a copy for discussion,
-  saved under `board/`: editing the story on the board is the later process editing, below.
-- **Later: a story edited on a board.** Workflow-like editing, a lane per actor, activities moved between lanes and
-  in order, alternate flows as branches, a detailed story as a frame that opens it, and a note made into an activity,
-  each change an operation on the story file as the rows' are (H7). It is designed with the BOSS process editors in
-  [Comms-Whiteboard §7](archive/Comms-Whiteboard.md#7-process-editing-on-a-board), and the story editor gains it after P2 once
-  that plan is done. Its board is `story/<Name>.excalidraw`, bound to the story.
+  saved under `board/`: the story itself is edited in its rows and lanes, below.
+- **A story edited as lanes** (H35, decided 2026-12-25; it was "later, on a bound board"). The story editor's rows have a
+  lanes view: a lane per actor, activities moved between lanes and in order, alternate flows dotted beside the activity
+  they follow, and a high-level activity that opens its detailed story, each change an operation on the story file as the
+  rows' are (H7). The same view serves the BOSS flow maps and routings and the status flows (H36). **Make activity** on a
+  board turns a selected note into an activity of a story and links the note to it.
 - **In a meeting.** A session over a Comms call shares the board's area of the tab ([Comms-Whiteboard
-  §3.2](archive/Comms-Whiteboard.md#32-browser-upgrades), Element Capture). The Expert User drawing on it too needs
+  §3.2](Comms-Whiteboard.md#32-browser-upgrades), Element Capture). The Expert User drawing on it too needs
   the board co-edited. A shared dev server (D19) co-edits text files (the design's F15), and the whiteboard co-edits
   a wiki page's board; a board file co-edited on a shared dev server would join the two and is not planned here.
   Until then the board to draw on together is a wiki page's, on an instance both reach, and it is saved into `board/`
@@ -994,7 +1002,8 @@ sets of the same kind. They follow these rules:
   is made.
 - An interface whose protocol is written in `crates/` links the services beside it with `implements` and the crate file
   with `code` (§3.4), which is for finding: it does not make the interface's activities implemented.
-- The server packages leave `hemp/` out, as they do `test/`, `plan/` and `plans/`.
+- The server packages and the desktop app carry `hemp/` (H40). The framework level, the small runtime inside every binary,
+  leaves it out.
 
 The applications have sets too, each in its own repository: mr-mantle, mr-marble, mr-boss and mr-pass. For them:
 - mr-mantle's set is the library of business processes. Its stories and actors are those of a common company, in the
@@ -1049,7 +1058,7 @@ the name.)
 | P5 | Implementation Review; High Level Test Scenario and its spec skeleton with its tags; the `Activity` trailers in Publish and commits on story rows | A review file written and read back; a generated spec that parses; trailers read from a message that also has a `Fixes` line |
 | P6 | The trace in the Artifact Browser: the HEMP kinds, grouped by flow | The Browser spec extended, not a second render |
 | P7 | The role skills | Agent evals with replays, as `DA/test/agent/` has |
-| Later | Stories edited on a board, after the process editing plan ([Comms-Whiteboard §7](archive/Comms-Whiteboard.md#7-process-editing-on-a-board)); Graphic Design, End User Documentation, Deployment and Migration Plan; a design pinned to the story revision it was made from, with the differences since; a spec feature's result shown on its scenario step | |
+| Later, decided 2026-12-25 | The lanes view and its editors (H35, H36); pins and "changed since" (H37); Graphic Design, End User Documentation and the Deployment and Migration Plan (H38); spec results on scenario steps (H39); `hemp/` in the packages and a story made a flow map (H40); drag to reorder (H41) | Focused specs of each rule: a move in the file it changed, a pin that a rename keeps and an edit breaks, a result older than its spec, a story over a flow map's limits refused |
 
 The whiteboard is built: P4 uses its file type for the book's figures, and its file mode, skeletons, links and libraries
 for the Boards.
@@ -1106,23 +1115,20 @@ where it says so:
 | `docs/security/Attack-Surface-Dev.md` | Each phase's new routes; the old paths | every phase |
 | `docs/Build-Test.md` | `moqui check --hemp` among the checks | P0 |
 | `docs/README.md` | The link to the book | P0 |
-| the archived design's menu table (`archive/design-dev-aide.md` §1) | A note that this plan replaced it | P1 |
+| the archived design's menu table (`design-dev-aide.md` §1) | A note that this plan replaced it | P1 |
 
 ---
 
 ## 12. Open questions
 
-None of the first draft's are open. Its eight were answered as H15 to H22, and the four those left (a time flow's periods,
-what the site's Overview shows of other components, where a wireframe image is kept, and commits made outside
-Dev AIDE) are in H17, H18, H20 and H21. H24's links on boards are settled by H27.
+None. The first draft's eight were answered as H15 to H22, and the four those left (a time flow's periods, what the
+site's Overview shows of other components, where a wireframe image is kept, and commits made outside Dev AIDE) are in H17,
+H18, H20 and H21. H24's links on boards are settled by H27. The proposals of 2026-12-05 (H29, H31 to H34) were settled on
+2026-12-25 as they are built. What that review left open:
 
-Proposed on 2026-12-05 and open to change: H29, H31, H32, H33 and H34. Left open by that review:
-
-- **A board's text in search.** One artifact for a board cannot hold its text in a 255-character summary. Proposed:
-  the index holds a board's name and its links, and Search does not look inside a board.
-- **A spec's results on its scenario.** The security proofs join a feature to its requirement at run time
-  (`crates/moqui-host/src/test_client/proofs.rs`). The same join would show which scenario steps have a passing
-  feature. Proposed: later (§11).
+- **A board's text in search.** Settled 2026-12-25 as proposed: the index holds a board's name and its links, and Search does
+  not look inside a board. The Workspace's file search finds the text, since a board is a JSON text file.
+- **A spec's results on its scenario.** Decided 2026-12-25: H39.
 - **Rust in `crates/`.** Closed 2026-12-22: a `code` link names a crate's file as `crate://<crate>/src/<path>` (§3.4).
 - **Git's trailer parsing** beside a `Fixes` line: tested in P5 (§3.5) with git 2.54. `git interpret-trailers --parse`
   and `git log --format=%(trailers:key=Activity)` give nothing for a message whose last paragraph is `Fixes #12` and two
@@ -1132,4 +1138,22 @@ Proposed on 2026-12-05 and open to change: H29, H31, H32, H33 and H34. Left open
   reads whole lines (`activity_lines`), and `with_trailers` writes a closing keyword in a paragraph of its own, which
   keeps its own commits readable by git's parsing too (`DA/src/activity/commits_tests.rs`). Closed.
 
-Editing stories on a board waits for the process editing plan (H26).
+---
+
+## 13. What was put off, as it was built
+
+Built on 2026-12-26 and 27, each part reviewed by somebody who had not written it. The sections before this one stay as they were
+written; where they differ, this one and the guide hold.
+
+| Decision | Built | Changes to the text above |
+| --- | --- | --- |
+| H35, stories as lanes | `view-lanes` is a view of any form-list ([Qvt-Client](../../docs/ui/Qvt-Client.md), [TUI](../../docs/ui/TUI.md)), with a page of the gallery. The story editor has it: a lane for each first actor, alternate flows dotted, a card moved by the mouse, by touch or by keys, changes sent one after another. Boards has **Make activity**. | §7.6, Later: done. H26: no story is edited on a bound board |
+| H36, its other users | BOSS flow maps, routings (released operations are read only) and status flows in Tools and in two settings pages of BOSS. `StatusFlow.managedBy` names the component that keeps a flow. | H19: a flow map stores no style or name of an arrow; an arrow may carry a condition |
+| H37, pins | A `designs`, `analysed`, `tests`, `reviews` or `serves` link has a `pin`: the first 8 hex digits of the hash of the activity's actors, condition and action. The rule `hemp.changed` warns; `moqui check --hemp --pin` pins links that have none, `--repin <reference>` confirms one. A link without a pin is no finding. A rename or a move renews the pins that matched before it. The 13 sets of these repositories have all of theirs, 9,079 links. | §3.3 the attribute; §3.5 the rule and the options, and the index keeps each link's pin; §3.6 Changed since is a mark beside the state and never changes it; §6 and §7 the mark, its dialog with both texts, the filters and the counts |
+| H38, three artifacts | Graphic Design, the Deployment and Migration Plan and End User Documentation, each with a screen, counts on the Overview and one of each in the example component. The rule `hemp.secret` warns of what looks like a secret in a plan. | §3.1 to §3.3 the two file kinds, their items and the links `styles`, `serves` and `documents`; §4 the menu has the three screens; §6 the three cards are no longer dimmed. Dev AIDE's own guide is in no component's `docs/`, so its stories name no page |
+| H39, spec results | A run keeps each feature's last result in `runtime/tmp/spec-results/`, an agent's run on `DevAideSpecRun`. A scenario's step, the Implementation Review and the Overview show it with its date, "older than the spec" and "an agent's copy". | A result never changes a state |
+| H40, `hemp/` in the packages | The archive, the `production` level and the desktop package carry the sets. The reader moved to `moqui_devkit::hemp::story`; `org.moqui.hemp.StoryServices` list and read the stories of the loaded components for who holds `HEMP_STORY_VIEW`. Insights has **New from a process story**. | §9 and H19 as H40 says |
+| H41, drag | Every ordered list: stories, outlines, process outlines, interfaces, scenarios, style rules and plan steps, over `place#HempItem` and `view-tree` with `max-level`. The arrows stay. | Experience, objectives, requirements and data statements have no order, so nothing to drag |
+
+The sets of the thirteen components were checked to have no warning, and their links pinned, at the end. What was left for later is in
+[Future-Plans](../Future-Plans.md#dev-aide), what is still to be tried by hand in [Testing-Needed](../Testing-Needed.md#dev-aide).

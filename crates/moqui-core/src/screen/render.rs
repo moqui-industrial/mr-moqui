@@ -41,7 +41,8 @@ use super::dispatch;
 use super::gate::{self, HeldWrite, RenderOptions, RenderOrigin, TransitionGate, TransitionOutcome};
 use super::url::{encode_path, parse_last_standalone, resolve_screen_path, ScreenUrlInfo};
 use crate::context::{
-    AnonymousAccess, AnonymousLogin, Authz, Error, ErrorKind, ExecutionContext, ExecutionContextFactory, Tarpit,
+    AnonymousAccess, AnonymousLogin, Authz, Error, ErrorClass, ErrorKind, ErrorMark, ExecutionContext,
+    ExecutionContextFactory, Tarpit,
 };
 use crate::script::{self, ContextFrame};
 use crate::user;
@@ -2158,6 +2159,8 @@ fn run_transition(
     job: &Job<'_>,
     info: Arc<ScreenUrlInfo>,
 ) -> Result<(), Error> {
+    // a person reads what a page's transition says; a program (REST, an agent) reads the refusals with their codes
+    web::note_page_transition(!info.target_screen.location.ends_with(dispatch::REST_SCREEN) && !gate::agent_render());
     let Some(transition) = info.transition(Some(job.method)).cloned() else {
         let name = info.target_transition_name.clone().unwrap_or_default();
         let allow: Vec<String> = info
@@ -2204,6 +2207,7 @@ fn run_transition(
         }
     }
 
+    let before = ExecutionContext::with_current(|ec| ec.message().error_mark()).unwrap_or_default();
     let observer = gate::observer().filter(|observer| {
         let user_id = user::current_user_id().ok().flatten();
         observer.wants(user_id.as_deref())
@@ -2219,13 +2223,36 @@ fn run_transition(
             // An approved write runs outside the render's read fence; any other stays inside it.
             let _lifted =
                 (gated && matches!(job.options.gate, TransitionGate::Approved { .. })).then(crate::entity::fence::lift);
-            run_gated_transition(factory, job, &info, &transition)
+            run_gated_transition(factory, job, &info, &transition).map_err(|err| as_its_refusals(err, before))
         }
     };
     if let Some(observer) = observer {
         observer.observed(&transition_outcome(job, &info, &transition, held.is_some(), &result));
     }
     result
+}
+
+/// `err`, which a transition threw, by the refusals it added since `before` when it only says them again
+/// (`if (ec.message.hasError()) throw new Error(ec.message.errorsString)` after a call that was refused): the request was
+/// refused, as when the script leaves the errors for the answer, so it is answered with the same status and the words, in
+/// production too, and not as a fault's 500. A service's throw is told the same way (`service::call`).
+fn as_its_refusals(err: Error, before: ErrorMark) -> Error {
+    if err.kind() != ErrorKind::General {
+        return err;
+    }
+    let class = ExecutionContext::with_current(|ec| {
+        let messages = ec.message();
+        messages
+            .restates_refusals_since(before, err.message())
+            .then(|| messages.class_since(before))
+            .flatten()
+    })
+    .flatten();
+    match class {
+        None | Some(ErrorClass::Fault) => err,
+        Some(ErrorClass::Refusal) => Error::of_kind(ErrorKind::BadRequest, err.message()),
+        Some(class) => Error::of_kind(class.kind(), err.message()),
+    }
 }
 
 /// The write the gate holds, with the approval that did not match it: `None` when the transition may run.
@@ -2348,7 +2375,7 @@ fn run_gated_transition(
     // transition runs the always-actions of its path, its actions and its responses' conditions in one, as Java's
     // ScreenRenderImpl does, so a write in an always-action rolls back with the transition.
     let own_transaction =
-        transition.implicit == super::Implicit::Actions || transition.screen_location.ends_with("/webroot/rest.xml");
+        transition.implicit == super::Implicit::Actions || transition.screen_location.ends_with(dispatch::REST_SCREEN);
     let begin = transition.begin_transaction && !own_transaction;
     let step = in_transaction(begin, None, || run_transition_steps(job, info, &state, transition))?;
     match step {
@@ -3136,24 +3163,39 @@ fn path_parameters(info: &ScreenUrlInfo, names: &[String]) -> Result<BTreeMap<St
 }
 
 /// Messages ride the session to the next screen, which shows them, as Java's `saveMessagesToSession`: each message
-/// with its type, the errors, and the validation errors for the fields of the form that was submitted.
+/// with its type, the errors, and the validation errors for the fields of the form that was submitted. Those of a
+/// page's transition go in words, without their refusal codes ([`web::told`]).
 fn save_messages() {
-    let (messages, errors, validation) = ExecutionContext::with_current(|ec| {
+    let (messages, errors, mut validation) = ExecutionContext::with_current(|ec| {
         let facade = ec.message();
         let messages: Vec<(String, String)> = facade
             .messages()
             .iter()
             .enumerate()
-            .map(|(index, text)| (text.clone(), facade.message_type(index).to_string()))
+            .map(|(index, text)| {
+                let kind = facade.message_type(index).to_string();
+                let refused = web::refusal_codes::is_refusal_type(&kind);
+                (if refused { web::told(text.clone()) } else { text.clone() }, kind)
+            })
             .collect();
         (messages, facade.errors().to_vec(), facade.validation_errors().to_vec())
     })
     .unwrap_or_default();
-    // A validation error is saved as one, which the next page shows with its field; its text is not also an error line.
+    let errors = web::told_errors(errors);
+    for error in &mut validation {
+        error.message = web::told(std::mem::take(&mut error.message));
+    }
+    // A validation error is saved as one, which the next page shows with its field; its text is not also an error line, nor
+    // a line of an error that a service threw with `errorsString`, which writes it with its field.
     let as_text: Vec<String> = validation.iter().map(|error| error.message.clone()).collect();
+    let with_field: Vec<String> = validation
+        .iter()
+        .map(crate::context::ValidationError::to_string_pretty)
+        .collect();
     let errors: Vec<String> = errors
         .into_iter()
         .filter(|message| !as_text.contains(message))
+        .filter_map(|message| web::refusal_codes::without_lines(message, &with_field))
         .collect();
     let validation: Vec<_> = validation.iter().map(validation_map).collect();
     if !(messages.is_empty() && errors.is_empty() && validation.is_empty()) {

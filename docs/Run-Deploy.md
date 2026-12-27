@@ -336,9 +336,13 @@ built (`./moq build --embed <level>`, [Embedded runtime and programs](Build-Test
 
 | Level | What is built in |
 | --- | --- |
-| `framework` (the default) | The framework and tools components less their `test/`, a webroot stub listed in `crates/moqui-embedded/webroot-files.txt` (the REST, login, error and html `/apps` screens, the html render mode's style sheet and scripts with Tom Select and SortableJS; no fonts, icons, `/qapps` or web client libraries), and the runtime's `conf/` with every example and starter conf |
-| `production` | The framework level with the whole webroot (the web client) and every other component of the base and add-on sets, each less its top-level `test/`, `plan/`, `plans/` and `hemp/`: the file set of `./moq archive` |
-| `all` | The production level with each component's `test/`, `plan/`, `plans/` and `hemp/`, and the dev and test sets: `./moq archive --with-tests --with-dev` |
+| `framework` (the default) | The framework and tools components less their `test/` and `hemp/`, a webroot stub listed in `crates/moqui-embedded/webroot-files.txt` (the REST, login, error and html `/apps` screens, the html render mode's style sheet and scripts with Tom Select and SortableJS; no fonts, icons, `/qapps` or web client libraries), and the runtime's `conf/` with every example and starter conf |
+| `production` | The framework level with the whole webroot (the web client) and every other component of the base and add-on sets, each less its top-level `test/`, `plan/` and `plans/`, and the framework and tools components' `hemp/`: the file set of `./moq archive` |
+| `all` | The production level with each component's `test/`, `plan/` and `plans/`, and the dev and test sets: `./moq archive --with-tests --with-dev` |
+
+A component's `hemp/` is its requirements and designs ([Dev AIDE](tools/Dev-AIDE.md#the-menu)). It documents what the
+component does, and applications may read it, so every `./moq archive`, the production binary and the desktop app carry
+it. No page or route serves its files; Dev AIDE, which shows them, loads on a dev instance only.
 
 Neither the binary nor `./moq archive` takes the names `crates/moqui-embedded/archive-excludes.txt` lists (`.git`, a
 component crate's `target/`, `__pycache__`, editor backups); the binary also leaves out dot files. It uses the copy
@@ -403,6 +407,11 @@ The conf is merged in this order:
 2. each component's `MoquiConf.xml`, in component order;
 3. the runtime conf, on top.
 
+Of an element that a conf has one of, a file's first is read: a second `screen-facade`, `webapp-list` or `session-config` in
+the same place of the same file does nothing, with all that is in it. The start logs a warning with the file and the line of
+each. An element with a key (a `webapp`, a `screen`, a `tool-factory`) and a component's own settings element may be there
+more than once; each is merged.
+
 The runtime conf is the first of these that is found:
 
 1. the file `MOQUI_CONF` names, relative to the runtime directory or absolute (`./moq run -c FILE` and `moqui --conf
@@ -447,8 +456,11 @@ that is set wins over every conf file:
 2. the process environment;
 3. `runtime/.env`.
 
-An app that hosts a node gives its own defaults under the first segment `moqui_conf_default` in place of `moqui_conf`, as
-process properties: over the conf files, and under all three. The desktop app does so for its listeners.
+A default given at the start has the first segment `moqui_conf_default` in place of `moqui_conf`, as a process property or
+an environment variable: over the conf files, and under all three. The desktop app gives its listeners such defaults, and
+`--https-port N` gives the port of the URLs (`https-port`) one, so that a public port kept in `runtime/.env` holds. `-p N`
+sets `http-port` as a `-D` does, over all three: it always has, starts rely on it, and the address a deployment gives its
+clients is an https one.
 
 An empty value is not applied, so it cannot clear a setting; to clear one, set the attribute empty in the runtime conf.
 A name for an element or attribute the conf does not have adds it, with a warning when its element is in the files
@@ -493,7 +505,13 @@ now `webapp-list/webapp[webroot]@grpc-listen-bind`, and `pass-authority@grpc-por
 are `webapp-list/webapp[webroot]@grpc-listen-port` (`moqui_conf__webapp_list__webapp__WEBROOT__grpc_listen_port`). The
 boot refuses a conf file or an environment name that still sets an old one, naming its replacement. The listener
 ports are separate from the ports of generated URLs: `http-listen-port` and `https-listen-port` are what the server
-binds, `http-port` and `https-port` what its URLs say.
+binds, `http-port` and `https-port` what its URLs say. The options `-p N` and `--https-port N` set both.
+
+**Upgrading a start with `--https-port N`.** The option used to set the listener alone; N is now also the port of the
+URLs and of the redirect to https, over an `https-port` in a conf file. When clients use another port (443 behind a proxy
+or a port redirect) and only a conf file names it, or nothing does, name it in `runtime/.env`, the environment or a `-D`
+(`moqui_conf__webapp_list__webapp__WEBROOT__https_port=443`): those win over the option, so a server whose `.env` names
+8443 there and that is started with another port needs the new one there too.
 
 **Upgrading to the listener switches** ([plan](../plans/archive/Runtime-Config.md), §3.2). Each listener has a switch,
 `enabled` beside its ports, and its ports are written in `MoquiDefaultConf.xml`: on the webroot webapp
@@ -832,7 +850,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `webapp-list/webapp[webroot]@http-bind` | empty: every address (`127.0.0.1` in the dev conf) | The address the HTTP and HTTPS listeners bind; `127.0.0.1` keeps them on the machine, `0.0.0.0` opens them over a conf that does |
 | `webapp-list/webapp[webroot]@http-port` | empty: 8080 | The HTTP port in generated URLs |
 | `webapp-list/webapp[webroot]@http-listen-enabled`, `webapp-list/webapp[webroot]@http-listen-port` | `false`, `8080` | The HTTP listener: on while the switch is true, on its port, which no longer follows `http-port`; turn it on behind a proxy that speaks plain HTTP. A numeric `-p` sets the port and `http-port` and turns it on; `-p off` turns it off |
-| `webapp-list/webapp[webroot]@https-listen-enabled`, `webapp-list/webapp[webroot]@https-listen-port` | `true`, `8443` | The HTTPS listener (`--https-port N` sets the port and turns it on, `--https-port off` turns it off) |
+| `webapp-list/webapp[webroot]@https-listen-enabled`, `webapp-list/webapp[webroot]@https-listen-port` | `true`, `8443` | The HTTPS listener (`--https-port N` sets the port, gives `https-port` a default and turns it on, `--https-port off` turns it off) |
 | `webapp-list/webapp[webroot]@https-port` | empty: 443 | The HTTPS port in generated URLs and redirects |
 | `webapp-list/webapp[webroot]@https-enabled` | `false` | `true` makes generated URLs https |
 | `webapp-list/webapp[webroot]@grpc-listen-enabled`, `webapp-list/webapp[webroot]@grpc-listen-port` | `false`, `4317` | The dedicated gRPC listener for the OTLP receiver and the PASS authority, opened while the switch is true and one of them is on; gRPC over HTTP/2 on the HTTPS listener works either way. The port was `pass-authority@grpc-port` and `telemetry/receiver@grpc-port` |
@@ -1092,7 +1110,7 @@ Server options:
 | Option | What it does |
 |---|---|
 | `-p N`, `--port N`, `--http-port N` | Open the HTTP listener on N (`http-listen-port`, with `http-listen-enabled` true) and use N in generated HTTP URLs. Pass `off` to close only the listener (`http-listen-enabled` false). |
-| `--https-port N` | Open the HTTPS listener on N (`webapp-list/webapp[webroot]@https-listen-port`, with `https-listen-enabled` true), or `off` to close it |
+| `--https-port N` | Open the HTTPS listener on N (`webapp-list/webapp[webroot]@https-listen-port`, with `https-listen-enabled` true) and use N in generated HTTPS URLs and the redirect to https (`https-port`, over the conf files), or `off` to close it. An `https-port` in `runtime/.env`, the environment or a `-D` wins: behind a proxy or a port redirect, name the port clients use there (`moqui_conf__webapp_list__webapp__WEBROOT__https_port=443`) |
 | `-c FILE`, `--conf FILE` | The runtime conf, as `MOQUI_CONF` does |
 | `--no-run-es` | Do not start the OpenSearch in `runtime/opensearch` (`moqui_conf__search_facade__cluster__run=false`) |
 | `-D name=value` | Set a property for this run; repeatable |
@@ -1765,14 +1783,15 @@ and only a `ca.crt` the current user owns that no other user can write.
 The root is valid ten years and its key is dropped once it signs the intermediate; the intermediate, whose key stays in
 `~/.mr-moqui/cert/dev-ca/signer`, is valid two years. `moqui dev-cert --rotate` makes a new root and intermediate and
 new leaves; run `./moq trust-dev-cert` again to trust the new root (it removes the old one). Managed leaves renew within
-30 days of expiry, at boot and once a day while a dev server runs. A runtime with an older self-signed
-`cert/localhost.*` (an unmanaged localhost or default identity) keeps serving it, and `./moq trust-dev-cert` stops
-naming the fix: `moqui dev-cert --replace` (`./moq moqui dev-cert --replace` in a checkout) moves the pair aside into
-`cert/replaced-<time>` and issues a managed leaf. The two leaves share one key, `cert/localhost.key` and
-`cert/default.key`, files of mode 0600 like the self-signed one's and never a secret of the seal: the intermediate's
-key is a file too and can sign another leaf for the same names, and a dev seal's key is in `.env`. Removing
-`runtime/cert` resets the leaves, and so does a lost key, such as after `./moq clean-dev`: the next start issues new
-ones.
+30 days of expiry, at boot and once a day while a dev server runs. A dev server that finds the self-signed pair of a
+build before the dev CA in `cert/localhost.*` and `cert/default.*` moves it aside into `cert/replaced-<time>` and issues
+managed leaves, at its start and at the daily check, once there is a shared CA (`./moq trust-dev-cert`). Any other
+unmanaged `localhost` or `default` identity, and an older pair while there is no shared CA, keeps being served, and
+`./moq trust-dev-cert` stops naming the fix: `moqui dev-cert --replace` (`./moq moqui dev-cert --replace` in a checkout)
+moves the pair aside the same way and issues a managed leaf. The two leaves share one key, `cert/localhost.key` and
+`cert/default.key`, files of mode 0600 like the self-signed one's and never a secret of the seal: the intermediate's key
+is a file too and can sign another leaf for the same names, and a dev seal's key is in `.env`. Removing `runtime/cert`
+resets the leaves, and so does a lost key, such as after `./moq clean-dev`: the next start issues new ones.
 
 **The self-signed certificate** ([plan](../plans/archive/Runtime-Config.md), §3.3). Outside dev, with HTTPS switched on, the
 server makes a self-signed one in `runtime/cert`, `self-signed.crt` and `self-signed.key` (a
@@ -1852,7 +1871,7 @@ transition, a REST call, a write) with 403, so a program with the wrong scheme f
 | Clients reach the server | Set |
 |---|---|
 | Directly on 8443 | `moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=true`, `moqui_conf__webapp_list__webapp__WEBROOT__https_port=8443` |
-| On 443, through a port redirect or a proxy | `moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=true`; leave `webapp-list/webapp[webroot]@https-port` empty |
+| On 443, through a port redirect or a proxy | `moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=true`; leave `webapp-list/webapp[webroot]@https-port` empty, or with `--https-port N` in the start command set `moqui_conf__webapp_list__webapp__WEBROOT__https_port=443` |
 | On 443, which the server binds itself | `moqui_conf__webapp_list__webapp__WEBROOT__https_enabled=true`, `moqui_conf__webapp_list__webapp__WEBROOT__https_listen_port=443`, and the capability to bind it (below) |
 
 A firewall redirect from 443 to 8443 (nftables or iptables) keeps the server unprivileged. To bind 443 directly under
@@ -1897,7 +1916,8 @@ The server terminates HTTPS itself, so a proxy is optional. A proxy or load bala
   keeps failing) is told to its edge node, which refuses that client for that node's host names only. An edge node
   tells the nodes behind it nothing, as its bans may come from another pairing's visitors. System › Security › Web
   Protection lists what each rule refused and the bans held now, and lifts one.
-- Leave `webapp-list/webapp[webroot]@https-port` empty when the proxy serves 443.
+- Leave `webapp-list/webapp[webroot]@https-port` empty when the proxy serves 443. A server started with `--https-port N`
+  needs `moqui_conf__webapp_list__webapp__WEBROOT__https_port=443`, as the option gives N there.
 
 ## One production server
 
@@ -2532,6 +2552,8 @@ all types there adds `confirmDemoData=true`. Development and test instances load
 
 - On their own account a user changes their name, locale, time zone, currency, username and email address. The end date, the
   allowed addresses, a password change asked for and any other field take `ADMIN_IDENTITY_MANAGE`, on one's own account too.
+  Letting one's own account sign in from more addresses, or loosening the sign-in rules of a group one is in, takes another
+  administrator or a member of `ADMIN`.
 - A mailed reset password, a code sent for a sign-in and a registration's link end when an administrator disables the account
   or it passes to another email address; whoever still needs one asks again. An account that was enabled or disabled by hand
   is no longer opened or closed by a registration for its address.
@@ -2571,6 +2593,7 @@ load brings, and what people notice, is in the upgrade notes of the components:
 | Who gives the bundles of payroll, treasury, human resources and cases, and Marble's Work and Setup | From then on only an access administrator does. Look also at who is in Marble's Setup | mr-boss: [bundles](../runtime/components/addon/mr-boss/docs/Upgrading.md#bundles-only-an-access-administrator-gives-december-2026); mr-marble: [Work](../runtime/components/addon/mr-marble/docs/Upgrading.md#marbleerpwork-is-given-by-an-access-administrator-december-2026), [Setup](../runtime/components/addon/mr-marble/docs/Upgrading.md#marbleerpsetup-makes-people-staff-december-2026) |
 | The installation's own changes to filter sets, groups, grants and jobs | The loads write the shipped rows again. Note the changes, and make them again afterwards | each component's notes |
 | The installation's own filters, views, reports, screens and services | A filter that lists records by id needs a `writeMap`. A page that reads the parts of a record directly finds less. A service that writes past the caller's filters checks the caller first | step 5 of [the steps](#the-steps); [Practices-App-Dev](dev/Practices-App-Dev.md) |
+| The installation's own programs that post to the pages of an app | A page tells a refusal in words; its code is in the field `reasonCodes` of the JSON answer. REST is as before | mr-mantle: [refusals](../runtime/components/addon/mr-mantle/docs/Upgrading.md#a-page-tells-a-refusal-in-words-december-2026) |
 
 **Load, in this order.** Files are named by their place in a checkout; on a server installed as above, `runtime/` is
 its directory, so a location begins with `components/`.
@@ -2578,15 +2601,27 @@ its directory, so a location begins with `components/`.
 1. An embedded database that was saved: move `runtime/db/embedded` away and restore the dump with `moqui load-save`.
 2. The seed data: `moqui load types=seed`. On an external database whose user may not alter tables, add the new columns
    that step 5 of the steps names before this.
-3. Mantle's files in `runtime/components/addon/mr-mantle/data/15-seed-initial/`, each with `moqui load location=...`:
-   `AreaFilters.xml`, `OrganizationFilters.xml` and `ServicesAndJobs.xml` (the job that gives the weeks of before their
-   organization); and `Accounting.xml` before an organization sets an amount above which a payment needs a second person.
-4. With MR BOSS, in `runtime/components/addon/mr-boss/data/`: `BossSetupData02Projects.xml`,
-   `BossSetupData06CommerceAndAdmin.xml`, `BossSetupData08CapabilityRegistry.xml`, `BossSetupData14PeopleAccess.xml` and
-   `BossSetupPeopleReportData.xml`; for the payment amount also `BossAccountingSetupData.xml` and
-   `BossSetupOperationGrantsData.xml`.
-5. With MR Marble, `runtime/components/addon/mr-marble/data/ZmeMarbleErpSetupGroupsData.xml`.
-6. The installation's own changes, made again.
+3. The framework's own setup, `runtime/components/base/framework/data/MoquiSetupData.xml`: the jobs, the notice topics and the mail
+   templates added since the instance was made, such as the job that follows the files of git mirror sets and the notices about
+   one's own sign-in. It writes the others as shipped, with the pause of each job, so note those of the installation first.
+4. The files of `runtime/components/addon/mr-mantle/data/15-seed-initial/` that say who sees and does what, each with
+   `moqui load location=...`: `Access.xml`, `Accounting.xml`, `AreaFilters.xml`, `ContactSync.xml`, `InventoryAndWorkDocuments.xml`,
+   `Notifications.xml`, `Operations.xml`, `OrganizationFilters.xml`, `Payroll.xml`, `People.xml`, `Purchasing.xml`,
+   `SalesDocumentsAndReports.xml`, `ServicesAndJobs.xml` (with the job that gives the weeks of before their organization) and
+   `SupportCases.xml`. Then `runtime/components/addon/mr-mantle/data/20-install/TaxForms.xml`: until it is loaded, the taxpayer
+   numbers of a new W-2 or 1099 statement are stored unencrypted ([Tax forms](../runtime/components/addon/mr-mantle/docs/Upgrading.md#the-taxpayer-numbers-of-a-w-2-and-a-1099-december-2026)).
+5. With MR BOSS, every `Boss*.xml` of `runtime/components/addon/mr-boss/data/`, in the order of their names, so that
+   `BossSetupZRoleRegistry.xml` is the last:
+
+   ```sh
+   for file in components/mr-boss/data/Boss*.xml; do moqui load location="$file" || break; done
+   ```
+6. With MR Marble, in `runtime/components/addon/mr-marble/data/`: `ZmeMarbleErpSetupData.xml`,
+   `ZmeMarbleErpSetupGroupsData.xml`, `ZmeMarbleErpSetupPermissionData.xml`, `ZmeMarbleErpSetupReportsData.xml`,
+   `ZmeMarbleListPresetsData.xml` and `ZmeMarbleListPresetsWorkData.xml`.
+7. With MR L10n, each language in use: `moqui load types=es` for Spanish, `moqui load types=zh` for Simplified Chinese. Until then the
+   new and changed texts show in English.
+8. The installation's own changes, made again.
 
 **After the start:**
 
@@ -2632,7 +2667,11 @@ its directory, so a location begins with `components/`.
    `EntityFilter.emptyMeans`, `entity_filter.empty_permission_id`, `VARCHAR(63)`, `EntityFilter.emptyPermissionId`, and
    `entity_filter_set.include_filter_set_id`, `VARCHAR(40)`, `EntityFilterSet.includeFilterSetId`, without any one of which
    every find of a user with entity filters fails, and `instance_rotation.waits_for`, `TEXT`, `InstanceRotation.waitsFor`,
-   without which no managed credential is rotated). New seed data is not
+   without which no managed credential is rotated, `service_job_lock.lease_generation`, `NUMERIC(20,0)` on Postgres and
+   `DECIMAL(20,0)` on MySQL, `ServiceJobLock.leaseGeneration`, without which no scheduled job runs, and `status_flow.managed_by`,
+   `VARCHAR(63)`, `StatusFlow.managedBy`, without which the seed data of the status flows is not written). These are the columns
+   of the framework whose lack stops something, not all that are new: for all, with those of the components, start the new version
+   on a copy of the database whose user may alter tables, and take the statements from its log. New seed data is not
    loaded on its own. To load it, stop the server, run `cd /opt/moqui && sudo -u moqui ./moqui load types=seed`, and start it
    again. Leave out `seed-initial`, whose rows the deployment may have changed since.
 

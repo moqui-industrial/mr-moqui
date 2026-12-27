@@ -432,7 +432,9 @@ is not counted in the footer. A `pre` text in a dialog wraps at the dialog's edg
 blanks a column and a row around its frame.
 
 A list row with fields (a list with a `transition`) opens in the row editor with Enter or `e`: its fields labelled by
-their column titles (a field with no title of its own takes its column's: the default-field's, not the field's name); Enter or Ctrl+S saves the row, or every row of a `multi` list. A row action (`row-selection` `action`)
+their column titles (a field with no title of its own takes its column's: the default-field's, not the field's name); Enter or Ctrl+S saves the row, or every row of a `multi` list.
+In a text area Enter breaks the line and Ctrl+S saves, but for one of a single line that grows (`rows="1" autogrow="true"`):
+there Enter saves as in the browser, and Shift+Enter breaks the line where the terminal tells it from Enter. A row action (`row-selection` `action`)
 with a `dialog` is on F10; one without is its form after the list. Either form posts the rows selected with Space. F10 also offers the current row's dialogs and write links,
 including those inside a cell container; each keeps its own row's values and confirmation. It then lists the row's
 navigation links as `column ▸ text` (a dashboard row's Name, Receivable, Payable and Settings), since Enter and Right
@@ -455,13 +457,17 @@ envelope's `pathTitles` beside `pathList`; a level whose title is empty or does 
 wiki page), keeps its name, which the screen URL decoded (`Getting started`). A level named as the one after it (a screen whose
 default subscreen is its own list) is one crumb, as in the browser.
 
-A list with `views` (`view-board`, `view-calendar`, `view-tree`; style guide §8.2) opens in the view the user chose last
+A list with `views` (`view-board`, `view-calendar`, `view-tree`, `view-lanes`; style guide §8.2) opens in the view the user chose last
 (the `LIST_VIEW_` preference the browser keeps), else the first the form names. The board shows the page's rows as cards in
 their status columns (titled by the board's `column-labels` where it names them, else by their descriptions), and `m`
 moves a card through the board's transition as a drag does in the browser; the calendar is the agenda of the rows'
 dates; the tree is the page's rows as an indented outline under their parents, `-` before an open row with children and
 `+` before a closed one, its roll-ups right-aligned (Left and Right close and open a row; the browser's levels fetched
-on open and its moves are not in the terminal yet). `v` goes to the next view.
+on open and its moves are not in the terminal yet). The lanes are the steps in order, each with its number, its lane, its
+fields and a line for each arrow (`→`, or `⇢` for a dotted one, with its label and the step it leads to), but a plain arrow to the
+next step, which is the `↓` after its number. `m` picks a step up, Left and Right choose its lane, Up and Down its place, Enter posts
+the move and Escape leaves it; the highlight stays on the step. A step picked up in a list that is read again without it is put down.
+Its arrows and new steps are changed in the browser. `v` goes to the next view.
 
 A `status-bar` is a row of its stages and a link per transition the user may take, each posting the new status after a
 confirmation; the stages, the current status's text, the links and their confirmations take the bar's `labels` (an
@@ -752,7 +758,8 @@ inventory::submit! { moqui_tui::Registered(&MyInbox) }
 ```
 
 There is no `diagram` component: Revue's Mermaid widget was tried and does not draw a status flow usably, so a
-Mermaid diagram's twin is text (Tools' Status Flows lists its transitions).
+Mermaid diagram's twin is text. Tools' Status Flows is a list with `view-lanes`, shown here as its statuses with a line for each
+transition.
 
 A component implements `moqui_tui::Component`: where its data comes from (a transition under the screen's path), its
 lines at a width (spans in theme roles, so it needs no Revue), its keys (moves, and what it asks of the session: reload,
