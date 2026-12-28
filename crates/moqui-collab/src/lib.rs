@@ -27,7 +27,8 @@
 //! `update#WikiPage` holds the page, and its row is stored with it ([`page::own_save`]). A page's file changed outside
 //! co-editing is merged into the document when the next editor opens it, when an agent reads or edits it, and at the latest
 //! by the next version ([`page::take_outside`]); a board with open changes keeps its own drawing. A service that writes a
-//! page's text does not change it outside: `update#WikiPage` goes through the document ([`page::before_write`]).
+//! page's text does not change it outside: `update#WikiPage` goes through the document ([`page::before_write`]), and refuses
+//! a board that is open or has changes in no version yet ([`page::before_board_write`]).
 //!
 //! In a cluster an update is relayed once to the other servers that have the document open (`collab-update`). One that
 //! is lost there is recovered from the row (plans/archive/High-Level-Review.md HL-018): each [`tick`] reads the stamps of the
@@ -833,9 +834,10 @@ fn load(key: &str, page_id: &str, on_database: bool) -> Result<Arc<Mutex<Room>>,
     Err(Refusal::new(409, "the page is changing just now: try again"))
 }
 
-/// [`load`], or None when the page or its document was written meanwhile.
+/// [`load`], or None when the page or its document was written meanwhile, or another loaded it.
 fn load_once(key: &str, page_id: &str, on_database: bool) -> Result<Option<Arc<Mutex<Room>>>, Refusal> {
-    if let Some(room) = room_of(key) {
+    // one that closed is loaded again
+    if let Some(room) = open_room(key) {
         return Ok(Some(room));
     }
     let Kept {
@@ -851,6 +853,8 @@ fn load_once(key: &str, page_id: &str, on_database: bool) -> Result<Option<Arc<M
         text,
         version,
     } = kept(key, page_id, on_database)?;
+    #[cfg(test)]
+    meanwhile("loading");
     if outside {
         if page::adopt(key, page_id, on_database)? {
             return Ok(None);
@@ -879,6 +883,7 @@ fn load_once(key: &str, page_id: &str, on_database: bool) -> Result<Option<Arc<M
         wiki_space_id: target.wiki_space_id.clone(),
         ..Present::default()
     }));
+    let board = matches!(target.codec, Codec::Board);
     let room = Arc::new(Mutex::new(Room {
         saving: Arc::default(),
         doc,
@@ -897,10 +902,45 @@ fn load_once(key: &str, page_id: &str, on_database: bool) -> Result<Option<Arc<M
         state_bytes,
         stamp,
     }));
-    // another join may have loaded it meanwhile: keep the first
-    let mut all = lock(rooms());
-    let open = all.entry(key.to_string()).or_insert(Open { room, present });
-    Ok(Some(Arc::clone(&open.room)))
+    // who finds it from here on waits until it is known to be the page's
+    let mut loaded = lock(&room);
+    {
+        let mut all = lock(rooms());
+        // another join may have loaded it meanwhile: the first is kept, but it may still be compared with its page and closed,
+        // so it is waited for as any that is found
+        if all.contains_key(key) {
+            return Ok(None);
+        }
+        let room = Arc::clone(&room);
+        all.insert(key.to_string(), Open { room, present });
+    }
+    if board {
+        // a write of the board that saw no room here may not be committed yet; the next one finds this room, and is refused
+        // (page::before_board_write)
+        let same = board_is(page_id, on_database, &text);
+        if !matches!(same, Ok(true)) {
+            loaded.closed = true;
+            lock(rooms()).remove(key);
+            return same.map(|_| None);
+        }
+    }
+    drop(loaded);
+    Ok(Some(room))
+}
+
+/// Whether the board of `page_id` has the scene `text`, read when no transaction that writes the page is open any more.
+fn board_is(page_id: &str, on_database: bool, text: &str) -> Result<bool, Refusal> {
+    let facade = entity()?;
+    let _authz = ExecutionContext::with_current(ExecutionContext::disable_authz);
+    let tx = facade.transactions_for(COLLAB_DOCUMENT).map_err(Error::from)?;
+    tx.run(moqui_core::transaction::TransactionAttribute::ForceNew, None, || {
+        let page = facade
+            .find("moqui.resource.wiki.WikiPage")?
+            .eq("wikiPageId", Value::string(page_id));
+        page.for_update(true).one()?;
+        Ok(read_page(page_id, on_database).map(|(_, now, _)| now == text))
+    })
+    .map_err(Error::from)?
 }
 
 /// How a row's stored state is taken.
@@ -1789,6 +1829,10 @@ fn compact_row(key: &str, stamp: Option<i64>) -> Result<(), Error> {
 fn flush(key: &str, room: &Mutex<Room>) -> Result<(), Error> {
     let mut guard = lock(room);
     let room = &mut *guard;
+    // one that closed has nothing of its own, and the page may be another since
+    if room.closed {
+        return Ok(());
+    }
     let unsaved = room.unsaved.clone();
     let editor = room.last_editor.clone();
     // the write may bring in what others stored
@@ -1807,7 +1851,8 @@ fn flush(key: &str, room: &Mutex<Room>) -> Result<(), Error> {
     Ok(())
 }
 
-/// What others do in a test at a place that is named there: once a document is rendered and its page not yet written
+/// What others do in a test at a place that is named there: once a document is read and not yet among the open ones
+/// (`loading`), once a save has the open one and not yet its turn (`found`), once one is rendered and its page not yet written
 /// (`saving`), once an edit has read the page's row and not yet its file (`editing`), once a page is written with its row and
 /// not yet committed (`stored`).
 #[cfg(test)]
@@ -1823,11 +1868,23 @@ fn meanwhile(place: &str) {
     }
 }
 
+/// What [`save_room`] did.
+enum Saved {
+    /// The version made, none when the text was unchanged.
+    Version(Option<String>),
+    /// Nothing: the room closed, with all of it saved, before its turn came. The document is to be loaded again.
+    Closed,
+}
+
 /// Save the document as a version of its record, as `user_id` (an editor with update access), with `note` or one that
-/// names its editors. Out: the version made, none when the text was unchanged.
-fn save_room(key: &str, room: &Mutex<Room>, user_id: &str, note: Option<&str>) -> Result<Option<String>, Error> {
+/// names its editors.
+fn save_room(key: &str, room: &Mutex<Room>, user_id: &str, note: Option<&str>) -> Result<Saved, Error> {
     let saving = Arc::clone(&lock(room).saving);
     let _save = lock(&saving);
+    // from here on it is not closed ([`close_room`]); before, the page may have become another
+    if lock(room).closed {
+        return Ok(Saved::Closed);
+    }
     // what other servers stored goes into the version too, though an update of theirs was lost on its way here, and who
     // wrote it into its note
     let row = stored(key)?;
@@ -1977,7 +2034,36 @@ fn save_room(key: &str, room: &Mutex<Room>, user_id: &str, note: Option<&str>) -
         user_id: user_id.to_string(),
         user_name: names::public(user_id),
     });
-    Ok(version_name)
+    Ok(Saved::Version(version_name))
+}
+
+/// A document open here, as those who use it hold it.
+type SharedRoom = Arc<Mutex<Room>>;
+
+/// [`save_room`] of the room that `find` answers, asked again when that one closed before the save had its turn. Out: the
+/// room, and the version made; None when `find` answers none, as nothing is there to save.
+fn save_found(
+    key: &str,
+    user_id: &str,
+    note: Option<&str>,
+    find: impl Fn() -> Result<Option<SharedRoom>, Refusal>,
+) -> Result<Option<(SharedRoom, Option<String>)>, Refusal> {
+    for _ in 0..LOAD_ROUNDS {
+        let Some(room) = find()? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        meanwhile("found");
+        if let Saved::Version(version) = save_room(key, &room, user_id, note)? {
+            return Ok(Some((room, version)));
+        }
+    }
+    Err(Refusal::new(409, "the page is changing just now: try again"))
+}
+
+/// The room of a document that is open here; one being opened is waited for until it is known to be the page's.
+fn open_room(key: &str) -> Option<SharedRoom> {
+    room_of(key).filter(|room| !lock(room).closed)
 }
 
 /// Save a document as a version now, as the current user, who needs update access (`CollabServices.save#CollabDocument`,
@@ -1997,16 +2083,21 @@ pub fn save(key: &str, note: Option<&str>) -> Result<Option<String>, Refusal> {
     if !access.can_edit {
         return Err(Refusal::new(403, "you may not change this page"));
     }
-    let room = match room_of(key) {
-        Some(room) => {
-            flush(key, &room)?;
-            room
-        }
-        None => load(key, page_id, access.on_database)?,
+    let done = save_found(key, &user_id, note, || {
+        let room = match open_room(key) {
+            Some(room) => {
+                flush(key, &room)?;
+                room
+            }
+            None => load(key, page_id, access.on_database)?,
+        };
+        // the saver's own changes count even when they came through another server
+        lock(&room).unsaved.insert(user_id.clone());
+        Ok(Some(room))
+    })?;
+    let Some((room, saved)) = done else {
+        return Ok(None);
     };
-    // the saver's own changes count even when they came through another server
-    lock(&room).unsaved.insert(user_id.clone());
-    let saved = save_room(key, &room, &user_id, note)?;
     if saved.is_some() {
         fence::note_live_change();
     }
@@ -2018,12 +2109,16 @@ pub fn save(key: &str, note: Option<&str>) -> Result<Option<String>, Refusal> {
 }
 
 /// Take the room out of [`rooms`] when `may` and nothing in it is only there, under both locks, so that a join between finds it
-/// closed and loads it again. What was added while it was saved or written is so at the next [`tick`].
+/// closed and loads it again, and not while it is saved: who saves it closes it after that. What was added while it was saved or
+/// written is so at the next [`tick`].
 /// The room's first: who waits for a room, which a write to the database may hold, holds up no other one. Out: whether it is
 /// closed.
 fn close_room(key: &str, shared: &Arc<Mutex<Room>>, may: impl Fn(&Room) -> bool) -> bool {
     let mut room = lock(shared);
-    if room.dirty.is_none() && may(&room) {
+    let saving = Arc::clone(&room.saving);
+    // not waited for: who saves takes this room's lock meanwhile
+    let free = !matches!(saving.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    if free && room.dirty.is_none() && may(&room) {
         room.closed = true;
         let mut all = lock(rooms());
         // another one may have been loaded in place of one whose page was deleted

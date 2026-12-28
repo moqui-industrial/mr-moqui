@@ -88,7 +88,11 @@ fn at_place(place: &'static str, act: impl FnOnce() + Send + 'static) {
 /// As [`setup`], on a database where a transaction sees what others committed since it began, and waits for the rows that they
 /// hold.
 fn shared_setup() -> (ExecutionContext, EntityFacade) {
-    let (context, _) = setup();
+    shared_setup_with_conf("")
+}
+
+fn shared_setup_with_conf(conf: &str) -> (ExecutionContext, EntityFacade) {
+    let (context, _) = setup_with_conf(conf);
     let locked = [
         ("wiki_page", "wiki_page_id"),
         ("collab_document", "document_key"),
@@ -718,4 +722,258 @@ fn a_save_is_a_conflict_only_for_what_others_wrote() {
             .unwrap();
     });
     assert!(!is_conflict("CONFLICT", &page_id, &mine, ("baseText", &before)));
+}
+
+/// A board of alice's with the text "Old", open before on a server that ended: its state is stored. Out: its key, and the scene
+/// with a text.
+fn board_left_open(space: &str) -> (String, impl Fn(&str) -> serde_json::Value) {
+    login("alice");
+    let scene = |text: &str| {
+        serde_json::json!({"type": "excalidraw", "files": {},
+            "elements": [{"id": "a", "type": "text", "text": text, "index": "a0", "version": 1}]})
+    };
+    let key = super::board_page(space, &scene("Old"));
+    crate::join(&key, "alice", &[]).unwrap();
+    crate::lock(crate::rooms()).remove(&key).unwrap();
+    (key, scene)
+}
+
+/// What the file of the page `page_id` has.
+fn file_of(page_id: &str) -> String {
+    let info = call(
+        "org.moqui.resource.WikiServices.get#WikiPageInfo",
+        &[("wikiPageId", Value::string(page_id))],
+    );
+    let location = to_plain_string(info.get("pageLocation").unwrap());
+    crate::file_now(&location).unwrap().0
+}
+
+fn wait_until_listed(key: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::room_of(key).is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(crate::room_of(key).is_some(), "it is loaded before the commit");
+}
+
+/// Who opens a board while an old version of it is being restored gets the one restored, also when they come once it was looked
+/// whether the board is open, and nobody has the drawing from before, which their next save would write over it.
+#[test]
+fn a_board_opened_while_it_is_written_has_what_is_written() {
+    let _serial = serial();
+    let (context, facade) = shared_setup_with_conf(BOARD_CONF);
+    let _entered = context.enter();
+    for id in ["alice", "bob"] {
+        user(&facade, id);
+    }
+    let (key, scene) = board_left_open("WHILE");
+    let page_id = key.strip_prefix("WikiPage:").unwrap();
+    let factory = std::sync::Arc::clone(context.factory());
+    let tx = facade.transactions_for(crate::COLLAB_DOCUMENT).unwrap();
+    std::thread::scope(|scope| {
+        let restored = tx.run(moqui_core::transaction::TransactionAttribute::ForceNew, None, || {
+            call(
+                "org.moqui.resource.WikiServices.update#WikiPage",
+                &[
+                    ("wikiSpaceId", Value::string("WHILE")),
+                    ("wikiPageId", Value::string(page_id)),
+                    ("pageName", Value::string("Board")),
+                    ("pageText", Value::string(scene("Restored").to_string())),
+                ],
+            );
+            let joining = scope.spawn(|| {
+                let context = factory.new_context();
+                let _entered = context.enter();
+                login("bob");
+                crate::join(&key, "bob", &[]).map(|_| ())
+            });
+            wait_until_listed(&key);
+            Ok::<_, moqui_lib::error::Error>(joining)
+        });
+        restored.unwrap().join().unwrap().unwrap();
+    });
+    assert!(super::room_render(&key).contains("Restored"));
+    crate::leave_as(&key, Some("bob"));
+    crate::tick();
+    let _ = crate::take_events();
+}
+
+/// A save of a board that nobody has open here, begun while an old version is being restored, does not take the one that another
+/// is just opening before that is known to be the page's: it would write the drawing from before over the one restored.
+#[test]
+fn a_board_saved_while_another_opens_it_keeps_what_is_written() {
+    let _serial = serial();
+    let (context, facade) = shared_setup_with_conf(BOARD_CONF);
+    let _entered = context.enter();
+    for id in ["alice", "bob"] {
+        user(&facade, id);
+    }
+    let (key, scene) = board_left_open("BESIDE");
+    let page_id = key.strip_prefix("WikiPage:").unwrap();
+    let factory = std::sync::Arc::clone(context.factory());
+    let tx = facade.transactions_for(crate::COLLAB_DOCUMENT).unwrap();
+    let (read, is_read) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let restored = tx.run(moqui_core::transaction::TransactionAttribute::ForceNew, None, || {
+            call(
+                "org.moqui.resource.WikiServices.update#WikiPage",
+                &[
+                    ("wikiSpaceId", Value::string("BESIDE")),
+                    ("wikiPageId", Value::string(page_id)),
+                    ("pageName", Value::string("Board")),
+                    ("pageText", Value::string(scene("Restored").to_string())),
+                ],
+            );
+            let opened = key.clone();
+            at_place("loading", move || {
+                read.send(()).unwrap();
+                wait_until_listed(&opened);
+            });
+            let saving = scope.spawn(|| {
+                let context = factory.new_context();
+                let _entered = context.enter();
+                login("alice");
+                crate::save(&key, None).map(|_| ())
+            });
+            is_read
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the save has read the board");
+            let joining = scope.spawn(|| {
+                let context = factory.new_context();
+                let _entered = context.enter();
+                login("bob");
+                crate::join(&key, "bob", &[]).map(|_| ())
+            });
+            wait_until_listed(&key);
+            // the save finds it listed before the commit, which nothing here can see
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok::<_, moqui_lib::error::Error>([saving, joining])
+        });
+        for done in restored.unwrap() {
+            done.join().unwrap().unwrap();
+        }
+    });
+    let written = file_of(page_id);
+    assert!(written.contains("Restored"), "{written}");
+    assert!(super::room_render(&key).contains("Restored"));
+    crate::leave_as(&key, Some("bob"));
+    crate::tick();
+    let _ = crate::take_events();
+}
+
+/// Of two saves at once of a board that nobody has open, the later one does not write the drawing it found over an old version
+/// that was restored once the first was done and had closed the board.
+#[test]
+fn a_board_restored_between_two_saves_keeps_what_is_written() {
+    let _serial = serial();
+    let (context, facade) = shared_setup_with_conf(BOARD_CONF);
+    let _entered = context.enter();
+    for id in ["alice", "bob"] {
+        user(&facade, id);
+    }
+    let (key, scene) = board_left_open("TWICE");
+    let page_id = key.strip_prefix("WikiPage:").unwrap().to_string();
+    let restored = scene("Restored").to_string();
+    let factory = std::sync::Arc::clone(context.factory());
+    let (board, page) = (key.clone(), page_id.clone());
+    at_place("found", move || {
+        elsewhere(&factory, "bob", || {
+            crate::save(&board, None).unwrap();
+            assert!(crate::room_of(&board).is_none(), "nobody has it open");
+            call(
+                "org.moqui.resource.WikiServices.update#WikiPage",
+                &[
+                    ("wikiSpaceId", Value::string("TWICE")),
+                    ("wikiPageId", Value::string(&page)),
+                    ("pageName", Value::string("Board")),
+                    ("pageText", Value::string(&restored)),
+                ],
+            );
+        });
+    });
+    login("alice");
+    crate::save(&key, None).unwrap();
+    let written = file_of(&page_id);
+    assert!(written.contains("Restored"), "{written}");
+    let _ = crate::take_events();
+}
+
+/// A board is not closed by one who has just saved it while another's save of it writes: it could be restored then, and the save
+/// would write over that.
+#[test]
+fn a_board_is_open_while_it_is_saved() {
+    let _serial = serial();
+    let (context, facade) = shared_setup_with_conf(BOARD_CONF);
+    let _entered = context.enter();
+    user(&facade, "alice");
+    let (key, _) = board_left_open("KEPT");
+    let (board, said) = (key.clone(), std::sync::Arc::new(std::sync::Mutex::new(None)));
+    let closed = std::sync::Arc::clone(&said);
+    at_place("saving", move || {
+        let room = crate::room_of(&board).unwrap();
+        // the first save leaves nobody's change unsaved
+        crate::lock(&room).unsaved.clear();
+        *crate::lock(&closed) = Some(crate::close_room(&board, &room, |_| true));
+    });
+    crate::save(&key, None).unwrap();
+    assert_eq!(*crate::lock(&said), Some(false));
+    assert!(crate::room_of(&key).is_none(), "it closes once it is saved");
+    let _ = crate::take_events();
+}
+
+/// A meeting's board is saved with the meeting's note as it ends, also when the one that was open as the save began closes before
+/// its turn with changes that are in no version yet, or has only those of editors at another server.
+#[test]
+fn a_meetings_board_that_closes_as_the_meeting_ends_is_saved_all_the_same() {
+    let _serial = serial();
+    let (context, facade) = setup_with_conf(BOARD_CONF);
+    let _entered = context.enter();
+    for id in ["alice", "bob"] {
+        user(&facade, id);
+    }
+    let (key, scene) = board_left_open("MEETING");
+    let page_id = key.strip_prefix("WikiPage:").unwrap();
+    {
+        let _authz = context.disable_authz();
+        for (entity, name, value) in [
+            ("moqui.call.CallSession", "startedByUserId", "alice"),
+            ("moqui.call.CallBoard", "wikiPageId", page_id),
+        ] {
+            let mut row = facade.make_value(entity).unwrap();
+            row.set("callSessionId", Value::string("ENDS"));
+            row.set(name, Value::string(value));
+            row.create(&facade).unwrap();
+        }
+    }
+    let ends = || {
+        let parameters =
+            [("callSessionId", "ENDS"), ("wikiPageId", page_id)].map(|(name, id)| (name, Value::string(id)));
+        let out = call("org.moqui.resource.CollabServices.save#MeetingBoard", &parameters);
+        out.get("versionName")
+            .is_some_and(|version| !moqui_lib::object::is_empty(version))
+    };
+    let draws = |text: &str| {
+        let bob = client(&crate::join(&key, "bob", &[]).unwrap());
+        crate::apply(&key, "bob", &super::board_edit(&bob, &scene(text))).unwrap();
+        crate::flush(&key, &crate::room_of(&key).unwrap()).unwrap();
+    };
+    draws("Drawn");
+    let board = key.clone();
+    // as one who opens it closes it, when it is not what the page has
+    at_place("found", move || {
+        let room = crate::lock(crate::rooms()).remove(&board).unwrap().room;
+        crate::lock(&room).closed = true;
+    });
+    assert!(ends(), "it is saved");
+    assert!(file_of(page_id).contains("Drawn"), "{}", file_of(page_id));
+    assert!(crate::stored_editors(&key).unwrap().is_empty());
+    assert!(!ends(), "nothing is left to save");
+
+    draws("Elsewhere");
+    crate::lock(&crate::room_of(&key).unwrap()).unsaved.clear();
+    assert!(ends(), "what others drew at another server is saved");
+    assert!(file_of(page_id).contains("Elsewhere"), "{}", file_of(page_id));
+    crate::leave_as(&key, Some("bob"));
+    crate::tick();
+    let _ = crate::take_events();
 }

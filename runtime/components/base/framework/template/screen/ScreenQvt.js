@@ -1274,6 +1274,7 @@
 
         // The background-* attributes of a link that posts through a form, as a form-single's: the m-form's submit-* properties.
         const linkBackground = (n, isForm) => (isForm ? {
+            "submit-stay": at(n, "background-submit") === "true" ? true : null,
             "submit-message": at(n, "background-message") ? x(at(n, "background-message")) : null,
             "submit-reload-id": xn(at(n, "background-reload-id")) || null, "submit-hide-id": xn(at(n, "background-hide-id")) || null
         } : {});
@@ -1496,7 +1497,7 @@
             if (operator === "not-empty") return "!" + empty;
             let value = "";
             if (at(when, "from")) value = ec.resource.expression(at(when, "from"), "");
-            else value = ec.resource.expand(at(when, "value"), "");
+            else value = ec.resource.expandNoL10n(at(when, "value"), "");
             if (blank(value)) return null;
             // the values trimmed, and a multiple field's value (a list) meets equals when any one of it is in them
             const list = (typeof value === "string" ? value.split(",") : Array.isArray(value) || (value && typeof value === "object" && value.length !== undefined)
@@ -1535,6 +1536,7 @@
                 name: formId, id: formId, action: url.path,
                 method: isForm && url.getTransitionMethod() === "get" ? "GET" : null, "read-only": isForm && url.isReadOnly() ? true : null,
                 "focus-field": xn(at(n, "focus-field")) || null, ":body-parameter-names": bodyParameters ? arr(bodyParameters) : null,
+                "submit-stay": isForm && at(n, "background-submit") === "true" ? true : null,
                 "submit-message": isForm && at(n, "background-message") ? at(n, "background-message") : null,
                 "submit-reload-id": isForm ? xn(at(n, "background-reload-id")) || null : null,
                 "submit-hide-id": isForm ? xn(at(n, "background-hide-id")) || null : null,
@@ -1573,7 +1575,7 @@
             w("</div>");
         };
 
-        const rowOpen = (kind, style) => w("<div" + A({ class: cls(kind, xn(style) || null) }) + ">");
+        const rowOpen = (kind, style, n) => w("<div" + A({ id: n ? nodeId(n) || null : null, class: cls(kind, xn(style) || null) }) + ">");
         // the sizes may be expressions (lg="${wide}"); an empty one is not given
         const colOpen = (n, plain) => {
             const size = (key) => { const value = xn(at(n, key)); return value && value !== "null" ? value : ""; };
@@ -1589,7 +1591,7 @@
                 hasSm ? "col-sm-" + sm : (hasLg || hasMd) && !plain ? "col-sm-12" : null,
                 xs ? "col-xs-" + xs : (hasLg || hasMd || hasSm) && !plain ? "col-xs-12" : null, xn(at(n, "style")) || null
             ];
-            w("<div" + A({ class: cls(...classes) }) + ">");
+            w("<div" + A({ id: nodeId(n) || null, class: cls(...classes) }) + ">");
         };
 
         const fieldGroup = (n) => {
@@ -2741,14 +2743,14 @@
             w("</m-nav-card>\n");
         };
 
-        // A status-chip (Big-Reviews1 5.1): a q-chip, tonal in its color, dense unless its size is md, with the status id as
+        // A status-chip (Big-Reviews1 5.1): a q-chip, tonal in its color (or filled, Quasar's own grey), dense unless its size is md, with the status id as
         // data-status, the icon (an icon name, never an img: or svguse: url) and the tooltip; c is what S.statusChipFn gave, its text encoded here and its color a checked name.
         const statusChip = (n, c) => {
             const icon = xn(at(n, "icon"));
             const tooltip = at(n, "tooltip") ? x(at(n, "tooltip")) : "";
             w("<q-chip" + A({
                 id: nodeId(n) || null, dense: at(n, "size") !== "md" || null, square: true,
-                class: cls("q-ma-none m-tonal text-" + c.color, xn(at(n, "style")) || null), "data-status": c.statusId || null,
+                class: cls(at(n, "look") === "filled" ? "q-ma-none" : "q-ma-none m-tonal text-" + c.color, xn(at(n, "style")) || null), "data-status": c.statusId || null,
                 icon: /^[a-z0-9_-]+$/.test(icon || "") ? icon : null
             }) + ">" + t(c.text) + tooltipTag(tooltip && tooltip !== "null" ? tooltip : "") + "</q-chip>");
         };
@@ -3259,7 +3261,7 @@
     // gutter pattern; this build's q-gutter-x-* rules are left-only, so the row margin is the one rule in the style sheet),
     // keeping the boxes in the columns flush with the full-width boxes above and below.
     const containerRowMacro = stmt((node, children) => js`
-        $v.rowOpen("row m-row-gutter", ${lit(attr(node, "style"))});
+        $v.rowOpen("row m-row-gutter", ${lit(attr(node, "style"))}${attr(node, "id") ? ", " + bareLit(node) : ""});
         ${children}
         sri.write("</div>\\n");
     `);

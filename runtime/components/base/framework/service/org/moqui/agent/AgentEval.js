@@ -2,9 +2,9 @@
 // live scoring scores a sample of an agent's finished runs. One item or run that fails is logged and the rest go on.
 const P='moqui.agent.'
 const find=(n,c={})=>ec.entity.find(P+n).condition(c).disableAuthz(),one=(n,c)=>find(n,c).one(),rows=(n,c={},order)=>Array.from((order?find(n,c).orderBy(order):find(n,c)).list())
-const {map}=ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
+const {map,toMillis:ms}=ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
 const num=v=>v==null||v===''?null:typeof v=='object'&&v.toNumber?v.toNumber():Number(String(v))
-const ms=v=>v==null||v===''?null:Number.isFinite(Number(String(v)))?Number(String(v)):Date.parse(String(v)),now=()=>ec.user.nowTimestamp
+const now=()=>ec.user.nowTimestamp
 // The errors a call left, taken off ec.message into the Error thrown, so the writes after it (the catch that marks a
 // result failed) are not refused by them; an Error the call threw keeps its own text.
 function taken(err){const text=ec.message.hasError()?ec.message.getErrorsString():'';ec.message.clearErrors();return err||new Error(text)}
@@ -189,7 +189,9 @@ function summarize(e){
 // The job's each minute (no user: each experiment as its starter), or a user's Check now, which needs MONITOR_EVAL_RUN.
 function advance(p){if(ec.user.userId)need('MONITOR_EVAL_RUN')
  const list=p.experimentId?[one('AgentExperiment',{experimentId:p.experimentId})].filter(Boolean):rows('AgentExperiment',{statusId:'EvRunning'})
- for(const e of list){if(e.statusId!=='EvRunning')continue;try{asStarter(e,()=>advanceOne(e,20))}catch(err){ec.logger.error('Experiment '+e.experimentId+' could not advance: '+err)}}
+ for(const e of list){if(e.statusId!=='EvRunning')continue
+  if(!ec.user.userId&&!e.startedByUserId){if(ec.cache.getCache('agent.eval.noStarter').putIfAbsent(e.experimentId,true))ec.logger.warn('Experiment '+e.experimentId+' has no startedByUserId: skipped by background advance');continue}
+  try{asStarter(e,()=>advanceOne(e,20))}catch(err){ec.logger.error('Experiment '+e.experimentId+' could not advance: '+err)}}
  return{experimentCount:list.length}
 }
 function cancel(p){need('MONITOR_EVAL_RUN');const e=one('AgentExperiment',{experimentId:p.experimentId});if(!e||e.statusId!=='EvRunning')throw new Error(ec.l10n.localize('Experiment is not running'))

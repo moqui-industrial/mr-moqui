@@ -31,8 +31,9 @@ const asked = [];
 // who has a record open too, and who changed it, as /watchPeople answers
 let here = {};
 let changedBy = null;
-// how many of the next checks find no network
+// how many of the next checks find no network; and a promise that a check waits for after its page is read
 let down = 0;
+let hold = null;
 const marks = { "/apps/Once.qvt": "once" };
 globalThis.fetch = async (url, init) => {
     const path = new URL(url, location.href).pathname;
@@ -48,7 +49,9 @@ globalThis.fetch = async (url, init) => {
         return new Response(JSON.stringify({ chatRoomId: "R1" }), { headers: { "Content-Type": "application/json" } });
     }
     if (one.check && down) { down--; throw new TypeError("no network"); }
+    if (path === "/save") order.note = init.body.get("note");
     const text = pages[path] ? pages[path]() : "{}";
+    if (one.check && hold) await hold;
     const found = new Response(text, { headers: { "Content-Type": path.endsWith(".qvt") ? "text/html" : "application/json" } });
     if (pages[path]) found.headers.set("X-Moqui-Watch", marks[path] || "1");
     return found;
@@ -82,11 +85,12 @@ const host = document.createElement("div");
 document.body.appendChild(host);
 const qvt = moqui.qvt;
 const app = Vue.createApp({
-    data: () => ({ screenContexts: [{ key: "c1", value: { recordEntity: "moqui.Order", recordId: "O1", title: "Chairs for Ada" } }], appRootPath: "", moquiSessionToken: "t", loading: 0, activeContainers: {}, notificationClient: client, labels: {}, order: true, data: false, once: false, currentPath: "/apps", currentParameters: {} }),
+    data: () => ({ screenContexts: [{ key: "c1", value: { recordEntity: "moqui.Order", recordId: "O1", title: "Chairs for Ada" } }], appRootPath: "", moquiSessionToken: "t", loading: 0, activeContainers: {}, notificationClient: client, labels: {}, order: true, data: false, once: false, twins: [], currentPath: "/apps", currentParameters: {} }),
     methods: { getCsrfToken() {}, addNotify() {}, addContainer(id, vm) { this.activeContainers[id] = vm; }, removeContainer(id) { delete this.activeContainers[id]; },
         hideContainer() {}, reloadContainer() {}, setUrl() {} },
     template: `<m-dynamic-container v-if="order" id="page" url="/apps/Order"></m-dynamic-container><m-dynamic-container v-if="once" id="oncePage" url="/apps/Once"></m-dynamic-container>
         <m-dynamic-dialog id="dialog" url="/apps/Dialog" button-text="Open" title="Dialog"></m-dynamic-dialog><m-test-data v-if="data"></m-test-data>
+        <m-test-twin v-for="twin in twins" :key="twin.key" :of="twin.of"></m-test-twin>
         <m-float-layer></m-float-layer><m-watch-layer></m-watch-layer>`
 });
 app.use(Quasar, { plugins: qvt.quasarPlugins(Quasar) });
@@ -99,6 +103,13 @@ app.component("m-test-data", {
     created() { screen = this; watch.follow(this, "/apps/Data", (info) => { taken.push(info.paths); this.load(); }); this.load(); },
     methods: { load() { return moqui.request("/apps/Data/rows").then((result) => { watch.taking(this, () => true); this.rows = result.json.rows; }); } },
     template: `<div><p id="data">{{rows.length}}</p><m-form name="Memo" action="/memo" :fields-initial="{memo:'',lines:String(rows.length)}" v-slot="formProps">` + line("memo", "Memo") + "</m-form></div>"
+});
+const twinsTook = [];
+app.component("m-test-twin", {
+    props: { of: String },
+    created() { watch.follow(this, "/apps/Twins", ({ paths }) => { twinsTook.push([this.of, paths]); this.load(); }, ["rows"]); this.load(); },
+    methods: { load() { moqui.request("/apps/Twins/rows", { params: { of: this.of } }); } },
+    template: "<i></i>"
 });
 watch.begin({ userId: "u", notificationEndpoint: "/notws" });
 const vm = moqui.webrootVue = app.mount(host);
@@ -163,6 +174,12 @@ test("what is another at each load is not a change", () => {
     const data = (at, date) => JSON.stringify({ operationKey: "pay-" + at, range: { from: `2026-12-24T13:02:0${at}Z` }, fromDate: date });
     assert.equal(watch.timeless(data(1, "2026-12-01T00:00:00Z")), watch.timeless(data(2, "2026-12-01T00:00:00Z")));
     assert.notEqual(watch.timeless(data(1, "2026-12-01T00:00:00Z")), watch.timeless(data(1, "2026-12-02T00:00:00Z")));
+    // as a transition sends it (sendJsonResponse)
+    const spaced = (text) => JSON.stringify(JSON.parse(text), null, 2).replace(/": /g, '" : ');
+    assert.equal(watch.timeless(spaced(data(1, "2026-12-01T00:00:00Z"))), watch.timeless(spaced(data(2, "2026-12-01T00:00:00Z"))));
+    const fetched = (date, text, name) => spaced(JSON.stringify({ drive: { lastFetchDate: date, lastFetchError: null, name }, calendar: { lastFetchText: text } }));
+    assert.equal(watch.timeless(fetched(1798390000000, "Dec 27, 10:04", "a")), watch.timeless(fetched(null, "Dec 27, 10:34", "a")));
+    assert.notEqual(watch.timeless(fetched(1798390000000, null, "a")), watch.timeless(fetched(1798390000000, null, "b")));
 });
 
 test("the rows of a list are no part of the page around it, in its table and in its views", () => {
@@ -318,6 +335,49 @@ test("the user's own save in this tab shows nothing, and a check that is refused
     assert.equal(watch.state.notice, null, "gone with its part");
 });
 
+test("what was read before the user's own save is not shown after it", async () => {
+    const save = async (note) => {
+        await type("note", note);
+        moqui.screenForms.find((one) => one.$attrs.name === "EditOrder").submitForm();
+        await until("saved", () => order.note === note && !watch.typedNames(moqui.screenForms.find((one) => one.$attrs.name === "EditOrder")).length);
+    };
+    const applied = async (name, note) => {
+        later(3 * 60000);
+        watch.pump();
+        await until("the change of " + name, () => watch.state.notice && part().pending.text.includes(name));
+        await press("apply");
+        await until("the new page", () => $("#title").textContent === name);
+        assert.equal(input("note").value, note);
+        assert.equal(watch.state.notice, null);
+    };
+    // the answer comes after the one to the save
+    order.name = "Before the save";
+    let answer = null;
+    hold = new Promise((resolve) => { answer = resolve; });
+    const before = checks();
+    later(3 * 60000);
+    news(part());
+    await until("the look", () => checks() > before);
+    await save("saved");
+    answer();
+    hold = null;
+    await until("the end of the look", () => !watch.checking);
+    assert.equal(watch.state.notice, null, "it is read again first");
+    news(part(), { changed: false, own: true });
+    await applied("Before the save", "saved");
+    // it came before the save, and waits to be taken
+    order.name = "Before the next save";
+    await checked(() => news(part()));
+    await until("the notice", () => watch.state.notice);
+    await save("saved again");
+    news(part(), { changed: false, own: true });
+    await applied("Before the next save", "saved again");
+    // as the tests after this one have it
+    Object.assign(order, { name: "Seventh", note: "" });
+    news(part());
+    await applied("Seventh", "");
+});
+
 test("a change in an open dialog is applied there, and the page behind waits", async () => {
     vm.activeContainers.dialog.isShown = true;
     const dialog = await until("the dialog", () => { const at = vm.activeContainers.dialog.watchPart_; return at && at.live && at; });
@@ -375,6 +435,123 @@ test("a screen that loads its own data takes the changes itself", async () => {
     vm.data = false;
     await settle();
     assert.equal(watch.parts.has(data.id), false);
+});
+
+test("a screen that names what is to be watched is told of that alone, and of no list it shows no more", async () => {
+    const one = {};
+    const told = [];
+    pages["/apps/Named/rows"] = pages["/apps/Named/more"] = pages["/apps/Data/rows"];
+    watch.follow(one, "/apps/Named/", (info) => told.push(info.paths), ["rows", "more"]);
+    const at = (name) => Array.from(watch.parts.values()).find((found) => found.path === "/apps/Named/" + name);
+    await moqui.request("/apps/Named/opened");
+    assert.deepEqual([asked[asked.length - 1].tab, at("opened")], [watch.tab + ";" + watch.member + ";;", undefined], "a GET that is not named is of no part");
+    await moqui.request("/apps/Named/rows/sub");
+    assert.equal(at("rows/sub"), undefined);
+    await moqui.request("/apps/Named/rows");
+    await moqui.request("/apps/Named/more");
+    order.lines.push(["L11", "11"]);
+    await checked(() => news(at("rows")));
+    assert.equal(watch.state.lists, 1);
+    // another list takes the place of the rows: their chip goes with them
+    watch.unshown(one, ["rows", "never"]);
+    assert.deepEqual([at("rows"), watch.state.lists, !!at("more")], [undefined, 0, true]);
+    await settle();
+    assert.deepEqual(told, []);
+    watch.unshown(one, ["more"]);
+    watch.follows = watch.follows.filter((follow) => follow.vm !== one);
+});
+
+test("changes whose load gets no answer are offered again, and not when the load is refused", async () => {
+    const one = {};
+    let shown = 0;
+    pages["/apps/Late/rows"] = pages["/apps/Data/rows"];
+    const load = () => moqui.request("/apps/Late/rows").then((result) => { shown = result.json.rows.length; }, () => {});
+    watch.follow(one, "/apps/Late", load, ["rows"]);
+    await load();
+    const late = Array.from(watch.parts.values()).find((found) => found.path === "/apps/Late/rows");
+    const before = shown;
+    order.lines.push(["L14", "14"]);
+    await checked(() => news(late));
+    const answer = globalThis.fetch;
+    // the server's answer to the loads of an Apply, not to a check
+    const applied = async (respond) => {
+        globalThis.fetch = async (url, init) => (new Headers(init.headers).get("X-Moqui-Watch-Check") ? answer(url, init) : respond());
+        try { await press("lists"); await until("the load", () => !watch.flying.size); } finally { globalThis.fetch = answer; }
+        return [shown, watch.state.lists];
+    };
+    assert.deepEqual(await applied(() => new Response("", { status: 503 })), [before, 1]);
+    assert.deepEqual(await applied(() => { throw new TypeError("no network"); }), [before, 1]);
+    // told of once more, it is still another than what is shown
+    await checked(() => news(late));
+    assert.equal(watch.state.lists, 1);
+    await press("lists");
+    await until("the rows", () => shown === order.lines.length);
+    assert.deepEqual([watch.state.lists, late.taking], [0, null]);
+    // a load of the page's own that fails later brings nothing back
+    globalThis.fetch = async () => new Response("", { status: 503 });
+    try { await load(); } finally { globalThis.fetch = answer; }
+    assert.equal(watch.state.lists, 0);
+    // a refusal is the screen's to say
+    order.lines.push(["L15", "15"]);
+    await checked(() => news(late));
+    assert.deepEqual(await applied(() => new Response("", { status: 403 })), [before + 1, 0]);
+    watch.follows = watch.follows.filter((follow) => follow.vm !== one);
+    watch.drop(late);
+});
+
+test("a screen shown twice takes the changes in both places, also in the dialog that is open over the page", async () => {
+    vm.activeContainers.dialog.isShown = true;
+    const dialog = await until("the dialog", () => { const at = vm.activeContainers.dialog.watchPart_; return at && at.live && vm.activeContainers.dialog; });
+    const told = [];
+    const [behind, over, other] = [{ $parent: vm }, { $parent: dialog }, { $parent: dialog }];
+    pages["/apps/Twice/rows"] = pages["/apps/Data/rows"];
+    // each loads as Apply asks it to, the last one last
+    const follow = (one, name, names) => watch.follow(one, "/apps/Twice", ({ paths }) => { told.push([name, paths]); moqui.request("/apps/Twice/rows", { params: { of: name } }); }, names);
+    follow(behind, "behind", ["rows"]);
+    follow(over, "over", ["rows"]);
+    follow(other, "other", ["files"]);
+    await moqui.request("/apps/Twice/rows", { params: { of: "over" } });
+    const part = Array.from(watch.parts.values()).find((one) => one.path === "/apps/Twice/rows");
+    order.lines.push(["L12", "12"]);
+    await checked(() => news(part));
+    await press("lists");
+    assert.deepEqual(told, [["behind", ["/apps/Twice/rows"]], ["over", ["/apps/Twice/rows"]]]);
+    await until("the loads", () => /of=over/.test(part.ask.url) || (part.ask.body || {}).of === "over");
+    assert.equal(Array.from(watch.parts.values()).filter((one) => one.path === "/apps/Twice/rows").length, 1);
+    watch.follows = watch.follows.filter((one) => one.path !== "/apps/Twice/");
+    watch.drop(part);
+    vm.activeContainers.dialog.isShown = false;
+    await settle();
+});
+
+test("of two that show the same path, the one that stays is watched with what it shows, whichever asked last", async () => {
+    pages["/apps/Twins/rows"] = pages["/apps/Data/rows"];
+    const parts = () => Array.from(watch.parts.values()).filter((one) => one.path === "/apps/Twins/rows");
+    const loads = () => asked.filter((one) => one.path === "/apps/Twins/rows" && !one.check).length;
+    const show = async (twins, count) => { vm.twins = twins; await until("the loads", () => loads() === count && !watch.flying.size); await settle(); };
+    const [page, same, other] = [{ key: 1, of: "A" }, { key: 2, of: "A" }, { key: 3, of: "B" }];
+    // both of one record: the first goes with a change that waits, and the other has both the part and the change
+    await show([page], 1);
+    await show([page, same], 2);
+    const [part] = parts();
+    order.lines.push(["L13", "13"]);
+    await checked(() => news(part));
+    await show([same], 2);
+    assert.deepEqual([parts(), watch.ownerOf(part).of, watch.state.lists, twinsTook], [[part], "A", 1, []]);
+    await press("lists");
+    await until("the load", () => loads() === 3 && !watch.flying.size);
+    assert.deepEqual(twinsTook.splice(0), [["A", ["/apps/Twins/rows"]]]);
+    // one of another record goes, with the query of the last load: the page's own is asked for again
+    await show([same, other], 4);
+    assert.match(parts()[0].ask.url, /of=B/);
+    await show([same], 5);
+    assert.deepEqual([parts().length, twinsTook.splice(0)], [1, [["A", ["/apps/Twins/rows"]]]]);
+    assert.match(parts()[0].ask.url, /of=A/);
+    // both go with their page
+    await show([same, other], 6);
+    await show([], 6);
+    await sleep(20);
+    assert.deepEqual([parts(), loads(), twinsTook], [[], 6, []]);
 });
 
 test("a part the server holds nothing for is read again, and one shown long before it runs out", async () => {

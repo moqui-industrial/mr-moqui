@@ -870,6 +870,46 @@ fn a_session_ended_on_another_server_is_dropped_here() {
     assert!(load_session_optional(&facade, &id).is_none(), "not written back");
 }
 
+/// A tab of the session `id` that shows a record.
+fn open_tab(facade: &EntityFacade, id: &str) {
+    use crate::watch::{Credential, Part, TabKey};
+    let watches = facade.watches();
+    let part = Part {
+        key: TabKey {
+            user: Arc::from("ada"),
+            tab: Arc::from(format!("tab-{id}")),
+        },
+        credential: Credential::Session(Arc::from(id)),
+        scope: Arc::from("page"),
+        load: 1,
+    };
+    assert!(watches.register(part, watches.seen_now(vec![(1, 1)], Vec::new())));
+}
+
+/// What the tabs of a session watch ends when somebody else goes on in its place (Login as), and goes along when it is the same
+/// user's under another id.
+#[test]
+fn the_watches_of_a_session_go_on_with_the_same_user_alone() {
+    let (_lock, ctx, facade, _key) = setup();
+    let _entered = ctx.enter();
+    let watches = facade.watches();
+    let ends = |id: &str, to: &str, follows: bool| {
+        let message = crate::notify::TopicMessage {
+            origin_id: "another-server".to_string(),
+            message_id: crate::entity::uuid_v4().unwrap(),
+            body: serde_json::json!({ "sessionIds": [id], "movedTo": to, "follows": follows }),
+        };
+        crate::cluster::apply_remote(&facade, crate::notify::SESSION_END, &message).unwrap();
+    };
+    open_tab(&facade, "watch-login-as");
+    ends("watch-login-as", "watch-other-user", false);
+    assert_eq!(watches.stats().tabs, 0);
+    open_tab(&facade, "watch-renewed");
+    ends("watch-renewed", "watch-renewed-2", true);
+    assert_eq!(watches.clear_session("watch-renewed"), 0);
+    assert_eq!(watches.clear_session("watch-renewed-2"), 1);
+}
+
 /// Another server ended every session of a user, or a visit of theirs: one that this server began and has not written yet,
 /// which that one could not name, ends here too, and the one it says is kept goes on.
 #[test]
@@ -958,7 +998,9 @@ fn a_lost_session_end_is_recovered_at_a_peers_clear_of_every_cache() {
         .unwrap()
     };
     let ended = signed_in("ada");
+    open_tab(&facade, &ended);
     let kept = signed_in("bob");
+    open_tab(&facade, &kept);
     // the other server's end#UserVisit deleted the row; its session-end never came
     delete_session_row(&facade, &ended).unwrap();
     let message = crate::notify::TopicMessage {
@@ -970,6 +1012,12 @@ fn a_lost_session_end_is_recovered_at_a_peers_clear_of_every_cache() {
     let retired = |id: &str| lock_sessions(&factory).sessions.get(id).map(|live| live.retired);
     assert_eq!(retired(&ended), Some(true));
     assert_eq!(retired(&kept), Some(false));
+    assert_eq!(
+        facade.watches().clear_session(&ended),
+        0,
+        "what its tabs watched ended with it"
+    );
+    assert_eq!(facade.watches().clear_session(&kept), 1);
     assert!(!adopt_presented(&factory, &ended, false).unwrap());
 }
 
@@ -1326,8 +1374,53 @@ fn a_second_login_as_keeps_the_time_of_the_sign_in() {
     };
     login::internal_login_user("ada").unwrap();
     assert_ne!(second_click.session_id(), moved);
+    assert!(!is_own());
     assert_eq!(current_username().unwrap().as_deref(), Some("ada"));
     assert_eq!(signed_in_at(), signed_in);
+}
+
+/// The session of someone who signed in as another user is no session of that user's own, on this server and by its row,
+/// until they are themselves again or that user signs in; app code cannot say otherwise.
+#[test]
+fn a_session_of_login_as_is_not_the_users_own() {
+    let (_lock, ctx, facade, _key) = setup();
+    let _entered = ctx.enter();
+    let factory = Arc::clone(ctx.factory());
+    for name in ["cleo", "ada", "bob"] {
+        create_user(&facade, name, "Secret1!");
+    }
+    let guard = bind(&factory, None, None, false).unwrap();
+    let own = || (is_own(), session_is_own(&factory, &guard.session_id()));
+    login::login_user("cleo", "Secret1!").unwrap();
+    assert!(is_own());
+    login::internal_login_user("ada").unwrap();
+    set_session_attribute(SIGNED_IN_BY, None);
+    set_session_attribute_json(SIGNED_IN_BY, None);
+    update_session_attribute(SIGNED_IN_BY, |_| None);
+    assert_eq!(own(), (false, false));
+    // through a second one, and with a login of a moment between
+    login::internal_login_user("bob").unwrap();
+    let kept = identity();
+    login::internal_login_user("cleo").unwrap();
+    assert!(is_own(), "they are themselves again");
+    restore_identity(&kept);
+    assert!(!is_own());
+    login::login_user("bob", "Secret1!").unwrap();
+    assert!(is_own(), "his own password");
+    login::internal_login_user("ada").unwrap();
+    let id = guard.session_id();
+    drop(guard);
+    flush_dirty(&factory).unwrap();
+    assert!(!session_is_own(&factory, &id));
+    lock_sessions(&factory).sessions.remove(&id);
+    assert!(!session_is_own(&factory, &id), "by its row");
+    assert!(!session_is_own(&factory, "none"));
+    // the work of no web session is its user's
+    let other = factory.new_context();
+    let _other = other.enter();
+    login::internal_login_user("cleo").unwrap();
+    login::internal_login_user("ada").unwrap();
+    assert!(is_own());
 }
 
 /// A second click whose sign-in waits for its second factor: its own session has that sign-in's first step, and not the
@@ -2417,6 +2510,7 @@ fn a_presenter_key_signs_in_once_and_marks_the_session_for_good() {
     assert_eq!(login::sign_in_presenter_key(&key).unwrap(), "content:P1");
     assert_eq!(current_username().unwrap().as_deref(), Some("presenter.view"));
     assert_eq!(presenter_mark().as_deref(), Some("content:P1"));
+    assert!(!is_own(), "it shows the user's pages to others");
     set_session_attribute(PRESENTER_MARK, None);
     set_session_attribute_json(PRESENTER_MARK, Some(serde_json::json!("call:P1")));
     update_session_attribute(PRESENTER_MARK, |_| None);

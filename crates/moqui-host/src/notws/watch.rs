@@ -12,7 +12,7 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-//! Entity Watch over the notification socket (plans/Entity-Watch.md). A tab says what it shows, and is answered with what
+//! Entity Watch over the notification socket (docs/logic/Entity-Watch.md). A tab says what it shows, and is answered with what
 //! it is to read again:
 //!
 //! ```text
@@ -152,6 +152,7 @@ pub(crate) fn start(factory: &Arc<ExecutionContextFactory>, shutdown: tokio::syn
     let waker = Arc::clone(&waiting);
     facade.watches().set_waker(Some(Arc::new(move || waker.notify_one())));
     super::form::start(factory);
+    super::room::start(factory);
     tokio::spawn(run(Arc::downgrade(factory), waiting, shutdown));
 }
 

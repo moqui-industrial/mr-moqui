@@ -35,7 +35,7 @@ use super::menu;
 use super::render::RenderState;
 use super::sri::{self, DEFAULT_QUASAR_THEME, QUASAR_THEME_TYPE};
 use super::url::ScreenUrlInfo;
-use crate::context::{Authz, Error, ExecutionContext, Tarpit};
+use crate::context::{Authz, Error, ErrorKind, ExecutionContext, Tarpit};
 use crate::{l10n, user, web};
 
 type Item = moqui_lib::object::ValueMap;
@@ -169,7 +169,7 @@ pub struct PageAction {
 /// The provider hooks an app root's `shell-providers` may declare (plans/archive/Comms-Framework.md §3.3): services the framework
 /// calls through [`crate::service`]'s `call#Providers` and combines, so several apps answer one hook. Each is declared
 /// with a provider-qualified `name`, a `service` and a `sequence`, and merged by `name` in a screen-extend.
-pub const PROVIDER_HOOKS: [&str; 20] = [
+pub const PROVIDER_HOOKS: [&str; 21] = [
     "inbox-source",
     "recipient-source",
     "record-lookup",
@@ -199,15 +199,24 @@ pub const PROVIDER_HOOKS: [&str; 20] = [
     "custom-field-screens",
     // which users are of the current user's organization, so their full names are shown (WatchServices get#People)
     "same-organization",
-    // a reading of the app's data, or an act on it, for a place outside the app's own screens (mr-three's village)
+    // a reading of the app's data for a place outside the app's own screens (mr-three's village)
     "world-source",
+    // an act on the app's data from such a place, one at a time and always as a change
+    "world-act",
 ];
 
 /// The hooks whose providers name the screen that guards them (`screen`, a path under the apps root, in the app that
 /// declares the provider): one that names none is refused, one whose screen the user may not view is left out, and the
 /// others run in that screen's frame ([`run_in_provider`]). They are asked for from outside the app, by a caller whose own
 /// grant says nothing of it.
-pub const GUARDED_HOOKS: [&str; 1] = ["world-source"];
+///
+/// Reading and acting are two of them, so that neither passes for the other: `call#Providers` never calls a `world-source`
+/// as a `mutation`, and an [`ACT_HOOK`] only as one, by its name.
+pub const GUARDED_HOOKS: [&str; 2] = [READING_HOOK, ACT_HOOK];
+/// The guarded hook whose providers only read.
+pub const READING_HOOK: &str = "world-source";
+/// The guarded hook whose providers change something.
+pub const ACT_HOOK: &str = "world-act";
 
 /// The hooks a component may also answer from its `MoquiConf.xml`, apart from any app root
 /// (`screen-facade/shell-providers`, [`conf_providers`]): checks the framework makes for whoever acts, the system with
@@ -218,7 +227,14 @@ pub const GUARDED_HOOKS: [&str; 1] = ["world-source"];
 /// framework's conf answers live location's "Sharing location" (plans/archive/Location-Sharing.md §3.3), a provider that reads
 /// only the caller's own rows, as a conf's provider must, since it runs with authorization disabled. And
 /// `same-organization`, which is asked for a user whatever apps they may open.
-pub const CONF_PROVIDER_HOOKS: [&str; 3] = ["sms-consent", "shell-indicator", "same-organization"];
+///
+/// [`ROOM_HOOK`] is one of them too, and alone among them runs as the user with authorization on ([`ask_room`]).
+pub const CONF_PROVIDER_HOOKS: [&str; 4] = ["sms-consent", "shell-indicator", "same-organization", ROOM_HOOK];
+
+/// Who may be in a room of the notification socket, where, and what they see there (moqui-host `notws/room.rs`,
+/// docs/tools/Comms.md "Rooms"). Only a conf answers it, and only the socket asks it: it is none of the
+/// [`PROVIDER_HOOKS`], so no app root declares it and `call#Providers` does not call it.
+pub const ROOM_HOOK: &str = "socket-room";
 
 /// A provider of one of the [`PROVIDER_HOOKS`].
 #[derive(Clone, Debug, Default)]
@@ -465,6 +481,46 @@ pub fn conf_providers(factory: &crate::context::ExecutionContextFactory, hook: &
         .filter(|provider| provider.hook == hook)
         .cloned()
         .collect()
+}
+
+/// Ask the conf's [`ROOM_HOOK`] provider `name` whether `user_id` may be in a room, with `parameters`. Unlike the other hooks
+/// a conf answers it runs as that user, in a context of its own with authorization on: what it answers is what the user may
+/// see, so the service and all it reads are held to their grants and filters. None when no conf has the provider, the account
+/// is closed, or the user lacks a grant: a refusal, as one the service answers, and no failure of it.
+///
+/// The parameters name a place and the errors may, with the person, so the call is not recorded
+/// ([`crate::telemetry::unrecorded`]): it has no span, and what the service, the framework for it, or a failure writes to the
+/// log is at debug.
+///
+/// # Errors
+///
+/// Returns the service's error, or the errors it recorded.
+pub fn ask_room(
+    name: &str,
+    user_id: &str,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<Option<BTreeMap<String, Value>>, Error> {
+    let Some(factory) = ExecutionContext::with_current(|ec| Arc::clone(ec.factory())) else {
+        return Ok(None);
+    };
+    let Some(provider) = conf_providers(&factory, ROOM_HOOK)
+        .into_iter()
+        .find(|provider| provider.name == name)
+    else {
+        return Ok(None);
+    };
+    let options = crate::service::call::CallOptions {
+        require_new_transaction: Some(true),
+        ..Default::default()
+    };
+    let answer = crate::user::as_user(user_id, || {
+        let _unrecorded = crate::telemetry::unrecorded();
+        crate::service::shell::call_tolerant_with(&provider.service, parameters, &options)
+    });
+    match answer {
+        Some(Err(err)) if err.kind() == ErrorKind::Unauthorized => Ok(None),
+        answer => answer.transpose(),
+    }
 }
 
 // ---- screen-extend ----

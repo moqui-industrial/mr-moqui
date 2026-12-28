@@ -1567,12 +1567,7 @@ pub fn enter_transition(factory: &ExecutionContextFactory, root: &str, path: &st
 pub fn page_permitted(factory: &ExecutionContextFactory, link: &str) -> Result<bool, Error> {
     let root = info::root_screen_for_host(factory, "", "webroot")?;
     let path = link.split(['?', '#']).next().unwrap_or_default();
-    let info = match path.strip_prefix("/qapps") {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            ScreenUrlInfo::parse(factory, &root, &format!("/apps{rest}"), 0)?
-        }
-        _ => ScreenUrlInfo::parse(factory, &root, path, 0)?,
-    };
+    let info = ScreenUrlInfo::parse_page(factory, &root, path)?;
     Ok(render::path_items_available(&info, info.path_defs.len()).is_ok() && urls::path_permitted(info))
 }
 

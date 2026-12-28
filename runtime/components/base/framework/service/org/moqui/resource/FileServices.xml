@@ -73,13 +73,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="recordList" type="List"/>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const {clean, pathWithin, inTrash} = ec.resource.script('component://framework/service/org/moqui/resource/DrivePaths.js')
             level = 0; permissionEnumId = null; isOwner = false; canWrite = false; canUpload = false; viaShareId = null; drive = null
             recordList = []
@@ -845,6 +839,8 @@ along with this software (see the LICENSE.md file). If not, see
             // the hidden trash folder by its path is the owner's only: a member or a share sees what is there through list#Trash
             if (String(path.split('/')[0]).toLowerCase() === '.trash' && !access.isOwner) { ec.message.addError(ec.l10n.localize('Folder not found')); return }
             drive = access.drive
+            // every commit, push and fetch of a git drive writes its repository's state, whose files are no records of their own
+            if (drive.repositoryId) ec.entity.watchRecord('moqui.resource.GitRepositoryState', drive.repositoryId)
             const root = drive.rootLocation.replace(/\/+$/, '')
             const location = path ? `${root}/${path}` : root
             const userId = ec.user.userId
@@ -1233,13 +1229,7 @@ along with this software (see the LICENSE.md file). If not, see
         <in-parameters><parameter name="limit" type="Integer" default="20"/></in-parameters>
         <out-parameters><parameter name="resultList" type="List"/></out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             resultList = []
             const userId = ec.user.userId
             if (!userId) return
@@ -1504,14 +1494,29 @@ along with this software (see the LICENSE.md file). If not, see
             the drive has a quota the write would pass (the text's UTF-8 bytes less the file it replaces, as upload#Resource
             counts, a personal drive's owner's call recordings included). With a malware scanner set
             (resource-facade/malware-scan) the text is scanned first, outside the transaction that writes it: call it with none
-            in place where you can.</description>
+            in place where you can.
+
+            With expectedDigest a file that is not as the caller read it is left as it is, and conflict (no error) says so,
+            with currentDigest, which a save over it then expects, and the diff from the file's text to this one. A file
+            that has exactly this text already is saved, not a conflict: nothing is written, and versionName is the one that
+            is there. The file is not locked: of two saves in the same instant both may pass, the first then an earlier
+            version.</description>
         <in-parameters>
             <parameter name="driveId" required="true"/>
             <parameter name="path" required="true"/>
             <parameter name="text" allow-html="any"/>
             <parameter name="versionNote"/>
+            <parameter name="expectedDigest"><description>ec.resource.digest of the file as it was read, taken before its text
+                (an empty file has one too); none writes over whatever is there</description></parameter>
         </in-parameters>
-        <out-parameters><parameter name="versionName"/></out-parameters>
+        <out-parameters>
+            <parameter name="versionName"/>
+            <parameter name="conflict" type="Boolean"><description>Nothing was written: the file is not as expected</description></parameter>
+            <parameter name="gone" type="Boolean"><description>In a conflict: no file is there any more</description></parameter>
+            <parameter name="currentDigest"><description>In a conflict: the digest of the file as it is, null when gone</description></parameter>
+            <parameter name="diff" type="Map"><description>In a conflict: ec.resource.textDiff from the file as it is to text; null
+                when gone, not a text any more, or over 2 MB</description></parameter>
+        </out-parameters>
         <actions><script><![CDATA[
             const clean = (text) => String(text == null ? '' : text).split('/').filter((part) => part && part !== '.').join('/')
             if (String(path).split('/').includes('..') || !clean(path)) { ec.message.addError(ec.l10n.localize('File not found')); return }
@@ -1521,26 +1526,57 @@ along with this software (see the LICENSE.md file). If not, see
             const refused = ec.resource.script('component://framework/service/org/moqui/resource/MalwareScan.js')
                     .refused(text ? [{content: String(text), fileName: path.split('/').pop()}] : [], `drive ${driveId}`)
             if (refused) { ec.message.addError(refused.message); return }
-            versionName = ec.service.sync().name('org.moqui.resource.FileServices.write#Text')
-                    .parameters({driveId: driveId, path: path, text: text, versionNote: versionNote}).call()?.versionName ?? null
+            const out = ec.service.sync().name('org.moqui.resource.FileServices.write#Text').parameters({driveId: driveId, path: path,
+                text: text, versionNote: versionNote, expectedDigest: expectedDigest}).call() || {}
+            versionName = out.versionName ?? null
+            conflict = out.conflict === true
+            gone = out.gone === true
+            currentDigest = out.currentDigest ?? null
+            diff = out.diff ?? null
         ]]></script></actions>
     </service>
     <service verb="write" noun="Text" allow-remote="false">
-        <description>Internal, for save#Text, which has the rules and checked the path: write the text, in one transaction.</description>
+        <description>Internal, for save#Text, which has the rules and checked the path: write the text, in one transaction,
+            unless the file is not as expected.</description>
         <in-parameters>
             <parameter name="driveId" required="true"/>
             <parameter name="path" required="true"/>
             <parameter name="text" allow-html="any"/>
             <parameter name="versionNote"/>
+            <parameter name="expectedDigest"/>
         </in-parameters>
-        <out-parameters><parameter name="versionName"/></out-parameters>
+        <out-parameters>
+            <parameter name="versionName"/>
+            <parameter name="conflict" type="Boolean"/>
+            <parameter name="gone" type="Boolean"/>
+            <parameter name="currentDigest"/>
+            <parameter name="diff" type="Map"/>
+        </out-parameters>
         <actions><script><![CDATA[
-            versionName = null
+            versionName = null; conflict = false; gone = false; currentDigest = null; diff = null
             const access = ec.service.sync().name('org.moqui.resource.FileServices.get#DriveAccess').parameters({driveId: driveId, path: path}).call()
             if (!access.drive || access.level < 1) { ec.message.addError(ec.l10n.localize('File not found')); return }
             if (!access.canWrite) { ec.message.addError(ec.l10n.localize('You may not change this file')); return }
             const root = access.drive.rootLocation.replace(/\/+$/, '')
             const body = text == null ? '' : String(text)
+            if (expectedDigest) {
+                const file = ec.resource.getLocationReference(`${root}/${path}`)
+                const present = file.exists && file.file ? ec.resource.digest(file.location) : null
+                if (present !== expectedDigest) {
+                    // the text is there already: its own save, whose answer was lost, or someone else's same edit
+                    if (present != null && present === ec.resource.digestText(body)) {
+                        versionName = ec.resource.getLastChange(file.location)?.versionName ?? null
+                        return
+                    }
+                    const now = ec.service.sync().name('org.moqui.resource.FileServices.get#TextDiff').parameters({driveId: driveId, path: path, text: body}).call()
+                    if (ec.message.hasError()) return
+                    conflict = true
+                    gone = now.gone === true
+                    currentDigest = now.currentDigest ?? null
+                    diff = now.diff ?? null
+                    return
+                }
+            }
             if (access.drive.quotaBytes != null || access.drive.quotaFiles != null) {
                 // the text's UTF-8 bytes, less the file it replaces, as upload#Resource counts a write
                 let newBytes = 0
@@ -2150,13 +2186,7 @@ along with this software (see the LICENSE.md file). If not, see
         <in-parameters><parameter name="driveId" required="true"/></in-parameters>
         <out-parameters><parameter name="trashList" type="List"/></out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             trashList = []
             const access = ec.service.sync().name('org.moqui.resource.FileServices.get#DriveAccess').parameter('driveId', driveId).call()
             if (!access.drive || access.level < 1) { ec.message.addError(ec.l10n.localize('Drive not found')); return }
@@ -2265,13 +2295,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="versionList" type="List"/></out-parameters>
         <actions><script><![CDATA[
             const clean = (text) => String(text == null ? '' : text).split('/').filter((part) => part && part !== '.').join('/')
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             versionList = []
             if (String(path).split('/').includes('..') || !clean(path)) { ec.message.addError(ec.l10n.localize('File not found')); return }
             path = clean(path)
@@ -2300,7 +2324,7 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="get" noun="VersionDiff">
         <description>The line diff of a text file from one version to another (an empty name is the current text): the
             resource facade's getVersionDiff, {fromName, toName, unifiedDiff, html (a moqui-diff table), stats, hunks}.
-            View permission; refused for a binary file.</description>
+            View permission; refused for a binary file, and for a text that is not UTF-8.</description>
         <in-parameters>
             <parameter name="driveId" required="true"/>
             <parameter name="path" required="true"/>
@@ -2318,7 +2342,47 @@ along with this software (see the LICENSE.md file). If not, see
             const name = path.slice(path.lastIndexOf('/') + 1)
             const contentType = ec.resource.contentTypeOf(name)
             if (contentType && !ec.resource.isTextFilename(name)) { ec.message.addError(ec.l10n.localize('Compare is for text files')); return }
-            diff = ec.resource.getLocationReference(`${access.drive.rootLocation.replace(/\/+$/, '')}/${path}`).getVersionDiff(fromVersion || '', toVersion || '')
+            try {
+                diff = ec.resource.getLocationReference(`${access.drive.rootLocation.replace(/\/+$/, '')}/${path}`).getVersionDiff(fromVersion || '', toVersion || '')
+            } catch (err) {
+                // bytes that are not UTF-8 (Latin-1) are an error of a drive in the database or in git
+                if (!/not utf-8/i.test(String(err?.message ?? err))) throw err
+                ec.message.addError(ec.l10n.localize('This file is not UTF-8 text, so its versions are not compared here; download them'))
+            }
+        ]]></script></actions>
+    </service>
+
+    <service verb="get" noun="TextDiff">
+        <description>The line diff from a file as it is now to a text that is not saved (ec.resource.textDiff; no difference is
+            made of line ends, as a browser sends a text without its \r), with the digest save#Text expects for a save over
+            that file. Nothing is written. View permission.</description>
+        <in-parameters>
+            <parameter name="driveId" required="true"/>
+            <parameter name="path" required="true"/>
+            <parameter name="text" allow-html="any"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="gone" type="Boolean"><description>No file is there</description></parameter>
+            <parameter name="currentDigest"><description>ec.resource.digest of the file, null when gone</description></parameter>
+            <parameter name="diff" type="Map"><description>Null when the file is gone, not a text, or over 2 MB</description></parameter>
+        </out-parameters>
+        <actions><script><![CDATA[
+            const {pathWithin} = ec.resource.script('component://framework/service/org/moqui/resource/DrivePaths.js')
+            gone = false; currentDigest = null; diff = null
+            path = pathWithin(path)
+            const access = path ? ec.service.sync().name('org.moqui.resource.FileServices.get#DriveAccess').parameters({driveId: driveId, path: path}).call() : {}
+            if (!access.drive || access.level < 1) { ec.message.addError(ec.l10n.localize('File not found')); return }
+            const file = ec.resource.getLocationReference(`${access.drive.rootLocation.replace(/\/+$/, '')}/${path}`)
+            gone = !file.exists || !file.file
+            if (gone) return
+            // before the text: a change between the two is then met by the save, not gone over
+            currentDigest = ec.resource.digest(file.location)
+            if (Number(file.size || 0) > 2 * 1024 * 1024) return
+            let now = null
+            try { now = file.getText() } catch (e) { ec.logger.info(`Drive ${driveId} file ${path} is not a text to compare: ${e}`) }
+            if (now == null) return
+            const lines = (value) => value.replace(/\r\n/g, '\n')
+            diff = ec.resource.textDiff(lines(now), lines(text == null ? '' : String(text)), ec.l10n.localize('In the file now'), ec.l10n.localize('Yours'))
         ]]></script></actions>
     </service>
 
@@ -2484,13 +2548,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions><script><![CDATA[
             const clean = (text) => String(text == null ? '' : text).split('/').filter((part) => part && part !== '.').join('/')
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             outgoingList = []; linkList = []; incomingList = []
             const userId = ec.user.userId
             if (!userId) return
@@ -2755,13 +2813,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="activityList" type="List"/></out-parameters>
         <actions><script><![CDATA[
             const clean = (text) => String(text == null ? '' : text).split('/').filter((part) => part && part !== '.').join('/')
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             activityList = []
             if (String(path || '').split('/').includes('..')) { ec.message.addError(ec.l10n.localize('File not found')); return }
             path = clean(path)
@@ -3280,13 +3332,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="routeContext" type="Map"/>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             valid = false
             routeContext = null
             if (!/^[A-Za-z0-9_-]{16,64}$/.test(String(token))) return

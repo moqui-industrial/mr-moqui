@@ -243,6 +243,30 @@ fn a_write_made_before_anyone_watched_is_told_when_it_commits() {
     assert!(only(facade.watches().take_news()).changed);
 }
 
+/// What a simulation writes is told to nobody: neither a write of its own nor those of its transactions.
+#[test]
+fn a_write_in_a_simulation_is_no_change() {
+    let facade = open();
+    let watches = facade.watches();
+    create(&facade, THING, &[("thingId", text("T1"))]);
+    show_things(&facade, &tab("U1", "a"), 1, &["T1"]);
+    let writes = |label: &str| {
+        relabel(&facade, "T1", &format!("{label} alone"));
+        let told = watches.take_news().len();
+        let tx = facade.transactions_for(THING).unwrap();
+        tx.run(TransactionAttribute::ForceNew, None, || {
+            relabel(&facade, "T1", &format!("{label} in a transaction"));
+            Ok(())
+        })
+        .unwrap();
+        (told, watches.take_news().len())
+    };
+    facade.set_sim_active(true);
+    assert_eq!(writes("sim"), (0, 0));
+    facade.set_sim_active(false);
+    assert_eq!(writes("real"), (1, 1));
+}
+
 #[test]
 fn a_new_or_deleted_row_changes_the_record_it_belongs_to() {
     let facade = open();
@@ -289,19 +313,89 @@ fn configuration_is_not_watched_and_an_entity_says_otherwise() {
     assert!(watch("moqui.basic.Enumeration").is_none());
     assert!(!watch("moqui.test.WatchCase").unwrap().full);
     assert!(watch(THING).unwrap().full);
+    // what is written at each use or as a sign of life, and is no part of a page
+    for stamped in [
+        "moqui.security.UserLoginKeyUse",
+        "moqui.security.public.DelegatedSession",
+        "moqui.server.BucketCounter",
+        "moqui.server.ClusterMember",
+        "moqui.agent.BrowserWorker",
+        "moqui.call.CallMediaNode",
+        "moqui.call.SipNode",
+        "moqui.edge.EdgeMemberLinks",
+    ] {
+        assert!(watch(stamped).is_none(), "{stamped}");
+    }
     create(&facade, "moqui.test.WatchCase", &[("caseId", text("C1"))]);
     let read = seen(&facade, || {
         assert!(read::record(
             &facade,
             "moqui.test.WatchCase",
             &values(&[("caseId", text("C1"))]),
-            Some(true)
+            Some(read::About {
+                viewers: true,
+                read: true
+            })
         ));
     });
     assert!(
         !read.focus()[0].viewers,
         "its viewers are not shown whatever the screen says"
     );
+}
+
+/// A screen that names a record in its context has it to show only when a find gave it, before or after; its script's own
+/// word is taken. Those at the record are told apart by it, also on another member of the cluster.
+#[test]
+fn a_record_that_a_screen_only_names_was_not_read() {
+    let facade = open();
+    let watches = facade.watches();
+    create(&facade, THING, &[("thingId", text("T1"))]);
+    let find = |id: &str| facade.find(THING).unwrap().eq("thingId", text(id)).one().unwrap();
+    let names = |id: &str, read: bool| {
+        let about = read::About { viewers: true, read };
+        assert!(read::record(
+            &facade,
+            THING,
+            &values(&[("thingId", text(id))]),
+            Some(about)
+        ));
+    };
+    let had = |run: &dyn Fn()| seen(&facade, run).focus()[0].read;
+    assert!(!had(&|| {
+        find("T2");
+        names("T2", false);
+    }));
+    assert!(had(&|| {
+        find("T1");
+        names("T1", false);
+    }));
+    assert!(had(&|| {
+        names("T1", false);
+        find("T1");
+    }));
+    assert!(had(&|| names("T2", true)));
+
+    let read = seen(&facade, || names("T2", false));
+    let key = read.focus()[0].key;
+    let ada = tab("ada", "a1");
+    assert!(watches.register(part(&ada, "s1", 1), read));
+    watches.show(ada, session("s"), 1, live(&[("s1", 1)], 1));
+    watches.announce_people(true);
+    let shared = watches.take_people().share;
+    assert!(!shared[0].people[0].read, "{shared:?}");
+    let there = super::Present {
+        key,
+        people: vec![super::Person {
+            user: Arc::from("bob"),
+            editing: false,
+            read: true,
+        }],
+    };
+    watches.people_elsewhere("other", vec![there]);
+    let watchers = watches.watchers_of(key);
+    let had: Vec<(&str, bool)> = watchers.iter().map(|one| (&*one.key.user, one.read)).collect();
+    assert_eq!(had, [("ada", false), ("bob", true)]);
 }
 
 /// The rows, and their fields, are the same with and without a collector, and both members are noted when both are read.
@@ -591,9 +685,10 @@ fn a_tab_is_not_told_of_its_own_change_as_anothers() {
         id: Arc::from("T1"),
         key: record,
         viewers: true,
+        read: true,
     });
     watches.register(part(&key, "main", 1), seen);
-    watches.show(key, session("s1"), 1, live(&[("main", 1)], 1));
+    watches.show(key.clone(), session("s1"), 1, live(&[("main", 1)], 1));
     let change = |user: &str, tab: &str, document: Option<&str>| {
         let change = Arc::new(super::Change {
             origin: super::Origin {
@@ -620,6 +715,15 @@ fn a_tab_is_not_told_of_its_own_change_as_anothers() {
     assert!(!document.changed);
     assert_eq!(document.documents, [Arc::from("WIKI:1")]);
     assert_eq!(watches.watchers_of(record).len(), 1);
+    // a part that shows the record in the screen that names it is told whose change it is too
+    watches.register(part(&key, "within", 2), made_up(&watches, 5, 1));
+    watches.show(key.clone(), session("s1"), 1, live(&[("main", 1), ("within", 2)], 2));
+    let _ = watches.take_news();
+    let change = Arc::new(super::Change::default());
+    watches.publish(&[(super::Record::Key(record), change)]);
+    let news = watches.take_news();
+    let told = news[0].scopes.iter().map(|scope| (&*scope.scope, scope.focus.len()));
+    assert_eq!(told.collect::<Vec<_>>(), [("main", 1), ("within", 1)]);
 }
 
 #[test]
@@ -694,6 +798,30 @@ fn a_tab_may_check_what_it_was_told_of_once() {
     assert!(watches.may_check(&key, "s1") && !watches.may_check(&key, "s1"));
 }
 
+/// A tab that goes on naming parts nothing is held for is told to read each, but only so many of its user's checks a minute
+/// are the server's doing, whichever tab they are of.
+#[test]
+fn a_user_cannot_have_checks_without_end() {
+    let watches = Watches::default();
+    let now = super::now();
+    let checks = |user: &str, name: &str, from: u64, at: u64| {
+        let key = tab(user, name);
+        let asked = (from..from + 100).filter(|load| {
+            let missing = watches.show(key.clone(), session("s"), 1, live(&[("made-up", *load)], *load));
+            assert_eq!(missing.len(), 1, "told to read it");
+            watches.may_check_at(&key, "made-up", at)
+        });
+        asked.count()
+    };
+    assert_eq!(checks("ada", "t1", 1, now), 100);
+    assert_eq!(checks("ada", "t2", 1, now), 20);
+    assert_eq!(checks("bob", "t1", 1, now), 100, "another user's");
+    assert_eq!(checks("ada", "t1", 200, now + 59_999), 0);
+    assert_eq!(checks("ada", "t1", 400, now + 60_000), 100, "the next minute");
+    watches.sweep_at(now + 200_000);
+    assert!(moqui_lib::sync::lock(&watches.checks).is_empty());
+}
+
 /// The tab `key` shows the record "T1" as what its screen is about, and is in view with `socket`.
 fn at_record(watches: &Watches, key: &TabKey, socket: u64, viewers: bool, editing: bool) {
     let focus = Focus {
@@ -701,6 +829,7 @@ fn at_record(watches: &Watches, key: &TabKey, socket: u64, viewers: bool, editin
         id: Arc::from("T1"),
         key: 7,
         viewers,
+        read: true,
     };
     assert!(watches.register(part(key, "s1", 1), watches.seen_now(vec![(7, 1)], vec![focus])));
     let mut live = live(&[("s1", 1)], 1);
@@ -836,7 +965,11 @@ fn people_on_another_member_are_seen() {
         key: 7,
         people: people
             .iter()
-            .map(|(user, editing)| (Arc::from(*user), *editing))
+            .map(|(user, editing)| super::Person {
+                user: Arc::from(*user),
+                editing: *editing,
+                read: true,
+            })
             .collect(),
     };
     assert_eq!(watches.take_people().share, [here(&[("ada", false)])]);
@@ -919,6 +1052,7 @@ fn the_last_change_has_its_user() {
         id: Arc::from("T1"),
         key: 7,
         viewers: true,
+        read: true,
     };
     assert!(watches.register(part(&ada, "s1", 2), watches.seen_now(vec![(7, 1)], vec![again])));
     assert_eq!(
@@ -973,6 +1107,16 @@ fn a_change_on_another_member_is_told_to_the_tabs_here() {
     here.receive(&shared);
     let news = here.take_news();
     assert!(news[0].scopes[0].changed, "{news:?}");
+
+    // that anything may have changed is told to a page too that was being made when it was heard
+    let making = made_up(&here, 0, 3);
+    here.receive(&shared);
+    let _to_the_page_before = here.take_news();
+    let made_after = made_up(&here, 0, 3);
+    assert!(here.register(part(&key, "s1", 3), making));
+    assert!(only(here.take_news()).changed);
+    assert!(here.register(part(&key, "s1", 4), made_after));
+    assert!(here.take_news().is_empty(), "read after it");
     there.share(false);
     change(&there, [1]);
     assert_eq!(there.take_shared(), None);
@@ -1089,6 +1233,7 @@ fn a_form_is_shared_while_its_page_shows_it() {
             id: Arc::from("T1"),
             key: 7,
             viewers,
+            read: true,
         };
         let seen = watches.seen_now(vec![(7, 1)], vec![focus]);
         assert!(watches.register(
@@ -1107,6 +1252,48 @@ fn a_form_is_shared_while_its_page_shows_it() {
     assert_eq!(at(&bob, 2).unwrap().kind("pay"), Some("number"));
     assert!(at(&ada, 2).is_none() && watches.form_of(&ada, 1, 71).is_none());
     assert_eq!(watches.tabs_with_form(70), [(ada.clone(), 1), (bob.clone(), 2)]);
+
+    // the record whose people the tab hears of: the form's own, else what the screen is about
+    let about = |record: u64| {
+        let of_part = Form {
+            key: 71,
+            record,
+            ..form(&[("name", "text")])
+        };
+        show(&ada, 1, 1, true, vec![of_part]);
+        watches.form_of(&ada, 1, 71).map(|shown| shown.about)
+    };
+    assert_eq!((about(7), about(8)), (Some(7), Some(7)));
+
+    // and a change of the form's record is named as one of that; of any other the page shows, it is not known whose it is
+    let of_part = Form {
+        record: 8,
+        ..form(&[("name", "text")])
+    };
+    let seen = watches.seen_now(vec![(8, 1), (9, 1)], Vec::new());
+    assert!(watches.register(part(&ada, "s2", 2), seen.with_forms(vec![Arc::new(of_part)])));
+    watches.show(ada.clone(), session("S"), 1, live(&[("s1", 1), ("s2", 2)], 2));
+    let _ = watches.take_news();
+    let named = |record: u64| {
+        let origin = super::Origin {
+            user: Some(Arc::from("cy")),
+            ..Default::default()
+        };
+        let change = super::Change {
+            origin,
+            ..Default::default()
+        };
+        watches.publish(&[(super::Record::Key(record), Arc::new(change))]);
+        let told = watches.take_news().into_iter().flat_map(|news| news.scopes);
+        told.flat_map(|scope| scope.focus)
+            .map(|focus| focus.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!((named(8), named(9)), (vec!["T1".to_string()], Vec::new()));
+    assert_eq!(
+        watches.last_change(7).map(|(user, _)| user.to_string()).as_deref(),
+        Some("cy")
+    );
 
     show(&ada, 2, 1, false, vec![form(&[("name", "text")])]);
     assert!(at(&ada, 1).is_none(), "nobody is shown there");

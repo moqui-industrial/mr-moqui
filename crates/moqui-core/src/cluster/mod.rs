@@ -45,12 +45,14 @@
 
 pub mod conditional;
 mod direct;
+mod latest;
 pub mod lock;
 mod membership;
 #[cfg(all(test, feature = "cluster-tls"))]
 mod tests;
 
 pub use direct::{for_this_member, send_to, DIRECT_LIMIT};
+pub use latest::send_latest;
 pub use membership::{cluster_detected, on_membership, MembershipHook};
 
 use std::collections::{HashMap, VecDeque};
@@ -160,6 +162,9 @@ pub(crate) struct ClusterState {
     /// The messages for one member each ([`send_to`]), and their thread.
     direct: Mutex<direct::DirectQueue>,
     direct_ready: Condvar,
+    /// What waits for each member by its address, the newest of each key ([`send_latest`]), and their threads.
+    latest: Mutex<latest::LatestQueues>,
+    latest_ready: Condvar,
 }
 
 /// The messages waiting for the sender thread, and whether that thread is running.
@@ -380,6 +385,8 @@ impl ClusterState {
             heartbeat_every: Mutex::new(None),
             direct: Mutex::new(direct::DirectQueue::default()),
             direct_ready: Condvar::new(),
+            latest: Mutex::new(latest::LatestQueues::new()),
+            latest_ready: Condvar::new(),
         }
     }
 
@@ -485,6 +492,12 @@ pub fn start(factory: &Arc<ExecutionContextFactory>) -> Result<(), Error> {
             .unwrap_or(err)
     })?;
     let base_url = cluster_base_url(factory)?;
+    if notify_is_not_used(factory) {
+        tracing::warn!(
+            "cluster-member@transport is notify, and cluster-member@base-url {base_url} makes the other members use that \
+             address and not Postgres NOTIFY: leave base-url empty for NOTIFY"
+        );
+    }
     reject_peer_mismatch(&facade, factory, &instance_id, &fingerprints)?;
     warn_ssh_key_mismatch(&facade, factory, &instance_id);
     crate::watch::share_hash_key(&facade);
@@ -770,6 +783,11 @@ pub fn live_peers(facade: &EntityFacade) -> Result<Vec<String>, Error> {
 /// Whether this factory's cluster has other live members, as the heartbeat last read them (in memory, no database read).
 pub fn has_live_peers(factory: &ExecutionContextFactory) -> bool {
     !lock(&ClusterState::of(factory).peers).urls.is_empty()
+}
+
+/// The addresses of those members, as the heartbeat last read them; one for all that listen on Postgres `NOTIFY`.
+pub(crate) fn peer_addresses(factory: &ExecutionContextFactory) -> Vec<String> {
+    lock(&ClusterState::of(factory).peers).urls.clone()
 }
 
 /// Whether `instance_id` is a live member of this factory's cluster (its heartbeat within the window): an edge node
@@ -1307,6 +1325,17 @@ fn cluster_base_url(factory: &ExecutionContextFactory) -> Result<String, Error> 
         format!("https://127.0.0.1:{}", cluster_port(factory)?)
     };
     Ok(trim_base(&url))
+}
+
+/// Whether the other members reach this one over Postgres NOTIFY: by the address its row has, which a
+/// `cluster-member@base-url` set beside the transport `notify` makes another.
+pub(crate) fn reached_by_notify(factory: &ExecutionContextFactory) -> bool {
+    cluster_base_url(factory).is_ok_and(|url| url.starts_with(NOTIFY_BASE_URL))
+}
+
+/// Whether a `cluster-member@base-url` keeps the members from the transport `notify`, which is set.
+fn notify_is_not_used(factory: &ExecutionContextFactory) -> bool {
+    crate::context::conf_env::setting("cluster-member@transport") == "notify" && !reached_by_notify(factory)
 }
 
 fn cluster_port(factory: &ExecutionContextFactory) -> Result<u16, Error> {

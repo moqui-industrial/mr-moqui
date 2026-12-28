@@ -321,7 +321,7 @@ Use the checked reads for new work. The older `find`, `one`, `rows`, `oneWith` a
 need a separate check of the caller's access to the records. Service calls and probes keep the
 [nested service checks](JS-Service-Scripts.md#authorization). `moqui lint --scripts` refuses a new local copy of one of these
 functions ([JS-Types-Tooling](JS-Types-Tooling.md), `script-lib-copy`); the copies there were are being replaced where
-they are proved to answer the same (`plans/big-reviews1/scan/libeq.mjs`). Mantle's `EntityLib.js` keeps its own (`money`, `amount`,
+they are proved to answer the same (`node scripts/script-lib-copies.mjs` compares each with the library's). Mantle's `EntityLib.js` keeps its own (`money`, `amount`,
 `dateText`, `partyName`, the posting operations) beside the ones it shares.
 
 ## Helper objects
@@ -435,6 +435,7 @@ throws, so the write fails.
 | `jobAsksRecentAuth(jobName)` | Whether starting the job, or any change of it, asks a person for a recent sign-in: the jobs of `assertJobChange`. What another job runs, its service and parameters, asks by the entity's rule (`JobRecentAuth.js`) |
 | `assertRecentAuth()` | Throws, and sets the header a browser asks by, when the signed-in user has no sign-in of the last five minutes, for a service that gives access, takes a copy of everything or the like. A caller with authorization disabled passes: call it in the service's own script, as a nested service call has authorization on again ([Recent-Auth](../security/Recent-Auth.md)) |
 | `recentAuthAnswered(fn)` | `fn()`, in which `assertRecentAuth` asks nobody, and what it returned: for a grant of access that a rule gives (a hire's groups, an accepted invitation's), or the rows of work whose person was asked as it began. Only in a service's own code, or with authorization disabled |
+| `assertOwnPreference(userId, preferenceKey, preferenceValue)` | Throws for a value of a preference that only its user sets (`own-preference` in a component's conf), but for those the conf lets others set, unless it is that user who is at work here. The rule `UserPreferenceOwn` asks it at each write of a `UserPreference` |
 | `privilegedGroups()` | The effective privileged group ids, sorted |
 | `sealedPermissions()` | The effective sealed permission ids, sorted |
 | `endUserSessions(userId, visitIds)` | Ends the web sessions of the user for the visits named, or all of them with none; the number ended. With none, in a transaction, those begun until it commits end then too. It checks no authority: the caller does |

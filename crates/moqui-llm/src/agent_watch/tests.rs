@@ -27,9 +27,11 @@ use serde_json::{json, Value as Json};
 use super::{of_conversation, WatchRow, WATCH, WATCH_ALL};
 use crate::provider::fake::{self, Reply, Step};
 use crate::run::test_support::{grant, grant_agent_use};
-use crate::run::{load_run, quietly, start_run, wait_for, RunState, StartRequest, Started, MESSAGE, PART, RUN};
+use crate::run::{
+    load_run, quietly, start_run, wait_for, RunState, StartRequest, Started, CONVERSATION, MESSAGE, PART, RUN,
+};
 use crate::text_of;
-use crate::tools::PauseKind;
+use crate::tools::{watch, PauseKind, ToolOutcome};
 
 const USER: &str = "watch.tester";
 const OTHER: &str = "watch.other";
@@ -484,6 +486,100 @@ fn a_change_starts_a_turn_where_the_watch_asks_for_it() {
     // of which their inbox says so
     let watch = &watches(&bed, conversation)[0];
     assert_eq!(watch.inbox_seq, watch.change_seq);
+}
+
+/// An agent that asks for a turn at a change is told that there will be none where no turn is ever begun: in a private
+/// conversation, one of a chat or a job, one of another agent's worker, and with the setting off. The list says the same.
+#[test]
+fn a_watch_promises_a_turn_only_where_a_change_may_start_one() {
+    let bed = bed("promise", "");
+    let _entered = bed.ctx.enter();
+    grant(&bed.facade, USER, WATCH_ALL);
+    let begun = |id: &str| {
+        let start = json!({"action": "start", "entity": EMAIL, "id": "E1", "wake": true});
+        fake::script(&bed.endpoint, vec![calls(id, start), Reply::text("Watched.")]);
+    };
+    let answered = |conversation_id: &str| texts(&bed, conversation_id, "tool").pop().unwrap_or_default();
+    begun("c1");
+    let started = turn(&bed, "Tell me when it changes", None);
+    assert_eq!(ended(&bed, &started), RunState::Completed);
+    let conversation = started.conversation_id.as_str();
+    let answer = answered(conversation);
+    assert!(answer.contains("A change starts a turn"), "{answer}");
+    let listed = |id: &str| {
+        let list = json!({"action": "list"});
+        fake::script(&bed.endpoint, vec![calls(id, list), Reply::text("Listed.")]);
+        let asked = turn(&bed, "What do you watch?", Some(conversation));
+        assert_eq!(ended(&bed, &asked), RunState::Completed);
+        answered(conversation)
+    };
+    let list = listed("l1");
+    assert!(
+        list.contains(", wakes you") && !list.contains("starts a turn"),
+        "{list}"
+    );
+
+    let set = |field: &str, value: &str| {
+        let mut row = bed.facade.make_value(CONVERSATION).unwrap();
+        row.set("conversationId", Value::string(conversation));
+        row.set(
+            field,
+            if value.is_empty() {
+                Value::Null
+            } else {
+                Value::string(value)
+            },
+        );
+        row.update(&bed.facade).unwrap();
+    };
+    let may = || super::wake::may_wake(&bed.facade, conversation).unwrap();
+    assert!(may());
+    for (field, value, before) in [
+        ("surfaceEnumId", crate::prompt::Surface::Job.enum_id(), "AgsfDrawer"),
+        ("isPrivate", "Y", "N"),
+        ("parentRunId", started.run_id.as_str(), ""),
+        ("statusId", "AgcArchived", "AgcActive"),
+    ] {
+        set(field, value);
+        assert!(!may(), "{field}");
+        set(field, before);
+        assert!(may(), "{field}");
+    }
+    set("parentRunId", &started.run_id);
+    begun("c2");
+    let started = turn(&bed, "Once more", Some(conversation));
+    assert_eq!(ended(&bed, &started), RunState::Completed);
+    let answer = answered(conversation);
+    assert!(
+        answer.contains("No change starts a turn") && answer.contains("at the next turn"),
+        "{answer}"
+    );
+    let list = listed("l2");
+    assert!(
+        list.contains(", asks to wake you") && list.contains("No change starts a turn"),
+        "{list}"
+    );
+    // nor does one that ended, which is listed until its agent was told of that
+    set("parentRunId", "");
+    let watch_id = watches(&bed, conversation)[0].watch_id.clone();
+    assert!(super::end(&bed.facade, &watch_id, super::EndReason::Expired).unwrap());
+    let place = watch::Place {
+        factory: Arc::clone(&bed.factory),
+        facade: bed.facade.clone(),
+        asker: super::Asker::Run(started.run_id.clone()),
+        conversation_id: conversation.to_string(),
+        agent_id: "assist".to_string(),
+        user_id: USER.to_string(),
+        own: false,
+    };
+    let ToolOutcome::Done(list) = watch::list(&place) else {
+        panic!("no list");
+    };
+    let list = list.text;
+    assert!(
+        list.contains(&watch_id) && list.contains("expired") && !list.contains("wake"),
+        "{list}"
+    );
 }
 
 /// A call of the drawer's as `user`.

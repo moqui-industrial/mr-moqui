@@ -244,6 +244,13 @@ test("the key map runs a binding, a chord within its time, a screen's scope befo
     const described = keymap.describe();
     assert.deepEqual(described.find((entry) => entry.label === "Search"), { scope: "global", keys: keymap.isMac ? "⌘+K" : "Ctrl+K", label: "Search" });
     assert.equal(described.filter((entry) => entry.scope === "global").length, 5);
+    // but no chord whose first key another scope takes alone: it never starts
+    const hasContacts = () => keymap.describe().some((entry) => entry.label === "Contacts");
+    assert.equal(hasContacts(), true);
+    const offOwn = keymap.registerScope("app", [{ keys: "g", label: "Go in", run: () => {} }]);
+    assert.equal(hasContacts(), false);
+    offOwn();
+    assert.equal(hasContacts(), true);
     offGlobal();
     assert.deepEqual(keymap.scopes, []);
 });
@@ -857,7 +864,7 @@ test("a form in the quick-create dialog closes it when it submits without errors
     const hidden = [];
     const emitted = [];
     const make = (extra) => Object.assign({ $root: { setUrl() {}, hideContainer: (id) => hidden.push("container " + id), reloadContainer() {} },
-        submitHideId: null, submitReloadId: null, submitMessage: "Saved", mSubmitHide: { hide: () => hidden.push("dialog") }, fields: {}, focusRefused() {},
+        staysAfter: comp.methods.staysAfter, submitHideId: null, submitReloadId: null, submitMessage: "Saved", mSubmitHide: { hide: () => hidden.push("dialog") }, fields: {}, focusRefused() {},
         $emit: (name, value) => emitted.push([name, value]) }, extra);
     comp.methods.handleResponse.call(make(), { messageInfos: [] });
     comp.methods.handleResponse.call(make(), { errors: ["no"] });
@@ -889,7 +896,7 @@ test("a keep-open dialog stays after a save, its form started again but for the 
     const dialog = { id: "AddLineDialog", keepValues: "partyId, fromDate", $root: { currentLinkUrl: "/qapps/app/Lines", reloadSubscreens: () => log.push("reload page") },
         $refs: { dialog: { focusFirst: () => log.push("focus first") } }, $nextTick: (fn) => fn() };
     const make = (extra) => Object.assign({ $root: { setUrl: (url) => log.push("go " + url), hideContainer: (id) => log.push("hide " + id), reloadContainer: (id) => log.push("reload " + id) },
-        submitHideId: null, submitReloadId: null, submitMessage: "Saved", mSubmitHide: null, mKeepOpen: dialog, fieldErrors: {}, focusRefused() {},
+        staysAfter: comp.methods.staysAfter, submitHideId: null, submitReloadId: null, submitMessage: "Saved", mSubmitHide: null, mKeepOpen: dialog, fieldErrors: {}, focusRefused() {},
         fields: { partyId: "P1", productId: "W1", fromDate: "2026-12-09" }, fieldsOriginal: { partyId: "", productId: "", fromDate: "" }, $emit: (name) => log.push(name) }, extra);
     try {
         const form = make({ submitHideId: "AddLineDialog" });

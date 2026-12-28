@@ -273,7 +273,15 @@ pub static CATALOG: &[Unit] = &[
                 .secrets(&[("cookie-key", Secret::Generated)]),
             // the sockets' switches: each route is mounted always and reads its switch on each request; the timeout is
             // read as each socket opens (plans/archive/Runtime-Config.md §3.8, RC9)
-            keyed("endpoint", &["path"], ROUTES).attrs(&[("timeout", Class::Live)]),
+            // and the rooms' switch and limits are read as each frame arrives and at each turn (notws/room.rs)
+            keyed("endpoint", &["path"], ROUTES).attrs(&[
+                ("timeout", Class::Live),
+                ("rooms", Class::Live),
+                ("rooms-open", Class::Live),
+                ("room-people", Class::Live),
+                ("room-frame-bytes", Class::Live),
+                ("room-moves-per-second", Class::Live),
+            ]),
             keyed("response-header", &["type", "name"], Class::Live),
             // the listener's limits are read when it starts
             single("web-protection", WEB_PROTECTION).children(&[
@@ -299,6 +307,7 @@ pub static CATALOG: &[Unit] = &[
             keyed("sealed-permission", &["name"], Class::Live),
             keyed("privileged-group", &["name"], Class::Live),
             keyed("recent-auth-job", &["name"], Class::Live),
+            keyed("own-preference", &["name"], Class::Live),
         ]),
     ]),
     single(
@@ -416,6 +425,7 @@ pub static CATALOG: &[Unit] = &[
             ("max-hours", Class::Live),
             ("max-per-user", Class::Live),
             ("wakes-per-hour", Class::Live),
+            ("wakes-per-day", Class::Live),
             ("wakes-unattended", Class::Live),
         ]),
         single("self-audit", LLM).attrs(&[
@@ -453,7 +463,7 @@ pub static CATALOG: &[Unit] = &[
                 Class::Restart("the entity model reads them when it is opened"),
             ),
             sequence("load-data", Class::Live),
-            // the facade takes them again when the conf is replaced (plans/Entity-Watch.md)
+            // the facade takes them again when the conf is replaced (docs/logic/Entity-Watch.md)
             single("entity-watch", Class::Live),
             // how type="vector" entity fields are embedded (docs/data/Vector-Search.md)
             keyed(

@@ -155,8 +155,8 @@ action of a title row); a secondary action (a `link` outside a form-list cell, a
 Options / Columns / Saved Finds tools of a list) is tonal, `unelevated class="m-btn-tonal"` with `text-<color>` for a `btn-type` other than
 primary (`../css/WebrootVue.qvt.css`); a minor one (`reset`, `hidden-form-link`, page size, the export menu, icon buttons) is `flat`, and a
 `hidden-form-link` keeps its text at the left as a text link's (`m-link-left`: Quasar centers a button's content). A link that posts
-through a hidden form takes a form-single's `background-reload-id`, `background-hide-id` and `background-message` (the `m-form`'s
-`submit-reload-id`, `submit-hide-id` and `submit-message`; the html mode posts it in the background with any of them or `background-submit`). A screen
+through a hidden form takes a form-single's `background-submit`, `background-reload-id`, `background-hide-id` and `background-message` (the
+`m-form`'s `submit-stay`, `submit-reload-id`, `submit-hide-id` and `submit-message`; the html mode posts it in the background with any of them). A screen
 link with the default link-type inside a form-list cell, and `link-type="anchor"` anywhere, is text (`m-link-text`); `anchor-button` keeps the
 button in a cell. A `container-dialog` or `dynamic-dialog` button inside a form-list cell is flat and dense like the other in-cell links: the
 container-dialog's button comes through the component's `button` slot (`q-btn dense flat class="m-link"`), the dynamic-dialog gets
@@ -185,7 +185,7 @@ color, so a `text-<color>` class picks it, not `color=`, whose `bg-*` class woul
 
 | Component | For |
 |---|---|
-| `m-form` | form-single and rows of a form-list: `fields-initial`, `v-slot:default="formProps"` (`fields`, `hasFieldsChanged`, `fieldChanged`, checkbox set), submit by `fetch` (JSON answer, or a download), `submit-message`, `submit-reload-id` (`_screen`: the screen the page shows, as behind a dialog), `submit-hide-id`, `focus-field`, `recent-auth` (the user confirms who they are before the form is sent, [Recent sign-in](../security/Recent-Auth.md#in-the-browser)), the `submitted` event (with the answer, the JSON or the text) after a submit whose answer has no errors, for a `.qvue` host (`<m-form @submitted="...">`), `exclude-empty-fields`, `parent-checkbox-set`, `validation-errors-initial`; the validation errors of its own fields go in `fieldErrors`, which the field wrappers show on the Quasar field. A `link` with `recent-auth` to a transition that posts is such a form, and one to a download is a plain anchor with `data-recent-auth`, which the browser follows once the user confirmed (`qvt.onRecentAuthClick`) |
+| `m-form` | form-single and rows of a form-list: `fields-initial`, `v-slot:default="formProps"` (`fields`, `hasFieldsChanged`, `fieldChanged`, checkbox set), submit by `fetch` (JSON answer, or a download), `submit-stay` (Background submits, below), `submit-message`, `submit-reload-id` (`_screen`: the screen the page shows, as behind a dialog), `submit-hide-id`, `focus-field`, `recent-auth` (the user confirms who they are before the form is sent, [Recent sign-in](../security/Recent-Auth.md#in-the-browser)), the `submitted` event (with the answer, the JSON or the text) after a submit whose answer has no errors, for a `.qvue` host (`<m-form @submitted="...">`), `exclude-empty-fields`, `parent-checkbox-set`, `validation-errors-initial`; the validation errors of its own fields go in `fieldErrors`, which the field wrappers show on the Quasar field. A `link` with `recent-auth` to a transition that posts is such a form, and one to a download is a plain anchor with `data-recent-auth`, which the browser follows once the user confirmed (`qvt.onRecentAuthClick`) |
 | `m-form-link` | a form that goes to a screen: the fields become the query. Slot `fields`, `clearForm`. With a `target` other than `_self` (a link's `target-window`) the URL opens in that target, as an `m-link`'s does; a form with body parameters stays in the shell |
 | `m-checkbox-set` | selected rows: `checkbox-count`, `checkbox-parameter`, `checkbox-list-mode`, `checkbox-values` |
 | `m-form-list` | a list drawn by the client from rows it fetches, with sort, pages, selection (the `m-sel` column) and sub rows (see below); the page buttons are written again under a list of more than one page, after the table |
@@ -214,7 +214,7 @@ color, so a `text-<color>` class picks it, not `color=`, whose `bg-*` class woul
 | `m-status-bar` | the `status-bar` element (style-guide §3.3, §5.2): `bar` (what `org.moqui.ui.StatusServices.get#StatusBar` answers: `current`, `stages` with `state` done, current or todo and `color`, `transitions` with `isNext` and `isDanger`), else `status-id`, `status-type-id`, `status-flow-id`, `stages` and `allowed-status-ids` (lists or comma text) and `read-only`, which it asks of `bar-url` (`/statusBar`, the root screen's transition) and again when one changes, as a server-static screen does; `action` (the transition), `parameters`, `parameter-name` (`statusId`), `title`, `confirm` (true), `labels` (a server-static screen's `labels`, the app's titles by status id, read by `moqui.listViews.labels` as a board's `columnLabels` are: a stage, the current status and a transition without a name of its own (`named`) take the title over the description; the server-merged macros write the titles into `bar`). A stage is a `q-chip dense square`: the current one filled in its color, a done one `m-tonal` with a check, one to come outlined; a transition is a button in an `m-form` of its own posting `action` with the new status: the next stage filled primary, the others tonal (negative for those that end badly), each asking "Label: title?" (`moqui.statusBarView`) |
 | `m-number-card` | the `number-card` element: a `q-card flat bordered` with the `title` as `text-overline`, the `value` (`text-h5`; `size` `sm` is `text-h6`, `lg` `text-h4`), the `delta` with an arrow, green or red by its sign against `delta-good` (`up`, the default, or `down`; no sign is muted: `moqui.numberCardDelta`), and the `icon`; with `href` the whole card is an `m-link` (`external`: a plain anchor). The `dashboard` element around cards is no component: a `div.m-dashboard` CSS grid, columns of at least its `min-width` (`--m-dashboard-min`, 200 px), each child in a `div.m-dashboard-item` (an empty one hidden, a `section-iterate`'s rows each a cell). `sparkline` (numbers with commas, or a list) draws the value's recent history under it with `moqui.sparklinePath` (MoquiLib.js) |
 | `m-nav-card` | the `nav-card` element, a navigation tile: a `q-card flat bordered` with the `icon` in a tonal `q-avatar` (36 px; `size` `lg` 48 px), the `title` as `text-subtitle1 text-weight-medium` and the `text` as `text-caption m-muted`. With `href` the title is the card's link, an `m-link` (`external`: a plain anchor), and the style sheet stretches it over the card (`m-nav-card-link`), so the whole card is one link without an anchor around the others; the default slot holds the element's child links, written as text links (`m-link-text`) in a row along the bottom that stays above the card's link and is left out when there are none. Laid out by `dashboard`, as number cards are. The gallery's `NavCards` screen shows it |
-| `q-chip` (no component of its own) | the `status-chip` element: a Quasar `q-chip dense square` (`size="md"`: not dense) with `class="q-ma-none m-tonal text-COLOR"`, the status id as `data-status`, an `icon` and a `q-tooltip`; the text and color the server worked out (`status-id`: the StatusItem's description and `statusColor`, else `get#StatusColors`'s guess; a color that is no color name is `grey-7`). A server-static screen binds the text as the chip's `label` and the color as a `:class` over the scope; the html mode writes `span.status-chip` with `data-color` (moqui-html.css) |
+| `q-chip` (no component of its own) | the `status-chip` element: a Quasar `q-chip dense square` (`size="md"`: not dense) with `class="q-ma-none m-tonal text-COLOR"`, the status id as `data-status`, an `icon` and a `q-tooltip`; the text and color the server worked out (`status-id`: the StatusItem's description and `statusColor`, else `get#StatusColors`'s guess; a color that is no color name is `grey-7`). `look="filled"`, a record's key, is `class="q-ma-none"` in Quasar's own grey, with no color. A server-static screen binds the text as the chip's `label` and the color as a `:class` over the scope; the html mode writes `span.status-chip` with `data-color`, or `data-look="filled"` (moqui-html.css) |
 | `m-page-refresh` | a screen of live readings puts one in its page (a `render-mode` text) to be read again every `seconds` through the shell's `reloadSubscreens`, while the page is in view, no dialog or menu is open and no field has the focus (`moqui.pageRefreshDue`). The System home does, when its address has `refresh` |
 | `m-chatter`, `m-record-files` | the `chatter` and `record-files` elements: `record-entity`, `record-id`, `default-tab`, `hide`, `id` (of the `m-dynamic-container` the panel loads into, for `submit-reload-id`). See Record panels below |
 | `m-avatar` | a `q-avatar`: `image` (a face image URL; initials when it does not load), else when `user-id` is set and `qvt.config.avatarUrl` (theme `STRT_AVATAR_URL`) contains `${userId}`, that URL with the id filled in (`moqui.avatar.imageUrl`; a 404 still leaves the initials), else the initials of `name` on a color of the name (`moqui.avatar`), else a person icon; `size` (32px), `color`, `text-color`, `square`, `rounded`, `tooltip` (the name); `presence` (`online`, `away`, `dnd`, `offline`) draws a dot, and `user-id` the dot of that user's presence from the chat store (asked for once mounted), nothing without either |
@@ -233,6 +233,45 @@ color, so a `text-<color>` class picks it, not `color=`, whose `bg-*` class woul
 | `m-chart`, `m-mermaid` | Chart.js 4 and Mermaid 12, loaded on first use. Mermaid 12 lays diagrams out with ELK by default and needs a browser with ES2024 (Safari 17.4 or later, current Chromium and Firefox). `m-chart` takes `config`; `m-mermaid` takes the diagram in its `text` attribute (the compiler condenses the line breaks of slot content), `height` and `config`. Both it and `m-markdown` draw through `moqui.mermaid.run(nodes, config)` (loads Mermaid, `securityLevel: "strict"` unless the config says otherwise, one call at a time). A diagram asks nothing of another host: before it is drawn a node's `img:` or a participant's `icon` of one is left out, and an `<img>` in a label is a link with its words as in `m-markdown`; pictures of this site are shown. CSS in a diagram (styles, classes, its `init` directive or front matter) names only a part of the drawing, `url(#id)`: with any other `url(...)`, `src(...)`, `image(...)`, `image-set(...)`, `cross-fade(...)` or `@import` in its text, this site's too, it is not drawn and its text stays. A drawn diagram of either opens in `m-diagram-zoom` from the button in its corner (fit) or a click on it (100% where clicked): the cloned SVG in a dialog nearly the window's size on `m-pan-zoom` (`js/WebrootCode.js`, loaded then), where the wheel zooms at the pointer, a drag pans, and buttons zoom out, to 100%, in and to fit. `m-pan-zoom` takes `wheel-zoom` (a plain wheel zooms, Shift+wheel pans) and `controls` (those buttons), as the Artifact Browser uses it |
 | `m-script`, `m-stylesheet` | `<script>` and `<link>` of a screen's text |
 
+**Background submits** (`background-submit`, the `m-form`'s `submit-stay`). Every `m-form` posts by `fetch`; what loads the page again
+is an answer that names it (a transition's `url="."`, which adds `screenAgain` to the answer). With `submit-stay` such an answer, when
+it has no errors, loads nothing (`staysAfter`): the values sent become the form's first values (`settle`; what was typed while the save
+was on its way stays an edit), the button is on again at once, the message shows, and a dialog around the form closes. Errors, and an
+answer that is another screen, are as for any form. A form with a `submit-reload-id` has that container loaded and not the page
+(`_screen` loads the page). Entity Watch takes the user's own save as seen and draws nothing for it, so such a form is only for a save
+that changes nothing else on the page ([Practices-App-Dev](../dev/Practices-App-Dev.md#5-screens)).
+
+**Pages updated in place** (`update-in-place="true"` on a screen; `moqui.inPlace`). A save whose answer is the page shown makes that
+page anew: its elements, its panels' data, and what was typed elsewhere on it are gone. A screen with the attribute answers its merged
+`.qvt` with the header `X-Moqui-In-Place`, and `moqui.qvtHandlers` makes a component of it that takes another template text
+(`inPlace.component`): Vue then compares the two and changes what differs. Elements with an `id` are matched by it, the parts of the
+record layout (`m-record-header`, `-body`, `-columns`, `-main`, `-side`, `-last`) by their class, others by their place among those
+beside them: give an `id` to the container, `container-row` or `row-col` around something that must stay (chatter, an open box) when a
+save adds or removes something before it.
+
+- **When**: the answer of an `m-form`, an `m-link-form` or an `m-editable` names the page shown (`inPlace.same`): the same path, and no
+  parameter with another value than the address has. `_openDialog` is not compared; that dialog opens once the page is drawn. Any other
+  answer loads as before, and so does one while the page's list shows a board, a calendar or lanes, or while moves in a list or tree
+  wait to be saved ([List views](#the-changes-of-the-lanes-and-of-a-tree)).
+- **What it does** (`inPlace.answer`): the dialogs and menus the form is in close, the screen is asked for once, and its text is put in
+  (`inPlace.put`, through `moqui.watch.redraws`). The form saved goes on from what the page says now, so a hidden version or operation
+  key is the new one; what was typed in other forms stays, in a list by the row's record. Every form, one without a transition too,
+  holds what a page loaded anew would (`moqui.watch.merge`): a field its new data lacks is not posted, nor any of a row that left a
+  list that is one form, and what was typed in such a row is offered to be copied. When a further save is answered meanwhile
+  the page is asked for again. When the request fails the page stays as it was, the error shows and the form can be sent again.
+- **A record's parent screen** that shows something of the record over its tabs (a title, a status) needs the attribute too: it is asked
+  for at the same time as the page and drawn in place (`inPlace.above`). One that is only its panel of tabs, or that the client keeps
+  (`componentCache`), is not asked for; with any other the page loads as before.
+- **Panels that load their own data**: a component in the page with a `shellRefresh()` method is asked to read again
+  (`inPlace.panels`, at the same time as the page; mr-boss's `Chatter.qvue` and `RecordFiles.qvue` have one), and a `dynamic-container`
+  loads its screen again, in place when that screen has the attribute too, or the new one when the page gives it another address.
+- **Lists**: rows ticked are found by their values and those a bulk action was for are cleared; the open levels of a tree are read again;
+  the Peek pane stays, and shows its record again in place.
+- **Dialogs that stay open** stay as they are, with no dialog made again in their place.
+- **A component that copies a property as it is made** shows the old value after an update. It injects `mInPlace` and watches
+  `mInPlace.count`, as `m-editable` does, or watches the property.
+- **Not for** a server-static screen, whose template does not have the values.
+
 **Dialogs that stay open** (`keep-open` on `container-dialog` and `dynamic-dialog`; plans/archive/MR-Upgrade-Framework.md F7), for
 entering several records in a row. The macros pass `keep-open` and `keep-values` to `m-container-dialog` and `m-dynamic-dialog`,
 which provide themselves as `mKeepOpen` to the forms in them. A form there (`m-form`) whose answer has no errors does not go to
@@ -240,7 +279,7 @@ the answer's `screenUrl` or `redirectUrl`, and a `submit-hide-id` naming the dia
 starts the form again (its first values, but the fields named in `keep-values` as the user left them), focuses its first field
 (the `focus-field` first), shows the answer's message, and loads the screen behind again as a reload of the same URL
 (`reloadTarget`, so a cached server-static screen is made again too, and `reloadSubscreens`), so its list shows the new record;
-a form with a `submit-reload-id` loads only that container, and the dialog stays as it is. A link's hidden form
+a form with a `submit-reload-id` loads only that container, one with `submit-stay` loads nothing, and the dialog stays as it is. A link's hidden form
 (`m-link-form`) and a row form of a list in the dialog take no part. The screen loading again makes the dialog anew, so the
 dialog leaves its id, the kept values and the screen's URL in `moqui.keepOpen.entries`, and as it goes (`beforeUnmount`,
 `leaving`) what the user typed since the save; the dialog made with that id on the same screen within 30 s takes them
@@ -258,6 +297,9 @@ loading the screen again in place (the menu data after the screen, a keep-open s
 closed it, and one the reload took away open opens again. The URL keeps the parameter: taking it out of `currentParameters`
 made the screen load again, which closed the dialog just opened.
 
+**The focus of a dialog** goes to its default focus, else to its first field, as its opening ends. A user who has gone to another
+field by then, or to a popup of one, stays there: with reduced motion the dialog looks open before that.
+
 **A form's `focus-field`** (`moqui.formFocus`): the field is the dialog's default focus (`.default-focus`), and the form
 focuses it when drawn on a screen gone to, or by a dynamic container's or dialog's load. A reload of the same screen (the
 same URL again, a keep-open dialog's save, the phone width) draws its forms anew without taking the focus for 15 s, except
@@ -273,7 +315,8 @@ path is another screen. A field a form focused itself and the cursor leaves unto
 validation is reset as the blur comes, before Quasar's first-blur check runs); a submit, or an error already shown, ends that,
 so the submit's Required stays. A form-single's text field a `focus-field` put the cursor in as a screen was drawn (not after its own submit, not in a
 dialog, not a list's row or add row, where the first letter is the entry's) lets
-the screen's keys act while it is empty and untouched (`formFocus.placed`; see Keys).
+the screen's keys act while it is empty and untouched (`formFocus.placed`; see Keys), also when it has the cursor back from a dialog or
+menu (`formFocus.lend`).
 
 **A form-list's `focus-field`** (plans/archive/MR-Upgrade-Framework.md, Round 2): the first row that takes input in the field has it,
 a first or second row with a transition of its own (`transition-first-row`), else the first data row (its row form's
@@ -654,16 +697,20 @@ key event of `B` with no Shift (an automation's) is `B`; with Caps Lock on (`get
 the Shift key decide, so Caps Lock changes no key: `g` chords, the row keys and `b` act as `g` and `b`, and Shift+b is `B`
 (what Shift does with Caps Lock to the character is the system's, so the key is not read then). With Ctrl, Alt or Cmd the
 Shift key counts. The terminal reads the character its terminal sends, where Caps Lock with b is `B` (TUI, Keys). A `status-bar`'s `shortcuts` (`OrderApproved:a, OrderCompleted:F`) put a key on the button of each status
-it may move to (`m-status-bar`'s `shortcuts`, `moqui.statusShortcuts`), pressed as its click, with the button's confirmation.
+it may move to (`m-status-bar`'s `shortcuts`, `moqui.statusShortcuts`), pressed as its click, with the button's confirmation, or, where a click does not ask (`confirm="false"`), with
+one for the key alone (`data-shortcut-confirm`, `keymap.press`).
 Precedence: a registered binding always wins (the shell's, an app's keymap, a screen's or a `.qvue` component's scope): the
 screen's keys are tried only when no binding used the key or started a chord with it, so `g` stays the go-to prefix and `c`
-the shell's create; the `?` overlay leaves out a screen key that a binding takes. Like the other single keys they never act
+the shell's create; the `?` overlay leaves out a screen key that a binding takes, and a chord whose first key a binding
+takes alone. Like the other single keys they never act
 while focus is in a text field; unlike them they act in an open dialog (on that dialog's keys). A press is a click on the
 element, so a confirmation, a disabled state and the dialog's opening are the element's own. Plain html writes the key as
 the element's `accesskey` (a link, a submit, a dialog's button, a status-bar's button), and does nothing else. A record
 screen whose form has a `focus-field` starts with the focus in that field: while it is empty and untouched (no character
 typed, no click in it, not left and come back to) the screen's keys act there too (`formFocus.placed`), so its first
-character, when it is a screen key, presses the key; once the user has typed or clicked in it, it types. A field the cursor
+character, when it is a screen key, presses the key; once the user has typed or clicked in it, it types. A dialog or menu that had the
+cursor and gives it straight back does not count as leaving it, also when the page was drawn again under the dialog, so an order is held
+and released by keys alone; a click or the focus anywhere else on the page does. A field the cursor
 came back to after its own submit (an entry row) and a dialog's field type as always.
 
 **Next and previous record** (`moqui.recordWalk`; plans/archive/MR-Upgrade-Framework.md F5). A click on a link in a list row (a
@@ -1790,6 +1837,42 @@ with its six tries again.
 
 A listener may unregister itself, or another, while it is called: the other listeners of that message still get it.
 
+### People in one place
+
+The [rooms](../tools/Comms.md#rooms) of the notification socket have no component of the shell's: the page's own module draws the
+place and speaks on `moqui.webrootVue.notificationClient`, as `moqui.together` does.
+
+```js
+const client = moqui.webrootVue.notificationClient;   // null: no socket, so nobody else is seen
+let no = 0, inPlace = false;
+const join = () => client.send({ room: "join", place: "acme/hall", at: me.at, turn: me.turn, no: ++no });
+const stops = [
+    client.registerListener("ALL", (message) => {
+        if (message.place !== "acme/hall") return;
+        if (message.room === "joined" && message.no === no) { inPlace = true; takeAll(message); }
+        else if (message.room === "people") takePeople(message);
+        else if (message.room === "snap") moveThem(message);      // all of them, each time
+        else if (message.room === "say") showWord(message);
+        else if (message.room === "left") { inPlace = false; takeNobody(message.why); }
+    }),
+    client.onState((state) => { inPlace = false; if (state === "open") join(); })
+];
+if (client.isOpen()) join();
+// what the service answers of the user is another: join() again without a leave, and they are there meanwhile
+// ten times a second at most while the user moves, and every 20 seconds
+const tell = () => { if (inPlace && client.isOpen()) client.send({ room: "at", at: me.at, turn: me.turn, gait: me.gait }); };
+// as the page goes
+const leave = () => { stops.forEach((stop) => stop()); if (client.isOpen()) client.send({ room: "leave" }); };
+```
+
+- **Ask `isOpen()` before each position.** `send` keeps what it cannot send, up to 200 messages, and a walk of 20 seconds would
+  go out at the next open, before the join.
+- `room` is the first member of what is sent: the server knows the frame by it.
+- A socket that opened again is in no place until the page joins again. After `left` with `refused`, `elsewhere` or `off` do
+  not join again by yourself, and after `full` wait. A `left` that names another place than the page's is of a join that was not
+  taken: the page is still in its place.
+- `name` and `text` are other people's words: show them as text.
+
 ## Changes made elsewhere
 
 `moqui.watch` (`WebrootWatch.js`) tells the user when a record the page shows was changed elsewhere, and puts the change in
@@ -1804,17 +1887,32 @@ created() {
     // what the screen loads by GET (moqui.request) from below its own path is watched
     if (moqui.watch) moqui.watch.follow(this, this.mScreen.path, ({ paths }) => {
         if (paths.some((path) => path.endsWith("/orders"))) this.loadOrders();
-    });
+    }, ["orders", "orderChoices"]);
 },
 ```
 
 The callback runs when the user applies the changes, with the paths whose answers are others now. It loads them again and
-keeps what the user is writing. A screen that asks nothing is left alone, as one with live updates of its own (Chat) should be.
+keeps what the user is writing: the text of an open editor, a form that is filled in, what is ticked. A screen that asks
+nothing is left alone, as one with live updates of its own (Chat) should be.
+
+- The names are those of the GETs to watch, the only ones when they are given. A page told of a change asks each of them
+  again by itself, to see whether the answer is another, so one that writes (Files' `detail` notes what was opened) or takes
+  long must not be among them.
+- Leave out of an answer what is another at each change and is not shown, as the head commit of a git drive: the page would
+  offer a refresh that shows nothing new.
+- A list that takes the place of another ends the watch of that one with `moqui.watch.unshown(this, ["orders"])`. A GET of
+  something else than the page shows, as the folders of a Move dialog, is made with `moqui.request(url, { watch: false })`.
+- A GET is known by its path without its query: of two panels that load the same path, the last load alone is watched. A
+  screen that follows a path twice, in the page and in a dialog over it, is called in both places. When one of the two
+  goes and they had asked for different things, the other's callback runs without a change, so that what it shows is watched
+  again.
+- The callback runs beside what the user is doing, so a load that fails leaves the screen as it is: say so with
+  `moqui.handleAjaxError`, and take nothing away. The changes are then offered again, when there was no answer (no network, 429, 5xx).
 
 A form several people fill in together is `moqui.together` (`WebrootTogether.js`): `m-form` hands it its fields when it has
 `co-edit`, the form's key, entity and record as the server's macros write them. A control that sets its own value when
 another field changes asks `moqui.together.others(fields, name)` first: true when another person set that field, whose value
-of this one comes too.
+of this one comes too. One that clears a value its choices do not have asks the same of its own field, as `m-drop-down` does.
 
 Who else has the record of the page's `<context>` open is shown by `moqui.watch` too, asked of `/watchPeople` as the user.
 A component with a document of its own says that its user writes in it with `moqui.watch.wrote(key)`, which holds for two
@@ -2345,7 +2443,7 @@ level at the path itself (no walk down the default subscreens), which is how the
 - **Actions.** `link`: `text`, `url` with its parameters, `kind` (the `link-type`), `method`, `confirm`, `btnType`, `icon` (a Material Symbols
   name), `badge`, `tooltip`, `disabled`, and `label`, the title of the form-single field it is the widget of. A hidden-form link posts.
 - **Forms.** `form`: `name`, `kind`, `transitionUrl` (empty for a find form, which asks for the screen again with its fields), `method` (`post` to a transition; `get` when the form goes to a screen, which the client opens with the fields as parameters), `hidden`
-  `[{name, value}]` (credential names left out), `submitMessage`, `backgroundReloadId`, `backgroundHideId`, `coEdit` (its key, entity and record id, when others may
+  `[{name, value}]` (credential names left out), `submitMessage`, `backgroundSubmit` (left out when false), `backgroundReloadId`, `backgroundHideId`, `coEdit` (its key, entity and record id, when others may
   [fill it in too](../logic/Entity-Watch.md#editing-a-form-together)), its fields and layout rows in `c`.
   A form with a file field has `multipart`.
   `formList`: `columns` `[{title, orderBy, printWidth, printWidthType, align}]`, `rows` `[{id, selectId, cells, hidden}]` (a cell is text, one

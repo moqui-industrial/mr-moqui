@@ -204,6 +204,22 @@ const SERVICES: &str = r#"<services>
     <service verb="create" noun="Thing">
         <actions><script>made = true</script></actions>
     </service>
+    <service verb="take" noun="Thing">
+        <description>an act: a change of its app, by its verb</description>
+        <in-parameters><parameter name="text"/></in-parameters>
+        <out-parameters><parameter name="taken"/><parameter name="stack"/></out-parameters>
+        <actions><script>taken = text; stack = ec.artifactExecution.getStackNameString()</script></actions>
+    </service>
+    <service verb="take" noun="Peek" authz-action="view">
+        <description>an act that says it only views, so a viewer's grant would do for it</description>
+        <out-parameters><parameter name="taken"/></out-parameters>
+        <actions><script>taken = 'peeked'</script></actions>
+    </service>
+    <service verb="take" noun="Open" authenticate="false">
+        <description>an act that asks for no authorization</description>
+        <out-parameters><parameter name="taken"/></out-parameters>
+        <actions><script>taken = 'opened'</script></actions>
+    </service>
     <service verb="search" noun="Secret" authenticate="false">
         <in-parameters><parameter name="text"/></in-parameters>
         <out-parameters><parameter name="rows" type="List"/></out-parameters>
@@ -2245,6 +2261,90 @@ fn a_guarded_provider_runs_as_the_screen_that_guards_it_and_only_where_that_scre
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An act (`world-act`) is guarded as a reading is, runs only as a mutation and by its name, and never for a user whose
+/// grant of its screen is to view, whatever its service says of itself; and a reading never runs as a mutation.
+#[test]
+fn an_act_runs_alone_as_a_change_of_the_screen_that_guards_it() {
+    let dir = tree("acts");
+    let open = dir.join("Apps/Open.xml");
+    let screen = std::fs::read_to_string(&open).unwrap();
+    let acts = r#"<world-source name="open.reading" service="test.Shell.take#Thing" screen="open/Sub/Deep1"/>
+        <world-act name="open.take" service="test.Shell.take#Thing" screen="open/Sub/Deep1" sequence="1"/>
+        <world-act name="open.viewed" service="test.Shell.take#Thing" screen="open/List" sequence="2"/>
+        <world-act name="open.peek" service="test.Shell.take#Peek" screen="open/Sub/Deep1" sequence="3"/>
+        <world-act name="open.free" service="test.Shell.take#Open" screen="open/Sub/Deep1" sequence="4"/>
+        <world-act name="open.bare" service="test.Shell.take#Thing"/>"#;
+    std::fs::write(&open, screen.replace("<frobnicate/>", acts)).unwrap();
+    let world = service_authz_world(&dir);
+    let root = root_of(&dir);
+    // the app lets everyone view, and its section has every action, but nothing for the group of grouped
+    let mut view = world.facade.make_value("moqui.security.ArtifactAuthz").unwrap();
+    view.set("artifactAuthzId", Value::string("OPEN_VIEW"));
+    view.set("authzTypeEnumId", Value::string("AUTHZT_ALLOW"));
+    view.update(&world.facade).unwrap();
+    let section = dir.join("Apps/Open/Sub/Deep1.xml").to_string_lossy().into_owned();
+    world.grant_screen("SECTION_NONE", "COUNTERS", &section, "AUTHZT_DENY");
+    world.grant_screen("SECTION_ALL", "ALL_USERS", &section, "AUTHZT_ALLOW");
+    let mut every = world.facade.make_value("moqui.security.ArtifactAuthz").unwrap();
+    every.set("artifactAuthzId", Value::string("SECTION_ALL"));
+    every.set("authzActionEnumId", Value::string("AUTHZA_ALL"));
+    every.update(&world.facade).unwrap();
+    let call = |user: &str, query: &[(&str, &str)]| {
+        let (status, out) = get(&world, &root, Some(user), "/providers", query);
+        assert_eq!(status, 200, "{out}");
+        out
+    };
+    let act = |user: &str, name: &str| call(user, &[("hook", "world-act"), ("mutation", "true"), ("sourceId", name)]);
+    let refused = |out: &serde_json::Value, words: &str| {
+        assert!(out["errors"].as_str().unwrap_or("").contains(words), "{words}: {out}");
+        assert_eq!(out["results"], json!([]), "{out}");
+    };
+
+    let done = act("plain", "open.take");
+    assert_eq!(done["errors"], "", "{done}");
+    assert_eq!(names(&done["results"], "sourceId"), ["open.take"], "{done}");
+    assert_eq!(done["results"][0]["taken"], "hello");
+    assert!(
+        done["results"][0]["stack"].as_str().unwrap_or("").contains("Deep1.xml"),
+        "an act runs as its screen: {done}"
+    );
+
+    // only as a mutation, and one by its name
+    refused(&call("plain", &[("hook", "world-act")]), "called with mutation");
+    refused(
+        &call("plain", &[("hook", "world-act"), ("sourceId", "open.take")]),
+        "called with mutation",
+    );
+    refused(
+        &call("plain", &[("hook", "world-act"), ("mutation", "true")]),
+        "the sourceId of one act",
+    );
+    // and a reading never as one
+    refused(
+        &call(
+            "plain",
+            &[
+                ("hook", "world-source"),
+                ("mutation", "true"),
+                ("sourceId", "open.reading"),
+            ],
+        ),
+        "only reads",
+    );
+
+    // a user who may only view the screen is refused by its own grant; an act that would run for one all the same never runs
+    refused(&act("plain", "open.viewed"), "not authorized");
+    refused(&act("plain", "open.peek"), "not authorized as a change");
+    refused(&act("plain", "open.free"), "not authorized as a change");
+    // one that names no screen, or whose screen the user may not view, is not there
+    for (user, name) in [("plain", "open.bare"), ("grouped", "open.take")] {
+        let out = act(user, name);
+        assert_eq!(out["unavailable"], true, "{out}");
+        assert_eq!(out["results"], json!([]), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The rows of a guarded provider are those its app shows the user: the filter sets of the app's own record hold for what the
 /// provider finds, though its service checks nothing and it was asked for from a screen that has none.
 #[test]
@@ -2332,6 +2432,72 @@ fn a_conf_provider_is_asked_beside_an_apps_provider_of_the_same_name() {
     );
     assert_eq!(out["results"][0]["consent"], true, "{out}");
     assert_eq!(out["results"][1]["consent"], false, "the conf's own answer: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The one hook a conf answers that runs as the user with authorization on (`socket-room`): its service needs the user's own
+/// grant, sees that authorization is on whatever its caller has, and what it toggles ends with it. No app root declares one
+/// and `call#Providers` calls none.
+#[test]
+fn a_rooms_provider_runs_as_the_user_with_authorization_on() {
+    let dir = tree("room-hook");
+    std::fs::write(
+        dir.join("service/test/Room.xml"),
+        r#"<services><service verb="admit" noun="Person">
+            <in-parameters><parameter name="place"/></in-parameters>
+            <out-parameters><parameter name="admitted" type="Boolean"/><parameter name="seen"/></out-parameters>
+            <actions><script><![CDATA[
+                admitted = true
+                seen = [ec.user.userId, place, ec.artifactExecution.authzDisabled()].join()
+                ec.artifactExecution.disableAuthz()
+            ]]></script></actions></service></services>"#,
+    )
+    .unwrap();
+    let world = world_with(
+        &dir,
+        "<moqui-conf><artifact-execution-facade><artifact-execution type=\"AT_SERVICE\" authz-enabled=\"true\"/>\
+         </artifact-execution-facade><screen-facade><shell-providers>\
+         <socket-room name=\"test\" service=\"test.Room.admit#Person\"/>\
+         </shell-providers></screen-facade></moqui-conf>",
+    );
+    load_services(&world, &[dir.join("service/test/Room.xml"), shell_services_xml()]);
+    row(
+        &world,
+        "moqui.security.ArtifactGroupMember",
+        &[
+            ("artifactGroupId", Value::string("ROOM")),
+            ("artifactName", Value::string("test.Room.admit#Person")),
+            ("artifactTypeEnumId", Value::string("AT_SERVICE")),
+            ("nameIsPattern", Value::string("N")),
+            ("inheritAuthz", Value::string("Y")),
+        ],
+    );
+    row(
+        &world,
+        "moqui.security.ArtifactAuthz",
+        &[
+            ("artifactAuthzId", Value::string("ROOM")),
+            ("userGroupId", Value::string("COUNTERS")),
+            ("artifactGroupId", Value::string("ROOM")),
+            ("authzTypeEnumId", Value::string("AUTHZT_ALLOW")),
+            ("authzActionEnumId", Value::string("AUTHZA_ALL")),
+        ],
+    );
+    let ctx = world.factory.new_context();
+    let _entered = ctx.enter();
+    let parameters = BTreeMap::from([("place".to_string(), Value::string("test/hall"))]);
+    let ask = |name: &str, user: &str| crate::screen::shell::ask_room(name, user, &parameters);
+    // as a caller of the system has it: with no user, and authorization off
+    let _authz = ctx.disable_authz();
+    let answer = ask("test", "grouped").unwrap().unwrap();
+    assert_eq!(answer.get("seen"), Some(&Value::string("grouped,test/hall,false")));
+    assert!(ask("test", "plain").unwrap().is_none(), "no grant, so refused");
+    assert!(ask("other", "grouped").unwrap().is_none(), "no conf has it");
+    assert!(ask("test", "nobody").unwrap().is_none(), "no such account");
+    let hook = BTreeMap::from([("hook".to_string(), Value::string("socket-room"))]);
+    let called = crate::service::sync("org.moqui.ui.ShellServices.call#Providers", &hook);
+    let said = called.map_or_else(|err| err.to_string(), |_| ctx.message().errors().join(";"));
+    assert!(said.contains("not a provider hook"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1190,7 +1190,7 @@
         // values (mr-xml-form.xsd WhenAttributes).
         const whenData = (when) => {
             if (!when) return null;
-            let value = at(when, "from") ? ec.resource.expression(at(when, "from"), "") : x(at(when, "value"));
+            let value = at(when, "from") ? ec.resource.expression(at(when, "from"), "") : ec.resource.expandNoL10n(at(when, "value"), "");
             if (value === null || value === undefined) value = "";
             const values = typeof value === "string" ? value.split(",").map((part) => part.trim()) : Array.from(value).map(String);
             return JSON.stringify({ form: st.owner || st.fieldForm, field: at(when, "field"), operator: at(when, "operator") || "equals", values });
@@ -1231,9 +1231,9 @@
             w(big ? "</div></div></div>\n" : "</div></div>\n");
         };
 
-        const rowOpen = (kind, style) => w("<div" + A({ class: cls(kind, xn(style) || null) }) + ">");
+        const rowOpen = (kind, style, n) => w("<div" + A({ id: n ? nodeId(n) || null : null, class: cls(kind, xn(style) || null) }) + ">");
         const colOpen = (n) => w("<div" + A({
-            class: cls("col", xn(at(n, "style")) || null), style: ["lg", "md", "sm", "xs"].filter((k) => xn(at(n, k)) && xn(at(n, k)) !== "null").map((k) => "--" + k + ":" + xn(at(n, k))).concat(at(n, "label-cols") ? ["--lc:" + at(n, "label-cols")] : []).join(";") || null
+            id: nodeId(n) || null, class: cls("col", xn(at(n, "style")) || null), style: ["lg", "md", "sm", "xs"].filter((k) => xn(at(n, k)) && xn(at(n, k)) !== "null").map((k) => "--" + k + ":" + xn(at(n, k))).concat(at(n, "label-cols") ? ["--lc:" + at(n, "label-cols")] : []).join(";") || null
         }) + ">");
 
         const fieldGroup = (n) => {
@@ -1901,11 +1901,13 @@
         };
 
         // A status-chip (Big-Reviews1 5.1) as a span.status-chip with its color in data-color (moqui-html.css, the stage chips' look
-        // without a state) and the status id in data-status; c is what S.statusChipFn gave.
+        // without a state), or data-look="filled" and no color, and the status id in data-status; c is what S.statusChipFn gave.
         const statusChip = (n, c) => {
+            const filled = at(n, "look") === "filled";
             const tooltip = at(n, "tooltip") ? x(at(n, "tooltip")) : "";
             w("<span" + A({
-                id: nodeId(n) || null, class: cls("status-chip", xn(at(n, "style")) || null), "data-color": c.color,
+                id: nodeId(n) || null, class: cls("status-chip", xn(at(n, "style")) || null), "data-look": filled ? "filled" : null,
+                "data-color": filled ? null : c.color,
                 "data-status": c.statusId || null, title: tooltip && tooltip !== "null" ? tooltip : null
             }) + ">" + e(c.text) + "</span>\n");
         };
@@ -2428,7 +2430,7 @@
     // A container-row writes its children in order: each row-col its column, and a section or section-iterate the row-col
     // elements of its widgets (a column per entry), as ScreenQvt.js.
     const containerRowMacro = stmt((node, children) => js`
-        $h.rowOpen("row", ${lit(attr(node, "style"))});
+        $h.rowOpen("row", ${lit(attr(node, "style"))}${attr(node, "id") ? ", " + bareLit(node) : ""});
         ${children}
         sri.write("</div>\\n");
     `);
