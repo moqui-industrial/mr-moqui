@@ -41,6 +41,8 @@ along with this software (see the LICENSE.md file). If not, see
     (org.moqui.chat.ChatPushServices), not send#WebPush. A device acknowledges a push it showed (ack#Push,
     /qapps/ackClientPush), and System, Push Health shows each device's counts (find#PushHealth). -->
 <services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-service-definition.xsd">
+    <!-- With two suites of apps on the server (docs/ui/Qvt-Client.md, "Suites") a page of one neither lists, counts nor marks the
+        notifications of topics that only apps of the other's shell register (ShellServices.get#OtherSuiteTopics). -->
     <service verb="get" noun="UserNotifications">
         <description>The current user's notifications, newest first, with their topic, inbox, reason, record, actor and app,
             and the counts the screens show beside them. Filters: inboxEnumId (NinNotifications by default; 'all' for both),
@@ -80,6 +82,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <parameter name="refuseReasonRequired" type="Boolean"/>
                 <parameter name="approveRecentAuth" type="Boolean"><description>Whether approving it asks for a recent
                     sign-in</description></parameter>
+                <parameter name="approveAtLink" type="Boolean"><description>Whether it is approved only on the page its
+                    linkText opens: a list has that link in place of Approve</description></parameter>
             </parameter></parameter>
             <parameter name="notificationListCount" type="Integer"/>
             <parameter name="notificationListPageIndex" type="Integer"/>
@@ -120,7 +124,15 @@ along with this software (see the LICENSE.md file). If not, see
                 return updateTopics.length ? cf.makeCondition([cf.makeCondition('topic', 'not-in', updateTopics),
                         cf.makeCondition('topic', 'equals', null)], 'or') : null
             }
-            const mine = () => ec.entity.find('moqui.security.user.NotificationMessageByUser').condition('userId', userId).disableAuthz()
+            // what the user finds in the shell of another suite, unless asked for by its topic
+            const elsewhere = topic || topicList?.length ? [] :
+                Array.from(ec.service.sync().name('org.moqui.ui.ShellServices.get#OtherSuiteTopics').call().topicList)
+            const here = elsewhere.length ? cf.makeCondition([cf.makeCondition('topic', 'not-in', elsewhere),
+                    cf.makeCondition('topic', 'equals', null)], 'or') : null
+            const mine = () => {
+                const find = ec.entity.find('moqui.security.user.NotificationMessageByUser').condition('userId', userId).disableAuthz()
+                return here ? find.condition(here) : find
+            }
             const unread = () => mine().condition('viewedDate', null)
 
             unreadCounts.NinNotifications = unread().condition(inboxCondition('NinNotifications')).count()
@@ -188,7 +200,7 @@ along with this software (see the LICENSE.md file). If not, see
                     message: message && typeof message === 'object' && !Array.isArray(message) ? message : null,
                     canApprove: !!topicRow?.approveServiceName, canRefuse: !!topicRow?.refuseServiceName,
                     refuseReasonRequired: topicRow?.refuseReasonRequired === 'Y',
-                    approveRecentAuth: topicRow?.approveRecentAuth === 'Y'})
+                    approveRecentAuth: topicRow?.approveRecentAuth === 'Y', approveAtLink: topicRow?.approveAtLink === 'Y'})
             }
             ec.resource.script('component://framework/service/org/moqui/chat/ChatExpiry.js').execute('agentNotices', {noticeList: notificationList})
         ]]></script></actions>
@@ -215,6 +227,7 @@ along with this software (see the LICENSE.md file). If not, see
             if (ids.length) {
                 find = find.condition('notificationMessageId', 'in', ids)
             } else {
+                const elsewhere = Array.from(ec.service.sync().name('org.moqui.ui.ShellServices.get#OtherSuiteTopics').call().topicList)
                 const topics = Array.from(ec.entity.find('moqui.security.user.NotificationTopic').useCache(true).disableAuthz().list())
                 const updateTopics = topics.filter((row) => !row.approveServiceName && row.inboxEnumId === 'NinUpdates').map((row) => row.topic)
                 // an approval waiting is decided, not read: all of an inbox leaves it
@@ -222,8 +235,9 @@ along with this software (see the LICENSE.md file). If not, see
                 if (inboxEnumId === 'NinUpdates') {
                     if (!updateTopics.length) return
                     find = find.condition('topic', 'in', updateTopics)
+                    if (elsewhere.length) find = find.condition('topic', 'not-in', elsewhere)
                 } else {
-                    const left = inboxEnumId ? updateTopics.concat(approvalTopics) : approvalTopics
+                    const left = (inboxEnumId ? updateTopics.concat(approvalTopics) : approvalTopics).concat(elsewhere)
                     if (left.length) {
                         const cf = ec.entity.conditionFactory
                         find = find.condition(cf.makeCondition([cf.makeCondition('topic', 'not-in', left),
@@ -254,7 +268,8 @@ along with this software (see the LICENSE.md file). If not, see
             and notificationMessageId; its results are returned. The user must be a recipient (NotificationMessageUser). On
             success the decision is final for the message: every recipient's row is marked viewed, so it leaves the
             approvals waiting of all of them (an approval each of several users decides is a message per user); the
-            service's errors are the caller's messages and nothing is marked.</description>
+            service's errors are the caller's messages and nothing is marked. An approval that is given only beside what it is
+            for (NotificationTopic.approveAtLink) is refused here: its page gives it.</description>
         <in-parameters><parameter name="notificationMessageId" required="true"/></in-parameters>
         <out-parameters><parameter name="results" type="Map"/></out-parameters>
         <actions>
@@ -304,6 +319,10 @@ along with this software (see the LICENSE.md file). If not, see
             }
             if (refuse && topic.refuseReasonRequired === 'Y' && !(reason && String(reason).trim())) {
                 ec.message.addError(ec.l10n.localize('A reason is required to refuse this'))
+                return
+            }
+            if (!refuse && topic.approveAtLink === 'Y') {
+                ec.message.addError(ec.l10n.localize('Open the page to approve it: its change is shown there'))
                 return
             }
             let parsed = {}

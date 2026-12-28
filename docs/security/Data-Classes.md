@@ -8,7 +8,7 @@ protects a value is what the table says.
 | --- | --- |
 | **Secret** | Keys, passwords and tokens: [the secret inventory](Attack-Surface-Data.md#secret-inventory), [the encrypted fields](Attack-Surface-Data.md#encrypted-fields) but for `PartyIdentification.idValue`, password hashes, vault items |
 | **Restricted** | Data that does harm to a person when it is read: government and tax identification numbers, the content of mail, chat, calls, recordings and voicemail, live locations, and a conversation with an agent that its user made [private](../ai/Assist.md#private-conversations) |
-| **Confidential** | Data of people and of the business: accounts with their names and addresses, visits, files in drives, the other conversations with agents, the findings and reports of a [self audit](../ai/Self-Audit.md) (its report of security problems among them), logs and audit rows |
+| **Confidential** | Data of people and of the business: accounts with their names and addresses, visits, who was in a call with whom and when, and that one goes on in a room with how many in it, files in drives, the other conversations with agents, the findings and reports of a [self audit](../ai/Self-Audit.md) (its report of security problems among them), logs and audit rows |
 | **Internal** | How the system is set up: authorization rows, jobs, screens' settings, conf values that are not secrets |
 | **Public** | What a page or a file open to anyone shows |
 
@@ -63,6 +63,9 @@ These have such a name and hold no person's content: `AgentSkill.body`, `EmailTe
 `DbFormFieldEntOpts.text`, `TransferItem.resultText`; `GeoPoint.latitude`, `GeoPoint.longitude`, `OverturePlace.latitude`, `OverturePlace.longitude`,
 `OvertureAddress.latitude`, `OvertureAddress.longitude` (places of a map; whose place a `GeoPoint` is, the application's record says).
 
+Where people stand in a place, who has a voice line there and what is said over it ([Comms, Voices in a place](../tools/Comms.md#voices-in-a-place)) is
+Restricted too and in no field: it is in the server's memory while it lasts, and in no log, span or statistic.
+
 ## Goals
 
 What each class should get, for the framework and the applications built on it. MR Moqui is a volunteer-driven open source
@@ -100,6 +103,7 @@ deployer who has a period to keep to turns it on in System › Operations › Jo
 | | Mail, voicemail | `purge_OldContent_daily` `mailDays` and `voicemailDays`, off; until then whoever has the mailbox deletes |
 | **Confidential** | Conversations with agents, self audits | `llm-facade/retention`, `llm-facade/self-audit@days` |
 | | Telemetry, with addresses and user ids | The `retention-days` settings of `telemetry` |
+| | What users do in pages and apps (`telemetry/client@level`, `off` by default): tasks tried, forms, controls and screens by their names in the app, counts of keys and presses, searches by their scope, with the user and visit; never what was typed or searched | `telemetry@span-retention-days` and `telemetry@log-retention-days` (7) |
 | | Visits | `purge_Visit_daily` `daysToKeep`, off |
 | | Sign-ins, refused uses and files, authorization changes, vault events | `purge_AccessRecords_daily`, off |
 | | Incidents, runs of syncs and loads, looks at conversations, deployments | `purge_EventRecords_daily`, off |

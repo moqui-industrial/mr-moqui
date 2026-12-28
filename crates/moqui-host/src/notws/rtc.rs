@@ -20,6 +20,8 @@
 //! `ack`, `error` (`code`), `connected`, `mediaLost`, `participant`, `track`, `layer`, `quality`, the relayed `mute`,
 //! `hand` and `reaction`, `ended`, the notices `recording` (W5, `rtc/recorder.rs`) and `captions` (W6), which a leg
 //! that joins later gets right after its `joined`, and the captions' lines, `caption` (`rtc/captions.rs`).
+//! A `hand` carries `handOrder`, its place in the order they went up, and comes back to the page that raised it with no
+//! `from`; a leg that joins later gets each other leg's last `mute` and its raised hand (`rtc/driver.rs`, `Said`).
 //!
 //! The direct path (plans/archive/Comms-Messaging.md §8.3 item 15): a `join` with `direct` (no offer) binds the leg for a
 //! one-to-one call whose media goes peer to peer (`bind#Connection` refuses it, `notDirect`, unless the call is on that
@@ -106,6 +108,31 @@ struct Binding {
 /// network's NAT keeps the call's signaling path.
 pub(super) fn in_call(slot_id: u64) -> bool {
     lock(bindings()).get(&slot_id).is_some_and(|list| !list.is_empty())
+}
+
+/// [`in_call`] of any socket the user has on this server.
+pub(super) fn user_in_call(user_id: &str) -> bool {
+    let slots = super::slots_of(user_id);
+    let bindings = lock(bindings());
+    let mut lists = slots.iter().filter_map(|id| bindings.get(id));
+    lists.any(|list| !list.is_empty())
+}
+
+/// Let the socket be in a call.
+#[cfg(test)]
+pub(super) fn put_in_call_for_test(slot_id: u64) {
+    let binding = Binding {
+        call: "call".into(),
+        leg: "leg".into(),
+        generation: 1,
+        media_node: "node".into(),
+        origin_node: "node".into(),
+        direct: false,
+        member_screen: false,
+        follow_presenter: false,
+        stage_revision: 0,
+    };
+    lock(bindings()).insert(slot_id, vec![binding]);
 }
 
 /// A frame that has the media node negotiate or choose again for its leg.
@@ -1273,6 +1300,7 @@ async fn run_guest(
         tx,
         overflow: tokio::sync::Notify::new(),
         latest: super::room::Latest::default(),
+        voice: super::room::OfSlot::default(),
     });
     super::register(&slot);
     for old in past_guest_sockets(&slot.user_id) {
@@ -1465,6 +1493,7 @@ mod tests {
                     tx: tx.clone(),
                     overflow: tokio::sync::Notify::new(),
                     latest: crate::notws::room::Latest::default(),
+                    voice: crate::notws::room::OfSlot::default(),
                 }));
                 id
             })

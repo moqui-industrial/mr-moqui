@@ -301,8 +301,9 @@ by its owner, or with `DRIVE_OWNER_CHANGE` when the owner leaves; the new owner 
 version and note, shared, favorite, tags, content and file type; a video or audio file's duration and size once a probe
 of its version is kept, never a media job while listing), `get#ResourceInfo`, `find#Resources` (through the `MoquiDriveFile`
 search document when search is available, else a walk), `find#Recent`, `upload#Resource` (one change set, a version note,
-conflicts replace, keepBoth or skip, the quota; with `media@variants-at-upload`, its video and audio probed and given a
-web variant by `make#DriveMediaVariant`, one call a file once the upload commits), `save#Text` (the quota too; with
+conflicts replace, keepBoth or skip, the quota; with `expectedDigest`, one file only over the one it was made of, else a
+`conflict` as `save#Text` answers it; with `media@variants-at-upload`, its video and audio probed and given a
+web variant by `make#DriveMediaVariant`, one call a file once the upload commits), `convert#ImageFile` (a picture as a PNG beside it), `save#Text` (the quota too; with
 `expectedDigest`, only over the file it was made of, else a `conflict` with the file's present digest and the diff, which
 `get#TextDiff` also gives without a save; a file that has the same text already counts as saved; the
 file is not locked, so of two saves in the same instant both may pass, the first then an earlier version),
@@ -311,7 +312,9 @@ change set; a move across drives is a copy and a trash; at most 100,000 files an
 once, and what is left of the quota, else nothing is copied), `download#Zip`,
 `get#Activity` (versions or commits under the path, shares, trash), `get#Preview` (made once per version under
 `runtime://tmp/preview`: an image thumbnail; a PDF's first page and page count, drawn by the vendored pdf.js in the PDF
-engine's Chromium page, nothing without an engine; a spreadsheet's first rows by sheet; a text excerpt; a video's poster,
+engine's Chromium page, nothing without an engine; a spreadsheet's or a SQLite file's first rows by sheet or table; a text
+excerpt, also of a message or a mailbox's subjects; what an archive holds; what to save an older Office
+format as; a video's poster,
 duration and size and an audio file's duration and waveform peaks, by the media helper, kind none without one),
 `get#PlaybackVariant` (the state of the `web-video` or `web-audio` variant of a file a browser cannot play, made once
 per version on a service worker when `start` asks, never in the request; the original stays the download; [Media-Helper](../interfaces/Media-Helper.md#the-servers-side)), `extract#DriveFileText`
@@ -427,6 +430,27 @@ extension, the directories of the parent path, then the file named as the page. 
 space's tree for a file of that name: a new top-level page `Travel` would be written over `Policies/Travel`. A path with a
 `.` or `..` segment is no page.
 
+### A document made a page
+
+`import#WikiPage` makes a page of a DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown or text file (`WikiImport.js`; what is kept
+of each is `convert#Document`'s, [JS-Framework-Services](../dev/JS-Framework-Services.md#a-file-as-a-page)). The file is an
+upload, or one the user has here, by its `fileSource`.
+
+- **The order.** The right to add pages and the parent page are asked first, then the file is found, scanned and converted, and
+  its pictures scanned, with no transaction in place. Each page and its files are then written in one transaction
+  (`keep#ImportedPage`): all of it, or nothing.
+- **Never over a page.** The page is named for the name given, else the document's title, else the file's name
+  (`WikiPageName.js` `cleanName`), and takes a number, `Plan (2)`, when a page, a file or a folder there has that name
+  (`freePageName`). The space's row is held from that look until the page is there, so two imports at once get two pages.
+- **The text** starts with the title as its first heading. It is cleaned of raw HTML also in a space with `allowAnyHtml`, as its
+  writer is not one of the space's.
+- **Its files** (`save#PageFiles`, one commit on a git space) are its pictures, and the original unless `keepOriginal` is false. The
+  original is kept by default but for Markdown and text, whose words are all in the page.
+- **A book.** With `split` an EPUB becomes a page with the list of its chapters and a page under it for each, at most 200, in the
+  order of the book (`sequenceNum`). Each is made in a transaction of its own: one that fails is logged and named in
+  `failedPaths`, and the others stay. A picture is a file of each chapter that shows it, at most 64 MiB in all.
+- **Notes.** With no space named the page goes to the user's own notes, where a document is always one page.
+
 ### Folder spaces
 
 A space whose `rootPageLocation` is a directory (a location whose last segment has no extension and that is no file,
@@ -466,9 +490,9 @@ The page's HTML is kept by location without a base, so it is converted again for
 | `delete#WikiPage(wikiPageId, or wikiSpaceId and pagePath, deleteAttachments)` | The page's file and directory and its rows: aliases, categories, history, users, its links (other pages' links to it stay, to a page not there), reviews, and a child record's parent; a record without a file goes too. Not a root page, a page with child pages or Wiki Blog references, or one with attachments without `deleteAttachments`. Another component's joins go through its SECA (Mantle's comment, task and request joins and followers) |
 | `set#PublishedVersion(wikiPageId, publishedVersionName)` | The version `get#PublishedWikiPageText` reads, one of the page's versions (a unique commit prefix is kept in full); empty unpublishes. An approved review publishes its own version |
 | `get#WikiPageAttachment`, `upload#WikiPageAttachment`, `delete#WikiPageAttachment` (wikiPageId, or wikiSpaceId and pagePath; filename) | A file of the page's `_attachments` folder; a file name, never a path |
-| `get#WikiPageHistory`, `get#WikiPageVersionDiff(fromVersionName, toVersionName)`, `restore#WikiPageVersion(versionName, versionNote)` | The History tab: versions with their notes and who wrote them, the server's line diff, and a restore as a new version |
+| `get#WikiPageHistory`, `get#WikiPageVersionDiff(fromVersionName, toVersionName, or wikiPageReviewId)`, `restore#WikiPageVersion(versionName, versionNote)` | The History tab: versions with their notes and who wrote them, the server's line diff (of a review: its version against the published one, with the `comparedVersionName` to approve it), and a restore as a new version |
 | `get#WikiPageBacklinks`, `get#WikiPageLinks` | `WikiPageLink` rows, indexed from each save's text (markdown links, reference definitions, `[[path]]`, `wiki:SPACE/path`; relative paths from the page's parent; not in code); a page made at a path takes the links written to it, a moved page keeps its backlinks through its alias, a deleted one leaves links to a page not there. A text that cannot be read for links is logged and the save stands |
-| `request#WikiPageReview(versionName, reviewerUserIdList, dueDate, note, link)`, `decide#WikiPageReview(decision approve or changes, decisionNote, publish, link)`, `cancel#WikiPageReview`, `find#WikiPageReviews(filter toDo, requested or all, wikiSpaceId, statusId)` | `WikiPageReview` rows (`WprRequested`, then `WprApproved`, which publishes the version, `WprChangesRequested` or `WprCancelled`); the reviewer is told on topic `WikiPageReview`, an approval the tray decides (`approve#WikiPageReview`, `refuse#WikiPageReview` with the reason), the requester on `WikiPageReviewDecision`, whose notification opens the request's link unless the decision gives another |
+| `request#WikiPageReview(versionName, reviewerUserIdList, dueDate, note, link)`, `decide#WikiPageReview(decision approve or changes, decisionNote, comparedVersionName, publish, link)`, `cancel#WikiPageReview`, `find#WikiPageReviews(filter toDo, requested or all, wikiSpaceId, statusId)` | `WikiPageReview` rows (`WprRequested`, then `WprApproved`, which publishes the version, `WprChangesRequested` or `WprCancelled`); the reviewer is told on topic `WikiPageReview`, which is approved only beside its change ([Entity-Watch](../logic/Entity-Watch.md#a-review-of-a-page)) and refused in the tray too (`refuse#WikiPageReview` with the reason), the requester on `WikiPageReviewDecision`, whose notification opens the request's link unless the decision gives another |
 | `search#WikiPages(text, wikiSpaceId)` | Through any search document on `WikiPage` (its content, title and last change from `get#WikiPageManualDocumentData`, which takes a page whose file was deleted before it was indexed out of the index) when search is available, else the page paths; never a page the user may not view |
 | `get#WikiSpacePages(includeDetail)` | The tree, without the restricted pages a user may not view; with the detail each page's title, snippet, last change, categories and pinned (the category `Pinned`), for a notes list |
 

@@ -81,6 +81,7 @@ mod conf_cmd;
 // `moqui models`: the built-in engine's catalog, store and hardware report (plans/archive/Machine-Learning.md §2.3)
 mod detach;
 mod devtools_cmd;
+mod dump_seal;
 #[cfg(feature = "tui")]
 #[doc(hidden)]
 pub mod devtools_remote;
@@ -866,6 +867,17 @@ pub fn load_save(
     db::embedded::load_save(&runtime_framework_dirs().0, dir.as_ref(), dump.as_ref())
 }
 
+/// The runtime directory of `save-db` or `load-save`, with its seal opened where it can be ([`dump_seal::open`]).
+fn runtime_with_open_seal() -> std::path::PathBuf {
+    let (runtime, framework) = runtime_framework_dirs();
+    if moqui_core::seal::file::path_in(&runtime).exists() {
+        // before the seal is read or an operator is asked (plans/archive/Sealed-Secrets.md §3.5)
+        moqui_core::seal::memory::harden_process();
+    }
+    dump_seal::open(&runtime, &framework, moqui_core::seal::terminal::gate());
+    runtime
+}
+
 /// The option of `save-db` (`--recipient <age1...>`) or `load-save` (`--identity <file>`, `-` for stdin) after its two
 /// paths: the recipient's text, or the identity file's (plans/archive/Security-Review.md SEC-CLI-114).
 fn backup_key_option(command: &str, rest: &[String]) -> Result<Option<String>, moqui_lib::error::Error> {
@@ -1092,7 +1104,7 @@ where
         [command, dir, file, rest @ ..] if command == "save-db" => {
             let recipient = backup_key_option(command, rest)?;
             db::embedded::save_db_to(
-                &runtime_framework_dirs().0,
+                &runtime_with_open_seal(),
                 dir.as_ref(),
                 file.as_ref(),
                 recipient.as_deref(),
@@ -1102,7 +1114,7 @@ where
         [command, dir, file, rest @ ..] if command == "load-save" => {
             let identity = backup_key_option(command, rest)?;
             db::embedded::load_save_with(
-                &runtime_framework_dirs().0,
+                &runtime_with_open_seal(),
                 dir.as_ref(),
                 file.as_ref(),
                 identity.as_deref(),
@@ -1229,6 +1241,10 @@ where
             devtools_cmd::dispatch_autodoc(rest)?;
             Ok(None)
         }
+        [command, rest @ ..] if command == "surface" => {
+            devtools_cmd::dispatch_surface(rest)?;
+            Ok(None)
+        }
         [command, rest @ ..] if command == "term" => {
             #[cfg(all(feature = "devtools", feature = "tui"))]
             {
@@ -1330,6 +1346,21 @@ where
                 let _ = rest;
                 Err(moqui_lib::error::Error::new(
                     "moqui test-load: this build has no load runner (the test-client feature, which every package has)",
+                ))
+            }
+        }
+        [command, rest @ ..] if command == "journey" => {
+            #[cfg(feature = "test-client")]
+            {
+                moqui_core::seal::set_test_run();
+                test_client::dispatch_journey(rest)?;
+                Ok(None)
+            }
+            #[cfg(not(feature = "test-client"))]
+            {
+                let _ = rest;
+                Err(moqui_lib::error::Error::new(
+                    "moqui journey: this build has no journey runner (the test-client feature, which every package has)",
                 ))
             }
         }

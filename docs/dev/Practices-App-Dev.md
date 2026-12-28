@@ -558,6 +558,12 @@ References: [JS-Screen-Scripts](JS-Screen-Scripts.md) (actions, transitions and 
   that is in the context, so a copied block of parameters carries stale values to other screens (Accounting's
   delete of a draft went back to a list filtered by the deleted id). A response then needs no `parameter` list beyond
   what the target lacks.
+- **What an app's page is opened for is a parameter of its root**, not a preference or a session attribute: one organization or
+  household of several, which two tabs may have open at once. Declare it on the app root, settle and check it in the root's
+  always-actions, and say `required-on-write` when a write must name it; forms, links, requests and Clear carry it
+  ([Qvt-Client, Page parameters](../ui/Qvt-Client.md#page-parameters)). A `.qvue` screen sends requests with `moqui.request`, or its own
+  `fetch` with `moqui.tabHeaders()`, and takes `moqui.withPageParameters(url)` for a download or an image. The check that the user may have
+  the value is the root's and the services', as for any parameter: the header is only a request's word.
 - **A form's `map` falls back to the context.** A field missing or empty in the map takes the context's value, so an
   empty map does not keep a form blank, and an Edit form that `extends` an Add form in a list row reads the row's
   values. Do not keep a page variable named like a field of a form on the page unless the form should show it.
@@ -673,7 +679,8 @@ with the findings behind these rules, is [plans/archive/Admin-Screens-Down.md](.
   below it (transition, service, entity), so a transition the app must not offer is kept off its route, not refused
   on it.
 - **Mount context is data, never authority.** The app's root sets the map (`adminMount`; `reportLinks` and
-  `reportPolicy`) in its `always-actions`, so that transitions read it too, and the framework's own roots set it to
+  `reportPolicy`; `mountPolicy`, the [parts and words](../ui/Qvt-Client.md#parts-and-words-of-a-mounted-screen) of screens of
+  basic-comms and of other apps) in its `always-actions`, so that transitions read it too, and the framework's own roots set it to
   null, so a request parameter never supplies one. It says where links go and which values of the app's policy apply.
   What a value allows is enforced by the transition, which reads the map and never a parameter, or by the service it
   calls; a list of what is offered gives no right. A service's context is its own: a module function an app calls
@@ -940,7 +947,8 @@ work session, for all of its commits.
   and do not keep it in the suite. A failed browser feature still writes its own `failed-*.png` for debugging.
   A phone-width (390 px) check is an acceptance test; a theme is checked only where a feature depends on it.
 - Open the browser pages in `setupSpec`, one per user and width. Module variables are not shared between cases.
-- **Walks.** The regression suite has one golden-path client walk per app (`test/client/`), kept current. Every other
+- **Walks.** An app's golden-path walk is a journey (`test/journeys/`, [Build-Test](../Build-Test.md#journeys)); until one is
+  approved, the regression suite keeps one client walk per app (`test/client/`), kept current. Every other
   walk is an acceptance test (`test/acceptance/client/`): a plan's "usable when" scenario, server side through the screens'
   transitions or in a browser, a phone-width check, an access or isolation walk. A walk has a user with only the
   needed grants, every click a user makes, and an assertion of the result.

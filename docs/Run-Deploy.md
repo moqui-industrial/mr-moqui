@@ -1013,6 +1013,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `ml@enabled`, `ml@device`, `ml@isolation` | `true`, `auto`, `in-process` | The built-in engine ([Built-in models](ai/Built-In-Models.md#the-engine-and-its-settings)), read at boot: `false` answers `notBuiltIn` for every local model; the device is `cpu`, `metal`, `cuda`, `vulkan` or `auto` (the best GPU the helper has, else the CPU); `worker` isolation is later |
 | `ml@models-location`, `ml@model-roots` | `models`, empty | The model store (relative to the runtime: `runtime/models/<id>/`, as `hf download --local-dir` lays it out) and a comma list of other directories a model may be added from by hand. Writable by the server's account alone, as `runtime/db` is, and on no volume another machine or user writes: the weights decide the models' answers, and its `.kernels` holds candle's Vulkan pipelines, which the GPU runs, and the probe record that decides whether an integrated GPU is used ([Built-in models, The store](ai/Built-In-Models.md#the-store)); several servers do not share one |
 | `ml@download` | `ask` | How catalog models arrive: `ask` (an administrator runs `moqui models fetch <id>`), `auto` (fetched in the background at first use; calls answer `notDownloaded` until done) or `never` (air-gapped: copy the files in) |
+| `ml@download-endpoint` | `https://huggingface.co` | Where the catalog's Hugging Face files are asked for: another https address is a mirror with the same paths ([Built-in models, A mirror](ai/Built-In-Models.md#a-mirror)); one that does not read makes `ml@download` `never`. On a production server with `resource-facade@outbound-hosts`, put it on that list with each host it redirects to |
 | `ml@threads`, `ml@max-concurrent`, `ml@max-memory-mb`, `ml@idle-unload-minutes`, `ml@parked-mb` | `0`, `4`, `0`, `120`, `8192` | Compute threads (0: candle's own count, `RAYON_NUM_THREADS` else the physical or performance cores, when that leaves at least two logical cores free, else half the logical cores; a number set here works best at candle's count or a divisor of it; candle's element-wise operations run on threads of its own, sized by `CANDLE_NUM_THREADS` else `RAYON_NUM_THREADS` else the physical cores, so to leave cores free set both in the server's environment), session threads, what loaded models may hold in all (0: no cap beyond the free memory, against which every load is checked), how long a model with no caller stays loaded, and the RAM in MiB a Qwen4 model may park conversations in when neither its catalog entry nor its Set up page sets one ([Built-in models](ai/Built-In-Models.md#the-engine-and-its-settings)) |
 | `ml@call-timeout-seconds` | `120` | How long a call to a built-in model may take when it brings no deadline of its own, its prompt included (at least 10). A prompt that fills a 128k context can need several minutes ([Long prompts](ai/Built-In-Models.md#long-prompts)); a standalone or managed helper has the same setting in its own file |
 | `media@enabled`, `media@helper-command` | `true`, `moqui-gpl-helper` | Media processing ([Media-Helper](interfaces/Media-Helper.md#the-servers-side)): video and audio probed, thumbnailed and transcoded by `moqui-gpl-helper media`, a separate GPL-3.0 program that links FFmpeg ([optional services](#optional-services)). Read at each job. The program is found as `chat/mesh@helper-command`'s is: beside the server's own executable, else on the `PATH`; any other value is used as it is (a program alone). With `enabled` on and no helper answering, the readiness check `media.helper` names it under Needs attention; without the `media` build feature (Lite), without a helper, or with `enabled` false, `org.moqui.media.MediaServices` answers `notAvailable` |
@@ -1097,8 +1098,8 @@ reported has no level.
 | `moqui [options]` | Start the server in the foreground |
 | `moqui serve [options]` | Start it in the background. It returns once the server is listening and prints the address and process id; logs go only to the files. Stop it with SIGTERM |
 | `moqui load [name=value ...]` | Load data files into the configured database, then exit |
-| `moqui save-db <cluster-dir> <dump-file>` | `pg_dump` of an embedded cluster, usually `runtime/db/embedded`. A server may start or stop while it runs: the last of them to end stops the postmaster, and the server has the settings it was started with (a command's: 200 connections, no `pg_stat_statements`) until it starts again with no other process using it, and warns where they are not its own |
-| `moqui load-save <cluster-dir> <dump-file>` | `pg_restore` into an embedded cluster; stop the server first |
+| `moqui save-db <cluster-dir> <dump-file>` | `pg_dump` of an embedded cluster, usually `runtime/db/embedded`. A server may start or stop while it runs: the last of them to end stops the postmaster, and the server has the settings it was started with (a command's: 200 connections, no `pg_stat_statements`) until it starts again with no other process using it, and warns where they are not its own. At a terminal it asks for the passphrase or recovery shares of a seal that does not open by itself ([Sealed start](#sealed-start)) |
+| `moqui load-save <cluster-dir> <dump-file>` | `pg_restore` into an embedded cluster; stop the server first. It asks for the seal as `save-db` does |
 | `moqui tui [--path P] [--user U]` | The apps in this terminal, on this runtime; `--server URL` reaches a running server instead ([TUI](ui/TUI.md)) |
 | `moqui test`, `moqui test-client` | Component specs ([Testing](Build-Test.md#component-specs), [JS-Test-Client](dev/JS-Test-Client.md)) |
 | `moqui test-load` | A component's load script against a running server ([Load-Runner](tools/Load-Runner.md)) |
@@ -1222,6 +1223,7 @@ These are attributes of `user-facade` in the runtime conf, or of the environment
 | `password@screen` | `true` | Refuses a new password that is common or breached, or has a name of the account, the server's domain or the organization in it |
 | `password@refuse-words` | empty | More words a new password may not contain, comma separated |
 | `password@refuse-words-service` | empty | A service that answers the organization's names as the list `words`; mr-mantle sets its own |
+| `password@sign-in-codes` | `false` | Whether somebody who helps a user with no mailbox can have a [sign-in code](security/Sign-In-Pathways.md#a-sign-in-code-from-somebody-who-helps) made for them; an application with households sets it |
 | `login@sent-code-minutes` | 10 | How long a code sent by email or text message is good for; 10 is the most |
 | `login@sent-codes-per-hour` | 10 | How many codes one account may have sent in an hour, to all its addresses and phones, besides one each half minute for each |
 | `login@authenticator-drift-steps` | 1 | 1 also takes an authenticator app's code of the 30 seconds before and after, so a phone's clock may be a little off; 0 takes the present code only |
@@ -1248,7 +1250,7 @@ the address people use; Admin's Readiness says when they cannot be sent. The att
 
 | Setting | Default | What it does |
 |---|---|---|
-| `enabled` | `true` | `false` tells nothing of these; the notice of a sign-in from a new device stays |
+| `enabled` | `true` | `false` tells nothing of these; the notices of a sign-in from a new device and of a used sign-in code stay |
 | `attempt-hours` | 24 | The hours in which one mail of a kind of attempt goes to an account; more are counted and told together after them |
 | `failures-before` | 3 | How many failed attempts before a sign-in are told of |
 | `change-minutes` | 15 | The minutes in which one mail of a kind of change goes to an account |
@@ -1537,6 +1539,25 @@ cluster when the entity database is not Postgres. OpenSearch is optional:
   there, and there is no pid file. `moqui_conf__search_facade__cluster__run=false` (or `--no-run-es`) turns that off;
 - `./moq opensearch-start` and `opensearch-stop` run it as a daemon with a pid file.
 
+### Object stores
+
+An application's services can keep files in a directory of the server or an S3 bucket by a named profile
+(`org.moqui.storage.ObjectStoreServices`). None ships; add one in the instance's conf, with the keys from the environment or
+a sealed setting:
+
+```xml
+<resource-facade>
+    <object-store name="media" url="s3://example-media?region=eu-central-1" prefix="moqui/"/>
+    <object-store name="scans" url="file:///srv/moqui/scans"/>
+</resource-facade>
+```
+
+- An S3-compatible server is `endpoint`, on a private address only with `allow-private-network="true"`.
+- A bucket needs a lifecycle rule that aborts incomplete multipart uploads after some days: an upload nobody completes or
+  aborts is stored, and paid for, until then. A `file:` store removes such uploads after 7 days.
+- A cluster's `file:` store is a directory that all its members share.
+- Neither is in the backups below: back the directory or the bucket up by its own means.
+
 ### Snapshots
 
 `./moq save-db [name]` writes the embedded database to `runtime/save/<name>/moqui.dump`, and the content database beside
@@ -1603,7 +1624,9 @@ screen does not edit this seed job's schedule.
 
   A `.tar.gz` holds the backup directory's contents at the top. Changing `mirrorEncrypt` sends every archive again in
   the new form and leaves the old-form objects alone.
-- **Restore**: restore a dump with `moqui load-save` while the server is stopped. What it makes is `moqui_app`'s,
+- **Restore**: restore a dump with `moqui load-save` while the server is stopped. On a runtime whose seal does not open by
+  itself run it at a terminal, where it asks for the passphrase or the recovery shares ([Sealed start](#sealed-start)), as
+  `moqui save-db` does; a scheduled one needs an automatic method. What it makes is `moqui_app`'s,
   whoever owned it in the dump. A dump has no grants and no `pg_stat_statements`: the cluster gives its read-only role
   what a restore makes, and the next start makes the extension. On another Postgres `pg_restore --no-owner` takes the
   dump as [the role that owns the database](#the-databases-role). `load-save` also restores the content dump
@@ -2006,7 +2029,9 @@ Work on the files opens that runtime: the seal's method, and the command or the 
 of stopping: `moqui load` and the other commands that boot a runtime ask for the passphrase or the recovery shares,
 offer to make the production seal of a runtime with the `dev` seal (or, for a server, with none) and show its recovery
 shares once; a server waiting sealed asks on its terminal while its socket still takes an operator's `unseal`. A
-service, a detached `moqui serve` and a run with no terminal ask nothing.
+passphrase seal that its recovery shares opened gets a new passphrase from the server only, which offers it there: a
+command opens the seal for itself, perhaps beside the server that holds it, and leaves its file as it is (`moqui operator
+rekey --method passphrase --recovery` sets one). A service, a detached `moqui serve` and a run with no terminal ask nothing.
 
 **Why it stopped.** A boot that stops at the seal, or a server that waits there, logs the reason with every file it
 read by its full path (`seal.json` and what it holds, never a key; the operator's seal marker; the lock; each conf file
@@ -2198,7 +2223,11 @@ ever went to them ([Managed instances](#managed-instances)).
 `moqui load` and other commands that boot a runtime open its seal with no operator: an automatic method, or on a
 production runtime with no seal yet a root key in memory only, never a seal of their own; a `passphrase` or `shamir`
 seal they open only at a terminal, which asks for its passphrase or recovery shares (with no terminal, they stop and
-say why). `moqui operator init` with no server running makes the seal on the files. A server on a host with no Unix
+say why). `moqui save-db` and `load-save`, which read the embedded cluster's passwords from the seal, ask there too, before
+they write or restore anything; where the seal stays closed they go on with a `pgpass` file in the cluster's directory, or stop
+where it has none. Standard input is the terminal then, so give a sealed dump's identity as a file, not piped to
+`--identity -`. An answer that opens a seal which `moqui operator seal` had closed takes its mark away, as `unseal` does: the
+next start opens by itself where it can, so seal it again when it is to stay sealed. `moqui operator init` with no server running makes the seal on the files. A server on a host with no Unix
 socket (Windows) does not start in production without its `seal.json`.
 
 **Recovery shares** (3 of 5 by default, `seal@threshold` of `seal@shares`) are made at init for every method but
@@ -2227,7 +2256,9 @@ root key with new keys under it as `rotate-root` makes them, the bootstrap secre
 shares made and printed once; a bundle from before opens the database no longer, so export the new one at once. It needs no server: with none running it works on the files. The keyring's own keys and
 the stored secrets predate it, as whoever read the dev seal's file could have opened them: once the server serves,
 `moqui operator rotate all --emergency` makes new keys (every session ends). `moqui
-load` and the other commands refuse such a runtime until then, unless run at a terminal, where they offer to make it.
+load` and the other commands that boot a runtime refuse such a runtime until then, unless run at a terminal, where they offer to make it.
+`save-db` and `load-save` never make it: a standby takes the first machine's seal from its recovery bundle, which goes on
+a runtime with no seal only.
 An archive of a development runtime (`./moq archive`) carries its `dev` seal only with its embedded database; on a
 production host its first `moqui load` or `moqui` at a terminal then asks for the production seal's passphrase. On a cluster, rekey one member off the dev seal,
 then restore the others from its recovery bundle. The desktop app does this itself when its Developer tools go off, and
@@ -2268,7 +2299,7 @@ starts it again, sealed by that file. A signal while sealed, or after the unseal
 the process. The unit takes the socket from `moqui-operator.socket` and sets `LimitCORE=0`; the server also turns core
 dumps off itself, and on Linux makes itself not dumpable (`PR_SET_DUMPABLE=0`, so another process of its user cannot
 read its memory; a server in the environment variable `MOQUI_AGENT_RUN`, which Dev AIDE gives an agent's command in a container, leaves that out with a warning, but for a `production` one, which takes it for an error) and locks the root key's page out of swap (`mlock`; a `LimitMEMLOCK` too low for it is logged). So does each
-other `moqui` command that opens a seal (`moqui load`, `save-db`, and `moqui operator`, which reads passphrases and
+other `moqui` command that opens a seal (`moqui load`, `save-db`, `load-save`, and `moqui operator`, which reads passphrases and
 shares), before it reads the seal or asks. The
 server logs an error when it runs as root, since every child of it would be root too.
 
@@ -2591,6 +2622,7 @@ load brings, and what people notice, is in the upgrade notes of the components:
 | Customer service settings without an organization: policies, request types, routes, rules, knowledge sources | The same, and the services use none that names no organization | mr-mantle: [requests and customer service](../runtime/components/addon/mr-mantle/docs/Upgrading.md#the-organization-filters-cover-the-parts-of-a-request-and-customer-services-settings-december-2026) |
 | Public sites | Each needs an owner organization, given after the upgrade by an administrator with no limit. Until then only that administrator and the site's named Owners administer it | mr-mantle: [public sites](../runtime/components/addon/mr-mantle/docs/Upgrading.md#a-public-site-belongs-to-an-organization-december-2026) |
 | Who gives the bundles of payroll, treasury, human resources and cases, and Marble's Work and Setup | From then on only an access administrator does. Look also at who is in Marble's Setup | mr-boss: [bundles](../runtime/components/addon/mr-boss/docs/Upgrading.md#bundles-only-an-access-administrator-gives-december-2026); mr-marble: [Work](../runtime/components/addon/mr-marble/docs/Upgrading.md#marbleerpwork-is-given-by-an-access-administrator-december-2026), [Setup](../runtime/components/addon/mr-marble/docs/Upgrading.md#marbleerpsetup-makes-people-staff-december-2026) |
+| Deals with an expected close, in a database made before December 28, 2026 | The column changes from a time to a day by hand, with the server stopped. Until then deals are missing from the last day of a period, or show a day early | mr-mantle: [the expected close](../runtime/components/addon/mr-mantle/docs/Upgrading.md#the-day-a-deal-is-expected-to-close-december-2026) |
 | The installation's own changes to filter sets, groups, grants and jobs | The loads write the shipped rows again. Note the changes, and make them again afterwards | each component's notes |
 | The installation's own filters, views, reports, screens and services | A filter that lists records by id needs a `writeMap`. A page that reads the parts of a record directly finds less. A service that writes past the caller's filters checks the caller first | step 5 of [the steps](#the-steps); [Practices-App-Dev](dev/Practices-App-Dev.md) |
 | The installation's own programs that post to the pages of an app | A page tells a refusal in words; its code is in the field `reasonCodes` of the JSON answer. REST is as before | mr-mantle: [refusals](../runtime/components/addon/mr-mantle/docs/Upgrading.md#a-page-tells-a-refusal-in-words-december-2026) |
@@ -3312,8 +3344,9 @@ The conf, the `.env` names and the commands are in
   operator unseal --recovery`), unless `moqui operator rekey --method ... --recovery` gave it a method of its own before,
   which needs the shares and no server. Automation that starts it needs an automatic method (`tpm`, `kms`, `transit`).
   Its data is one of: the same external database; a replica that is promoted before it starts; or the last backup
-  restored (`moqui load-save`), mirrored off the first machine ([Backups](#backups)). `load-save` asks nobody to open the
-  seal, so a standby that restores a backup needs an automatic method.
+  restored (`moqui load-save`), mirrored off the first machine ([Backups](#backups)). `load-save` opens the seal by an
+  automatic method, or asks at a terminal for the passphrase or the first machine's recovery shares; automation that restores
+  a backup needs an automatic method.
 - **Taking over.** With none of the pairing's members linked, the edge node admits the standby: it gets every name of
   the pairing, replication starts with full sends, and the queue delivers. The takeover is noted on the pairing
   (System › Edge Clients › Clients, Takeovers) and sent as a notification to the edge node's administrators. To have
@@ -3902,9 +3935,9 @@ What the drill shows besides the data: a restored database reads its encrypted f
 keys of the instance it came from. A test runtime's dev seal is a file, which the drill copies; a production server's
 are in its seal, so keep the recovery bundle (`moqui operator export-seal FILE`, [Sealed start](#sealed-start)) offline
 beside the backups. On a real server, by hand: put the bundle on the second machine's clean runtime (`moqui operator
-init --from FILE`, then `moqui operator unseal --recovery`), with the dumps (and the age identity, for sealed ones),
-stop its server, `moqui load-save runtime/db/embedded <moqui-...dump>` (`--identity <file>` for a sealed one; the
-content dump of the same name beside it is restored too), run
+init --from FILE`), with the dumps (and the age identity, for sealed ones), and with its server stopped, at a terminal,
+`moqui load-save runtime/db/embedded <moqui-...dump>` (it asks for the passphrase or the recovery shares, as the start after
+it does; `--identity <file>` for a sealed dump; the content dump of the same name beside it is restored too), run
 `moqui operator end-links --keys --apps --phones --agents --jobs --reason "restore drill"`, start it, and open the
 repositories, an issue, the forum and a pipeline's log. Search on Postgres, the default, is in the dumps; an OpenSearch index ([Search](#search)) is not, so
 index the data again on the second instance. The options cost nobody anything in a drill, as the second instance is a

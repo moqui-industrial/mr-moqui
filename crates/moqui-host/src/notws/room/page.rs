@@ -31,13 +31,13 @@ use super::{centimetres, valid_place, Limits, Slot, Spot, FAR};
 const SAYS_AT_ONCE: f64 = 5.0;
 
 /// Tokens given back by the second.
-struct Rate {
+pub(super) struct Rate {
     tokens: f64,
     at: Instant,
 }
 
 impl Rate {
-    fn take(rate: &mut Option<Self>, now: Instant, per_second: f64, at_once: f64) -> bool {
+    pub(super) fn take(rate: &mut Option<Self>, now: Instant, per_second: f64, at_once: f64) -> bool {
         let rate = rate.get_or_insert(Self {
             tokens: at_once,
             at: now,
@@ -50,6 +50,12 @@ impl Rate {
         }
         rate.tokens -= 1.0;
         true
+    }
+
+    /// Whether all are back, so that it is as one that was never used.
+    #[cfg(feature = "rtc")]
+    pub(super) fn is_full(&self, now: Instant, per_second: f64, at_once: f64) -> bool {
+        self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * per_second >= at_once
     }
 }
 
@@ -83,15 +89,29 @@ pub(super) enum Word {
         slot: Arc<Slot>,
         join: u64,
         place: Arc<str>,
+        tab: Arc<str>,
         no: Json,
     },
     Say {
         socket: u64,
         message: Json,
     },
-    /// The page left, or its socket closed.
+    /// The page left.
     Leave {
         socket: u64,
+    },
+    Closed {
+        socket: u64,
+    },
+    #[cfg_attr(not(feature = "rtc"), allow(dead_code))]
+    Voice(super::voice::Word),
+    /// The user's own chat status is another, or whether they are in a call.
+    Status {
+        user: Arc<str>,
+    },
+    /// The web sessions of these visits ended.
+    Ended {
+        visits: Vec<u64>,
     },
     /// The service answered `ask`, asked at `asked`.
     Answer {
@@ -115,12 +135,23 @@ impl Inbox {
         !self.coming.swap(true, Ordering::AcqRel)
     }
 
+    /// Leave a word for the next turn, which nobody comes for.
+    #[cfg(feature = "rtc")]
+    pub(super) fn leave(&self, word: Word) {
+        lock(&self.words).push(word);
+    }
+
     /// The words, for who has the lock of the places, so that they are taken in their order.
     pub(super) fn take(&self) -> Vec<Word> {
         // first, so that a word left after this has somebody come for it
         self.coming.store(false, Ordering::Release);
         std::mem::take(&mut *lock(&self.words))
     }
+}
+
+/// The id a page gives its tab: small hexadecimal digits, as others are told the first of them and it is to be no word.
+pub(super) fn valid_tab(tab: &str) -> bool {
+    (8..=32).contains(&tab.len()) && tab.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `[x, z]` in metres; none for anything else.
@@ -188,6 +219,13 @@ pub(super) fn receive(
             slot: Arc::clone(slot),
             join,
             place: Arc::from(place),
+            tab: Arc::from(
+                message
+                    .get("tab")
+                    .and_then(Json::as_str)
+                    .filter(|tab| valid_tab(tab))
+                    .unwrap_or_default(),
+            ),
             no: message.get("no").filter(|no| no.is_u64()).cloned().unwrap_or_default(),
         });
     }

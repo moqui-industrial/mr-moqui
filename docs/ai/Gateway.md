@@ -343,6 +343,20 @@ curl https://erp.example.com/llm/v1/images/edits -H "Authorization: Bearer $KEY"
   | jq -r '.data[0].b64_json' | base64 -d > fox-night.png
 ```
 
+## From a service's script
+
+A script of this server that wants one answer of an alias calls `org.moqui.llm.ModelGatewayServices.call#Model` with `alias`,
+`messages` and the `apiKey` of an account that may use the gateway, outside a transaction. With a `responseSchema` the answer is
+checked and comes parsed. The gateway asked is `llm-facade/gateway@client-url`, to its `/llm/v1` (none by default), or the
+call's `gatewayBaseUrl`; only the conf's may be an internal address on a production server. An error starts with its code: `MODEL_ALIAS_UNBOUND`, `MODEL_UNAVAILABLE`, `MODEL_SCHEMA_MISMATCH`,
+`MODEL_INVALID_REQUEST`, or `MODEL_REFUSED` for a user no model works for ([Guarded accounts](Guarded-Accounts.md)).
+`check#ModelReadiness` says which of the aliases an app needs are not bound.
+
+The call counts for the key's user, not for the person it is for. With an `idempotencyKey` the answer is kept for a day in this
+server's memory and given again to the same user for the same alias, key and request; the key with another request is refused, and
+two calls at the same time may both run. `ec.llm` ([JS-Core-API](../dev/JS-Core-API.md)) needs no key and counts for the current user: use it unless the gateway's
+aliases or another server are what is wanted.
+
 ## Limits and usage
 
 Before a call: the user's quota for the `gateway` scope (`LlmQuota`, else the conf's daily limits) and the client's
@@ -386,9 +400,10 @@ the conf).
 `LlmEmbedder` (`moqui_llm::embed`) implements the search facade's `Embedder` over a configured model's
 `/v1/embeddings` (LM Studio, Ollama, llama.cpp, vLLM, OpenAI) or a model on the built-in engine (the `local` protocol,
 one engine call a batch), at most 64 texts a request, each request an `LlmCall` of
-source `embed`. A call made for a user (a page's semantic find, a search query) is refused for an `EXTERNAL_USER`,
-counts against the user's `api` quota and counts one AT_LLM tarpit hit `embed:<modelId>` (120 a minute); the search
-worker's calls have no user. It keeps the vectors of the batches that succeeded by text, so a batch that failed is sent again without
+source `embed`. A call made for a user (a page's semantic find, a search query) is refused for an `EXTERNAL_USER`
+or a [guarded account](Guarded-Accounts.md), counts against the user's `api` quota and counts one AT_LLM tarpit hit `embed:<modelId>` (120 a minute); the search
+worker's calls have no user. While there is a guarded account every call to a model outside this server is refused, the
+gateway's `/embeddings` with it (403 `model_not_allowed`). It keeps the vectors of the batches that succeeded by text, so a batch that failed is sent again without
 them. When the server does not answer (a timeout, a network or server error), its breaker skips it for 60 seconds:
 calls are refused at once, the skill retrieval ranks by words, and the search worker does not try a failed batch again
 a text at a time. A query (`embed_quick`) waits at most 8 seconds. Its name is fixed when it is made: a call whose
