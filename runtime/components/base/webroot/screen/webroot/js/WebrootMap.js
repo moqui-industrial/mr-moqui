@@ -1029,6 +1029,7 @@
     const mapView = {
         name: "mMapView",
         props: { id: String, config: [Object, String], configUrl: String, height: String, pick: Boolean, libraryError: String },
+        inject: { mInPlace: { default: null } },
         emits: ["pick", "select", "view-change", "edit-change", "live-change"],
         data() {
             return { effective: null, loadError: "", fallback: "", drawn: false, layerStatus: [], readout: "", picked: null, pickText: "", pickError: "",
@@ -1049,17 +1050,24 @@
         },
         watch: {
             // a parent's render makes its bound object again: only a configuration that changed draws the map again, and one
-            // whose live shares alone changed (a parent's read of them again) changes the live layer without drawing it again
+            // whose live shares alone changed (a parent's read of them again) changes the live layer without drawing it again. So
+            // do features alone, as those that a page reads for what the map shows: the view stays where it is
             config(value, before) {
                 if (JSON.stringify(value) === JSON.stringify(before)) return;
-                const others = (config) => {
+                const others = (config, more) => {
                     let given = config;
                     if (typeof given === "string") { try { given = JSON.parse(given); } catch (err) { given = {}; } }
-                    return JSON.stringify(Object.assign({}, given || {}, { locationShares: null }));
+                    const without = Object.assign({ locationShares: null }, more);
+                    // first in both, so that one given for the first time is no other order
+                    return JSON.stringify(Object.assign({}, without, given || {}, without));
                 };
+                const none = { features: null, featuresTruncated: null };
                 if (others(value) === others(before)) this.setLiveShares(this.local.locationShares);
+                else if (this.drawn && others(value, none) === others(before, none)) this.setFeatures();
                 else this.load();
-            }
+            },
+            // the page was drawn in place: its settings (the places of a record, a list's rows) may be others, at the same address too
+            "mInPlace.count"() { if (this.configUrl) this.load(this.configUrl === this.askedUrl); }
         },
         mounted() { this.load(); },
         beforeUnmount() {
@@ -1074,17 +1082,30 @@
             // a package's path in package mode (plans/archive/Maps-Offline.md §2.5), else ""
             packageBase() { return this.shown.packageBase || ""; },
             webfonts() { return this.packageBase() ? map.packageFonts(this.pageOrigin(), this.packageBase()) : map.webfonts(this.pageOrigin()); },
-            load() {
+            // again: what is asked for was drawn before, so the map stays where the user has it, and as it is when nothing changed
+            load(again) {
                 const local = this.local;
                 // an answer for an earlier configuration, come after a later one, is not drawn
                 const seq = this.loadSeq = (this.loadSeq || 0) + 1;
+                this.askedUrl = this.configUrl;
+                // the answer drawn stays till another comes, for features that change meanwhile
+                if (!again) this.answered = null;
                 if (!this.configUrl) { this.start(local); return; }
                 moqui.request(this.configUrl, { params: map.configParameters(local) }).then((result) => {
                     if (seq !== this.loadSeq) return;
                     this.loadError = "";
-                    this.start(map.mergeConfig(map.normalizeConfig(result.json), local));
+                    this.answered = map.normalizeConfig(result.json);
+                    // with what the page gave meanwhile
+                    const config = map.mergeConfig(this.answered, this.local);
+                    const text = JSON.stringify(config);
+                    if (again && text === this.shownText) return;
+                    this.shownText = text;
+                    if (again) this.keepView();
+                    this.start(config);
                 }, (error) => {
                     if (seq !== this.loadSeq) return;
+                    if (again && this.drawn) { console.warn("m-map: the map settings did not load again", error); return; }
+                    this.shownText = "";
                     // the places given are still drawn, on the outline
                     this.loadError = L("The map settings did not load") + ": " + (error && error.status ? "HTTP " + error.status : (error && error.error && error.error.message) || "");
                     this.start(local);
@@ -1498,6 +1519,11 @@
                         .then(() => O.applyBackground(layer, style));
                 }).then(() => { if (!this.packageBase()) this.status(entry.id, entry.label, "ready"); });
             },
+            // the map drawn again stays where the user had it
+            keepView() {
+                const view = this.olMap && this.olMap.getView();
+                this.keptView = view && view.getCenter() ? { center: view.getCenter(), zoom: view.getZoom(), projection: this.projection() } : null;
+            },
             // A registered archive answered 409: it has another revision now (registered again) or its file changed. The
             // configuration is asked again, once in a while, so the map draws the new revision whole; with no config-url,
             // or a second change within a minute, the layer is named as failed.
@@ -1506,9 +1532,7 @@
                 if (this.configUrl && (!this.changedAt || now - this.changedAt > 60000)) {
                     this.changedAt = now;
                     console.info("m-map: the archive of " + entry.id + " changed; loading the map settings again");
-                    // the map drawn again stays where the user had it
-                    const view = this.olMap && this.olMap.getView();
-                    this.keptView = view && view.getCenter() ? { center: view.getCenter(), zoom: view.getZoom(), projection: this.projection() } : null;
+                    this.keepView();
                     this.load();
                 } else this.status(entry.id, entry.label, "failed", L("Its archive changed: reload the page"));
             },
@@ -1639,15 +1663,33 @@
                     feature.set("place", place);
                     source.addFeature(feature);
                 });
-                if (config.features) {
-                    try {
-                        const features = new O.GeoJSON().readFeatures(config.features, { dataProjection: "EPSG:4326", featureProjection: config.projection });
-                        features.forEach((feature) => feature.set("recordFeature", true));
-                        const layer = new O.VectorLayer({ source: new O.VectorSource({ features }), style: (feature) => this.featureStyle(O, feature) });
-                        layer.set("recordFeatures", true);
-                        this.overlayGroup.getLayers().push(layer);
-                    } catch (err) { this.status("features", L("Features"), "failed", err && err.message || String(err)); }
-                }
+                this.drawFeatures(O, config);
+            },
+            drawFeatures(O, config) {
+                const layers = this.overlayGroup.getLayers();
+                const drawn = layers.getArray().find((layer) => layer.get("recordFeatures"));
+                if (!config.features && !drawn) return;
+                try {
+                    const features = config.features ? new O.GeoJSON().readFeatures(config.features, { dataProjection: "EPSG:4326", featureProjection: config.projection }) : [];
+                    features.forEach((feature) => feature.set("recordFeature", true));
+                    if (drawn) {
+                        this.highlighted = null;
+                        drawn.getSource().clear();
+                        drawn.getSource().addFeatures(features);
+                        return;
+                    }
+                    const layer = new O.VectorLayer({ source: new O.VectorSource({ features }), style: (feature) => this.featureStyle(O, feature) });
+                    layer.set("recordFeatures", true);
+                    layers.push(layer);
+                } catch (err) { this.status("features", L("Features"), "failed", err && err.message || String(err)); }
+            },
+            // other features on the map that is there
+            setFeatures() {
+                const config = this.answered ? map.mergeConfig(this.answered, this.local) : this.local;
+                const { features, featuresTruncated } = config;
+                if (this.answered) this.shownText = JSON.stringify(config);
+                this.effective = Object.assign({}, this.effective, { features, featuresTruncated });
+                this.drawFeatures(root.MoquiOl, this.effective);
             },
             fitView(O, config) {
                 const view = this.olMap.getView();

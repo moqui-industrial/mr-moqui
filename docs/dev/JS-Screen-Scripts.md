@@ -414,7 +414,7 @@ a form's or tree's data are covered as the render is. The code may call:
 | Messages and text | `ec.message`, `ec.l10n`, `ec.logger`; `ec.resource.expand`, `expandNoL10n`, `expression` and `condition`, which run more of the same text on the same host, their value copied out as data; `ec.resource.script` of a `component://` location, which runs inside the same region on the same list |
 | Settings | `ec.factory.getConfValue` (a secret one reads as null) |
 | Context | names read and written, `ec.context`, its shared map, `ec.user.context` reads |
-| The user | `ec.user` `userId`, `username`, `hasPermission`, `isInGroup`, `getUserGroupIdSet`, `getPreference`, `getPreferences`, `nowTimestamp`, `timestampMillis`, `locale`, `timeZone`, `getLocale`, `getTimeZone`, `userAccount` |
+| The user | `ec.user` `userId`, `username`, `hasPermission`, `isInGroup`, `isOutsideAccount`, `getUserGroupIdSet`, `getPreference`, `getPreferences`, `nowTimestamp`, `timestampMillis`, `locale`, `timeZone`, `getLocale`, `getTimeZone`, `userAccount` |
 | Helpers | `StringUtilities`, `CollectionUtilities`, the pure `WebUtilities` encoders, `compare`, the decimal and date globals |
 | `sri` | the reads of the render, its field values, options and validations, and the URL builders (`buildUrl`, `makeUrlByType`, `UrlInstance`); no render, write or redirect |
 | Authorization | `ec.artifactExecution.authzLocked()`, `isPermitted`, `isPermittedOwn` |
@@ -607,10 +607,14 @@ naming a screen there overwrites that screen. With no file the report goes to st
 | `<text template="true">` bodies | Must compile as a fancy template |
 | Widget elements | An element no macro names is reported: it would render as a placeholder |
 | Attributes | An attribute the XSD does not define on its element (`<container condition>`, `<display align>`) is listed as a warning: the renderers ignore it, or the XSD has not caught up with one they read. It does not change the exit code, as `moqui check`'s schema warnings do not |
+| Bulk actions | A field the user fills in a form of a list's `row-selection` that has the name of a `parameter` of the screen, where the transition (or the included one) answers `url="."` or has a response with no url, is an error: the answer shows the list for the value typed. The fields of a form it `extends` count too, and a list in a section is checked with each screen that includes the section. Name the field for what it does (`toAssigneePartyId`), or set the name in the transition when it is meant (`from="owner"` hands it on, which is not setting it) |
+| Empty parameters | A `parameter` with `value=""` and no `from` in a `default-response`, `conditional-response`, `error-response`, `link`, `image`, `dynamic-container` or `dynamic-dialog` is an error: it is no value, so the parameter has the context's value of its name. `from="null"` takes it away |
+| `key-fields` | A name in the `key-fields` of a `form-list` that is no field of the list (or of one it `extends`), or that is a field the user fills, is an error: no row is known by it after a save drawn in place. A list with `auto-fields-...` is not checked for a name it lacks |
+| `update-in-place` | On a screen that is `server-static` for qvt it is listed with the attributes above: it has no effect in the browser |
 | Declared actions and panels | An `ext-action` or `ext-panel` the load would leave out (no `name` or `slot`, not exactly one target, a screen by location, a `condition` or `parameter` that is not of its form, an `app-root` that is not a list of names) is an error |
 | `plain-screen-link` | A `link`, `image` or transition response (`default-response`, `conditional-response`, `error-response`) with `url-type="plain"` whose `url` is a screen path: a literal `//Name...` (not a host: its first name has no `.` or `:` and is not `localhost`) or a `${}` expression that reads `sharedLinks`, `appLinks` or `linkBase`. A plain url is written as it is, so the browser takes `//People/Person` for the host `People` (a response redirects there); leave out `url-type` or use `screen`. Listed under its name as a warning, with its count (zero when none), and it does not change the exit code. Only what the XML decides is checked: a url from another variable is not |
 
-A parse failure, an unknown element, a declared action or panel that would be left out, or a template that does not compile is printed and makes the command exit 1.
+A parse failure, an unknown element, a declared action or panel that would be left out, a bulk action's field named as a parameter, a parameter with an empty value, a key field that is none, or a template that does not compile is printed and makes the command exit 1.
 
 The report also has, as information:
 

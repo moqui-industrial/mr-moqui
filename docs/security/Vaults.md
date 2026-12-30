@@ -5,7 +5,8 @@ the design). It covers the crypto every client and the server share, what the se
 keys, key checks, vaults of both locks, items, members, deliveries and events, with the `moqui vault` command;
 operational vaults (V2): the deposit key, leases, machine access and reveal, with System › Vaults and the lease dialog;
 organization recovery split k of n (V4); the browser module and the vault screens' policy; and the vault in the
-desktop and mobile apps (V5). Commons › Vault (V3) is mr-boss's, on these services.
+desktop and mobile apps (V5). Commons › Vault (V3) is mr-boss's, on these services; mr-home shows the same page in a
+household's Commons.
 
 ## What V1 offers
 
@@ -529,10 +530,11 @@ with random-access byte-range decryption for seekable reads (such as HTTP `Range
   streaming mode).
 - **Per-stream key and per-chunk nonce**: HKDF-SHA256 with salt `base_nonce` derives a dedicated 256-bit stream key
   (`moqui-vault/stream/v1/key`) and a 96-bit base IV (`moqui-vault/stream/v1/nonce`). Chunk `i` encrypts under
-  `base_iv XOR (0u32 || i.to_be_bytes())`, so no two chunks of a stream have the same nonce. **A header is for one pass
-  over one plaintext**: each index is sealed once under it. A caller that seals chunk by chunk (`encrypt_chunk_at`,
-  `stream_encrypt_chunk`) resumes an upload by sending the chunks it has already sealed, and seals a changed content
-  whole again under a new header. The functions that seal a whole stream make the header themselves.
+  `base_iv XOR (0u32 || i.to_be_bytes())`, so no two chunks of a stream have the same nonce.
+- **A header is for one pass over one plaintext**, and the crate holds to it, not its caller: an encryptor makes its own
+  header, seals the plaintext once from its start, and is ended by its finish or its first error. No function and no call takes a
+  header or a chunk's number to seal with. An upload is resumed by sending the chunks already sealed; what is sealed
+  again, changed or not, begins a new stream with a new header.
 - **Per-chunk authentication**: every chunk binds the length-prefixed associated data
   `("moqui-vault/stream/v1/chunk", header_bytes, external_aad, chunk_index, is_final)`. Reordering chunks, truncating
   before the final chunk, appending extra chunks after the final chunk, modifying the header or external AAD, flipping
@@ -545,10 +547,21 @@ with random-access byte-range decryption for seekable reads (such as HTTP `Range
 - **Random-access ranges**: every non-final chunk has exact ciphertext stride `chunk_size + 16`.
   `ciphertext_range_for_plaintext_range(header, offset, len)` translates any plaintext range to
   `(first_chunk, last_chunk, byte_offset_start, byte_offset_end)`, and `decrypt_chunk_at` / `decrypt_plaintext_range`
-  decrypt and verify only the touched chunks.
-- **JSON / WASM ops**: `ops::Session` exposes `stream_header_new`, `stream_header_parse`, `stream_range`,
-  `stream_encrypt`, `stream_decrypt`, `stream_encrypt_chunk`, and `stream_decrypt_chunk`, accepting either a direct
-  32-byte hex `key` or an open vault item reference (`vault_id`, `key_version`, `item_id`, `wrapped_item_key`).
+  decrypt and verify only the touched chunks. That says nothing of the rest: whether a file is whole is known from a
+  decryptor's finish alone.
+- **The module's calls** (`ops_stream.rs`): the session holds the encryptor or decryptor from its start to its end.
+  `stream_encrypt_start` answers a random `stream` id and the header; `stream_encrypt_update` takes the next bytes, any number of
+  them, and answers the chunks they fill; `stream_encrypt_finish` takes the last. `stream_decrypt_start` (with the `header`), `_update`
+  and `_finish` open one in its order, from the first chunk: one cut short, out of order or with more after its end is refused, and
+  what the updates gave is the whole file only once the finish went well. The key is an open vault item's (`vault_id`,
+  `key_version`, `item_id`, `wrapped_item_key`), which stays in the module, or a 32-byte hex `key`.
+- **A stream ends** with its finish, any call that names it and fails, `stream_drop`, a lock, or `vault_key_forget` of the vault
+  key version that opened its item. Its keys and what it kept of the plaintext are cleared, and its id names nothing after.
+  A session holds 16 side by side, each with at most one chunk in memory. One more takes the place of the one not used for the
+  longest, so a page that left files half way can go on. A page that closes ends its session, in a browser with its worker and
+  in the apps by the app.
+- **Beside them**, with nothing held: `stream_encrypt` and `stream_decrypt` for a blob in one call, `stream_header_parse`,
+  `stream_range`, and `stream_decrypt_range` for the bytes of a range.
 
 ## The browser module
 
@@ -566,6 +579,10 @@ The browser runs the same crate as a wasm module, `runtime/components/base/webro
   for each call (`personalOpen`, `vaultKeyOpen`, `itemOpen`, `itemOtp`, `leaseApprove`, ...). It locks after 15 minutes
   with no call but a passive one, `itemOtp` (a lock never rejects; a worker that cannot answer is ended), and
   `copy(text)` clears the clipboard after 30 seconds when it still holds that text.
+- `streamEncrypt(args)` and `streamDecrypt(args)` of the client answer a `MoquiVaultStream`, for a
+  [large file](#chunked-streaming-cipher): `header`, `update(bytes)`, `finish(bytes)` and `drop()`, in `Uint8Array`s. It makes its
+  calls one after the other, as the app's bridge may answer calls made at once in any order. Each of them holds off the idle
+  lock, and a lock ends the stream. `streamRange` and `streamDecryptRange` read a part of a file.
 - The calls are JSON, one request and one answer (`crates/moqui-vault/src/ops.rs`); the raw ABI is `src/wasm.rs`, the
   crate's only `unsafe`. The module decides what it trusts itself, never by the page's say-so: a trust anchor or a key
   to wrap to is only one named by a key check its own personal key signed; a vault key opens only through the
@@ -618,8 +635,8 @@ The page is told whether it was served that way (`qvtConfig.vaultDocument`, from
 `moqui.vault.document`), and the shell's client (`WebrootVue.qvt.js`, `setUrl`) loads a vault screen as a new page
 unless it was, keeping a navigation's body parameters for that page and calling its `onComplete` first. Leaving a vault
 screen keeps the page; Commons › Vault locks its keys when the page goes anywhere but the vault screens and Commons ›
-Contacts, whose `VaultContacts` container reads the open vault and starts no worker, as the apps lock when their page
-leaves the vault screens. Both settings are read at each response; an empty `screen-policy` leaves the site's policy.
+Contacts of the same app, whose `VaultContacts` container reads the open vault and starts no worker, as the apps lock
+when their page leaves the vault screens; going between a business's vault page and a household's locks too. Both settings are read at each response; an empty `screen-policy` leaves the site's policy.
 A response that sets its own policy keeps it: only the screen builder's preview of proposed screen text and dev-aide's
 preview overlay do (`frame-ancestors 'self'`, so the dev tools can frame it), and only on a dev instance.
 

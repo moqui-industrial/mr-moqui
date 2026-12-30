@@ -37,6 +37,29 @@ test("DTX applies to Opus in every bundled audio section", () => {
     assert.equal(call.withDtx(audio(0, 111, params + ";usedtx=0")), audio(0, 111, params + ";usedtx=0"));
 });
 
+test("a call's links go to the Comms app of the page's suite, else of none, else to the one of the page's settings", () => {
+    const { config, pageSuite } = moqui;
+    const roots = [["/qapps/Comms", "work"], ["/qapps/HomeComms", "home"], ["/qapps/BasicComms", ""]].map(([path, suite]) => ({ path, suite }));
+    const on = (suite, appRoots) => {
+        moqui.pageSuite = suite;
+        moqui.config = { calls: { appRoot: "/qapps/Comms", appRoots } };
+        return call.appRoot();
+    };
+    try {
+        assert.equal(on("home", roots), "/qapps/HomeComms");
+        assert.equal(call.callUrl("C1"), "/qapps/HomeComms/Calls/Call?callSessionId=C1");
+        assert.deepEqual(call.appPaths().slice(0, 2), ["/apps/HomeComms", "/apps/Comms"]);
+        assert.equal(on("work", roots), "/qapps/Comms");
+        assert.equal(on("other", roots), "/qapps/BasicComms");
+        assert.equal(on("", roots), "/qapps/Comms");
+        assert.equal(on("home", roots.slice(0, 1)), "/qapps/Comms");
+        // a server that names one alone
+        assert.equal(on("home", undefined), "/qapps/Comms");
+    } finally {
+        Object.assign(moqui, { config, pageSuite });
+    }
+});
+
 test("the other person's video coming or going in a call of two is a prompt, not a new call; not on first sight, not their hold, not in a group", async () => {
     const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
     const timing = call.timing;
@@ -1300,6 +1323,35 @@ test("captions that stopped for somebody's account without AI say so once; turne
         call.request = prior.request;
         moqui.notifyMessages = prior.notify;
         reset();
+    }
+});
+
+test("an older view of a call that comes after a newer one is not taken: who joined meanwhile stays in it", () => {
+    const { call } = moqui, { state } = call;
+    const view = (revision, ...names) => ({ callSessionId: "OV", status: "active", startedDate: 1000, revision,
+        participants: names.map((name) => ({ userId: name, displayName: name, inCall: true, legs: [{ callLegId: "L" + name, status: "answered" }] })) });
+    const names = () => state.calls.OV.participants.map((p) => p.displayName).join();
+    try {
+        call.remember(view(1, "Ann"));
+        call.receive({ message: JSON.stringify({ kind: "call", action: "joined", callSessionId: "OV", call: view(2, "Ann", "Bob") }) });
+        // the answer of a request from before Bob joined
+        call.remember(view(1, "Ann"));
+        assert.equal(names(), "Ann,Bob");
+        // a stage frame moves the revision of the view and not which view it is
+        state.current = "OV";
+        call.stageFrame({ rtc: "stage", callSessionId: "OV", revision: 4, shareModeEnumId: "CsmAnyone", stage: { kind: null, callLegId: null, requests: [] } });
+        call.remember(view(3, "Ann", "Bob", "Cy"));
+        assert.equal(names(), "Ann,Bob,Cy");
+        call.remember(view(3, "Ann", "Bob"));
+        assert.equal(names(), "Ann,Bob", "the same revision again is taken: not all that is told moves it");
+        // the data of the server was made anew under the open page, and its ids begin again
+        call.remember({ ...view(1, "Dot"), startedDate: 2000 });
+        assert.equal(names(), "Dot");
+    } finally {
+        state.current = null;
+        state.stageRevision = -1;
+        delete state.calls.OV;
+        call.taken.clear();
     }
 });
 

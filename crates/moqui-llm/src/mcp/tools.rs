@@ -81,21 +81,23 @@ const APPROVAL_INPUT: &str = "approval";
 /// How the reference of a call's run begins; the client's name is the rest.
 const CLIENT: &str = moqui_core::watch::OUTSIDE_CLIENT;
 
-/// The agent `agent_id`, while it is there, enabled, exposed over MCP and serves it.
+/// The agent `agent_id`, while it is there, enabled, exposed over MCP, serves it and is offered to `user_id`.
 ///
 /// # Errors
 ///
 /// When it cannot be read.
-pub(crate) fn mcp_agent(facade: &EntityFacade, agent_id: &str) -> Result<Option<AgentDef>, Error> {
+pub(crate) fn mcp_agent(facade: &EntityFacade, agent_id: &str, user_id: &str) -> Result<Option<AgentDef>, Error> {
     let agent = AgentDef::load(facade, agent_id)?;
     Ok(agent.filter(|agent| {
         !agent.disabled
             && agent.serves(Surface::Mcp)
             && agent.row.as_ref().and_then(|row| flag_of(row, "exposeMcp")) == Some(true)
+            && agent.offered_to(user_id)
     }))
 }
 
-/// The agent the server works as (the conf's `agent`), while it is there, enabled, exposed over MCP and serves it.
+/// The agent the server works as for `user_id` (the conf's `agent`), while it is there, enabled, exposed over MCP,
+/// serves it and is offered to them.
 ///
 /// # Errors
 ///
@@ -103,8 +105,9 @@ pub(crate) fn mcp_agent(facade: &EntityFacade, agent_id: &str) -> Result<Option<
 pub(crate) fn server_agent(
     factory: &ExecutionContextFactory,
     facade: &EntityFacade,
+    user_id: &str,
 ) -> Result<Option<AgentDef>, Error> {
-    mcp_agent(facade, &crate::facade(factory).conf().mcp.agent)
+    mcp_agent(facade, &crate::facade(factory).conf().mcp.agent, user_id)
 }
 
 /// What a call of the server works with: the caller, the MCP agent and its policy, the surface's capabilities.
@@ -130,21 +133,23 @@ impl<'a> Ctx<'a> {
     ///
     /// # Errors
     ///
-    /// An internal error when the MCP agent is missing, disabled, not exposed over MCP or does not serve `mcp`.
+    /// An internal error when the MCP agent is missing, disabled, not exposed over MCP, does not serve `mcp` or is not
+    /// offered to the caller.
     pub fn new(factory: &'a Arc<ExecutionContextFactory>, caller: &'a Caller) -> Result<Self, McpError> {
         let facade = factory
             .entity()
             .ok_or_else(|| McpError::internal("the entity facade is not available"))?;
         let agent_id = caller.agent_id.clone();
-        let agent = quietly(|| mcp_agent(&facade, &agent_id))
+        let agent = quietly(|| mcp_agent(&facade, &agent_id, &caller.user_id))
             .map_err(|error| {
                 tracing::error!("the MCP agent {agent_id} could not be read: {error}");
                 McpError::internal("the MCP agent could not be read")
             })?
             .ok_or_else(|| {
                 tracing::error!(
-                    "the MCP agent {agent_id} is missing, disabled, not exposed over MCP (exposeMcp) or does not \
-                     serve mcp"
+                    "the MCP agent {agent_id} is missing, disabled, not exposed over MCP (exposeMcp), does not serve \
+                     mcp, or is not offered to user {} (usePermissionId)",
+                    caller.user_id
                 );
                 McpError::internal(format!("the MCP agent {agent_id} is not set up on this server"))
             })?;

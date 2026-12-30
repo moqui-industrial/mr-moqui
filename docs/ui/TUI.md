@@ -52,6 +52,9 @@ refused login, and the session still closes without a login within 2 minutes ("O
 is needed, so the dialog stays the login.
 `GET /Login?renderMode=tui` (and `--snapshot /Login`) shows the same form while no account exists.
 
+A screen that the user may not open says "You do not have this page", here, over SSH and with `--server`; the log has the user, the
+artifact and the action. `agent-apps` answers a program with that reason itself.
+
 ## A running server (`--server`)
 
 `moqui tui --server <url>` is the same client for a server that is already running, here or elsewhere. It boots no
@@ -83,11 +86,13 @@ another user is refused against an existing session. Session cookies are not wri
 ## Over SSH
 
 When the built-in SSH server runs (`ssh-server@enabled`, on by default, on `ssh-server@port`, 2222 by default; see `crates/moqui-host/src/ssh/server.rs`), the same client runs on an
-SSH channel, in the server's process, for any user, as the browser is for any user:
+SSH channel, in the server's process, for any user of the organization. An account from outside is refused it here, in the
+browser and by `agent-apps`: one that holds `EXTERNAL_USER`, or is in no group besides `ALL_USERS`, such as a customer who
+registered ([JS-Core-API](../dev/JS-Core-API.md), `isOutsideAccount`):
 
 ```
 ssh -p <ssh-server@port> <user>@<host>             the apps; with SSH_SHELL and a key or password login, the admin shell first
-ssh -t -p <ssh-server@port> <user>@<host> apps     the apps, for any account
+ssh -t -p <ssh-server@port> <user>@<host> apps     the apps, for any account of the organization
 moqui> apps                                 from the admin shell; quitting the apps (Ctrl+Q) comes back to the prompt
 moqui> attach <id>                          one of your kept terminal sessions (sessions lists them); Ctrl+\ detaches
 ```
@@ -125,7 +130,7 @@ moqui> attach <id>                          one of your kept terminal sessions (
 
 ## In the browser
 
-The account menu (the user's name in the header) has **Terminal UI**, for every signed in user: `/qapps/Terminal`, the
+The account menu (the user's name in the header) has **Terminal UI**, for every signed in user but an account from outside: `/qapps/Terminal`, the
 same client in xterm.js, on the `/termws` WebSocket (`crates/moqui-host/src/termws.rs`). It runs as the browser's user
 with no login of its own, and the apps alone, as a dialog login over SSH does. The socket is checked by origin and
 session cookie as `/notws` is. The limits, the idle close, the files and the log are as over SSH. `enabled="false"` on
@@ -509,7 +514,9 @@ filled in together with others is as any form.
 
 On a screen with `update-in-place` a save answered with the same record is read again as F5 reads it: the other edits, the rows picked
 and the cursor stay, and no step is added to F3. The rule for the same record is the browser's
-([Qvt-Client](Qvt-Client.md), Pages updated in place).
+([Qvt-Client](Qvt-Client.md), Pages updated in place): a parameter that the answer names with nothing goes, and an answer that names a
+screen which opens this one by default is this one. The page's document names those screens (`openedFrom` of its `screen`, each with
+`conditional` where a condition had a part in it).
 
 A form-single's `focus-field` puts the cursor in its field as the screen comes; while that field is empty and untouched
 (no key since), the screen's own keys act there, as the browser's do (Edit Product's New price and the record's letters).
@@ -841,6 +848,14 @@ gives the keys back and hides it, F2 brings it back as it was. From the top: the
 user's messages, the answers, a step row per tool call such as `· screen /apps/tasks/EditTask ok`, a note for each
 decision, the done line `✓ Done · 2 steps · 940 tokens · 3 s`), the cards waiting, the status line (Working, Waiting
 for your approval, …) and the composer.
+
+**A link to an agent.** A link with the parameter `assistAgent=<agentId>` opens its page and then the pane at that agent,
+in a new conversation unless the one shown is empty and that agent's; what was typed stays, with the documents chosen
+for it while nothing was sent, and nothing is sent. A user who is offered only agents that a link opens is told in the
+pane that there is no general agent for them, and what they typed stays there. The
+parameter is the link's, not the page's: Back and a refresh do not open the pane again. An agent the user is not offered
+is ignored ([Who is offered an agent](../ai/Assist.md#who-is-offered-an-agent-and-where-it-may-be)), and in a session that
+an agent works (`--agent`, the screen tool) no pane opens.
 
 | Key | In the pane |
 | --- | --- |

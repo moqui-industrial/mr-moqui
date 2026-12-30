@@ -38,7 +38,7 @@ of `./moq` (the binary is `target\release\moqui.exe`). The first build that need
 ```sh
 git clone https://github.com/moqui/mr-moqui.git
 cd mr-moqui
-./moq component-get apps   # optional: Marble ERP (mr-marble), IronStone BOSS (mr-boss) and PASS (mr-pass), with Mantle (mr-mantle)
+./moq component-get apps   # optional: mr-marble (Marble ERP), mr-boss, mr-pass, mr-home and mr-three (IronStone), with mr-mantle
 ./moq load                 # builds the Maximal package the first time, then loads every data type, demo included
 ./moq trust-dev-cert       # trust the shared dev CA for this user
 ./moq run                  # serves https://localhost:8443; ctrl-c stops it
@@ -419,7 +419,7 @@ The runtime conf is the first of these that is found:
 2. `<runtime>/MoquiConf.xml`;
 3. `<runtime>/conf/MoquiDevConf.xml`.
 
-`./moq run` uses the dev conf and `./moq run-production` uses `conf/MoquiProductionConf.xml`. The confs of the other
+`./moq run` uses the dev conf where there is no `<runtime>/MoquiConf.xml`, and `./moq run-production` uses `conf/MoquiProductionConf.xml`. The confs of the other
 topologies are in a directory each under `conf/`, as `-c conf/edge/MoquiEdgeConf.xml`
 ([Choose a topology](#choose-a-topology)). A running server takes
 a changed conf file without a restart where what reads the setting allows it (System › Conf, `systemctl reload moqui`
@@ -905,6 +905,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `llm-facade/limits@worker-answer-remind-hours`, `llm-facade/limits@worker-answer-days` | `24`, `7` | When a user is reminded of the answer of a local worker that waits for their decision, and when the time to decide is over and its manager is told only that it is done (0: never) ([Assist, Workers](ai/Assist.md#workers)) |
 | `llm-facade/agent-watch@enabled`, `@quiet-seconds`, `@longest-quiet-seconds`, `@hours`, `@max-hours`, `@max-per-user`, `@wakes-per-hour`, `@wakes-per-day`, `@wakes-unattended` | `true`, `5`, `60`, `24`, `168`, `50`, `6`, `24`, `20` | What agents watch for changes ([Assist](ai/Assist.md#watching-for-changes)): how long nothing else may come before a change is told, and at most; how long a watch lasts that says nothing, and at most; how many one user's agents may have; how many turns changes may start in a conversation in an hour, and in a row with no word of its user; and how often in an hour and in a day an agent of another program is woken at one endpoint ([MCP](ai/MCP.md#being-woken)) (`0` never) |
 | `llm-facade/retention@private-days` | `7` | A conversation its user made private is deleted this long after its last message, or after it was made private when that is later ([Assist](ai/Assist.md#private-conversations)); `0` keeps it as any other |
+| `llm-facade/outside-answers@enabled`, `@sources-service`, `@brief`, `@remote-origin`, `@user-per-minute`, `@user-daily`, `@site-daily`, `@max-concurrent` | `false`, empty, empty, empty, `3`, `20`, `300`, `2` | Questions of people from outside, answered by the model bound to `outside-answer` from the articles a component's service finds ([Outside answers](ai/Outside-Answers.md)). Empty `remote-origin` asks only a model inside your network; a limit of `0` allows nothing |
 | `llm-facade/self-audit@days` | `365` | A self audit is deleted this long after it started, its findings and reports with it; `0` keeps them ([Self audit](ai/Self-Audit.md)) |
 | `llm-facade/self-audit@issue-url`, `@security-address` | the project's issues, its private list | Where a person files the reports of a self audit; the server sends nothing there |
 | `llm-facade/retention@conversation-days`, `llm-facade/retention@run-days` | `365`, `90` | Agent conversations are deleted this long after their last message, and runs with no conversation this long after they ended, with what they wrote (`clean#AgentData`, daily; [Assist](ai/Assist.md#post-archive)); `0` keeps them |
@@ -1000,6 +1001,11 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `resource-facade/uploads@remove-image-metadata` | `false` | `true` takes the place, device, author and time out of a JPEG, PNG or WebP as it arrives; one it cannot be taken out of, or of over 128 MB, is refused, and other kinds of files are kept as they came ([Attack-Surface-Files](security/Attack-Surface-Files.md#what-is-asked-of-a-file-as-it-arrives)) |
 | `resource-facade/uploads@image-max-pixels` | empty | The most pixels, width times height, of a JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC or AVIF as it arrives, read from its header; one of more, or whose size cannot be read, is refused. Empty is no limit: a phone may take photos of 200 million. `64000000` is the most the server makes a thumbnail of. With anything but a whole number no picture is taken |
 | `resource-facade/uploads@personal-drive-max-bytes`, `personal-drive-max-files` | empty | The most each user's own drive (My files) holds, also when the drive's own limits are higher; empty is the drive's alone. Whole numbers: with anything else (`10g`) those drives take nothing more, and the log says why |
+| `resource-facade/upload-parts@max-bytes` | `53687091200` | The largest file a page may send in parts (50 GB; [Uploads in parts](data/Uploads.md)). A form's upload stops at `max-upload` |
+| `resource-facade/upload-parts@part-bytes`, `min-part-bytes` | `8388608`, `262144` | The most bytes of one part, below the 25 MB an app sends in a request and the body limit of a proxy in front, and the fewest of any but the last |
+| `resource-facade/upload-parts@max-open`, `max-open-bytes` | `50`, `107374182400` | How many uploads a user may have unfinished, and their sizes together (100 GB): the room they may take beside the drives' quotas |
+| `resource-facade/upload-parts@expire-hours` | `72` | How long an upload is kept after its last part before the hourly `clean_Uploads_hourly` removes it with its parts |
+| `resource-facade/upload-parts@group-files`, `group-wait-minutes` | `5000`, `30` | On a drive kept in git: the most files sent together that are one commit, and the minutes without a part after which the hourly job commits those that are there, without one that is paused or was interrupted |
 | `resource-facade/parsers@apart` | `true` | An Office file, workbook, mail, archive, SQLite file or picture is read by a process of its own, started for it and ended with it, held to a time and 1.5 GB and on Linux to no file of the server and no connection. A container needs that memory beside the server's. `false` reads them in the server's process ([Attack-Surface-Files](security/Attack-Surface-Files.md#the-process-that-reads-a-file)) |
 | `entity-facade@csv-formula-guard` | `false` | `true` puts a `'` before a cell that a spreadsheet would run as a formula in the CSV of entities' rows that a browser is given (Tools › Data › Export, entity REST); the file then loads back with the mark |
 | `resource-facade@trash-days` | `30` | How long a `dbresource://` file or folder a user deleted waits in its trash (the root's or a drive's) before `purge_ResourceTrash_daily` deletes it for good (0 keeps it until emptied) ([Revision-Management](data/Revision-Management.md#trash)) |
@@ -1019,10 +1025,14 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `media@enabled`, `media@helper-command` | `true`, `moqui-gpl-helper` | Media processing ([Media-Helper](interfaces/Media-Helper.md#the-servers-side)): video and audio probed, thumbnailed and transcoded by `moqui-gpl-helper media`, a separate GPL-3.0 program that links FFmpeg ([optional services](#optional-services)). Read at each job. The program is found as `chat/mesh@helper-command`'s is: beside the server's own executable, else on the `PATH`; any other value is used as it is (a program alone). With `enabled` on and no helper answering, the readiness check `media.helper` names it under Needs attention; without the `media` build feature (Lite), without a helper, or with `enabled` false, `org.moqui.media.MediaServices` answers `notAvailable` |
 | `media@require-sandbox` | `false` | `true` converts nothing unless the kernel holds the helper: Landlock to its own directory, seccomp from new sockets (Linux on a 64-bit machine, a kernel from 5.13 on with Landlock enabled). The readiness check `media.helper` then says what is missing. Off, it is a warning in the helper's log ([Media-Helper](interfaces/Media-Helper.md)). For a server that converts files of people it does not know, turn it on; on macOS and Windows that means no media processing |
 | `media@workers`, `media@threads`, `media@queue` | `2`, `0`, `32` | The helpers (each a long-running process, one job at a time), the threads a job may use (0: FFmpeg's own count), and the jobs that may wait for a helper (past it a job is refused `busy`; one user's take at most half of the places, and so do those with no user signed in together, and the rest of theirs wait beside the queue, each as long as its caller waits: ten minutes for a chat file's length, waveform and poster, which at most a quarter of `tools@worker-pool-max` make for one user at a time, and half of it for all; a server that stops waits for none that wait) |
-| `media@job-timeout-seconds`, `media@memory-limit-mb`, `media@max-input-mb` | `1800`, `4096`, `4096` | A job's time limit (also its longest wait in the queue; a job with no progress for a minute is stuck), a helper's memory limit (set on itself where the system enforces one, Linux; elsewhere the server reads its resident memory and ends it past the limit), and the most a source may be (every source is copied into `runtime/tmp/media/<job>` first, the one directory the helper may reach). What a job writes may be four times its source and 1 GiB (or a preset's own `max-output-mb`), and it ends when less than 64 MiB of the disk are free. Past a limit, or on a crash, the helper is ended, its job failed, and it starts again |
+| `media@job-timeout-seconds`, `media@memory-limit-mb`, `media@max-input-mb` | `1800`, `4096`, `4096` | A job's time limit (also its longest wait in the queue; a job with no progress for a minute is stuck), a helper's memory limit (set on itself where the system enforces one, Linux; elsewhere the server reads its resident memory and ends it past the limit), and the most of a source that is copied into the job's directory under `runtime/tmp/media/w<N>`, the one directory that helper may reach. A probe, a thumbnail, a waveform and a transcode copy nothing: the helper asks the server for the parts it reads, so a source may be of any size, and the time limit bounds the work; only a call recording's files, and any source for a helper older than the server, are copied ([Sources in windows](interfaces/Media-Helper.md#sources-in-windows)). What a job writes may be four times its source (counted as `media@max-input-mb` at most) and 1 GiB (or a preset's own `max-output-mb`), and it ends when less than 64 MiB of the disk are free. Past a limit, or on a crash, the helper is ended, its job failed, and it starts again |
 | `media@hwaccel`, `media@web-format` | `none`, `webm` | The hardware video the helper may use (`none`, `auto`, or a comma list of `vaapi`, `cuda`, `videotoolbox`), and what `web-video` and `web-audio` are made as: `webm` (VP9 and Opus, MP3 for audio; royalty-free, what the shipped helper makes) or `mp4` (H.264 and AAC, M4A), taken only from a helper built with them |
 | `media@variant-location`, `media@variant-days` | `runtime://tmp/media-variant`, `30` | Where variants and thumbnails are kept (by a hash of the source's location and version and of what was made, so a new version gets a new one) and for how long from when each was made (`expire_MediaVariants_daily`) |
 | `media@variants-at-upload`, `media@stream-sessions` | `false`, `4` | A drive file's `web-video` or `web-audio` variant made at upload, when a browser may not play it, rather than at its first play (asynchronously; plans/archive/Media.md M3), and the streaming sessions at once (M10) |
+| `media/derived-pictures@location`, `media/derived-pictures@max-mb` | `runtime://tmp/derived-picture`, `5120` | The store of the pictures that a page of photos, videos or covers shows ([Derived pictures](interfaces/Media-Helper.md#derived-pictures)): a folder of the server's disk, or one that several servers mount and then share, and the most it takes, at least 256. Past it the pictures not used for longest go, so the disk needs that room for it and no more; without a common folder each server has a store of its own of that size. 5 GB hold the small pictures of some 150,000 photos, or the small and medium ones of some 24,000. It needs no backup and may be deleted at any time, also while the server runs: what is asked for is made again. Where `runtime/tmp` does not outlive a container, name a folder on a volume. Needs no media helper, but for a video's poster |
+| `media/plain-copies@location`, `media/plain-copies@max-mb` | `runtime://tmp/media-plain`, `20480` | The copies of videos and sound without their metadata, for who may play a file and not see where it was made ([A copy without metadata](interfaces/Media-Helper.md#a-copy-without-metadata)): a folder of the server's disk, or one that several servers mount, and the most they take together. Each copy is as large as its file, so the disk needs that room, and while one is made twice its size more. Past the limit those not played for longest go and are made again when asked for. A file over the limit gets no copy, and with `0` none does: only who may see the place plays it. Needs the media helper; no backup |
+| `media/books@max-bytes`, `@max-members`, `@max-text-bytes`, `@max-file-bytes`, `@max-ratio`, `@max-search-bytes` | `2147483648`, `20000`, `16777216`, `67108864`, `200`, `67108864` | What an e-book may be for a reader ([Books](interfaces/Books.md)): the file, the files in it, a page or style sheet unpacked, a picture or font unpacked, how many times its packed size a member of over 1 MB may be, and what one call of the search unpacks (the next goes on). Apart from `resource-facade/document-reader`, which reads a book's text for search and Assist. Read at each call |
+| `media/books@timeout-seconds`, `media/books@max-concurrent`, `media/books@max-per-user` | `30`, `4`, `2` | The longest that a call reads (at most 300), and the calls at work at a time on this server and of one user; a few more wait up to ten seconds, and the next is `busy` |
 | `media/preset[name]` | none | An admin's own preset (plans/archive/Media.md §2.2): `name`, `container`, `video-codec`, `audio-codec`, `options` (`name=value` pairs apart by spaces), `filter`, and `max-output-mb` (the most a job of it writes, for one that makes files larger than their source; 0, the default, is four times the source and 1 GiB; a source whose output passed the limit is answered so for 6 hours, also when the limit was raised since): FFmpeg's own options set in the conf only, never from a request; a request names it by its name. It is sent in each helper's hello, held to the codecs the helper was built with and to the job's directories |
 | `llm-facade@default-model`, `llm-facade/endpoint[anthropic]@api-key` | `default`, empty | The model of every feature whose `bind` names none (Assist, titles, summaries, classify, AI fields in the default conf), and in the dev conf the Claude API key of its `claude-haiku` model (Claude Haiku 5.5); `moqui_conf__llm_facade__default_model=claude-haiku` with `moqui_conf__llm_facade__endpoint__ANTHROPIC__api_key` in `runtime/.env` puts the dev instance's features on Claude. The startup report's LLM line names the model Assist is on |
 
@@ -1258,7 +1268,7 @@ the address people use; Admin's Readiness says when they cannot be sent. The att
 | `address-mails-per-day` | 8 | The most of these mails in a day to one address: over all accounts for one an account was given in the last 30 days, else from the account itself; no limit for an address its owner verified or proved as a second factor |
 | `lock-mails-per-hour` | 500 | The most mails of locked accounts the server sends in an hour; more go out as the hour has room, and are told in the application at once. `0` sends none |
 | `reminder-days` | `30,7,1` | How many days before a password, printed code, access token, SSH key or program's key ends its owner is reminded; empty for never |
-| `site-service` | | A component's service that answers the site of a customer's account (Mantle's, for PASS) |
+| `site-service` | | A component's service that answers the site of a customer's account (Mantle's, for PASS), for the mails and for *Account* in the account menu of an account from outside |
 
 Two jobs belong to it: `account_notices` (every 5 minutes: what waited, and failed mails again) and `account_expiry_reminders`
 (daily). Attempts are read from the sign-in history (`login@history-store`).
@@ -1557,6 +1567,30 @@ a sealed setting:
   aborts is stored, and paid for, until then. A `file:` store removes such uploads after 7 days.
 - A cluster's `file:` store is a directory that all its members share.
 - Neither is in the backups below: back the directory or the bucket up by its own means.
+
+### Folders of the server
+
+Files can stay in a folder of the server, or on a share mounted there, and be used as a drive's
+([Revision-Management, Folders of the server](data/Revision-Management.md#folders-of-the-server)). Each folder is a named
+element of the instance's conf; none ships:
+
+```xml
+<resource-facade>
+    <disk-root name="video" path="/srv/video"/>
+    <disk-root name="photos" path="/mnt/nas/photos" read-only="false"/>
+</resource-facade>
+```
+
+- From the environment: `moqui_conf__resource_facade__disk_root__photos__path=/mnt/nas/photos` and
+  `moqui_conf__resource_facade__disk_root__photos__read_only=false`.
+- `name` (letters, digits, `-` and `_`, at most 63) is what drives keep, so it stays the same when the folder moves; `path` is
+  absolute; `read-only` is true unless it is set to `false`.
+- The server's own user reads the folder, and writes it where it is not read only. A container mounts it as a volume.
+- An administrator then makes a drive on it (`FileServices.create#Drive`, `storage` `disk`, `rootLocation`
+  `disk://photos/family`). Everyone the drive is shared with reads what is there, so name the folder meant, never `/` or a home.
+- In a cluster each member needs the folder, the same files at the path its own conf has. A member without it answers "This
+  storage is not available here".
+- It is not in the backups below: back it up by its own means.
 
 ### Snapshots
 
@@ -2601,6 +2635,45 @@ all types there adds `confirmDemoData=true`. Development and test instances load
   rows, and the replica then refuses that sync. A row that names one of a left-out entity which is not on the replica (an
   order its `SystemMessageRemote`, a message its `EmailServer`) still fails the sync: make those there first, or leave
   the entity that names them out of the sync.
+- The user groups of a repository's branch rule are answered, by service and REST, to who maintains the repository (the delete
+  right): `pushUserGroupId` and `pathApproverGroupId` of `get#GitBranchRules`, and `protectedPathGroupId` of a merge request
+  and its approvals. A client of anyone else reads that a group is set: `pushGroupSet`, `pathApproverGroupSet`,
+  `protectedPathGroupSet`. A refusal says that a rule names a group, not which. `store#GitBranchRule` leaves the push group of a
+  rule as it is when a call does not name `pushUserGroupId`; to take it out, pass it empty
+  ([Branch rules](interfaces/Git-Hosting.md#branch-rules)).
+- The user group that approves the deployments of an environment (`approverGroupId` of `find#CiEnvironments`, by service and
+  REST) is answered to who maintains the repository (the delete right). A client of anyone else reads that a group is set:
+  `approverGroupSet`. The refusal of a decision says that an environment names a group, not which
+  ([Deployments](interfaces/Pipelines.md#deployments)).
+- Client telemetry (`telemetry/client`, off by default) and browser tracing (`telemetry/browser`) have a setting of one's own,
+  Reports of errors and use in the account menu, whose `off` ends both for the person and deletes what was sent before. Load
+  `runtime/components/base/webroot/data/WebrootSecurityData.xml`, which lets every user open its page. The server's client events
+  (`moqui.search`, `moqui.form.validation`, `moqui.export`) no longer go to `telemetry@otlp-endpoint`; what a collector got before
+  stays with whoever runs it, whatever a user chooses. `telemetry.client.level` is now set by the person alone, or
+  for a user group. The client datasets and `cases` leave out groups of fewer than 5 *people*, not records, so a dashboard may
+  show less, and what an app sends without a user fills no group: the Client experience dashboard has no panel of crashes any more,
+  which are in Monitor › Errors. With `telemetry/cases` on, load
+  `runtime/components/base/framework/data/ReportSetupData.xml` and index the `cases` dataset again: until then every group of it is left
+  out. Make a new ingest key, marked for client events only, for a key that is built into an app
+  ([Client events](tools/Monitoring.md#client-events)).
+- `org.moqui.llm.ModelGatewayServices.call#Model` and `check#ModelReadiness` ask no gateway any more: `ec.llm` answers, for the user the
+  script runs as, whose quota and log it counts in. Take `apiKey`, `gatewayBaseUrl` and `temperature` out of the calls, and
+  `client-url` out of `llm-facade/gateway` in the conf. The alias has to be bound in this server; one of another server's gateway
+  takes an endpoint and a model for it. A call reasons at the level `reasoning` gives, else at the level of the feature's binding,
+  or at `low` for an alias of a model: give `none` where the call needs no reasoning. A temperature is the model's own setting.
+  `parsed` comes only with a `responseSchema`, and `usage` has `inputTokens`, `cachedInputTokens`, `outputTokens` and `cost`
+  ([From a service's script](ai/Gateway.md#from-a-services-script)). `/llm/v1` is as before.
+- The vault module's calls for a large file are other ones: `stream_encrypt_start`, `_update` and `_finish`, and the same for
+  `stream_decrypt`, in place of `stream_header_new`, `stream_encrypt_chunk` and `stream_decrypt_chunk`; `stream_decrypt_range` reads
+  a part. The format is the same ([Chunked streaming cipher](security/Vaults.md#chunked-streaming-cipher)).
+- In the mobile and desktop apps `moquiDesktop.requireSignIn` answers `{ status }` alone: `signin`, `waiting` or
+  `later`, where it was `shell` with the reason and the path. Its `reason` is one of three and no text of the page's.
+  `moquiShell.requireSignIn`, the event `moqui:require-sign-in` and the browser storage key
+  `moqui.shell.pendingSignIn` are gone ([A page that asks for a
+  sign-in](ui/Mobile-Client.md#a-page-that-asks-for-a-sign-in)).
+- An Android app that compiles in `android-libs/moqui-report` gives its issue service's public key itself, in its
+  manifest or its `IssueReport.Config`: the library has none any more, and without one it sends no reports and says so
+  ([The reporter's key](../android-libs/README.md#the-reporters-key)).
 - A dataset's fields and conditions of a data document made before keep no mark that the dataset added them, so the dataset
   no longer changes or removes them: edit those in Tools › Data Document.
 
@@ -4476,7 +4549,7 @@ with no names) and `default-repository` on its root.
 
 | Task | What it does |
 |---|---|
-| `./moq component-get <name...>` | Get components and the components they depend on (`depends-on` in `component.xml`); a `component-set` name gets the components of the set (`apps`: mr-marble, mr-boss and mr-pass) |
+| `./moq component-get <name...>` | Get components and the components they depend on (`depends-on` in `component.xml`); a `component-set` name gets the components of the set (`apps`: mr-marble, mr-boss, mr-pass, mr-home and mr-three) |
 | `./moq component-depends` | Get missing dependencies of what is in `runtime/components/addon` |
 | `./moq component-create <name>` | Make a component from the component template, `runtime/components/dev/template`: an entity, services, a REST API, screens, data and specs; `--rest` or `--screens` for one part |
 | `./moq component-zip [name...]` | Zip components |

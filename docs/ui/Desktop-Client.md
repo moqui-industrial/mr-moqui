@@ -41,7 +41,8 @@ Each request carries the key in the `login_key` header; the pages hold no creden
 [Mobile-Desktop](../../plans/archive/Mobile-Desktop.md#one-transport-seam).
 
 **Commands.** The main window has the shell's commands, the page bridge's, the sockets, the outbox and the drafts; an
-app window has the sockets, the outbox and the drafts of its own account, and `open_in_shell`. Tauri counts the app's
+app window has the sockets, the outbox and the drafts of its own account, its vault, the picker of a call's screen
+share, `open_in_shell`, and `client_require_sign_in` for its own account's sign-in. Tauri counts the app's
 scheme pages as local, so the capabilities name the windows' own webviews (by webview label, so a child webview of a
 window, a web tab, has none of its commands). Each window's navigation stays on its origin: the web
 opens in the system browser, a server page from the shell in an app window.
@@ -53,7 +54,21 @@ attaches again itself with how far it got, and the close's reason reaches it. A 
 server asks for the password in the app first ([Terminal](Terminal.md#the-desktop-and-mobile-apps-and-phones)).
 
 **Downloads.** An attachment or a large file is saved by the host, streamed, as for the node in process; a small one is
-Chromium's. An event stream is answered 503.
+Chromium's. Large is over 16 MiB, and over 64 MiB for what the window shows itself (a PDF in Files' preview, a picture, a film). An event stream is answered 503.
+
+<a id="media-in-parts"></a>**Media in parts** (`moqui_client::ranges`, for the desktop's schemes, the node in process among them, and
+the phone's). The runtimes take an answer whole, so no page is given more of a file at a time than the app may hold:
+
+- `<video>` and `<audio>` ask from a place to the end (`Range: bytes=N-`). The server is asked for at most 4 MiB from
+  there, with the page's `If-Range` and the account's key, and the page is given 206 with the `Content-Range` of what it has; it asks
+  again from there. Over a slow connection a part ends after a second, with at least 256 KiB, so playing begins
+  soon. A connection that breaks on the way gives what came. A range that the server refuses stays its 416.
+- A range with an end (`bytes=N-M`, as a map asks for its tiles), or of the last bytes, comes whole, however slowly, or as an
+  error when the connection breaks; at most 4 MiB of it.
+- Any other answer is given whole up to 64 MiB, and over that refused in plain words (502). That is also a file that
+  changed under an `If-Range`, and one of a server that gives no parts. A script that asks for a range reads the
+  `Content-Range`, as it may be given less than it asked for.
+- An attachment over 64 MiB is saved by the host whoever asked for it, on the phone where the page or its own fetch did ([Mobile-Client](Mobile-Client.md)).
 
 ## Accounts, keys and sign-in
 
@@ -68,6 +83,12 @@ Chromium's. An event stream is answered 503.
   scheme is registered with the OS as the app's (beside `mailto:` and the others; on Linux by an AppImage or development
   run when it starts a sign-in; on macOS by the app's bundle, checked on the installed app only) and is not claimed by
   "Make default". A hand-back the app is not waiting for is passed over.
+- <a id="a-page-that-asks-for-a-sign-in"></a>**A page that asks for a sign-in:** an app window's page may ask for its
+  own account's sign-in (`moquiDesktop.requireSignIn`, as on the phone:
+  [Mobile-Client](Mobile-Client.md#a-page-that-asks-for-a-sign-in)). It shows in the main window, only while the
+  page's window is in front and the main window is in no call; else the page is answered `later`. Cancel goes back to
+  the window, which stayed as it was; a sign-in closes the account's windows, as every sign-in does, and opens the
+  page again.
 - **Sign-out and revocation:** Sign out revokes the key (`/rest/logout` with `revokeLoginKey`). A 401, or `/notws`
   closing for authentication, has the host check the key and, if it no longer signs in, forget it and show the
   sign-in. What is kept then depends on the device mode (below).
@@ -703,7 +724,9 @@ your notes space) or a page you name as `SPACE/path`: as markdown the app makes 
 HTML of the page, links absolute, the article without the site's navigation), under a heading with the page's title,
 its address and the time (`capture#WikiPage`). A page open in the editor gets it in its next save. Make from this page
 opens quick create in the app with the page: a task or event named by its title, its address and the text you selected
-in its notes. In the app's own node, the first keep asks you to sign in once in Quick access.
+in its notes. In the app's own node, the first keep asks you to sign in once in Quick access. An account from outside the organization
+(a customer, a visitor, a project's client) cannot keep pages or files on the server: the box says so, and what you
+selected stays on the page.
 
 ## Quick access
 

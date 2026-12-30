@@ -54,6 +54,45 @@ pub fn get_preference(key: &str) -> Result<Option<String>, Error> {
 ///
 /// Returns an error when the preference rows cannot be read.
 pub fn get_preference_for(key: &str, user_id: Option<&str>) -> Result<Option<String>, Error> {
+    read_preference(key, user_id, None)
+}
+
+/// [`get_preference`] through the entity cache, for a preference that is read many times more than it is written (a
+/// telemetry level, on every batch and event). A write of the row, or of a group's, takes the cached one away: at once on
+/// this server, and on the others of a cluster with the entity cache's own invalidation.
+///
+/// # Errors
+///
+/// Returns an error when the preference rows cannot be read.
+pub fn get_preference_cached(key: &str) -> Result<Option<String>, Error> {
+    let user_id = session::current_user_id()?;
+    read_preference(key, user_id.as_deref(), Some(true))
+}
+
+/// The logged-in user's own `UserPreference` of `key`, never a group's or a process property's; `None` with no row, with
+/// an empty value or with nobody logged in. Read through the entity cache as [`get_preference_cached`] is.
+///
+/// # Errors
+///
+/// Returns an error when the preference row cannot be read.
+pub fn get_own_preference(key: &str) -> Result<Option<String>, Error> {
+    let Some(user_id) = session::current_user_id()?.filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let _authz = without_authz();
+    let row = entity_facade()?
+        .find(USER_PREFERENCE)?
+        .use_cache(true)
+        .eq("userId", Value::string(user_id))
+        .eq("preferenceKey", Value::string(key))
+        .one()?;
+    Ok(row
+        .and_then(|row| text(&row, "preferenceValue"))
+        .filter(|value| !value.is_empty()))
+}
+
+/// [`get_preference_for`], with `cache` given to the finds of the preference rows (`None`: as the entities say).
+fn read_preference(key: &str, user_id: Option<&str>, cache: Option<bool>) -> Result<Option<String>, Error> {
     if key.is_empty() {
         return Ok(None);
     }
@@ -62,9 +101,14 @@ pub fn get_preference_for(key: &str, user_id: Option<&str>) -> Result<Option<Str
     }
     let _authz = without_authz();
     let facade = entity_facade()?;
+    let find = |entity: &str| {
+        facade.find(entity).map(|find| match cache {
+            Some(flag) => find.use_cache(flag),
+            None => find,
+        })
+    };
     if let Some(user_id) = user_id.filter(|id| !id.is_empty()) {
-        let row = facade
-            .find(USER_PREFERENCE)?
+        let row = find(USER_PREFERENCE)?
             .eq("userId", Value::string(user_id))
             .eq("preferenceKey", Value::string(key))
             .one()?;
@@ -73,8 +117,7 @@ pub fn get_preference_for(key: &str, user_id: Option<&str>) -> Result<Option<Str
         }
     }
     let groups = group_values(user_id)?;
-    let rows = facade
-        .find(GROUP_PREFERENCE)?
+    let rows = find(GROUP_PREFERENCE)?
         .condition(Condition::is_in("userGroupId", groups))
         .eq("preferenceKey", Value::string(key))
         .order_by("groupPriority", false)
@@ -276,9 +319,10 @@ pub fn user_has_permission(user_id: &str, user_permission_id: &str) -> Result<bo
 /// or partner's user. Such a user reaches no room bound to a record (`org.moqui.chat.ChatServices`: not as a member
 /// either, and `check#RecordVisible` answers false for them whatever the app's hook says), no public room but as a
 /// member, no record folder of a records drive (`FileServices.get#DriveAccess`, over the screens, WebDAV and SFTP),
-/// sees no other user's presence, and never holds the agent permissions ([`AGENT_PERMISSIONS`]: no Assist, chat agents,
-/// AI tasks, A2A, MCP or the LLM gateway). The framework grants it to no group; an app grants it to its group of outside
-/// users (IronStone BOSS: `BOSS_PROJECT_CLIENT`).
+/// is an outside account ([`is_outside_account`]: no other user's presence, no Constitution, no terminal), and never
+/// holds the agent permissions ([`AGENT_PERMISSIONS`]: no Assist, chat agents, AI tasks, A2A, MCP or the LLM gateway).
+/// The framework grants it to no group; an app grants it to its group of outside users (IronStone BOSS:
+/// `BOSS_PROJECT_CLIENT`).
 pub const EXTERNAL_USER: &str = "EXTERNAL_USER";
 
 /// The permissions a user the models are refused to ([`models_refused`]: an external user, a guarded account) never holds.
@@ -316,6 +360,46 @@ pub fn current_user_external() -> bool {
         Ok(None) => false,
         Err(err) => {
             tracing::error!("Could not read the current user, treating them as external: {err}");
+            true
+        }
+    }
+}
+
+/// Whether the account `user_id` is one from outside: it holds [`EXTERNAL_USER`], or is in no group besides `ALL_USERS`
+/// (nobody gave it anything, such as a customer who registered). Any other group makes it an insider's, `ADMIN` too. An
+/// empty id is no account: false. A failure to read the rows counts as outside (logged). What an outside account is
+/// refused: others' presence, the Constitution, the terminal. The rules of records, rooms and models ask
+/// [`is_external_user`].
+pub fn is_outside_account(user_id: &str) -> bool {
+    outside_account(user_id).unwrap_or_else(|err| {
+        tracing::error!("Could not read whether the account {user_id} is one from outside, treating it as one: {err}");
+        true
+    })
+}
+
+/// [`is_outside_account`], for a check of something already open, which a failed read does not end.
+///
+/// # Errors
+///
+/// Returns an error when the rows cannot be read.
+pub fn outside_account(user_id: &str) -> Result<bool, Error> {
+    if user_id.is_empty() {
+        return Ok(false);
+    }
+    // on the clock, as is_external_user
+    let now = now_value();
+    if groups_at(user_id, &now)?.iter().all(|group| group == ALL_USERS) {
+        return Ok(true);
+    }
+    user_granted(user_id, EXTERNAL_USER, &now)
+}
+
+/// Whether the logged-in user's account is one from outside ([`is_outside_account`]); false without a user (system work).
+pub fn current_user_outside() -> bool {
+    match session::current_user_id() {
+        Ok(user_id) => is_outside_account(user_id.as_deref().unwrap_or_default()),
+        Err(err) => {
+            tracing::error!("Could not read the current user, treating their account as one from outside: {err}");
             true
         }
     }

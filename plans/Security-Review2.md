@@ -7,6 +7,10 @@
 > rules that the owner asked for are built ([Organization filter rules](#organization-filter-rules)). Not done: pass
 > P7, and the final pin with the check of every entry against it ([What is left](#what-is-left)).
 >
+> **2026-12-28: unit E8 is open again.** mr-home and mr-three are back in the 0.1.0 release set, which is nine
+> repositories. Both have gained running code since they were left out, and no unit has read it: what is said above of
+> done units and of findings that are all closed is of the other seven.
+>
 > The scripted runs of December 20 and 21 found one High (fixed the day it was found), 8 Medium and 7 Low, all fixed.
 > Their reports, tables and scripts are in
 > [mr-moqui-info](https://github.com/moqui/mr-moqui-info/tree/master/security-review2).
@@ -41,8 +45,11 @@ form, units cut by exposure, a lead's Re-check, fixes in batches each with its r
 sections (coverage, found sound, what is left, counts, findings by area). What it adds comes from the gap analysis: a
 threat model the owner writes, a second check of every finding, nine passes that cut across the units, a unit group for
 the build and the release, and checks that run something. Its scope is the whole release set, seven repositories: the
-five round 1 read, mr-l10n and mr-gpl-helper. (It was nine: mr-home and mr-three have since left the 0.1 series, so
-unit E8 is dropped.)
+five round 1 read, mr-l10n and mr-gpl-helper. (It was nine: mr-home and mr-three had left the 0.1 series, so
+unit E8 was dropped.)
+
+2026-12-28: it is nine again. mr-home and mr-three are back in the 0.1.0 release and in `addons.xml`, so unit E8 is
+open, and wider than it was: they were plans and demo data then, and have application code now. It is not reviewed.
 
 "Round 1" here means the whole of Security-Review: its three rounds of reading, the findings the proofs added, and its
 fixes. Inside this plan the cross-cutting steps are called passes (P1 to P9), so "round 3" keeps meaning round 1's third
@@ -339,7 +346,7 @@ dependency, a contributor or a release channel reaches.
 | E5 | Native code: every `unsafe` site, the JNI and `extern "C"` exports, the vendored patches, the parsers that come from dependencies; which of them see untrusted bytes; whether fuzzing a few is worth it before the release | The proofs' count of `unsafe` sites covers the server only |
 | E6 | mr-gpl-helper, whole (31 Rust files, about 13,000 lines): the media helper's jobs, probe, transcode and Landlock sandbox, the Meshtastic framing, link and session, the JSON lines protocol with the server, `build.rs` and the FFmpeg build script, its own lock and `deny.toml`, and its pin of mr-moqui's `moqui-mesh` and `moqui-media` by commit. Read with A22 and A23 | It links FFmpeg, the one C library that is fed untrusted media, and talks to a radio; never read |
 | E7 | mr-l10n, whole (301 data files for Spanish and Chinese, 73,572 localized messages, and a docs wiki seed): every message scanned by script for markup, expressions and placeholders that differ from the English; every message the scan flags read against how the framework renders a localized message; the messages that carry consent, sign-in, permission and warning text compared with the English. That is what "in full" means here; the meaning of every string is not checked (decision 11) | A translation is text the server shows as its own; 186 of the files hold markup or an expression somewhere |
-| E8 (dropped 2026-12-22, out of the 0.1 series) | mr-home and mr-three, whole (31 files, plans and demo data): what each `PlansWikiDemoData.xml` loads and who can read it, mr-three's seven agent cast files (`mod/cast/*/AGENT.md`) read as agent configuration a component supplies, the SVG and images, the component files | Small, but agent instructions and seed data ship with the release |
+| E8 (dropped 2026-12-22, out of the 0.1 series; open again 2026-12-28, not reviewed) | mr-home and mr-three, whole. As of 2026-12-28 both run code, 77 and 542 files in git. mr-home: the household a request is of and what each member may use and do, accounts for children (guarded accounts, sign-in codes), and the public page of an invitation, `/h/<token>`, with Mantle's household services behind them. mr-three: who may enter the village, what its houses and rooms tell a user, people and voices in one place, meetings in 3D, and the scripts sent to the browser. And what the unit was when it was cut (31 files, plans and demo data): what each `PlansWikiDemoData.xml` loads and who can read it, mr-three's seven agent cast files (`mod/cast/*/AGENT.md`) read as agent configuration a component supplies, the SVG and images, the component files | A public page, accounts for children and new screens and services that no one has read; agent instructions and seed data ship with the release |
 
 ### Carried over from round 1
 
@@ -577,6 +584,9 @@ Decided on 2026-12-22, with the results of the scripted runs. Decision 1's scope
 | 18 | Per-client limits on a server with no proxy in front | The default stays (off until `trusted-proxies` is set). A production server says so at start and under Needs attention, and `MoquiDemoConf.xml` turns them on | SEC-WEB-201 |
 | 19 | Signing a release | `SHA256SUMS` is signed with an SSH key the owner holds | SEC-SUP-203 |
 
+Decided on 2026-12-28: mr-home and mr-three are in the 0.1.0 release, so decision 1's scope is nine repositories again
+and unit E8 is open. It has not been started.
+
 ### How two of the answers fit the rest
 
 - **Decision 12 and step 8's "no network".** A registry check needs a network, and step 8 gave the four kinds of
@@ -681,7 +691,8 @@ read is code. Nothing was run, so times, amounts and races are judged from the t
 - **Read once:** all but the units that P9 names.
 - **Not run:** what depends on a device, a browser, a radio, a GPU, another server or a real provider. See
   [Testing-Needed](Testing-Needed.md).
-- **Not started:** P7, whether several small findings together make a larger one.
+- **Not started:** P7, whether several small findings together make a larger one; and, since 2026-12-28, unit E8 (mr-home and
+  mr-three).
 - **Read by change only:** what was merged on December 23 and 24 beside the fixes (custom fields, billing by a line's
   unit, encrypted fields left out of answers, the task page). Its own authors' reviews and the merge were read, not
   each file again.
@@ -759,6 +770,7 @@ left:
   still to be measured, and a person does an ordinary day's work under them ([Testing-Needed](Testing-Needed.md#apps)).
 - **The Low findings** of the reading, the smaller points from the reviews of the fixes and of the filter rules, and the Info
   findings: done (2026-12-25).
+- **Unit E8** (2026-12-28): mr-home and mr-three, back in the release set and not read.
 - **Pass P7**, whether several small findings together make a larger one, and a second reading of the units that had
   one ([Gaps](#gaps)).
 - **Left by the owner's decision, 2026-12-23**: the two Medium
@@ -814,6 +826,61 @@ left:
 - **And after it:** `memberIds` in the answer of a `socket-room` service (`notws/room.rs`, `notws/room/rights.rs`): that a place whose service
   does not say so tells no user id but by `userIds` and the chat's rule, and that a card is made anew when the answer changes
   ([Routes](../docs/security/Attack-Surface-Routes.md)).
+- **And an account from outside** (one that holds `EXTERNAL_USER`, or is in no group besides `ALL_USERS`; a failed read counts as one):
+  - mr-moqui `aada37574`: the rule, `is_outside_account` and `outside_account` in `user/preference.rs`, and `ec.user.isOutsideAccount`. Records, rooms
+    and models go on asking `is_external_user`.
+  - mr-moqui `d6928b7ad`: it is told no other user's presence, in `get#UserStatuses` and in the pushes, and `UserStatuses.js` reads all without a
+    parameter that a request could give.
+  - mr-moqui `6ac0c7910`: the services that give out the Constitution refuse it (`reader` in `constitution/services.rs`); the MCP resource
+    has no check of its own but `McpServerUse`.
+  - mr-moqui `f0d4b6520`, `8c454b141`: no terminal, at `/termws`, in the terminal's services, `apps`, `agent-apps` and the login dialog, and an open one
+    ends at the next recheck, but not for a failed read ([SSH](../docs/security/Attack-Surface-SSH.md)).
+  - mr-moqui `e9341226f`: a window that watches a shared terminal over SSH ends too. mr-moqui `ba704144d`: a run reads the references of its own document
+    though its account is in no group.
+  - mr-three `ebaf02a`, `8d1102f`: the meetings ask the same rule (`isOutside` in `script/Entry.js`), and who hears a knock.
+- **And whom an agent is offered to, and where it may be** ([AI](../docs/security/Attack-Surface-AI.md)):
+  - mr-moqui `7597b5d9b`: `usePermissionId` at each list and start of an agent (`offered_to` in `run/context.rs`; `start_run` is the guard that
+    counts, `lost_standing` ends a run), which runs are exempt (`offer_asked`: a presenter's, a worker's, a trigger's as a service account), and that the grant is
+    read whatever the user withheld (`granted_whatever_withheld`).
+  - mr-moqui `d96299b3e`: `screenPaths`, asked before a `go` and of each answer of the screen tool (`is_under` in `screen.rs`, `is_shown` in
+    `tools/screen.rs`); `data`, `search` and `run_tool` are not held to it, so the agent's tool policy has to leave them out.
+  - mr-moqui `b1e03a447`: `moqui.assist.openAt` fills in a question and sends nothing.
+  - mr-moqui `4c1a26b98`: `assistAgent` on a link opens the terminal's pane at an agent the user is offered, and nothing in a session that an agent works.
+  - mr-three `a9a54ac`, `21ecf4d`: the seven agents of the town, their policy rows (read alone) and `screenPaths` (`data/ThreeAgentData.xml`), and who is offered
+    one (`script/Cast.js`, which shows and guards nothing).
+- **And private paths, of which nothing is taken from a browser** ([Routes](../docs/security/Attack-Surface-Routes.md)):
+  - mr-moqui `3c404d90b`: `min-length` of a `token-path`, for an id in an address that is shorter than a token.
+  - mr-moqui `ceb3cd1aa`: `telemetry/private_path.rs`, and what the server drops by it: a browser's records, those of a span's trace, replay
+    chunks, attempts and abandoned forms that name no page, and its own events.
+  - mr-moqui `6604648a6`: `WebrootRum.js` records nothing there and ends a replay for the rest of the page load.
+  - mr-three `c4a149e`: the village, the venues and `/threestatic` are private, and a venue's room id is cut out of traced addresses.
+  - mr-moqui `96ed048d9`, mr-three `01b8ff0`: a replay ends for good where the town is behind a page, and presses on the town count for nothing.
+  - mr-moqui `0aa9c98b4`: a visit keeps the path alone of a private address.
+  - Older than these, and open: `scrub` in `telemetry/browser.rs` reads the camelCase names of OTLP alone, while the decoder takes `resource_spans`
+    too, so a post made by hand keeps the `service.name` and the span kind it claims.
+- **And what a count or a sign told of others' records:** Support's account card counts the cases that the person may list (mr-mantle `2e57a6d36`,
+  `c77eec7e2`: `accountCard` in `SupportPortal.js`), and the town's day leaves out the events of a household (mr-three `e032e77`: `TodaysEvents.js`).
+- **And the mods of the town**, by which a component adds a house, a room, readings, an agent, a script of the page and a look (mr-three, in
+  [Mods](https://github.com/moqui/mr-three/blob/master/docs/Mods.md) and the component's attack surface; all of it off until an administrator turns it on):
+  - mr-three `98bbb5d`, `742378a`, `2ed479d`: what is found and checked of a `mod.json` (`script/Mods.js`, `ModCheck.js`), who turns it on and what is kept
+    (`ModAdmin.js`, `ModState.js`), and what a script of a mod gets in the page (`js/mods.mjs`: it runs with all that the person may do).
+  - mr-three `c6a4a33`: a text of a look goes into the page and into sentences of the server, and none is run (`Words.fill`, `ThemeCheck.js`).
+  - mr-three `bdddc00`, `59d6b0f`: whoever an app is hidden from gets the answers of a server without the mod; one place says which houses and rooms there are.
+  - mr-three `192a67f`: what a mod keeps, for whom, and that `world` is an administrator's.
+  - mr-three `22b5229`, `76c4454`: a broken file or script of a mod costs its own part alone.
+  - mr-marble `cd647f94`, mr-moqui `da910f697`: the sources of the coach house and of the example, each behind its screen, and `/exampleyardstatic`,
+    which answers anybody.
+- **And visitors from outside in the town**, and what an account from outside reaches at all (each read once by reviewers who had not built it, but the
+  last two):
+  - mr-moqui `dc21aa071`, `17c257a02`: a person from outside in a room of the socket: their name, the zones they are seen from and told nothing of, and the
+    list of their words (`notws/room.rs`, `room/rights.rs`, `room/cluster.rs`).
+  - mr-three `941e00b`, `a6a85aa`: who visits (`mayVisit`), and what is open to them (`VISITS` in `script/Entry.js`, the rows of `THREE_WORLD_VISIT`).
+  - mr-mantle `7c2a6563f`, mr-three `6c3ebe3`: what waits at a counter, by the filter of the list it leads to; mr-mantle `ca16e3cb9`: `SITE_CUSTOMER`.
+  - mr-pass `59c9e32`: the six pages that an origin of `pass@frame-origins` may frame.
+  - mr-moqui `69c02cd2c`: the wiki's rules for an account from outside (`WikiAccess.js`), a hole that was older than the village.
+  - mr-moqui `c7e772bcd`: outside answers, off as shipped, **not reviewed yet** (`crates/moqui-llm/src/outside.rs`).
+- **And two faults of the framework found on the way:** an approved save that the screen refused was told as saved (mr-moqui `9eaa90858`), and a refusal looked
+  up in the user's language while the messages were held ended the request's worker (`3ff8a98b1`).
 - **The final pin**, and the check of every entry here at those commits, just before the release.
 - **Of the units, still to read:** the MySQL driver's `transmute` of a lifetime (E5), and the four untriaged shapes of
   P5 (unbounded work, git, sign-in entry points, global flags).
@@ -1179,7 +1246,7 @@ in is one of Marble's screens, whichever component holds the corrected code.
 | SEC-COM-248 | `moqui-xmpp/src/framing.rs` | Before its sender is authenticated a stream may send as much at once as after, and only bytes are counted | Low | confirmed, fixed 2026-12-23: less until then, and the parts are counted too (N10-5) |
 | SEC-COM-249 | `moqui-host/src/notws/rtc.rs` | Some messages of a call page have no rate, and a rate counts by what the message names | Low | confirmed, fixed 2026-12-23: each kind has a rate, counted by the person who sends (N11b-3, N11b-4) |
 | SEC-COM-250 | framework `chat/Jmp.js`; `moqui-channels/src/jmp_commands.rs` | A person's JMP account is connected, and its commands started, without a recent sign-in | Low | confirmed, fixed 2026-12-23: both ask for one (N12-7) |
-| SEC-COM-251 | our fork of stun-proto; `turn-server-proto` | The limit on what the TURN server keeps for unknown addresses does not hold for those that have signed in | Low | confirmed, fixed 2026-12-23: theirs expire too (N24-5) |
+| SEC-COM-251 | our fork of stun-proto; `turn-server-proto` | The limit on what the TURN server keeps for unknown addresses does not hold for those that have signed in | Low | confirmed, fixed 2026-12-23: theirs expire too (N24-5); since 2026-12-29, without the fork, nonces are not stored and a username signs in from a limited number of addresses |
 | SEC-COM-252 | `moqui-host/src/command/chat.rs` | The chat command that shows records does not see that a view renames an encrypted field | Low | confirmed, fixed 2026-12-23: it goes by the field itself (N11b-6) |
 | SEC-COM-253 | `moqui-channels/src/mesh/inbound.rs`, `moqui-mesh`; the GPL helper | A message of a radio that runs Meshtastic, heard again later, counted as a new one | Medium | confirmed, fixed 2026-12-24: a message is known by its sender's key and its own packet's id, not by when it was heard, and unlocking the admin commands on such a network asks for a code or a command key (U4-1, X2-2) |
 | SEC-COM-254 | framework `call/Calls.js` | A call link kept its room after its maker had left it, for Assist's answers and the call's posts there | Low | confirmed, fixed 2026-12-25: while its owner is out of the room a link's meeting is not the room's, and the room's boards in it close (G6c-1, P3b-3) |
@@ -1197,6 +1264,8 @@ in is one of Marble's screens, whichever component holds the corrected code.
 | SEC-COM-266 | `moqui-mesh/src/meshcore/session.rs` | A radio could have the app or the server keep a list of contacts without end | Low | confirmed, fixed 2026-12-25: 1,024 at most, in three minutes, and the reason is shown (U4-7) |
 | SEC-COM-267 | `moqui-channels/src/mesh/inbound.rs` | Anybody on a public mesh could fill a room with members, each under a new name | Low | confirmed, fixed 2026-12-25: after 50 new names a day further ones post as one member (U4-8) |
 | SEC-COM-268 | `moqui-host/src/xmpp/mod.rs`, `src/ssh/sftp_fs.rs`; `moqui-git/src/server/lfs.rs` | After the sign-in, the work of an XMPP session, of a drive over SFTP and of a large file's transfer did not keep the limits of the app password or token it began with | Medium | confirmed, fixed 2026-12-25: each call keeps them, and so does all that it starts (R-14-M1) |
+| SEC-COM-269 | `moqui-rtc/src/turn/mod.rs` | A TURN request that named its user by a hash, or by two names, passed the leg's quota and its revocation: a holder of a credential could have relay sockets bound without end (nothing was relayed over them) | Medium | confirmed, fixed 2026-12-29: such a request is dropped, and a peer address that cannot be read refuses its request |
+| SEC-COM-270 | str0m 0.25 (`moqui-rtc/src/sfu`, `moqui-mobile/src/screen.rs`) | One malformed bandwidth feedback packet from anybody in a call made str0m panic. The media node caught it, but lost that turn's work for every call it carries, so a stream of them could degrade all of them; the phone's screen share had nothing to catch it | Medium | confirmed on the library with a made packet, fixed 2026-12-29: str0m 0.26, which skips the empty run (its #1143) |
 | SEC-DAT-201 | `moqui-vault-server/src/personal.rs` | Any signed-in user can test usernames and get their user ids | Low | reported, fixed 2026-12-23: an account with no key is answered as one that does not exist, and look-ups by username are counted, 30 a minute; who has a key can still be asked, by the owner's decision (F15-6) |
 | SEC-DAT-202 | `moqui-core/src/seal/keyring.rs`, `bootstrap.rs` | A new root key keeps the data keys that the old one wrapped | Medium | confirmed, fixed 2026-12-23: a new root key brings new ones, and the rows move to them once every live cluster member has it (K1a-1) |
 | SEC-DAT-203 | `moqui-core/src/seal/mod.rs` | A running server takes a changed seal file from disk without checking that the seal's own key signed it | Medium | confirmed, fixed 2026-12-23: the file's authentication code is checked first, and `dev` is refused on a production instance (K1a-2) |

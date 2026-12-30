@@ -48,6 +48,7 @@ more waiting up to 10 seconds for a place. "No" under "Tried again" means that t
 | Edge link | One link | 10 s; a ping each 15 s | From 1 s to 30 s; up to 10 minutes after a refusal | Queued kinds wait, `edge@queue-retention-days` (14); live ones fail |
 | Cluster members | One sender, its peers at once | 10 s | 3 tries, 100 and 500 ms apart; then the peer is left out for 5 s | At most 10,000 messages wait; a peer that missed one clears its entity caches |
 | Model provider | `llm-facade/endpoint` `max-concurrent`; empty is no limit | `connect-timeout-seconds`, 10; no byte for `idle-timeout`, 120 s | 3 attempts, from 1 s with jitter, or its `Retry-After` up to 60 s | The run fails with the reason |
+| Model provider, for [outside answers](../ai/Outside-Answers.md) | `llm-facade/outside-answers@max-concurrent` (2) | 45 s in all | No | The person is told that there is no answer now |
 | A2A push | Each receiver holds up only its own | `llm-facade/a2a/push@timeout-seconds` (15) | After 1, 5 and 30 minutes, then 2 hours, `llm-facade/a2a/push@max-attempts` (6) in all | Given up |
 | AI task webhook | One a task | 15 s | No | Logged |
 | Web Push and FCM | One user's take at most 6 s of a round | 3 s; FCM 10 s | From 10 s, doubling to an hour, 12 attempts | The push is given up; the message is in the chat |
@@ -67,7 +68,7 @@ more waiting up to 10 seconds for a place. "No" under "Tried again" means that t
 | Report alert webhook; backup alert webhook | One | 10 s; 5 s | No | Logged, without the URL |
 | Recovery webhook | One | 10 s | 5 attempts | The recovery's record has the failure |
 | S3 for backups | One backup | 60 s a request, and a second more for each 100 KB of a part; an hour to complete or copy an object | A lost connection or an answer of 500 or more: 4 tries, 4, 16 and 64 s apart | That backup's copy is missing, and reported |
-| S3 object stores (`resource-facade/object-store`) | One a call | As for backups | As for backups | The caller gets the error; nothing is tried again later |
+| S3 object stores (`resource-facade/object-store`) | One a call | As for backups | As for backups, but 2 tries, 250 ms apart | The caller gets the error; nothing is tried again later |
 | SFTP servers (system messages, backup copies, scripts, git mirrors over SSH) | One a call | 120 s for a connection, a sign-in or a call; a command 30 minutes. A file read whole is at most `resource-facade@sftp-max-read` bytes | No; its job runs again | The message, copy or mirror keeps the error |
 | A CI runner's server, seen from the runner | One a runner | 10 s; 120 s a call, an hour a transfer | A job's calls after a lost connection or an answer of 500 or more: 4 tries, 2, 4 and 6 s apart; registering and asking for a job once | The job fails |
 | OpenTelemetry collector | One, and 64 batches waiting | 2 s; 5 s | 2 retries on 429 and 503, each wait at most 15 s | Batches past the 64 are dropped |

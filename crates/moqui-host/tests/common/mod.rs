@@ -203,7 +203,7 @@ const OWN_PROCESS: &str = "MOQUI_TEST_OWN_PROCESS";
 /// In the test binary's process this runs the binary again for this test alone (`--exact`, by the name libtest gives
 /// the test's thread), shows the child's output, fails when the child failed, and answers false: the test is done. In
 /// the child it answers true and the test runs, with the process's properties to itself, so tests that start servers
-/// run in parallel instead of one at a time. At most half the CPUs' worth of children run at once
+/// run in parallel instead of one at a time. As many children as there are CPUs run at once
 /// (`MOQUI_TEST_PROCESSES` sets another number).
 pub fn own_process() -> bool {
     moqui_lib::env::set_property("MOQUI_SHARED_RUNTIME", "off");
@@ -281,7 +281,7 @@ impl ProcessSlot {
             .ok()
             .and_then(|text| text.parse::<usize>().ok())
             .filter(|limit| *limit > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |cpus| (cpus.get() / 2).max(1)));
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
         let (running, freed) = &PROCESS_SLOTS;
         let mut count = running.lock().unwrap_or_else(|err| err.into_inner());
         while *count >= limit {
@@ -1597,6 +1597,25 @@ pub fn add_user_like_john(facade: &moqui_core::entity::EntityFacade, user_id: &s
     account.create(facade).unwrap();
 }
 
+/// Put the account in a group that grants nothing: one in no group is an account from outside, which the terminal, others'
+/// presence and the Constitution are closed to.
+#[allow(dead_code)]
+pub fn put_in_a_group(facade: &moqui_core::entity::EntityFacade, user_id: &str) {
+    use moqui_lib::object::Value;
+    const GROUP: &str = "TEST_INSIDERS";
+    let groups = facade.find("moqui.security.UserGroup").unwrap();
+    if groups.eq("userGroupId", Value::string(GROUP)).one().unwrap().is_none() {
+        let mut group = facade.make_value("moqui.security.UserGroup").unwrap();
+        group.set("userGroupId", Value::string(GROUP));
+        group.create(facade).unwrap();
+    }
+    let mut member = facade.make_value("moqui.security.UserGroupMember").unwrap();
+    member.set("userGroupId", Value::string(GROUP));
+    member.set("userId", Value::string(user_id));
+    member.set("fromDate", Value::I64(0));
+    member.create(facade).unwrap();
+}
+
 /// `mail.user` (`MAIL_USER`), with john.doe's password and the email factor `MAIL_FACTOR`.
 #[allow(dead_code)]
 pub fn add_mail_user(factory: &std::sync::Arc<moqui_core::context::ExecutionContextFactory>) {
@@ -1654,18 +1673,33 @@ pub fn know_sent_code(
 /// End every grant of `permission` on this server as an administrator does, while its users' work goes on.
 #[allow(dead_code)]
 pub fn end_grants(factory: &std::sync::Arc<moqui_core::context::ExecutionContextFactory>, permission: &str) {
+    let past = moqui_core::user::stamp_value(moqui_core::user::now_millis() - 1_000);
+    set_grants_thru(factory, permission, past);
+}
+
+/// Take back [`end_grants`].
+#[allow(dead_code)]
+pub fn renew_grants(factory: &std::sync::Arc<moqui_core::context::ExecutionContextFactory>, permission: &str) {
+    set_grants_thru(factory, permission, moqui_lib::object::Value::Null);
+}
+
+#[allow(dead_code)]
+fn set_grants_thru(
+    factory: &std::sync::Arc<moqui_core::context::ExecutionContextFactory>,
+    permission: &str,
+    thru: moqui_lib::object::Value,
+) {
     let context = factory.new_context();
     let _entered = context.enter();
     moqui_core::user::internal_login_user("john.doe").unwrap();
     let _authz = context.disable_authz();
-    let past = moqui_core::user::stamp_value(moqui_core::user::now_millis() - 1_000);
     let ended = factory
         .entity()
         .unwrap()
         .find("moqui.security.UserGroupPermission")
         .unwrap()
         .eq("userPermissionId", moqui_lib::object::Value::string(permission))
-        .update_all([("thruDate".to_string(), past)])
+        .update_all([("thruDate".to_string(), thru)])
         .unwrap();
     assert!(ended > 0, "nobody was granted {permission}");
 }

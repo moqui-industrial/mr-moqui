@@ -71,6 +71,13 @@ const DATA: &str = r#"<entity-facade-xml type="seed">
     <!-- ann's dictations and text actions: one a minute (the AT_LLM tarpit of assist:*; the second locks the third out) -->
     <moqui.security.ArtifactTarpit artifactTarpitId="AST_ANN_ASSIST" userGroupId="AST_AGENT_USERS" artifactGroupId="AssistModelCalls"
         maxHitsCount="1" maxHitsDuration="60" tarpitDuration="60"/>
+    <!-- an agent of those who hold a permission, which ann does not, and in no list -->
+    <moqui.security.UserPermission userPermissionId="AST_KEEPER" description="Assist test keeper"/>
+    <moqui.security.UserGroupPermission userGroupId="ADMIN" userPermissionId="AST_KEEPER" fromDate="1265184000000"/>
+    <moqui.agent.AgentDefinition agentId="ast-keeper" agentName="Keeper" featureId="assist" surfaces="drawer"
+        usePermissionId="AST_KEEPER" isListed="N"/>
+    <moqui.agent.AgentSuggestedPrompt promptId="AST_P2" agentId="ast-keeper" label="What is kept" promptText="What is kept?"
+        sendMode="prefill" sequenceNum="1"/>
     <moqui.agent.AgentSuggestedPrompt promptId="AST_P1" label="Find users" promptText="Find the user accounts"
         sendMode="send" screenPathPattern="/apps/system.*" sequenceNum="1"/>
 </entity-facade-xml>"#;
@@ -274,6 +281,33 @@ fn the_drawer_calls_over_http_on_postgres() {
     assert_eq!(status, 401);
     let (status, refused) = bob.get("bootstrap", "");
     assert_eq!((status, refused["code"].as_str()), (403, Some("refused")), "{refused}");
+
+    // an agent reached by its name only is sent to those it is offered to, marked, and is in no list to pick from; to
+    // another user it is as an agent that does not exist
+    let keeper = |boot: &Json| {
+        let agents = boot["agents"].as_array().unwrap();
+        agents.iter().find(|agent| agent["agentId"] == "ast-keeper").cloned()
+    };
+    assert_eq!(assist["listed"], true, "{boot}");
+    assert_eq!(keeper(&boot).expect("offered to john")["listed"], false, "{boot}");
+    assert_eq!(keeper(&ann.get("bootstrap", "").1), None);
+    let (_, mentions) = john.get("mentions", "kind=agents&q=keeper");
+    assert_eq!(mentions["items"], json!([]), "{mentions}");
+    let labels = |client: &Client| client.get("prompts", "path=/qapps&agentId=ast-keeper").1["prompts"].to_string();
+    assert!(labels(&john).contains("What is kept") && !labels(&ann).contains("What is kept"));
+    let to = |agent: &str| json!({"text": "What is kept?", "clientMessageId": format!("to-{agent}"), "clientId": "tab-k", "agentId": agent});
+    let (status, refused) = ann.post("turn", &to("ast-keeper"));
+    let (unknown_status, unknown) = ann.post("turn", &to("ast-nobody"));
+    assert_eq!((status, unknown_status), (404, 404), "{refused} {unknown}");
+    assert_eq!(
+        refused.to_string(),
+        unknown.to_string().replace("ast-nobody", "ast-keeper"),
+        "one not offered answers as one that is not there"
+    );
+    fake::script(ENDPOINT, vec![fake::Reply::text("Nothing yet.")]);
+    let (status, started) = john.post("turn", &to("ast-keeper"));
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(wait(&factory, &str_of(&started["runId"])), RunState::Completed);
 
     // a turn starts a run in a new conversation, at the tier asked for, from the page the user is on
     fake::script(ENDPOINT, vec![fake::Reply::text("Hello from Assist.")]);
@@ -1101,7 +1135,9 @@ fn the_drawer_calls_over_http_on_postgres() {
     let (status, _) = john.get("read", "");
     assert_eq!(status, 400);
 
-    // the admin screens: lists for an admin; another user's content needs AgentAudit, and each such read is logged
+    // the admin screens: lists for an admin; another user's content needs AgentAudit, which ADMIN has as shipped, and each
+    // such read is logged
+    crate::common::end_grants(&factory, "AgentAudit");
     let admin = basic("john.doe", "moqui");
     let screen = |path: &str| {
         let (base, query) = path.split_once('?').unwrap_or((path, ""));
@@ -1186,38 +1222,7 @@ fn the_drawer_calls_over_http_on_postgres() {
         }
         assert!(!format!("{out:?}").contains("One."), "no answer text: {out:?}");
     }
-    {
-        let _authz = context.disable_authz();
-        let facade = factory.entity().unwrap();
-        for (entity, fields) in [
-            (
-                "moqui.security.UserGroup",
-                vec![("userGroupId", "AST_AUDIT"), ("description", "Assist auditors")],
-            ),
-            (
-                "moqui.security.UserGroupMember",
-                vec![
-                    ("userGroupId", "AST_AUDIT"),
-                    ("userId", "EX_JOHN_DOE"),
-                    ("fromDate", "2020-01-01 00:00:00"),
-                ],
-            ),
-            (
-                "moqui.security.UserGroupPermission",
-                vec![
-                    ("userGroupId", "AST_AUDIT"),
-                    ("userPermissionId", "AgentAudit"),
-                    ("fromDate", "2020-01-01 00:00:00"),
-                ],
-            ),
-        ] {
-            let mut row = facade.make_value(entity).unwrap();
-            for (name, value) in fields {
-                row.set(name, Value::string(value));
-            }
-            row.create(&facade).unwrap();
-        }
-    }
+    crate::common::renew_grants(&factory, "AgentAudit");
     let page = screen(&format!(
         "/System/Llm/Conversations/ConversationDetail?conversationId={ann_conversation}"
     ));

@@ -58,6 +58,8 @@ const GUARDED_HEARD = 'Someone in this call has an account without AI, so its re
 const {find, one, rows, toMillis: ms, nowMillis: nowMs} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
 const guardedCalls = ec.resource.script('component://framework/service/org/moqui/call/CallGuarded.js')
 
+const KEEPS_NOTHING = 'Your account cannot keep a transcript on this server. Ask the people who run it.'
+
 function refuse(reasonCode, text) {
   ec.message.addError(ec.l10n.localize(text))
   return { reasonCode }
@@ -767,9 +769,11 @@ function sourceDocument(p) {
 
 /**
  * get#TranscriptOptions: what the save dialog shows: the defaults, the summary's provider, whether it outlives its
- * source. A read: the user's notes space is named as it will be, made only by a save.
+ * source. A read: the user's notes space is named as it will be, made only by a save. notAllowed for an account from outside,
+ * which has neither notes nor files of its own to save it to.
  */
 function options(p) {
+  if (ec.user.isOutsideAccount()) return refuse('notAllowed', KEEPS_NOTHING)
   let base = null
   let kind = 'file'
   let turnCount = null
@@ -819,7 +823,7 @@ function getDocument(p) {
   const provider = summaryProvider()
   if (!provider.available) return refuse('noSummary', 'No model is set up to summarize')
   if (!provider.local && !(p.summaryNoticeSeen === true || p.summaryNoticeSeen === 'true')) {
-    return refuse('summaryNotLocal', `The summary is made by ${provider.providerLabel || 'a model'} outside this organization's own servers: confirm to send the transcript there`)
+    return refuse('summaryNotLocal', `The summary is made by ${provider.providerLabel || 'a model'} outside this server: confirm to send the transcript there`)
   }
   const made = summarize(got.doc.turns.map((turn) => `${clock(turn.offsetMs)} ${oneLine(turn.speaker)}: ${oneLine(turn.text)}`).join('\n'))
   if (made.error) return Object.assign(out, { summaryError: made.error })
@@ -880,7 +884,7 @@ function save(p) {
     const provider = summaryProvider()
     if (!provider.available) return refuse('noSummary', 'No model is set up to summarize')
     if (!provider.local && !(p.summaryNoticeSeen === true || p.summaryNoticeSeen === 'true')) {
-      return refuse('summaryNotLocal', `The summary is made by ${provider.providerLabel || 'a model'} outside this organization's own servers: confirm to send the transcript there`)
+      return refuse('summaryNotLocal', `The summary is made by ${provider.providerLabel || 'a model'} outside this server: confirm to send the transcript there`)
     }
     // a file's document: its turns are the lines that start with a time
     const transcript = doc.turns ? doc.turns.map((turn) => `${clock(turn.offsetMs)} ${oneLine(turn.speaker)}: ${oneLine(turn.text)}`).join('\n')
@@ -898,6 +902,8 @@ function save(p) {
     text = at >= 0 ? text.slice(0, at) + block + text.slice(at) : text + '\n' + block
   }
   const versionNote = ec.l10n.localize('Call transcript')
+  // no space or drive of their own is made for them; one shared with them that they may write takes it
+  if (!(target === 'knowledge' ? p.wikiSpaceId : p.saveDriveId) && ec.user.isOutsideAccount()) return refuse('notAllowed', KEEPS_NOTHING)
   if (target === 'knowledge') {
     let wikiSpaceId = p.wikiSpaceId || null
     if (!wikiSpaceId) {

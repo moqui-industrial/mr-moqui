@@ -562,7 +562,7 @@ References: [JS-Screen-Scripts](JS-Screen-Scripts.md) (actions, transitions and 
   household of several, which two tabs may have open at once. Declare it on the app root, settle and check it in the root's
   always-actions, and say `required-on-write` when a write must name it; forms, links, requests and Clear carry it
   ([Qvt-Client, Page parameters](../ui/Qvt-Client.md#page-parameters)). A `.qvue` screen sends requests with `moqui.request`, or its own
-  `fetch` with `moqui.tabHeaders()`, and takes `moqui.withPageParameters(url)` for a download or an image. The check that the user may have
+  `fetch` with `moqui.tabHeaders()`, and takes `moqui.withPageParameters(url)` for a download or an image, and `moqui.askOutside(url, open)` to open another site from a script. The check that the user may have
   the value is the root's and the services', as for any parameter: the header is only a request's word.
 - **A form's `map` falls back to the context.** A field missing or empty in the map takes the context's value, so an
   empty map does not keep a form blank, and an Edit form that `extends` an Add form in a list row reads the row's
@@ -572,6 +572,12 @@ References: [JS-Screen-Scripts](JS-Screen-Scripts.md) (actions, transitions and 
 - **A transition with no actions is a link.** The form that targets it renders as a GET link form (`m-form-link`),
   which does not post a row-selection's checked rows. A row-selection action that opens another screen with the
   selection needs at least one action in its transition (Products' `bulkPrice` normalizes the id list).
+- **The ticked rows of a `list-mode` row-selection are one comma separated text**, for one row and for all of them. Split it
+  (`typeof ids === 'string' ? ids.split(',') : Array.from(ids || [])`) or hand it to a `List` parameter of a service, which does;
+  `Array.from(ids)` alone takes it a letter at a time. A spec posts the text, not an array.
+- **A bulk action's field has a name of its own**, not that of a `parameter` its list is filtered by: `url="."` answers with the
+  screen's parameters as they were posted, so "Assign to" posted as `assigneePartyId` then shows that assignee's rows alone. Post
+  `toAssigneePartyId` and hand it on in the transition (`moqui lint --screens` fails the other).
 - **A transition names the HTTP method it takes**; any other is a 405 before its actions run (OWASP ASVS 3.5.3 and 4.1.4;
   mr-boss's `InProcessProofs`, mr-pass's `SourceRules`, and mr-marble's and dev-aide's `TransitionMethods` refuse one that
   names none). A `get` one takes a HEAD too. One that names none takes GET, HEAD and POST; only `any` takes PUT, PATCH and

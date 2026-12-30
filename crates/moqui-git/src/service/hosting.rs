@@ -139,6 +139,11 @@ pub(super) fn may(repository_id: &str, action: &str) -> bool {
     crate::server::permitted(repository_id, action)
 }
 
+/// [`may`], where the answer only decides what is told and refuses nothing: no refusal is recorded.
+pub(super) fn may_unrecorded(repository_id: &str, action: &str) -> bool {
+    crate::server::permitted_unrecorded(repository_id, action)
+}
+
 /// The provider and repository id when the user may do `action`; otherwise the error recorded.
 pub(super) fn allowed(parameters: &Parameters, action: &str) -> Option<(GitProvider, String)> {
     let (provider, id) = provider_and_id(parameters, true)?;
@@ -217,7 +222,7 @@ fn get_repository_access(parameters: &Parameters, facade: &EntityFacade) -> Out 
         .ok()
         .flatten()
         .is_some_and(|row| field(&row, "archivedDate").is_some());
-    let rights = || ["view", "create", "update", "delete"].map(|action| may(&id, action));
+    let rights = || ["view", "create", "update", "delete"].map(|action| may_unrecorded(&id, action));
     let [view, create, update, delete] = match &other {
         Some(other) => moqui_core::user::as_user(other, rights).unwrap_or([false; 4]),
         None => rights(),
@@ -280,7 +285,7 @@ fn find_repositories(parameters: &Parameters, facade: &EntityFacade) -> Out {
                 continue;
             }
         }
-        if may(&id, "view") {
+        if may_unrecorded(&id, "view") {
             visible.push(row.clone());
         }
     }
@@ -408,7 +413,7 @@ fn find_updates(parameters: &Parameters, facade: &EntityFacade) -> Out {
     // the whole log is for who may push: a reader is told no address, and no object id that no ref reaches now (the
     // old tip of a forced or deleted branch, the head of a hidden or replaced push for review), which would be a
     // name to ask the store by
-    let whole = may(&id, "update");
+    let whole = may_unrecorded(&id, "update");
     let (index, size) = page(parameters);
     let _rows = rows_guard();
     let mut find = facade
@@ -1220,7 +1225,17 @@ fn set_repository_path(parameters: &Parameters, facade: &EntityFacade) -> Out {
 
 // ---- branch rules ----
 
-fn rule_value(rule: &BranchRule) -> Value {
+/// Whether the caller is told which user groups the branch rules and the environments of repository `id` name: who
+/// maintains it (the delete right on it, which changes both), and a call with authorization disabled. Anyone else who views
+/// it is told that a group is set. Every answer that has a group asks this (docs/interfaces/Git-Hosting.md, "Branch
+/// rules"; docs/interfaces/Pipelines.md, "Deployments").
+pub(crate) fn tells_groups(id: &str) -> bool {
+    ExecutionContext::with_current(ExecutionContext::authz_disabled).unwrap_or(false) || may_unrecorded(id, "delete")
+}
+
+/// A rule as `get#GitBranchRules` answers it; `told`: with the ids of its groups ([`tells_groups`]).
+fn rule_value(rule: &BranchRule, told: bool) -> Value {
+    let group = |group: &Option<String>| opt(group.clone().filter(|_| told));
     map([
         ("branchRuleId", Value::string(&rule.id)),
         ("refPattern", Value::string(&rule.pattern)),
@@ -1238,18 +1253,21 @@ fn rule_value(rule: &BranchRule) -> Value {
             "allowedMergeMethods",
             Value::List(rule.allowed_methods.iter().map(Value::string).collect()),
         ),
-        ("pushUserGroupId", opt(rule.push_group.clone())),
+        ("pushUserGroupId", group(&rule.push_group)),
+        ("pushGroupSet", Value::Bool(rule.push_group.is_some())),
         (
             "protectedPaths",
             Value::List(rule.protected_paths.iter().map(Value::string).collect()),
         ),
-        ("pathApproverGroupId", opt(rule.path_group.clone())),
+        ("pathApproverGroupId", group(&rule.path_group)),
+        ("pathApproverGroupSet", Value::Bool(rule.path_group.is_some())),
     ])
 }
 
 /// `get#GitBranchRules`: the branch rules of a repository that name a ref (all of them without one), and what they
 /// ask together. Out: `ruleList`, `protected`, `requireMergeRequest`, `requiredApprovals`, `dismissStaleApprovals`,
 /// `excludePusherApprovals`, `requiredStatusContexts`, `allowedMergeMethods` (empty: any), `mayPushDirectly`, `mayMerge`.
+/// A rule's groups are named to who maintains the repository ([`tells_groups`]).
 fn get_branch_rules(parameters: &Parameters, facade: &EntityFacade) -> Out {
     let Some((_, id)) = viewable(parameters) else {
         return none();
@@ -1302,8 +1320,15 @@ fn get_branch_rules(parameters: &Parameters, facade: &EntityFacade) -> Out {
     let merger = full
         .as_ref()
         .is_none_or(|full| rules::check_merger(&found, full, &rules::current_user_in).is_ok());
+    let told = found
+        .iter()
+        .any(|rule| rule.push_group.is_some() || rule.path_group.is_some())
+        && tells_groups(&id);
     Ok(out([
-        ("ruleList", Value::List(found.iter().map(rule_value).collect())),
+        (
+            "ruleList",
+            Value::List(found.iter().map(|rule| rule_value(rule, told)).collect()),
+        ),
         ("protected", Value::Bool(!found.is_empty())),
         (
             "requireMergeRequest",
@@ -1927,7 +1952,7 @@ fn check_webhook_url(parameters: &Parameters, _facade: &EntityFacade) -> Out {
 /// it), and a URL's user, password and query left out.
 fn shown_remote_url(row: &EntityValue, id: &str) -> Value {
     match field(row, "remoteUrl") {
-        Some(url) if may(id, "delete") => Value::string(if url.contains("://") {
+        Some(url) if may_unrecorded(id, "delete") => Value::string(if url.contains("://") {
             moqui_lib::http::redacted(&url)
         } else {
             url
@@ -2171,6 +2196,9 @@ struct Approvals {
     /// Each counted approver with the commit their approval was given on (before `dismissStaleApprovals`, excluding
     /// uncovered pushers), for protected path checks ([`rules::check_paths`]).
     by_commit: Vec<(String, String)>,
+    /// Those of `by_commit` who maintain the repository (delete), decided as that user now. Asked only where a rule
+    /// leaves its protected paths to them ([`rules::maintainers_approve`]).
+    maintainers: Vec<String>,
 }
 
 /// The approvals of merge request `request`, with its source at `head`, that count toward the required approvals of its
@@ -2209,7 +2237,7 @@ fn counted_approvals(
     };
     let approved: Vec<(String, String)> = approved
         .into_iter()
-        .filter(|(user, _)| moqui_core::user::as_user(user, || may(id, "update")).unwrap_or(false))
+        .filter(|(user, _)| moqui_core::user::as_user(user, || may_unrecorded(id, "update")).unwrap_or(false))
         .collect();
     let eligible: Vec<(String, String)> = approved
         .iter()
@@ -2226,14 +2254,25 @@ fn counted_approvals(
         .map(|(user, _)| user)
         .filter(|user| !pushers.contains(user))
         .collect();
-    let by_commit = approved
+    let by_commit: Vec<(String, String)> = approved
         .into_iter()
         .filter(|(user, _)| !pushers.contains(user))
         .collect();
+    let maintainers = if rules::maintainers_approve(rules) {
+        by_commit
+            .iter()
+            .map(|(user, _)| user)
+            .filter(|user| moqui_core::user::as_user(user, || may_unrecorded(id, "delete")).unwrap_or(false))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Approvals {
         counted,
         pushers,
         by_commit,
+        maintainers,
     })
 }
 
@@ -2407,8 +2446,9 @@ fn user_in_group(user: &str, group: &str) -> bool {
 /// `get#MergeRequestApprovals`: for a viewer of the merge request's repository, the approvals that count toward the
 /// target's branch rules ([`counted_approvals`]; of the current head when the rules dismiss stale approvals). Out:
 /// `approvalCount`, `approverUserIdList`, `pusherUserIdList` (who approved and pushed what no other approval covers),
-/// `protectedPathRefusal`, with the files that wait for an approval as `protectedPathList` and who gives it as
-/// `protectedPathGroupId`.
+/// `protectedPathRefusal`, with the files that wait for an approval as `protectedPathList`, whether the rule names a group
+/// that gives it as `protectedPathGroupSet` (else a maintainer of the repository does), and that group as
+/// `protectedPathGroupId` for who is told of it ([`tells_groups`]).
 fn get_merge_request_approvals(parameters: &Parameters, facade: &EntityFacade) -> Out {
     let Some(mr_id) = text(parameters, "mergeRequestId") else {
         add_error("mergeRequestId is required");
@@ -2455,6 +2495,7 @@ fn get_merge_request_approvals(parameters: &Parameters, facade: &EntityFacade) -
         head: &head,
         approvals: &approvals.by_commit,
         in_group: &user_in_group,
+        maintainers: &approvals.maintainers,
     };
     // what cannot be compared (its target is gone) does not merge, and the approvals are told all the same
     let path_refusal = match &changed {
@@ -2462,6 +2503,7 @@ fn get_merge_request_approvals(parameters: &Parameters, facade: &EntityFacade) -
         Err(err) => Some(err.message().to_string()),
     };
     let locked = rules::locked_paths(&found, &review);
+    let group = locked.as_ref().and_then(|locked| locked.group);
     Ok(out([
         ("approvalCount", Value::I64(approvals.counted.len() as i64)),
         (
@@ -2485,8 +2527,9 @@ fn get_merge_request_approvals(parameters: &Parameters, facade: &EntityFacade) -
         ),
         (
             "protectedPathGroupId",
-            opt(locked.and_then(|locked| locked.group.map(str::to_string))),
+            opt(group.filter(|_| tells_groups(&id)).map(str::to_string)),
         ),
+        ("protectedPathGroupSet", Value::Bool(group.is_some())),
     ]))
 }
 
@@ -2626,6 +2669,7 @@ fn merge_merge_request(parameters: &Parameters, facade: &EntityFacade) -> Out {
             head: &head_text,
             approvals: &approvals.by_commit,
             in_group: &user_in_group,
+            maintainers: &approvals.maintainers,
         },
     )
     .and_then(|()| rules::check_merger(&found, &target_ref, &rules::current_user_in))
@@ -2642,6 +2686,7 @@ fn merge_merge_request(parameters: &Parameters, facade: &EntityFacade) -> Out {
                 head: &head_text,
                 approvals: &approvals.by_commit,
                 in_group: &user_in_group,
+                maintainers: &approvals.maintainers,
             },
         )
     };

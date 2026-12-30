@@ -44,6 +44,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-core/src/service/chat_bridge_web.rs` | mac, hash, random | The addresses a network fetches a message's files at (HMAC-SHA256) |
 | `crates/moqui-core/src/service/chat_keys.rs` | mac, hash | The key a browser's chat store is sealed under (HMAC-SHA256 of the user and device) |
 | `crates/moqui-core/src/service/chat_push.rs` | mac, hash, random | The collapse key of a chat push (HMAC-SHA256) |
+| `crates/moqui-core/src/service/derived/store.rs` | mac, hash | The names of kept pictures and read books in their store, which nobody can work out from the file (HMAC-SHA256, 160 bits kept) |
 | `crates/moqui-core/src/service/mesh_admin.rs` | mac, hash, random | Confirms an administrator's command over a mesh (HMAC-SHA256) |
 | `crates/moqui-core/src/service/queued_authz.rs` | mac, hash | The MAC of a queued service call's grant |
 | `crates/moqui-core/src/service/system_sync/message.rs` | mac, hash | The HMAC of messages between systems, made and checked |
@@ -81,6 +82,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-host/src/media/variant.rs` | mac | The address of a media file's variant (HMAC-SHA256) |
 | `crates/moqui-host/src/pass_authority/client.rs` | certificate | The TLS client of a PASS node to its authority |
 | `crates/moqui-host/src/rtc/turn_probe.rs` | certificate | The TLS client of the TURN check |
+| `crates/moqui-host/src/ssh/algorithms.rs` | hash | The names of the SSH key types the host offers: RSA signatures over SHA-512 or SHA-256 |
 | `crates/moqui-host/src/ssh/cluster.rs` | sign, hash, random | The keys of the SSH transport between members (Ed25519, from the cluster's key) |
 | `crates/moqui-host/src/sso.rs` | sign | The keys of a sign-in provider's tokens, and Apple's client secret (ES256) |
 | `crates/moqui-host/src/term/token.rs` | mac, hash | The token of a program inside a terminal session (HMAC-SHA256) |
@@ -112,6 +114,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-mobile/gen/android/app/src/main/java/org/moqui/mobile/LocationQueue.kt` | encrypt, hash, random | Seals the positions that wait on the phone (AES-GCM) |
 | `crates/moqui-mobile/src/calls.rs` | mac, hash, random | The MAC of an incoming call's push |
 | `crates/moqui-mobile/src/push.rs` | encrypt, agree, derive, hash, random | Opens the pushes encrypted to the phone (ECDH P-256, HKDF, AES-128-GCM) |
+| `crates/moqui-report/src/cases.rs` | mac, hash | The digest that stands for a person in the `cases` dataset, which only counts the people of a group (HMAC-SHA256, 128 bits kept) |
 | `crates/moqui-report/src/recovery/execute.rs` | mac, hash | Signs a recovery action's request to its adapter (HMAC-SHA256) |
 | `crates/moqui-rtc/src/turn/mod.rs` | mac, hash | Checks TURN credentials (HMAC-SHA1, as TURN defines them) |
 | `crates/moqui-sip/src/digest.rs` | mac, hash, random | SIP digest: SHA-512/256, SHA-256, and MD5 for what knows nothing else |
@@ -136,7 +139,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `crates/moqui-vault/src/personal.rs` | encrypt, derive | A person's key pairs, sealed under the vault password |
 | `crates/moqui-vault/src/recovery.rs` | encrypt, derive, hash | The organization's recovery key |
 | `crates/moqui-vault/src/sign.rs` | sign | Ed25519 signatures over statements |
-| `crates/moqui-vault/src/stream.rs` | encrypt, derive, hash | A large file sealed in chunks (AES-256-GCM under a key of its own, by HKDF-SHA256) |
+| `crates/moqui-vault/src/stream.rs` | encrypt, derive, hash | A large file sealed in chunks (AES-256-GCM under a key of its own, by HKDF-SHA256, from a header that each encryptor makes for its one pass) |
 | `crates/moqui-vault/src/vault.rs` | encrypt, derive, hash | The keys of a vault and of its items |
 | `crates/moqui-vault/src/vectors.rs` | encrypt, derive | Tests only: the known-answer vectors |
 | `crates/moqui-xmpp/src/client.rs` | mac, derive, hash | SCRAM as a client of another XMPP server |
@@ -154,6 +157,7 @@ crypto_inventory`, write what the new row is for, and add a new key or algorithm
 | `runtime/components/base/framework/service/org/moqui/resource/FileServices.xml` | sign, derive, hash, random | The password of a shared link, and the grant it gives |
 | `runtime/components/base/webroot/screen/webroot/js/MoquiLib.js` | encrypt, random | Seals drafts and unsent messages in the browser (AES-256-GCM) |
 | `runtime/components/base/webroot/screen/webroot/js/WebrootCrypto.js` | encrypt, derive, hash, random | End to end encrypted chat: the browser's Olm machine, its store and files |
+| `runtime/components/base/webroot/screen/webroot/js/WebrootMediaProgress.js` | random | The key by which the places of one person's browsers are told apart, made for the account and gone with a sign-out (128 random bits) |
 | `runtime/components/base/webroot/screen/webroot/js/WebrootSFrame.js` | encrypt, sign, derive | End to end encrypted calls (SFrame: AES-128-GCM, HKDF) |
 
 ## Digests and random values
@@ -185,6 +189,8 @@ tokens, nonces), by directory.
 - `crates/moqui-core/src/seal/methods`: `kms.rs` hash
 - `crates/moqui-core/src/search/postgres`: `mod.rs` random
 - `crates/moqui-core/src/service`: `chat_bridge.rs` hash; `chat_bridge_relay.rs` hash; `chat_link.rs` hash; `images.rs` random; `object_store.rs` hash, random; `replay_store.rs` hash; `semaphore.rs` hash; `sip_credential.rs` hash, random; `speech.rs` hash; `sso_app.rs` hash; `user_keys.rs` hash, random; `web_push.rs` hash
+- `crates/moqui-core/src/service/book`: `package.rs` hash
+- `crates/moqui-core/src/service/derived`: `pictures.rs` hash
 - `crates/moqui-core/src/telemetry`: `ingest.rs` hash; `maintenance.rs` hash; `mod.rs` hash, random; `volume.rs` random
 - `crates/moqui-core/src/user`: `factor.rs` random; `login.rs` random; `screen.rs` hash; `totp.rs` hash
 - `crates/moqui-core/src/user/filter`: `maps.rs` hash
@@ -245,7 +251,7 @@ tokens, nonces), by directory.
 - `crates/moqui-ml/src/ops/qwen4/vision`: `held.rs` hash; `prepare.rs` hash
 - `crates/moqui-ml/src/session`: `engine.rs` hash; `worker.rs` hash
 - `crates/moqui-ml/src/weights`: `cache.rs` hash; `mod.rs` hash
-- `crates/moqui-mobile/gen/android/app/src/main/java/org/moqui/mobile`: `ChatRules.kt` hash; `ContactsRules.kt` hash; `CredentialActivity.kt` random; `MoquiAutofillService.kt` hash, random; `PageStorage.kt` random
+- `crates/moqui-mobile/gen/android/app/src/main/java/org/moqui/mobile`: `ChatRules.kt` hash; `ContactsRules.kt` hash; `CredentialActivity.kt` random; `Measure.kt` random; `MoquiAutofillService.kt` hash, random; `PageStorage.kt` random
 - `crates/moqui-mobile/src`: `native.rs` random; `share.rs` random; `speech.rs` hash
 - `crates/moqui-release/src`: `licenses.rs` hash; `test_report.rs` hash; `torrent.rs` hash
 - `crates/moqui-report/src`: `annotations.rs` hash; `browser.rs` hash; `dataset_scope.rs` hash; `delivery.rs` hash; `monitor.rs` hash, random
@@ -268,7 +274,7 @@ tokens, nonces), by directory.
 - `runtime/components/base/framework/service/org/moqui/impl`: `AccountNotice.js` hash
 - `runtime/components/base/framework/service/org/moqui/llm`: `ModelGateway.js` hash
 - `runtime/components/base/framework/service/org/moqui/maps`: `LocationShares.js` hash, random; `MapGeocoders.js` hash; `MapOgc.js` hash; `MapOverlays.js` hash; `MapPackages.js` hash, random; `MapProviders.js` hash; `MapSources.js` hash
-- `runtime/components/base/framework/service/org/moqui/resource`: `DocumentSources.js` random; `WikiImport.js` random; `WikiServices.xml` hash
+- `runtime/components/base/framework/service/org/moqui/resource`: `DocumentSources.js` random; `Uploads.js` random; `WikiImport.js` random; `WikiServices.xml` hash
 - `runtime/components/base/framework/service/org/moqui/ui`: `UnitPolicy.js` hash
 - `runtime/components/base/framework/template/screen`: `ScreenTui.js` random
 - `runtime/components/base/tools/screen/Maps`: `Browse.qvue` hash
@@ -287,3 +293,4 @@ tokens, nonces), by directory.
 - `runtime/components/dev/dev-aide/src/agent`: `container_files.rs` hash; `plan_files.rs` hash; `propose.rs` hash
 - `runtime/components/dev/dev-aide/src/container_run`: `base.rs` hash; `tree.rs` hash
 - `runtime/components/dev/dev-aide/src/hosting`: `connect.rs` hash
+- `runtime/components/dev/example/service/example`: `GalleryBook.js` random

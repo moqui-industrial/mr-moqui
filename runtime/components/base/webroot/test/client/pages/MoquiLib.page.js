@@ -45,6 +45,110 @@ test("a tab keeps its id through a reload, a copy of the open tab gets its own, 
     bare.on.pagehide();
 });
 
+test("one sound at a time in every tab: a voice message gives the music back, a video does not, and a call wins", () => {
+    // the tabs of an account, each with its end of the channel
+    const channels = [];
+    const tab = () => {
+        const page = { crypto, on: {}, addEventListener: (type, fn) => (page.on[type] = fn) };
+        const channel = { postMessage: (data) => channels.forEach((other) => { if (other !== channel) other.onmessage({ data }); }) };
+        channels.push(channel);
+        return { page, sound: moqui.soundOf(channel, page) };
+    };
+    const told = [];
+    const play = (where, name, kind) => where.sound.claim({ kind, pause: (by) => told.push(name + " paused by " + by), resume: () => told.push(name + " again") });
+    const heard = (action) => { told.length = 0; const out = action(); return [told.join(), out]; };
+    const [one, two] = [tab(), tab()];
+
+    const [, music] = heard(() => play(one, "music", "music"));
+    const [first, voice] = heard(() => play(two, "voice", "voice"));
+    assert.equal(first, "music paused by voice");
+    // the next message at once: the music waits for the last
+    const [next, second] = heard(() => play(one, "second", "voice"));
+    assert.equal(next, "voice paused by voice");
+    assert.equal(heard(() => voice.release())[0], "");
+    assert.equal(heard(() => second.release())[0], "music again");
+    assert.ok(music.isHeld);
+    // the person stopped the message: nothing begins by itself
+    const [, stopped] = heard(() => play(two, "voice", "voice"));
+    assert.equal(heard(() => stopped.release(false))[0], "");
+
+    heard(() => play(one, "music", "music"));
+    const [paused, film] = heard(() => play(two, "film", "video"));
+    assert.equal(paused, "music paused by video");
+    assert.equal(heard(() => film.release())[0], "");
+
+    heard(() => play(one, "music", "music"));
+    const [byCall, call] = heard(() => play(one, "call", "call"));
+    assert.equal(byCall, "music paused by call");
+    for (const where of [one, two]) {
+        const [refused, during] = heard(() => play(where, "voice", "voice"));
+        assert.deepEqual([refused, during.isHeld], ["voice paused by call", false]);
+    }
+    assert.ok(call.isHeld);
+    assert.equal(heard(() => call.release())[0], "");
+    // one call rings in both tabs, and nobody answers: the music waits for both rings
+    heard(() => play(one, "music", "music"));
+    const rings = [one, two].map((where) => play(where, "ring", "ring"));
+    assert.deepEqual(rings.map((ring) => heard(() => ring.release())[0]), ["", "music again"]);
+    // the page of a message goes
+    heard(() => play(one, "music", "music"));
+    heard(() => play(two, "voice", "voice"));
+    assert.equal(heard(() => two.page.on.pagehide())[0], "music again");
+});
+
+test("a file that is being made is waited for, and one that is not there says why", async () => {
+    const ask = window.fetch, asked = [];
+    let answers = [];
+    window.fetch = async (url, options) => { asked.push(options.headers.Range); return answers.shift()(); };
+    const busy = () => new Response("", { status: 503, headers: { "Retry-After": "0" } });
+    const why = async (given, more = {}) => {
+        answers = given;
+        let preparing = 0;
+        const { reason, text } = await moqui.whyNoMedia({ src: location.origin + "/film", error: null, readyState: 1, ...more }, { onPreparing: () => preparing++ });
+        return [reason, text, preparing].join("|");
+    };
+    try {
+        assert.equal(await why([busy, busy, () => new Response("a", { status: 206 })]), "ready||2");
+        // the copy of a song is there after a moment: the first wait is short, whatever the server says
+        const from = Date.now(), later = () => new Response("", { status: 503, headers: { "Retry-After": "20" } });
+        assert.equal(await why([later, () => new Response("a", { status: 206 })]), "ready||1");
+        assert.ok(Date.now() - from < 5000);
+        assert.equal(await why([() => new Response("a", { status: 206 })]), "unreadable||0");
+        assert.equal(await why([() => new Response("a", { status: 206 })], { error: { code: 2 } }), "ready||0");
+        // one that never had its metadata may have been asked for just before it was ready
+        const bare = () => why([() => new Response("a", { status: 206 })], { readyState: 0 });
+        assert.deepEqual([await bare(), await bare()], ["ready||0", "unreadable||0"]);
+        assert.equal(await why([() => Response.json({ errorCode: 404, errors: "No copy" }, { status: 404 })]), "missing|No copy|0");
+        assert.equal(await why([() => { throw new TypeError("offline"); }]), "network||0");
+        assert.ok(asked.every((range) => range === "bytes=0-0"));
+    } finally { window.fetch = ask; }
+});
+
+test("an element with data-sound claims its sound as it is played and as it ends", () => {
+    const el = Object.assign(document.createElement("audio"), { loop: false });
+    let isPaused = true;
+    Object.defineProperty(el, "paused", { get: () => isPaused });
+    el.pause = () => { isPaused = true; };
+    el.dataset.sound = "voice";
+    document.body.append(el);
+    const music = [];
+    moqui.sound.claim({ kind: "music", pause: (by) => music.push(by), resume: () => music.push("again") });
+    try {
+        isPaused = false;
+        el.dispatchEvent(new Event("play"));
+        isPaused = true;
+        el.dispatchEvent(new Event("pause"));
+        el.dispatchEvent(new Event("ended"));
+        assert.deepEqual(music, ["voice", "again"]);
+        isPaused = false;
+        el.dispatchEvent(new Event("play"));
+        moqui.sound.claim({ kind: "video" });
+        assert.ok(isPaused);
+    } finally {
+        el.remove();
+    }
+});
+
 test("deepCopy copies objects and lists and leaves values", () => {
     const source = { a: [1, { b: 2 }], c: "x", d: null };
     const copy = moqui.deepCopy(source);
@@ -789,9 +893,31 @@ test("a notification client tells its listeners when the socket opens and closes
         // the old socket closing late is not the client's state
         first.onclose();
         assert.deepEqual(states, ["open", "closed", "open"]);
+        // renewed, as somebody signed in again: "closed" is told before the new socket is there, once, and nothing more is heard of the old one
+        const old = sockets[1];
+        old.close = () => { old.readyState = 2; };
+        const heardWith = [];
+        const offRenew = client.onState((state) => heardWith.push(state + " " + sockets.length));
+        client.renew();
+        assert.equal(sockets.length, 3);
+        old.onclose();
+        old.onopen();
+        sockets[2].readyState = 1;
+        sockets[2].onopen();
+        assert.deepEqual(heardWith, ["closed 2", "open 3"]);
+        assert.deepEqual(sockets[2].sent, ["subscribe:orders"]);
+        // one that had closed is not told of twice
+        sockets[2].close = () => {};
+        sockets[2].readyState = 3;
+        sockets[2].onclose();
+        client.renew();
+        assert.deepEqual(heardWith, ["closed 2", "open 3", "closed 3"]);
+        assert.equal(sockets.length, 4);
+        offRenew();
+        assert.equal(states.length, 6);
         off();
-        sockets[1].onclose();
-        assert.equal(states.length, 3);
+        sockets[3].onclose();
+        assert.equal(states.length, 6);
     } finally {
         if (saved) Object.defineProperty(globalThis, "WebSocket", saved);
         else delete globalThis.WebSocket;
@@ -1169,7 +1295,8 @@ test("a sign-out removes the drafts and the unsent messages of this browser, and
         localStorage.setItem("s3:boss.chat.draft.R1", "another server's");
         moqui.claimUnsent("ANN");
         await write();
-        assert.equal(moqui.unsentCount(), 3);
+        assert.equal(await moqui.drafts.put("home.photos.copies", "[]"), true);
+        assert.equal(moqui.unsentCount(), 3, "a page's own note is nothing unsent");
         // the same user again, after a session that ended on its own: all still there
         moqui.claimUnsent("ANN");
         assert.equal(moqui.unsentCount(), 3);
@@ -1179,6 +1306,7 @@ test("a sign-out removes the drafts and the unsent messages of this browser, and
         assert.equal(moqui.unsentCount(), 1);
         assert.equal(localStorage.getItem("s2:boss.chat.draft.R1"), null);
         assert.equal(localStorage.getItem("s2:moqui.chat.outbox.ANN/c1"), null);
+        assert.equal(localStorage.getItem("s2:home.photos.copies"), null);
         assert.equal(moqui.drafts.get("boss.chat.draft.R1"), null);
         // the sign-out
         await write();

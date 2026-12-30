@@ -1382,6 +1382,7 @@ fn client_components_are_precompiled() {
             &read("js/WebrootChatJoin.js"),
             &read("js/WebrootFloats.js"),
             &read("js/WebrootLayouts.js"),
+            &read("js/WebrootUploads.js"),
             &read("js/WebrootWatch.js"),
             &read("js/WebrootAssist.js"),
             &read("js/WebrootAssistModes.js"),
@@ -2066,6 +2067,54 @@ fn a_parent_renders_in_qvt_over_a_qvue_only_default_leaf() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The `key-fields` of a form-list, by which the browser and the terminal know a row's record after a save, for rows a script made: the
+/// list's own, or those of the list it extends. Without them such rows have none.
+#[test]
+fn a_form_list_names_its_key_fields() {
+    let context = ExecutionContextFactory::test_context();
+    let dir = std::env::temp_dir().join(format!("moqui-key-fields-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let screen = dir.join("Lines.xml");
+    let list = |name: &str, more: &str| {
+        format!(
+            r#"<form-list name="{name}" list="lines" transition="save" {more}><field name="lineId"><default-field><hidden/></default-field></field>
+            <field name="orderId"><default-field><hidden/></default-field></field><field name="note"><default-field><text-line/></default-field></field></form-list>"#
+        )
+    };
+    std::fs::write(
+        &screen,
+        format!(
+            r#"<screen require-authentication="false"><transition name="save"><default-response url="."/></transition>
+            <actions><script>lines = [{{lineId: 'L1', orderId: 'O1', note: 'One'}}]</script></actions><widgets>{}{}{}</widgets></screen>"#,
+            list("Named", r#"key-fields="lineId, orderId""#),
+            list("Plain", ""),
+            r#"<form-list name="Further" extends="Named" list="lines"/>"#
+        ),
+    )
+    .unwrap();
+    let render = |mode: &str| {
+        make_render(context.factory())
+            .root_screen(screen.to_string_lossy().into_owned())
+            .screen_path("")
+            .render_mode(mode)
+            .render()
+            .unwrap()
+            .body_text()
+    };
+    let (qvt, tui) = (render("qvt"), render("tui"));
+    let table = |name: &str| part_of(&qvt, &format!(r#"id="{name}_table""#), ">").to_string();
+    for name in ["Named", "Further"] {
+        assert!(
+            table(name).contains(r#" data-key-fields="lineId orderId""#),
+            "{}",
+            table(name)
+        );
+    }
+    assert!(!table("Plain").contains("data-key-fields"), "{}", table("Plain"));
+    assert_eq!(tui.matches(r#""keyFields":["lineId","orderId"]"#).count(), 2, "{tui}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The views of a form-list (style-guide §8.2: `views`, `view-board`, `view-calendar`): an m-list-views around the list with the
 /// fields the views read as plain values and their display text, the board's and calendar's settings (the transitions with
 /// their parameters and the list's hidden-parameters, the key fields, the colors of color-map), and a card_{index} slot per row
@@ -2582,7 +2631,11 @@ fn two_links_of_a_cell_to_one_transition_post_what_each_says() {
         assert!(disabled[0].contains("disabled"), "{mode}: {}", disabled[0]);
         // the ids are the same in the next render of the engine
         let ids = |text: &str| -> Vec<String> {
-            text.split(" id=\"").skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_string).collect()
+            text.split(" id=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+                .map(str::to_string)
+                .collect()
         };
         assert_eq!(ids(&render_mode("cell-links", "", mode, &[])), ids(&out), "{mode}");
     }

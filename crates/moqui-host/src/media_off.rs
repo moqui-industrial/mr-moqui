@@ -31,7 +31,7 @@ pub(crate) mod types;
 use moqui_core::context::ExecutionContextFactory;
 
 pub use types::{
-    JobError, Made, MediaParams, MediaSettingsView, MediaSource, MediaStatus, PeaksResult, PoolStatusView, ProbeResult,
+    JobError, KnownContent, Made, MediaParams, MediaSettingsView, MediaSource, MediaStatus, PeaksResult, PoolStatusView, ProbeResult,
     StoredMedia, Transcoded, VariantState, PEAKS_DEFAULT, PEAKS_MAX, PEAKS_MIN, QUEUE_WAIT_SECONDS,
 };
 pub use types::{PartKind, ProgressHook, RecordingExport, RecordingPart, RecordingPeriod, RecordingPerson};
@@ -165,6 +165,24 @@ pub fn compose(
     _max_bytes: Option<u64>,
 ) -> Result<Transcoded, JobError> {
     Err(not_built())
+}
+
+/// Not built.
+///
+/// # Errors
+///
+/// Always: not available.
+pub fn plain_copy(
+    _factory: &std::sync::Arc<ExecutionContextFactory>,
+    _source: &MediaSource,
+    _start: bool,
+) -> Result<VariantState, JobError> {
+    Err(not_built())
+}
+
+/// Nothing is kept without media processing.
+pub(crate) fn sweep_plain_copies(_factory: &ExecutionContextFactory) -> usize {
+    0
 }
 
 /// Nothing is kept without media processing.

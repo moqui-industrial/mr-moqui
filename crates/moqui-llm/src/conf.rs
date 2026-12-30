@@ -260,6 +260,9 @@ pub struct EndpointConf {
     pub allow_private_network: bool,
     pub local: bool,
     pub disabled: bool,
+    /// Never set by the conf or a row: this call uses no proxy and connects only inside this organization's network, as its
+    /// target was accepted for where its address is ([`crate::provider::not_inside`]): a name may answer another by now.
+    pub(crate) direct: bool,
 }
 
 impl EndpointConf {
@@ -284,6 +287,7 @@ impl EndpointConf {
             allow_private_network: false,
             local: false,
             disabled: false,
+            direct: false,
         }
     }
 
@@ -481,7 +485,8 @@ pub struct BindConf {
 /// ([`crate::imagine`]) and `image-edit` changes them, by `image`'s model when unbound; `video`
 /// makes videos ([`crate::video`]). `auto-approve` judges the
 /// writes of an agent in Auto-approve ([`crate::approval::auto::judge`]), by the agent's own model when unbound.
-pub const FEATURES: [&str; 14] = [
+/// `outside-answer` answers accounts from outside from published articles ([`crate::outside`]), by no model when unbound.
+pub const FEATURES: [&str; 15] = [
     "assist",
     "title",
     "summarize",
@@ -496,6 +501,7 @@ pub const FEATURES: [&str; 14] = [
     "video",
     "text-action",
     "auto-approve",
+    "outside-answer",
 ];
 
 #[derive(Clone, Debug, PartialEq)]

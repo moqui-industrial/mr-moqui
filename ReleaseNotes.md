@@ -6,7 +6,9 @@ MR Moqui 0.1.0 is the first release of the Moqui Framework rebuilt in Rust. The 
 (entities, services, screens and forms, ECA rules and data files) run on a Rust runtime, with JavaScript for scripts
 and templates and an embedded Postgres, in one binary that serves the web client, the terminal UI and the desktop and
 Android apps. It is released with the MR series of components, each at 0.1.0: mr-mantle, mr-marble, mr-boss, mr-pass,
-and mr-l10n, and the mr-gpl-helper program.
+mr-home, mr-three and mr-l10n, and the mr-gpl-helper program. mr-home has the first of its apps, Today, Household,
+Commons, Comms, Home Lab and Maps; the rest of it is design. mr-three is built: [its release notes](https://github.com/moqui/mr-three/blob/master/ReleaseNotes.md)
+say what to set up and what is off. No security review has read these two.
 
 What this release includes is recorded in these files, starting with the README's feature overview:
 
@@ -58,6 +60,15 @@ On by default:
 - **Files from outside** (Office files, workbooks, mail, archives, pictures) are each read by a process of its own, held to 1.5 GB,
   so a container needs that memory beside the server's; `resource-facade/parsers@apart` turns it off
   ([the process that reads a file](docs/security/Attack-Surface-Files.md#the-process-that-reads-a-file)).
+- **An account from outside the organization** (a customer, a visitor, a project's client) has no drive of its own, in Files, over SFTP or
+  over WebDAV, and no notes, whiteboards or call transcripts of its own, and keeps no page or file from the desktop's *Keep this page* or the phone's *Share to*: as shipped nothing limits what a
+  drive holds (`resource-facade/uploads@personal-drive-max-bytes` sets a limit, for everybody). What is shared with it, it still opens and,
+  where it may, changes, the whiteboards of its chats among it. A drive such an account owns already, personal or shared, and its notes
+  are not deleted: it reads them and deletes from them, and nothing new comes in but from your own people ([Files](docs/security/Attack-Surface-Files.md#an-account-from-outside)). An account in no group at all counts as one
+  from outside, so put your own people in a group.
+- **What people say to the agents** is read by administrators: the group `ADMIN` has the permission `AgentAudit`, which opens other users'
+  conversations and runs and the questions of people from outside. Each reading is logged, and a private conversation opens only for a
+  reason that its user is told. To keep it from them, end that grant.
 - **The embedded database** is used by a role that is no superuser
   ([the database's role](docs/Run-Deploy.md#the-databases-role)).
 - **People in one place.** Where a component has places in which people see each other move ([rooms](docs/tools/Comms.md#rooms)),
@@ -76,12 +87,16 @@ On by default:
   password in an address's query signs nobody in. A transition that reads the path names after its own says so
   (`allow-extra-path`), or a request with such names is answered 404. Every login key says what it opens, and one that says nothing opens nothing.
 
+- **Outside address search in Maps** asks for the permission `MAPS_OUTSIDE_SEARCH`, which administrators have and mr-boss gives to its
+  users. Another user of Maps finds places and postal codes of this server and its own index of addresses; for more, grant it to their
+  group ([Address and place search](docs/tools/Maps.md#address-and-place-search)).
 - **The build** takes Rust crates only from the sources `deny.toml` names, and the Chromium an instance downloads for its PDFs
   and browser tests is a pinned one, checked by its sum (`./moq chromium-download`; `--stable` takes the newest).
 
 Off until you set it: a [malware scanner](docs/Run-Deploy.md#malware-scan), a second factor for everyone, the most hours a
 session lasts ([session limits](docs/Run-Deploy.md#session-limits)), limits on each client, a list of the hosts the server may
-call, limits on a user's files, how long old mail, voicemail and files are kept, whether a sign-in code may come by
+call, limits on a user's files, a model's answers to
+[questions of people from outside](docs/ai/Outside-Answers.md), how long old mail, voicemail and files are kept, whether a sign-in code may come by
 mail or phone, masked mail addresses and phone numbers in the logs, and MCP clients that must hold a key. A field of your own forms
 that takes such as a tax number is marked `isRestricted`, and its answers are kept encrypted ([forms](docs/ui/Db-Forms.md)). The [certifier's guide](docs/security/proofs/Certifier-Guide.md#the-settings-a-deployment-makes)
 names the setting for each requirement of OWASP ASVS that one decides.

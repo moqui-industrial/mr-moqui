@@ -7,7 +7,7 @@ protects a value is what the table says.
 | Class | What is in it |
 | --- | --- |
 | **Secret** | Keys, passwords and tokens: [the secret inventory](Attack-Surface-Data.md#secret-inventory), [the encrypted fields](Attack-Surface-Data.md#encrypted-fields) but for `PartyIdentification.idValue`, password hashes, vault items |
-| **Restricted** | Data that does harm to a person when it is read: government and tax identification numbers, the content of mail, chat, calls, recordings and voicemail, live locations, and a conversation with an agent that its user made [private](../ai/Assist.md#private-conversations) |
+| **Restricted** | Data that does harm to a person when it is read: government and tax identification numbers, the content of mail, chat, calls, recordings and voicemail, live locations, a conversation with an agent that its user made [private](../ai/Assist.md#private-conversations), and the [questions of people from outside](../ai/Outside-Answers.md) |
 | **Confidential** | Data of people and of the business: accounts with their names and addresses, visits, who was in a call with whom and when, and that one goes on in a room with how many in it, files in drives, the other conversations with agents, the findings and reports of a [self audit](../ai/Self-Audit.md) (its report of security problems among them), logs and audit rows |
 | **Internal** | How the system is set up: authorization rows, jobs, screens' settings, conf values that are not secrets |
 | **Public** | What a page or a file open to anyone shows |
@@ -55,12 +55,13 @@ owns them, and lie on the disk, which the deployer encrypts ([Key policy](Key-Po
 | `CallTranscript.text` | What was said on a call or in a voicemail | Searched; removed by its own period |
 | `LocationLatest.latitude`, `LocationLatest.longitude`, `LocationXmppLatest.latitude`, `LocationXmppLatest.longitude`, `LocationTrailPoint.latitude`, `LocationTrailPoint.longitude` | Where a person is | Compared by distance; removed when the share ends |
 | `AgentInput.messageText`, `AgentConversation.summary`, `AgentConversation.compactionSummary`, `AgentRun.resultJson`, `AgentDelegatedTask.resultSummary`, `AgentToolCall.argumentsJson`, `AgentToolCall.resultSummary`, `AgentApproval.argumentsJson`, `AgentApproval.resultJson`, `AgentSelfAudit.summary` | Conversations with an agent | Searched and read whole for each turn; removed by their own periods |
+| `AgentOutsideQuestion.question`, `AgentOutsideQuestion.answer` | What a person from outside asked, and the answer | Read whole by staff; removed after 13 days. A page that asks may have the answer in the web session until that ends |
 | `SystemMessage.messageText` | A message to or from another system, whatever it carries | Read by its processors and by who mends a failed one; a secret in one is the sender's to leave out |
 | `ServiceJobRun.parameters`, `ServiceJobRun.results`, `OperationReceipt.resultJson` | What a job or an operation was given and answered | Shown to operators; a secret is given by a private file or a stored setting |
 
 These have such a name and hold no person's content: `AgentSkill.body`, `EmailTemplate.subject`, `DevArtifact.summary`, `MonitorIncident.summary`,
-`MonitorIncidentEvidence.summary`, `ReportDefinition.bodyJson`, `ReportDefinitionVersion.bodyJson`, `WikiBlog.summary`, `DbFormFieldOption.text`,
-`DbFormFieldEntOpts.text`, `TransferItem.resultText`; `GeoPoint.latitude`, `GeoPoint.longitude`, `OverturePlace.latitude`, `OverturePlace.longitude`,
+`MonitorIncidentEvidence.summary`, `MonitorBaseline.subject`, `MonitorRegression.subject` (the service and task or event a client metric is of), `ReportDefinition.bodyJson`, `ReportDefinitionVersion.bodyJson`, `WikiBlog.summary`, `DbFormFieldOption.text`,
+`DbFormFieldEntOpts.text`, `TransferItem.resultText`, `ResourceUpload.resultText` (where an uploaded file was put, and what its page was answered); `GeoPoint.latitude`, `GeoPoint.longitude`, `OverturePlace.latitude`, `OverturePlace.longitude`,
 `OvertureAddress.latitude`, `OvertureAddress.longitude` (places of a map; whose place a `GeoPoint` is, the application's record says).
 
 Where people stand in a place, who has a voice line there and what is said over it ([Comms, Voices in a place](../tools/Comms.md#voices-in-a-place)) is
@@ -100,10 +101,11 @@ deployer who has a period to keep to turns it on in System › Operations › Jo
 | | Recordings; captions and transcripts | `calls/recording@retention-days`; `calls/captions@retention-days` |
 | | Live locations | When the share ends |
 | | Private conversations with an agent | `llm-facade/retention@private-days` |
+| | Questions of people from outside | `clean_AgentData_daily`, 13 days after they were asked, which is no setting |
 | | Mail, voicemail | `purge_OldContent_daily` `mailDays` and `voicemailDays`, off; until then whoever has the mailbox deletes |
 | **Confidential** | Conversations with agents, self audits | `llm-facade/retention`, `llm-facade/self-audit@days` |
 | | Telemetry, with addresses and user ids | The `retention-days` settings of `telemetry` |
-| | What users do in pages and apps (`telemetry/client@level`, `off` by default): tasks tried, forms, controls and screens by their names in the app, counts of keys and presses, searches by their scope, with the user and visit; never what was typed or searched | `telemetry@span-retention-days` and `telemetry@log-retention-days` (7) |
+| | What users do in pages and apps (`telemetry/client@level`, `off` by default): tasks tried, forms, controls and screens by their names in the app, counts of keys and presses, searches by their scope, with the user and visit; never what was typed or searched | `telemetry@span-retention-days` and `telemetry@log-retention-days` (7), or when the user turns it off |
 | | Visits | `purge_Visit_daily` `daysToKeep`, off |
 | | Sign-ins, refused uses and files, authorization changes, vault events | `purge_AccessRecords_daily`, off |
 | | Incidents, runs of syncs and loads, looks at conversations, deployments | `purge_EventRecords_daily`, off |

@@ -49,6 +49,17 @@ fn staff() -> Json {
     answer("full", true)
 }
 
+/// One from outside, as a place answers for them that shows them to those in the back and tells them nothing of it. `outside` is
+/// what the framework finds of their account, and no field of an answer.
+fn visitor(name: Json) -> Json {
+    let mut answer = with(answer("none", false), "outside", json!(true));
+    answer["zones"][1]["seen"] = json!(true);
+    answer["publicName"] = name;
+    answer["saysOnly"] = json!(true);
+    answer["says"] = json!({ "wave": { "to": false }, "bell": { "crosses": true, "to": false } });
+    answer
+}
+
 fn with(mut answer: Json, name: &str, value: Json) -> Json {
     answer[name] = value;
     answer
@@ -153,6 +164,7 @@ impl World {
     fn answer_to(&mut self, ask: Ask, right: Result<&Json, &str>) {
         let right = right.map_err(str::to_string).and_then(rights);
         let asked = self.now;
+        let ask = Arc::new(ask);
         self.rooms.inbox.put(Word::Answer { ask, asked, right });
         self.take();
     }
@@ -234,6 +246,12 @@ impl World {
 
 fn of<'a>(frames: &'a [Json], kind: &str) -> Vec<&'a Json> {
     frames.iter().filter(|frame| frame["room"] == kind).collect()
+}
+
+/// The cards among the frames, in their order.
+fn cards(frames: &[Json]) -> Vec<&Json> {
+    let lists = frames.iter().flat_map(|frame| [&frame["people"], &frame["in"]]);
+    lists.filter_map(Json::as_array).flatten().collect()
 }
 
 /// The last snapshot among the frames.
@@ -428,7 +446,11 @@ fn who_joins_the_same_place_again_does_not_leave_it() {
     again(&mut world, 10);
     world.answer(Ok(&with(guest(), "status", json!("busy"))));
     let right = rights(&with(guest(), "status", json!("call")));
-    world.rooms.inbox.put(Word::Answer { ask: old, asked, right });
+    world.rooms.inbox.put(Word::Answer {
+        ask: Arc::new(old),
+        asked,
+        right,
+    });
     world.take();
     world.pass(200);
     assert_eq!(world.member(&bob, |member| member.person.look.status.clone()), "busy");
@@ -756,6 +778,182 @@ fn one_from_outside_is_told_the_status_of_nobody() {
     let mut after = statuses(&world);
     after.sort_by_key(Json::to_string);
     assert_eq!(after, [json!("busy"), Json::Null], "her own other tab's alone");
+}
+
+/// Of one from outside everybody is told only that they are and the name they chose, or none, whatever else is known of them: also
+/// who knows their full name, may write to them and is told by the service who everybody is. They are told so themselves. Of
+/// anybody else a chosen name counts for nothing.
+#[test]
+fn one_from_outside_is_told_by_the_name_they_chose_or_none() {
+    let mut world = World::new();
+    for other in ["chose-vic", "chose-bob"] {
+        names::put_person_for_test("chose-ada", other, "Full Name", true);
+        names::put_apart_for_test("chose-ada", other, "a.username", false);
+    }
+    let ada = world.join("chose-ada", [1.0, 2.0], &with(guest(), "memberIds", json!(true)));
+    let bob = with(guest(), "publicName", json!("Somebody else"));
+    let bob = world.join("chose-bob", [2.0, 2.0], &bob);
+    let told = world.told(&bob);
+    let joined = of(&told, "joined")[0];
+    assert_eq!((joined.get("outside"), joined.get("name")), (None, None));
+    let told = world.told(&ada);
+    let his = cards(&told)[0];
+    assert_eq!(
+        (&his["name"], &his["username"], his.get("outside")),
+        (&json!("Full Name"), &json!("a.username"), None)
+    );
+    let tabs = ["a3f20b11c9d8", "9b7e0b11c9d8"];
+    let chosen = visitor(json!(" Vic\u{202e} \u{a0}\u{a0} Lee "));
+    let vic = tabs.map(|tab| world.join_tab("chose-vic", tab, [3.0, 4.0], &chosen));
+    let ids = [&vic[0], &vic[1]].map(|page| world.member(page, |member| member.person.id));
+    let card = |id: u32, name: Json| json!({ "id": id, "name": name, "figure": { "body": "a" }, "status": "available", "outside": true });
+    // of those in one frame the order is that of their ids, which are random
+    let both = |frames: &[Json], name: &Json| {
+        let theirs = cards(frames).into_iter().filter(|card| card["outside"] == true);
+        let theirs: Vec<&Json> = theirs.collect();
+        theirs.len() == 2 && ids.iter().all(|id| theirs.contains(&&card(*id, name.clone())))
+    };
+    let told = world.told(&ada);
+    assert!(both(&told, &json!("Vic Lee")), "{told:?}");
+    // their own other tab is told apart, and is one from outside as well
+    let told = world.told(&vic[1]);
+    let joined = of(&told, "joined")[0];
+    assert_eq!((&joined["outside"], &joined["name"]), (&json!(true), &json!("Vic Lee")));
+    let own = cards(&told).into_iter().find(|card| card["own"] == true).unwrap();
+    let mut wanted = card(ids[0], Json::Null);
+    (wanted["own"], wanted["tab"]) = (json!(true), json!("a3f2"));
+    assert_eq!(own, &wanted);
+    let _ = world.told(&vic[0]);
+    // the next answer has no name: it goes from everybody's page, and they are told so
+    world.pass(35_000);
+    while !world.asks.is_empty() {
+        let is_vic = &*world.asks[0].user == "chose-vic";
+        world.answer(Ok(&if is_vic { visitor(Json::Null) } else { guest() }));
+    }
+    world.pass(400);
+    let told = world.told(&ada);
+    assert!(both(&told, &Json::Null), "{told:?}");
+    let told = world.told(&vic[0]);
+    assert_eq!(of(&told, "joined")[0]["name"], Json::Null);
+}
+
+/// One from outside is told the name of one of us only where they may write to each other, as who shares a chat, and never the
+/// user id, though the service allowed it.
+#[test]
+fn one_from_outside_is_told_a_name_only_of_whom_they_may_write_to() {
+    let mut world = World::new();
+    names::put_person_for_test("write-vic", "write-ada", "ada", true);
+    names::put_person_for_test("write-vic", "write-bob", "bob", false);
+    let _ada = world.join("write-ada", [1.0, 2.0], &guest());
+    let _bob = [
+        world.join_tab("write-bob", "a3f20b11c9d8", [2.0, 2.0], &guest()),
+        world.join_tab("write-bob", "9b7e0b11c9d8", [2.0, 3.0], &guest()),
+    ];
+    let vic = world.join("write-vic", [3.0, 4.0], &visitor(json!("Vic")));
+    let told = world.told(&vic);
+    let mut names: Vec<String> = cards(&told)
+        .iter()
+        .map(|card| format!("{} {} {}", card["name"], card["status"], card["tab"]))
+        .collect();
+    names.sort();
+    assert_eq!(names, [r#""ada" null null"#, "null null null", "null null null"]);
+    let text = json!(told).to_string();
+    assert!(!text.contains("bob") && !text.contains("write-ada"), "{text}");
+}
+
+/// Who stands behind the glass is told of one at the counter and hears their bell, where the answer for that one says so of the
+/// zone; that one is told nothing of the zone, of who is in it or of what is said there. Without it neither is told of the other.
+#[test]
+fn who_may_not_see_a_zone_can_be_seen_from_it() {
+    for seen in [true, false] {
+        let mut world = World::new();
+        let mut answer = visitor(Json::Null);
+        answer["zones"][1]["seen"] = json!(seen);
+        let vic = world.join("glass-vic", [3.0, 4.0], &answer);
+        let bob = world.join("glass-bob", [3.0, 12.0], &staff());
+        world.pass(3000);
+        let (his, hers) = [&bob, &vic]
+            .map(|page| world.member(page, |member| member.person.id))
+            .into();
+        world.say(&vic, "bell", &json!({}));
+        let told = world.told(&bob);
+        assert_eq!(cards(&told).len(), usize::from(seen), "{told:?}");
+        assert_eq!(of(&told, "say").len(), usize::from(seen), "{told:?}");
+        if seen {
+            assert_eq!(
+                (&cards(&told)[0]["id"], &of(&told, "say")[0]["from"]),
+                (&json!(hers), &json!(hers))
+            );
+        }
+        for what in ["bell", "wave"] {
+            world.say(&bob, what, &json!({}));
+        }
+        world.stand(&bob, [4.0, 12.0]);
+        world.pass(3000);
+        let told = world.told(&vic);
+        let joined = of(&told, "joined")[0];
+        assert_eq!((&joined["full"], &joined["veiled"]), (&json!(["front"]), &json!([])));
+        let text = json!(told).to_string();
+        assert!(!text.contains("back") && !text.contains(&his.to_string()), "{text}");
+        assert_eq!(
+            (told.len(), snap(&told)),
+            (1, &Json::Null),
+            "nothing but that they joined: {told:?}"
+        );
+    }
+}
+
+/// With `saysOnly` the words of the answer are all that one says and all they are told; with `to` false a word is not said to
+/// one person. Without either the eight words need no entry.
+#[test]
+fn a_whole_list_of_words_is_all_there_is() {
+    let mut world = World::new();
+    let vic = world.join("list-vic", [3.0, 4.0], &visitor(Json::Null));
+    let ada = world.join("list-ada", [1.0, 2.0], &guest());
+    let hers = world.member(&ada, |member| member.person.id);
+    let his = world.member(&vic, |member| member.person.id);
+    let _ = (world.told(&ada), world.told(&vic));
+    let heard = |world: &mut World, from: &Page, to: &Page, says: &[(&str, Json)]| {
+        for (what, more) in says {
+            world.say(from, what, more);
+            world.now += Duration::from_secs(1);
+        }
+        let told = world.told(to);
+        let says = of(&told, "say");
+        let words = says
+            .iter()
+            .map(|say| format!("{} {}", say["what"].as_str().unwrap(), say["to"]));
+        words.collect::<Vec<String>>()
+    };
+    let nothing = json!({});
+    let said =
+        ["point", "follow", "knock", "nod", "three.lamp", "note", "wave", "bell"].map(|what| (what, nothing.clone()));
+    assert_eq!(heard(&mut world, &vic, &ada, &said), ["wave null", "bell null"]);
+    let directed = [("wave", json!({ "to": hers })), ("bell", json!({ "to": hers }))];
+    assert!(heard(&mut world, &vic, &ada, &directed).is_empty());
+    // a place that goes with it counts where they may be themselves, and in the back it is said without one
+    for (at, told) in [(json!([3, 4]), json!([300, 400])), (json!([3, 11]), Json::Null)] {
+        world.now += Duration::from_secs(1);
+        world.say(&vic, "wave", &json!({ "at": at }));
+        assert_eq!(of(&world.told(&ada), "say")[0]["at"], told);
+    }
+    // the others may wave to them, and what is not on their list they are not told
+    let mut said = said.to_vec();
+    said.push(("wave", json!({ "to": his })));
+    assert_eq!(
+        heard(&mut world, &ada, &vic, &said),
+        ["wave null".to_string(), "bell null".to_string(), format!("wave {his}")]
+    );
+    // a text only where their own list has it
+    for (rule, text) in [(json!({}), None), (json!({ "text": true }), Some("here"))] {
+        let mut answer = visitor(Json::Null);
+        answer["says"]["note"] = rule;
+        let page = world.join("list-wes", [4.0, 4.0], &answer);
+        world.say(&ada, "note", &json!({ "text": "here" }));
+        let told = world.told(&page);
+        assert_eq!(of(&told, "say")[0].get("text").and_then(Json::as_str), text);
+        world.send(&page, &json!({ "room": "leave" }));
+    }
 }
 
 /// Where the service says that they know each other, as those in one call do, each is told who everybody is, also one they
@@ -1367,6 +1565,125 @@ fn a_flood_of_joins_holds_up_nobody() {
     assert!(asks <= 4 + 8, "{asks} for {} joins", 20 * pages.len());
 }
 
+/// An ask that is lost on its way, whatever took it, keeps nobody out: neither who it was for nor those who wait behind it.
+#[test]
+fn a_lost_ask_gives_its_place_back() {
+    let mut world = World::new();
+    let ada = world.join("lost-ada", [1.0, 2.0], &guest());
+    let pages: Vec<Page> = (0..6).map(|at| World::page(&format!("lost-{at}"))).collect();
+    for page in &pages {
+        world.send(
+            page,
+            &json!({ "room": "join", "place": "test/hall", "at": [1, 2], "turn": 0, "no": 1 }),
+        );
+    }
+    let users = |world: &World| -> Vec<String> { world.asks.iter().map(|ask| ask.user.to_string()).collect() };
+    for _ in 0..3 {
+        let asked = users(&world);
+        assert_eq!(asked.len(), 4);
+        world.asks.clear();
+        world.pass(200);
+        let mut again = users(&world);
+        again.sort();
+        assert_eq!(again, asked, "asked for anew, before those who wait");
+    }
+    // one of whom the ask is lost as they leave is asked for no more
+    world.asks.retain(|ask| &*ask.user != "lost-0");
+    world.send(&pages[0], &json!({ "room": "leave" }));
+    world.answer_all(&guest());
+    assert!(!world.is_in(&pages[0]) && pages[1..].iter().all(|page| world.is_in(page)));
+
+    // who is there is asked for again as after an answer that was none, and is not put out for it
+    let mut lost = 0;
+    for _ in 0..60 {
+        world.pass(1000);
+        [&ada]
+            .into_iter()
+            .chain(&pages[1..])
+            .for_each(|page| world.stand(page, [1.0, 2.0]));
+        if lost < 12 {
+            lost += world.asks.len();
+            world.asks.clear();
+        }
+        world.answer_all(&guest());
+    }
+    assert!(lost >= 12 && world.is_in(&ada) && pages[1..].iter().all(|page| world.is_in(page)));
+}
+
+/// Who left before their ask was answered, so that the turns ended, and joins again waits behind that ask: the turns begin
+/// anew, or nobody would find that it was lost.
+#[test]
+fn who_waits_behind_a_lost_ask_is_asked_for_after_the_turns_ended() {
+    let mut world = World::new();
+    let page = World::page("idle-ada");
+    let join = json!({ "room": "join", "place": "test/hall", "at": [1, 2], "turn": 0, "no": 1 });
+    world.send(&page, &join);
+    world.send(&page, &json!({ "room": "leave" }));
+    let ended = (0..200).any(|_| {
+        world.now += TURN;
+        turn(&world.rooms, &world.limits, &world.reach, world.now).idle
+    });
+    assert!(ended && world.asks.len() == 1);
+    page::receive(
+        &world.factory,
+        &world.rooms.inbox,
+        &world.limits,
+        &page.slot,
+        &join,
+        world.now,
+    );
+    let todo = take_words(&world.rooms, &world.limits, world.now);
+    assert!(todo.asks.is_empty() && todo.wakes(), "behind the first ask, with turns");
+    world.asks.clear();
+    world.turn();
+    world.answer_all(&guest());
+    assert!(world.is_in(&page));
+}
+
+/// What a topic tells comes on a thread that has no runtime, as a request worker: whoever joins meanwhile is asked for all the
+/// same.
+#[test]
+fn a_join_taken_on_a_thread_without_a_runtime_is_answered() {
+    let context = ExecutionContextFactory::test_context();
+    let factory = Arc::clone(context.factory());
+    let _ = factory.request_pool().start(1, 4);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let page = World::page("worker-ada");
+    runtime.block_on(async { handle(&factory, &page.slot, "{\"room\":\"leave\"}") });
+    let rooms = rooms(&factory);
+    let message = json!({ "room": "join", "place": "test/hall" });
+    let limits = Limits::of(&factory);
+    page::receive(&factory, &rooms.inbox, &limits, &page.slot, &message, Instant::now());
+    come(&factory, &rooms);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        // no provider of the test's answers, which is an answer too
+        if !page.slot.latest.take(Instant::now()).is_empty() {
+            break;
+        }
+        assert!(Instant::now() < until, "nobody asked for them");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Names that were asked for and never came are asked for anew, though nobody moves.
+#[test]
+fn lost_names_are_asked_for_anew() {
+    let mut world = World::new();
+    let ada = world.join("names-ada", [1.0, 2.0], &guest());
+    let _bob = world.join("names-bob", [3.0, 4.0], &guest());
+    let mut held = lock(&world.rooms.held);
+    let place = held.places.get_mut("test/hall").unwrap();
+    let member = place.of_socket(ada.slot.id).unwrap();
+    member.names.clear();
+    member.naming = Some(world.now);
+    drop(held);
+    world.pass(4000);
+    assert!(world.member(&ada, |member| member.names.is_empty()), "on their way");
+    world.pass(1400);
+    assert!(world.member(&ada, |member| !member.names.is_empty() && member.naming.is_none()));
+}
+
 /// While a turn decides what everyone sees, nothing a page sends waits for it.
 #[test]
 fn no_frame_waits_for_a_turn() {
@@ -1926,6 +2243,37 @@ fn members_of_a_cluster_share_a_place() {
     both(&mut one, &mut two, 2);
     let told = one.told(&ada);
     assert_eq!(len(&of(&told, "people")[0]["out"]), 1, "{told:?}");
+
+    // one from outside is one there too, by the name they chose
+    let vic = two.join("cluster-vic", [3.0, 4.0], &visitor(json!("Vic")));
+    both(&mut one, &mut two, 4);
+    let told = one.told(&ada);
+    assert_eq!(
+        (&cards(&told)[0]["name"], &cards(&told)[0]["outside"]),
+        (&json!("Vic"), &json!(true))
+    );
+    // and one of whom it is not said whether they are is nobody
+    two.stand(&vic, [3.5, 4.0]);
+    two.pass(200);
+    let mut unsaid: Vec<Json> = two
+        .posts
+        .drain(..)
+        .map(|post| post.body)
+        .filter(|body| len(&body["people"]) == 1)
+        .collect();
+    assert_eq!(unsaid.len(), 1);
+    unsaid[0]["people"][0].as_object_mut().unwrap().remove("outside");
+    lock(&one.rooms.held).hear(&one.limits, &unsaid[0], one.now);
+    one.pass(200);
+    let told = one.told(&ada);
+    assert_eq!(
+        (cards(&told).len(), len(&of(&told, "people")[0]["out"])),
+        (0, 1),
+        "{told:?}"
+    );
+    two.send(&vic, &json!({ "room": "leave" }));
+    both(&mut one, &mut two, 2);
+    let _ = one.told(&ada);
     two.posts.clear();
     // it says so once more, and then comes what it said before
     late.insert(0, json!({ "from": "two", "n": cluster::number(), "places": {} }));

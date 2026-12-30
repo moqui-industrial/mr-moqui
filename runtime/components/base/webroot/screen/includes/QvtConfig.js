@@ -12,12 +12,20 @@
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
+// calls of the settings: appRoot, the Comms app for this page, and appRoots, all the user may open
+function commsRoots(ec) {
+    const comms = ec.resource.script('component://framework/service/org/moqui/ui/CommsLinks.js')
+    const appRoots = comms.appRoots()
+    return { appRoot: appRoots.length ? appRoots[0].path : comms.appRoot(), appRoots: appRoots }
+}
+
 // The settings of the qvt client (docs/ui/Qvt-Client.md): the /qapps page writes them as one JSON block in the shell
 // (qapps.xml, WebrootVue.qvt.html.fancy) and the desktop client gets them from its clientConfig transition, so both agree.
 // No session token here: the page adds its own; the desktop client signs in by key and needs none.
 //
 // options: staticOnly (the runtime build of Vue, server-static templates only), localeTag, quasarLang, rumSettings,
-// clientLevel (the session's client telemetry level from get#BrowserSettings, docs/tools/Monitoring.md Client events).
+// clientLevel (the session's client telemetry level from get#BrowserSettings, docs/tools/Monitoring.md Client events),
+// privatePaths (where the page reports nothing), optedOut and reportsOffered (from the same service).
 function build(ec, sri, options) {
     const staticOnly = !!options.staticOnly
     const localeTag = options.localeTag
@@ -74,10 +82,16 @@ function build(ec, sri, options) {
     const darkPref = forcedMode ? (forcedMode === 'dark' ? 'true' : forcedMode === 'auto' ? 'auto' : 'false')
             : lockedKeys.includes('QUASAR_DARK') ? null : ec.user.getPreference('QUASAR_DARK')
     const watchOffered = !!ec.user.userId && ec.factory.getConfValue('entity-facade/entity-watch@enabled') === 'true'
+    // What is allowed to a guarded account, such as a child's (docs/ai/Guarded-Accounts.md), of what the page itself decides; null for
+    // any other. In a preview, which may not ask, it is any other's.
+    const policy = ec.user.userId && !ec.artifactExecution.authzLocked()
+            ? ec.resource.script('component://framework/service/org/moqui/agent/AccountPolicy.js').policyOf(ec.user.userId) : null
     const density = (ec.user.userId && !lockedKeys.includes('SHELL_DENSITY') && ec.user.getPreference('SHELL_DENSITY')) === 'compact' ? 'compact' : 'comfortable'
     return {
         pageTraceId: ec.context.sharedMap.telemetryPageTraceId || '', rum: rumSettings,
-        clientTelemetry: { level: clientLevel, attemptTimeoutSeconds: Number(ec.factory.getConfValue('telemetry/client@attempt-timeout-seconds')) || 600 },
+        // optedOut: the user chose off themselves, on which an app has its earlier records deleted
+        clientTelemetry: { level: clientLevel, optedOut: !!options.optedOut, attemptTimeoutSeconds: Number(ec.factory.getConfValue('telemetry/client@attempt-timeout-seconds')) || 600,
+            privatePaths: Array.from(options.privatePaths || [], String) },
         appHost: ec.web.getHostName(true), appRootPath: '', basePath: '/apps', linkBasePath: '/qapps',
         userId: ec.user.userId, username: ec.user.username, userFullName: (ec.user.userAccount && ec.user.userAccount.userFullName) || '',
         locale: localeTag, timeZone: ec.user.timeZone, quasarLang: quasarLang.replace(/-([a-zA-Z])/g, (m, ch) => ch.toUpperCase()),
@@ -88,10 +102,16 @@ function build(ec, sri, options) {
         // Entity Watch (js/WebrootWatch.js): whether this server has it on, and whether the user (or a group of theirs) left it on
         entityWatchOffered: watchOffered, entityWatch: watchOffered && ec.user.getPreference('ENTITY_WATCH') !== 'false',
         notificationEndpoint: (ec.user.userId && System.getProperty('webapp_notification_endpoint')) || '',
-        // calls (js/WebrootCall.js): the Comms app the call links and transitions are under, for a signed-in user with the socket
-        calls: (ec.user.userId && System.getProperty('webapp_notification_endpoint')) ? { appRoot: (ec.factory.getConfValue('comms@app-root') || '/qapps/BasicComms').replace(/\/+$/, '') } : null,
-        // the account menu's Terminal, when the host serves the browser terminal (the /termws endpoint)
-        terminalUrl: (ec.user.userId && System.getProperty('webapp_terminal_endpoint')) ? '/qapps/Terminal' : '',
+        // calls (js/WebrootCall.js): the Comms app the call links and transitions are under, for a signed-in user with the socket;
+        // appRoots, all they may open ({path, suite}), as a page goes on from one suite to another without a load
+        calls: (ec.user.userId && System.getProperty('webapp_notification_endpoint')) ? commsRoots(ec) : null,
+        // the account menu's Terminal, when the host serves the browser terminal (the /termws endpoint), but for an account from
+        // outside, to which no client of the terminal is open
+        terminalUrl: (ec.user.userId && System.getProperty('webapp_terminal_endpoint') && !ec.user.isOutsideAccount()) ? '/qapps/Terminal' : '',
+        // the account menu's page of what one's pages report, while the server offers a choice (apps/ReportsOfUse.xml)
+        reportsUrl: options.reportsOffered ? '/qapps/ReportsOfUse' : '',
+        // the account menu's Account of somebody from outside: their page on the public site whose customer they are, another address
+        accountUrl: accountUrlOf(ec),
         navPlugins: sri.getThemeValues('STRT_HEADER_NAVBAR_COMP'), accountPlugins: sri.getThemeValues('STRT_HEADER_ACCOUNT_COMP'),
         // Assist (js/WebrootAssist.js): the agents are built and on, and the user may use them (AgentUse); else the drawer makes no request
         assist: !!(ec.user.userId && ec.llm && ec.llm.isEnabled() && ec.user.hasPermission('AgentUse')),
@@ -100,6 +120,8 @@ function build(ec, sri, options) {
         preferences: preferences, moquiVersion: shownVersion(ec), quasar: quasarConfig,
         // a notice before a link to another site is followed (js/WebrootVue.qvt.js onOutsideClick)
         leaveNotice: ec.factory.getConfValue('webapp-list/webapp[webroot]@leave-notice') === 'true',
+        // a guarded account: whether a link to another site opens, after the page has asked (allowOutsideSites), or its address is shown as text
+        guardedAccount: policy ? { allowOutsideSites: policy.allowOutsideSites === true } : null,
         // the longest path and query the server takes: the client sends a longer screen query as a body (moqui.uriTooLong)
         maxUriLength: Number(ec.factory.getConfValue('webapp-list/webapp[webroot]/web-protection/requests@max-uri-length')) || 8192,
         avatarUrl: avatarList.length ? String(avatarList[0]) : '',
@@ -113,7 +135,12 @@ function build(ec, sri, options) {
             authenticationCode: ec.l10n.localize('Authentication Code'), signIn: ec.l10n.localize('Sign in'), password: ec.l10n.localize('Password'),
             reloadPage: ec.l10n.localize('Reload Page'),
             leaveTitle: ec.l10n.localize('Leave this site?'), leaveNote: ec.l10n.localize('This link goes to {host}, another site with its own rules for your data.'),
-            leaveOpen: ec.l10n.localize('Leave'), leaveStay: ec.l10n.localize('Stay'), terminal: ec.l10n.localize('Terminal UI'),
+            leaveOpen: ec.l10n.localize('Leave'), leaveStay: ec.l10n.localize('Stay'),
+            // a guarded account that opens no other site
+            outsideTitle: ec.l10n.localize('A link to another site'),
+            outsideNote: ec.l10n.localize('This account does not open links to other sites. Whoever looks after it can allow that. The address, to read or copy:'),
+            copy: ec.l10n.localize('Copy'), terminal: ec.l10n.localize('Terminal UI'),
+            reportsOfUse: ec.l10n.localize('Reports of errors and use'),
             // the suite shell: launcher, search and palette, quick create, the tray and its counts, the keys (docs/ui/Qvt-Client.md)
             menu: ec.l10n.localize('Menu'), applications: ec.l10n.localize('Applications'), allApplications: ec.l10n.localize('All applications'), search: ec.l10n.localize('Search'),
             quickCreate: ec.l10n.localize('Create'), paletteCreate: ec.l10n.localize('Create: {label}'), quickCreateFirst: ec.l10n.localize('Create in this app'), today: ec.l10n.localize('Today'),
@@ -176,6 +203,27 @@ function build(ec, sri, options) {
             // Assist (js/WebrootAssist.js; its other texts are moqui.assist.labels); {name} is the agent's name as the user
             // knows it (their own name for Assist), filled in the page
             assist: ec.l10n.localize('Assist'), askAssist: ec.l10n.localize('Ask {name}') }
+    }
+}
+
+// The account page of the public site whose customer the user is, for an account from outside alone; '' for any other, for one of no site
+// and where it cannot be read. The component that has the sites answers it (user-facade/account-notices@site-service).
+function accountUrlOf(ec) {
+    // where authorization may not be disabled (a preview, SEC-AI-102) the service cannot be asked
+    if (!ec.user.userId || ec.artifactExecution.authzLocked() || !ec.user.isOutsideAccount()) return ''
+    const service = ec.factory.getConfValue('user-facade/account-notices@site-service')
+    if (!service) return ''
+    ec.message.pushErrors()
+    try {
+        const found = ec.service.sync().throwOnError(true).name(service).parameters({ userId: ec.user.userId }).disableAuthz().call()
+        const url = String((found && found.accountUrl) || '')
+        return url.startsWith('https://') ? url : ''
+    } catch (e) {
+        ec.logger.error('The account page of user ' + ec.user.userId + ' on their site could not be read (' + service + '): ' + e)
+        return ''
+    } finally {
+        ec.message.clearErrors()
+        ec.message.popErrors()
     }
 }
 

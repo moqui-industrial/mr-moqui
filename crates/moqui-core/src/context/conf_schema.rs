@@ -212,6 +212,9 @@ pub static CATALOG: &[Unit] = &[
         // client telemetry (telemetry/client.rs): the level on each batch and each page's settings, the declared events
         // built again from the conf on the first batch after a reload
         single("client", Class::Live).children(&[keyed("event", &["name"], Class::Live)]),
+        // where no browser reports anything (telemetry/private_path.rs): built again from the conf on the first record or
+        // page after a reload
+        keyed("private-path", &["path"], Class::Live),
         // read by each detection pass (moqui-report regression/mod.rs)
         single("regressions", Class::Live),
         // the cases dataset's entities, read by each index of it (moqui-report business.rs)
@@ -346,8 +349,12 @@ pub static CATALOG: &[Unit] = &[
             single("malware-scan", Class::Live),
             // what is asked of each file as it arrives (resource::arrival)
             single("uploads", Class::Live),
+            // the limits of files that arrive in parts (resource::upload)
+            single("upload-parts", Class::Live),
             // whether a stranger's file is read by a process of its own (moqui_core::apart)
             single("parsers", Class::Live),
+            // the folders that disk:// locations are in (resource::disk), read again after a reload
+            keyed("disk-root", &["name"], Class::Live),
             // server-side object storage profiles (org.moqui.storage.ObjectStoreServices)
             keyed("object-store", &["name"], Class::Live)
                 .secrets(&[("access-key", Secret::Kept), ("secret-key", Secret::Kept)]),
@@ -429,6 +436,17 @@ pub static CATALOG: &[Unit] = &[
             ("conversation-days", Class::Live),
             ("private-days", Class::Live),
         ]),
+        // read at each question of an account from outside (moqui_llm::outside)
+        single("outside-answers", LLM).attrs(&[
+            ("enabled", Class::Live),
+            ("sources-service", Class::Live),
+            ("brief", Class::Live),
+            ("remote-origin", Class::Live),
+            ("user-per-minute", Class::Live),
+            ("user-daily", Class::Live),
+            ("site-daily", Class::Live),
+            ("max-concurrent", Class::Live),
+        ]),
         // read by the watch tool and its keeper each time
         single("agent-watch", LLM).attrs(&[
             ("enabled", Class::Live),
@@ -447,15 +465,22 @@ pub static CATALOG: &[Unit] = &[
             ("security-address", Class::Live),
         ]),
         single("constitution", LLM).attrs(&[("compact-below-tokens", Class::Live)]),
-        // client-url: read by ModelGateway.js at each call
-        single("gateway", LLM).attrs(&[("enabled", ROUTES), ("client-url", Class::Live)]),
+        single("gateway", LLM).attrs(&[("enabled", ROUTES)]),
     ]),
     // the built-in engine, started with the agent runtime from these settings (plans/archive/Machine-Learning.md
     // §2.1.4), in its helper process (ml@helper, ml@helper-idle-exit-minutes; plans/archive/ML-Helper.md §2.1)
     single("ml", Class::Restart("the built-in engine is started at boot")),
     // media processing (plans/archive/Media.md §2.3): read at each job, the helpers started again when what they run with
     // changed; an admin's presets by name, read from the conf (never from a request) and sent in each helper's hello
-    single("media", Class::Live).children(&[keyed("preset", &["name"], Class::Live)]),
+    single("media", Class::Live).children(&[
+        keyed("preset", &["name"], Class::Live),
+        // the store of derived pictures (service::derived)
+        single("derived-pictures", Class::Live),
+        // the store of copies without metadata (moqui-host's media::plain)
+        single("plain-copies", Class::Live),
+        // the limits of e-books (service::book)
+        single("books", Class::Live),
+    ]),
     single("entity-facade", Class::Restart("the entity facade is opened at boot"))
         // csv-formula-guard: read for each CSV that is given
         .attrs(&[

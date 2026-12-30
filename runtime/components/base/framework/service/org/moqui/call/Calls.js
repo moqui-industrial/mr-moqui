@@ -70,7 +70,9 @@ const LINK_HOURS = 24 * 7
 const LINK_MAX_HOURS = 24 * 90
 
 const {find, one, rows, toMillis: ms, nowMillis: nowMs} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
+const comms = ec.resource.script('component://framework/service/org/moqui/ui/CommsLinks.js')
 const guardedCalls = ec.resource.script('component://framework/service/org/moqui/call/CallGuarded.js')
+const accountPolicy = ec.resource.script('component://framework/service/org/moqui/agent/AccountPolicy.js')
 /** A desk or soft phone's leg (V4), which the SIP engine rings and answers; a user's own legs in the browser are the others. */
 const isDeviceLeg = (leg) => leg.legTypeEnumId === 'CltSipDevice'
 /** A user's own leg in a browser: not a phone's (V4) nor a number dialed for them (V3), nor a native screen share's. */
@@ -145,13 +147,7 @@ function isExternal(userId) {
   return out?.anyExternal !== false
 }
 
-function appRoot() {
-  return (ec.factory.getConfValue('comms@app-root') || '/qapps/BasicComms').replace(/\/+$/, '')
-}
-
-function callLink(callSessionId) {
-  return appRoot() + '/Calls/Call?callSessionId=' + encodeURIComponent(callSessionId)
-}
+const callPath = (callSessionId) => '/Calls/Call?callSessionId=' + encodeURIComponent(callSessionId)
 
 /**
  * The live media nodes, this node's edge node first (plans/archive/Edge-Node.md §5.4: a paired node's calls have their media on
@@ -198,12 +194,12 @@ function participantOf(callSessionId, userId) {
   return userId ? one(PARTICIPANT, { callSessionId, userId }) : null
 }
 
-/** Whether the user is a current member of the room (a group call's room members may join it). */
+/** Whether the user is a current member of the room and may post in it (a group call's room members may join it). */
 function roomMember(chatRoomId, userId) {
   if (!chatRoomId) return false
   const access = ec.service.sync().name('org.moqui.chat.ChatServices.get#RoomAccess')
     .parameters({ chatRoomId, userId }).disableAuthz().call()
-  return !!access?.isMember && !access?.isArchived
+  return !!access?.isMember && !!access?.canPost
 }
 
 /**
@@ -354,10 +350,11 @@ function setShareMode(p) {
 
 /**
  * Whether userId may save the ended call's live transcript (plans/archive/Machine-Learning.md §2.9, D20): one was kept in it, its
- * rows are kept still, and the user is a host (an admitted host, or the owner of its call link; D8).
+ * rows are kept still, and the user is a host (an admitted host, or the owner of its call link; D8), who may keep one: an
+ * account from outside may not (CallTranscripts.js).
  */
 function transcriptSavable(session, userId) {
-  if (!userId || session.statusId !== 'CssEnded') return false
+  if (!userId || session.statusId !== 'CssEnded' || ec.user.isOutsideAccount(userId)) return false
   if (!one('moqui.call.CallCaptions', { callSessionId: session.callSessionId })?.transcriptStartedDate) return false
   const host = one(PARTICIPANT, { callSessionId: session.callSessionId, userId })
   if (!(host?.roleEnumId === 'CprHost' && host.admissionStatusId === 'CasAdmitted') && linkOwner(session) !== userId) return false
@@ -453,7 +450,6 @@ function view(session, forUserId) {
     transfer: transfer ? { callTransferId: transfer.callTransferId, kind: transfer.kindEnumId === 'CtkAttended' ? 'attended' : 'blind',
       status: TRANSFER_CODES[transfer.statusId] || null, fromUserId: transfer.fromUserId || null,
       mine: !!forUserId && transfer.fromUserId === forUserId, targetName: transfer.reasonText || transfer.targetId || null } : null,
-    url: callLink(session.callSessionId),
   }
 }
 
@@ -612,16 +608,17 @@ function recordingChange(callSessionId, change, callLegId) {
 }
 
 /**
- * A leg joins the call (a browser's bound, a phone answered), and somebody in it is now a guarded account
- * (docs/ai/Guarded-Accounts.md): its voice agents and presenters leave, and its captions stop with their transcript and Assist,
+ * A leg joins the call (a browser's bound, a phone answered), or what is allowed around somebody in it changed (recheckGuarded), and
+ * somebody in it is now a guarded account with no models around it (docs/ai/Guarded-Accounts.md): its voice agents and
+ * presenters leave, and its captions stop with their transcript and Assist,
  * in this transaction, before the leg has media. Asked only when there is one of these. `session` is the caller's, locked. A
- * fault is logged and the rest goes on; the media node is told of the captions first.
+ * fault is logged and the rest goes on; the media node is told of the captions first. `guardedIn` answers the guarded accounts in it.
  */
-function guardedJoined(session) {
+function guardedJoined(session, guardedIn = guardedCalls.inCall) {
   const callSessionId = session.callSessionId
   const agents = rows(LEG, { callSessionId, statusId: 'ClsAnswered' }).filter((leg) => isAgentLeg(leg) || isBrowserLeg(leg))
   const captioned = find('moqui.call.CallCaptions').condition({ callSessionId, captionsOn: 'Y' }).count() > 0
-  if ((!agents.length && !captioned) || !guardedCalls.inCall(callSessionId).length) return
+  if ((!agents.length && !captioned) || !guardedIn(callSessionId).length) return
   ec.message.pushErrors()
   const tolerant = (label, act) => {
     try {
@@ -647,6 +644,32 @@ function guardedJoined(session) {
   } finally {
     ec.message.popErrors()
   }
+}
+
+/**
+ * recheck#GuardedCalls (AccountPolicy.js): an account became a guarded one, or its policy changed. In each running call of the user,
+ * or with no user in every one, the agents and captions stop when one of the people in it now has none around them, by the rows as they were
+ * committed. Each call stands alone: a fault is logged and the rest goes on.
+ */
+function recheckGuarded(p) {
+  let running = find(SESSION).condition('statusId', '!=', 'CssEnded')
+  if (p.userId) {
+    const mine = Array.from(find(PARTICIPANT).condition('userId', p.userId).selectField('callSessionId')
+      .orderBy('-lastUpdatedStamp,-callParticipantId').limit(100).list()).map((x) => x.callSessionId)
+    if (!mine.length) return {}
+    running = running.condition('callSessionId', 'in', mine)
+  }
+  for (const { callSessionId } of Array.from(running.selectField('callSessionId').orderBy('callSessionId').list())) {
+    try {
+      ec.transaction.runRequireNew(null, 'Could not ask a call again for its guarded accounts', () => {
+        const session = lockSession(callSessionId)
+        if (session && session.statusId !== 'CssEnded') guardedJoined(session, guardedCalls.inCallByRows)
+      })
+    } catch (err) {
+      ec.logger.error(`Call ${callSessionId} was not asked again for its guarded accounts: ${err && err.message ? err.message : err}`)
+    }
+  }
+  return {}
 }
 
 /** The refusal of an agent's leg while a guarded account is in the call or its room, or null. */
@@ -1310,20 +1333,24 @@ function deviceRevoked(p) {
  * The call-target providers' answer for the users the current user would call, transfer a call to or add to one (an app
  * keeps them to the user's organizations, IronStone BOSS): the ones refused. With no provider every enabled user may be
  * called; a provider that fails refuses them all in its suite (strict: this guards who may be reached). call#Providers says
- * whom the providers of two suites refuse together.
+ * whom the providers of two suites refuse together. A guarded account (docs/ai/Guarded-Accounts.md) and somebody it shares no chat room
+ * with do not reach each other, unless a provider says that they may.
  */
 function refusedTargets(userIds) {
   const ids = Array.from(new Set((userIds || []).filter((id) => id)))
   if (!ids.length) return []
+  const guardedOf = (asked, allowed) => ec.resource.script('component://framework/service/org/moqui/chat/RoomReach.js')
+    .guardedRefused(currentUser(), asked, allowed)
   ec.message.pushErrors()
   try {
     const out = ec.service.sync().name('org.moqui.ui.ShellServices.call#Providers').parameters({ hook: 'call-target',
       parameters: { userIdList: ids } }).call() || {}
-    if (out.unavailable === true) return []
+    if (out.unavailable === true) return guardedOf(ids, [])
     if (Array.from(out.failedParts || []).length) {
       ec.logger.warn(`A call-target provider failed for ${ids.join(', ')}: its suite refuses every one`)
     }
-    return Array.from(out.refusedUserIdList || []).map(String)
+    const refused = Array.from(out.refusedUserIdList || []).map(String)
+    return refused.concat(guardedOf(ids.filter((id) => !refused.includes(id)), out.allowedUserIdList))
   } catch (err) {
     ec.logger.warn(`The call-target providers failed for ${ids.join(', ')}: ${err && err.message ? err.message : err}`)
     return ids
@@ -1530,7 +1557,7 @@ function ring(session, userIds, fromUserId, fromName, fromNumber) {
     ec.message.popErrors()
   }
   if (devices.length) ec.service.special().name('org.moqui.ui.NotificationServices.send#WebPush').parameters({
-    userIdList: devices, title: ec.l10n.localize('Call from') + ' ' + from.name, link: callLink(session.callSessionId),
+    userIdList: devices, title: ec.l10n.localize('Call from') + ' ' + from.name, linkList: comms.links(callPath(session.callSessionId), session.chatRoomId),
     topic: 'IncomingCall', tag: 'call-' + session.callSessionId, ttlSeconds: ringSeconds(), urgency: 'high',
     callSessionId: session.callSessionId, chatRoomId: session.chatRoomId || null, fromName: from.name,
     video: session.video === 'Y', expiresAt: ms(session.ringExpireDate),
@@ -2475,6 +2502,8 @@ function createLink(p) {
   if (!me) return refuse('notSignedIn', 'Sign in to make a call link')
   const name = String(p.name || '').trim().slice(0, 100)
   if (!name) return refuse('noName', 'Give the link a name')
+  const guarded = accountPolicy.refusalOf('allowLinks')
+  if (guarded) return refuse(guarded.reasonCode, guarded.text)
   if (p.shareModeEnumId && !shareModes.includes(p.shareModeEnumId)) return refuse('invalidMode', 'Unknown share mode')
   const chatRoomId = p.chatRoomId || null
   if (chatRoomId) {
@@ -3005,7 +3034,6 @@ function history(p) {
       otherNumberList,
       // the live transcript kept in it, which the user may save (History's Transcript opens the call's page)
       transcriptSavable: kept.has(log.callSessionId) && transcriptSavable(sessions.get(log.callSessionId), me),
-      url: callLink(log.callSessionId),
     }
   })
   return { callList, callListCount }
@@ -3882,7 +3910,7 @@ const operations = {
   start, startPhone, phoneEvent, phoneToVoicemail, answer, decline, join, leave, end, move, holdOwn, bind, heartbeat, release, mediaEvent, expire, expireItem, get, active, roomCalls, sendRoomCall,
   registerNode, capabilities, history, countMissed, markMissedSeen, createLink, findLinks, revokeLink, revokeUserLinks, checkToken, openLink,
   guestJoin, guestState, guestBind, guestLeave, admit: (p) => admitOrDeny(p, true), deny: (p) => admitOrDeny(p, false),
-  removeParticipant, leaveRoom, iceServers, guestIceServers, registerDevice, setRoomEncryption, deviceRevoked, edgeAllowed,
+  removeParticipant, leaveRoom, iceServers, guestIceServers, registerDevice, setRoomEncryption, deviceRevoked, edgeAllowed, recheckGuarded,
 }
 
 function execute(op, parameters) {

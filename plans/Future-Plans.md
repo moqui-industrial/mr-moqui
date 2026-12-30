@@ -429,6 +429,10 @@ the packages began to carry the GPL helper and the source release its source (Me
   mr-home's Media starts; mr-home's own plan decides the library and the players. Done when a 4K HEVC file plays in
   Chromium over HLS, transcoded to a royalty-free profile, with VAAPI where present. It needs M2's helper and job
   runner, built.
+  - **Built on 2026-12-29: reading a large source without copying it whole**, for a scan of a library as much as for
+    streaming (mr-home's `HM-SOURCE`): the helper asks for the parts it reads, and a probe, a thumbnail, a waveform and a
+    transcode copy nothing ([Sources in windows](../docs/interfaces/Media-Helper.md#sources-in-windows)). An `hls` job can
+    name its source the same way.
   - **`hls`** in the helper's protocol (moqui-media, [Media-Helper](../docs/interfaces/Media-Helper.md)): fMP4 HLS
     segments made on demand. Streams the client can play are copied, not transcoded; one it cannot play is transcoded
     to a profile (bitrate ladder rungs as presets), with hardware encoding where `media@hwaccel` allows. The profiles
@@ -438,9 +442,6 @@ the packages began to carry the GPL helper and the source release its source (Me
     ResourceFacade's range streaming with the source's access checks. Concurrent sessions are bounded by
     `media@stream-sessions`, already in the conf.
   - **Music**: FLAC and ALAC to Opus or AAC for a phone on a metered network; tags and cover art from `probe`.
-- **A photo's date taken and position from EXIF**, for mr-home's Photos. Nothing reads them today, for any format;
-  only the orientation is read ([Media §2.1](archive/Media.md#21-heic-and-heif-in-the-image-module)). The JPEG rendition made
-  for chat, and rich-text uploads, carry no EXIF, and stay so.
 
 ## Machine learning
 
@@ -908,6 +909,25 @@ bindings' own tests and `ironcalc_base` on `wasm32-wasip2`, which upstream's CI 
   terminal lets the panel win).
 - **Code size:** `crates/moqui-calc/src/service.rs` (about 1,700 lines) and `room.rs` (about 1,960) are past
   Practices-Rust's split point.
+
+## Co-editing on yrs 0.30
+
+Held on 2026-12-29 until 0.30 is released, as its API is still changing. `moqui-collab` stays on our fork of 0.28.2
+([Forks](../docs/Build-Test.md#forks)). Upstream's `main` (looked at `d2a982d`, 2026-12-22) is a rewrite of the API; its `yrs/MIGRATION.md`
+says what replaces what.
+
+- **What changes.** One `NodeRef` and one `Transaction` replace the map, array, text and XML types and their traits; a `Doc` is not cloned and
+  changes through `&mut`; what a transaction changed is read from it (`Transaction::delta`), not from an observer; `Awareness` is a trait. It
+  brings reworked undo and cursor positions, less `unsafe`, and differences and suggestions between documents.
+- **Stored documents need no conversion.** The block format is the same. In 3,000 randomly edited documents exchanged with 0.28.2 both ways no
+  update was refused and the content was the same, but for text where an edit cut an emoji in half, which 0.28.2 gets wrong by itself too.
+- **Our side.** About 340 lines of `crates/moqui-collab` and 260 of its tests name yrs types. `nesting.rs`, which checks an update before it
+  is applied, reads blocks with yrs's own decoder and needs the most care; `board.rs` uses an observer.
+- **What the fork still has to carry**, unless upstream has it by then: the limit on nested values (upstream's `main` overflows the stack and ends the
+  process on an update of 200,000 levels), the limit on what a length read from an update reserves (a state vector of 4 bytes
+  reserved 511 MB; issue #675), and the rest of our block placement fix (`Block::splice` keeps the encoded parent). Its #780 is in `main` already.
+- **Order.** At the release: merge it into our fork's `main` and port the three changes with their tests; then `moqui-collab`; then compare old and new on random
+  documents again, and co-edit a page and a board in two browsers.
 
 ## Data model
 

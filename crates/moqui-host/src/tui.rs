@@ -758,6 +758,7 @@ impl Transport for InProcess {
         let options = lock(&self.options).clone();
         let gated = options.gate != moqui_core::screen::TransitionGate::Open;
         let told = ask.json && !options.origin.is_agent();
+        let is_page = ask.tui && !options.origin.is_agent();
         let attributes = Arc::clone(&self.attributes);
         let tab = tab_ask();
         let link = Arc::clone(&self.link);
@@ -794,7 +795,9 @@ impl Transport for InProcess {
             if let Some(tab) = &tab {
                 render = render.header(moqui_core::watch::TAB_HEADER, tab.header.clone());
             }
-            let rendered = render.render();
+            let rendered = render
+                .render()
+                .map_err(|err| if is_page { page_refusal(err) } else { err });
             if watched.is_some_and(|watched| watched.refused()) {
                 return Ok(RenderOutput {
                     status: 200,
@@ -850,9 +853,16 @@ impl Transport for InProcess {
             let answer = moqui_core::user::login_with_code(&name, &secret, &code, attempt.as_deref());
             let refused = moqui_core::web::take_auth_failure();
             invalid.store(answer.is_err() && refused, std::sync::atomic::Ordering::Release);
-            *lock(&kept) = standing.filter(|_| matches!(answer, Ok(CodeLogin::LoggedIn)));
             // the account that logged in, read where it did: by a later call the username may be another's
-            Ok((answer?, moqui_core::user::current_user_id()?))
+            let user_id = moqui_core::user::current_user_id()?;
+            // the terminal is for the organization's people (`crate::term`): told once the password, and the code, are right
+            if matches!(answer, Ok(CodeLogin::LoggedIn))
+                && moqui_core::user::is_outside_account(user_id.as_deref().unwrap_or_default())
+            {
+                return Err(Error::new(crate::term::NOT_OPEN));
+            }
+            *lock(&kept) = standing.filter(|_| matches!(answer, Ok(CodeLogin::LoggedIn)));
+            Ok((answer?, user_id))
         })?;
         match answer {
             CodeLogin::LoggedIn => {
@@ -1316,6 +1326,18 @@ fn link_error(err: Error) -> LinkError {
     LinkError::Remote(shown)
 }
 
+/// What the terminal says of a screen that the user does not have, whichever it is.
+const NOT_YOUR_PAGE: &str = "You do not have this page";
+
+/// The refusal of a screen in plain words; the user, the artifact and the action go to the log.
+fn page_refusal(err: Error) -> Error {
+    if err.kind() != ErrorKind::Unauthorized || err.denied().is_none() {
+        return err;
+    }
+    tracing::warn!("Terminal page refused: {}", err.message());
+    Error::of_kind(ErrorKind::Unauthorized, NOT_YOUR_PAGE)
+}
+
 fn value_map(fields: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
     fields
         .iter()
@@ -1403,6 +1425,10 @@ fn carry(carried: &mut Messages, more: Messages) {
 }
 
 fn model_from(output: &RenderOutput) -> Result<ScreenModel, LinkError> {
+    if output.status == 403 {
+        tracing::warn!("Terminal page refused: {}", snippet(&output.body_text()));
+        return Err(LinkError::Remote(NOT_YOUR_PAGE.into()));
+    }
     check_status(output)?;
     let text = output.body_text();
     let mut model =

@@ -303,15 +303,20 @@ along with this software (see the LICENSE.md file). If not, see
             typeString="info" showAlert="Y" persistOnSend="Y" receiveNotifications="Y" titleTemplate="${title || 'Agent'}"/>
 
     <!-- ========== Permissions ========== -->
-    <!-- ADMIN has no implicit AgentAudit: reading another user's conversations is granted on its own and logged -->
     <moqui.security.UserPermission userPermissionId="AgentUse" description="Use the agents (Assist drawer, chat agents)"/>
     <moqui.security.UserPermission userPermissionId="AgentAdmin" description="Configure models, agents, skills and quotas"/>
+    <!-- AgentAdmin does not imply it: what other users and people from outside said is read with a permission of its own, and each
+        reading is written to AgentAuditLog. To keep it from ADMIN, end this grant with a thru date -->
     <moqui.security.UserPermission userPermissionId="AgentAudit" description="Read other users' agent conversations (logged)"/>
+    <moqui.security.UserGroupPermission userGroupPermissionId="SEED_UGP_1285" userGroupId="ADMIN" userPermissionId="AgentAudit" fromDate="0"/>
     <moqui.security.UserPermission userPermissionId="AgentWatchAll" description="Agents may watch any record for changes, without a screen that shows it"/>
     <moqui.security.UserPermission userPermissionId="LlmGatewayUse" description="Call models through the OpenAI-compatible gateway"/>
     <moqui.security.UserPermission userPermissionId="A2aServerUse" description="Call agents over the A2A server"/>
     <moqui.security.UserPermission userPermissionId="McpServerUse" description="Call tools over the MCP server"/>
     <moqui.security.UserPermission userPermissionId="AgentSkillAuthor" description="Save skills drafted by an agent (save_skill, Save as skill)"/>
+    <!-- Only counts for an account from outside (EXTERNAL_USER), and opens nothing else of the models
+        (docs/ai/Outside-Answers.md). The framework grants it to no group: an app does, to its group of such accounts -->
+    <moqui.security.UserPermission userPermissionId="AgentAskOutside" description="From outside: ask questions that a model answers from published articles"/>
     <moqui.security.UserPermission userPermissionId="ImageGenerate" description="Make images with the model bound to the image feature"/>
     <moqui.security.UserGroupPermission userGroupPermissionId="SEED_UGP_1282" userGroupId="ADMIN" userPermissionId="ImageGenerate" fromDate="0"/>
     <moqui.security.UserPermission userPermissionId="VideoGenerate" description="Make videos with the model bound to the video feature"/>
@@ -336,7 +341,7 @@ along with this software (see the LICENSE.md file). If not, see
     <moqui.security.UserPermission userPermissionId="ADMIN_CONSTITUTION_GLOBAL" description="Change the instance Constitution and its trusted reference origins"/>
     <moqui.security.UserGroupPermission userGroupPermissionId="SEED_UGP_0013" userGroupId="ADMIN" userPermissionId="ADMIN_CONSTITUTION_GLOBAL" fromDate="0"/>
     <!-- The Constitution services, for every signed-in user: each checks its own permission (reading needs a signed-in
-        user; changes ADMIN_CONSTITUTION_GLOBAL); record#ConstitutionChange is internal and not in the group -->
+        user whose account is not one from outside; changes ADMIN_CONSTITUTION_GLOBAL); record#ConstitutionChange is internal and not in the group -->
     <moqui.security.ArtifactGroup artifactGroupId="ConstitutionServices" description="Constitution services"/>
     <moqui.security.ArtifactGroupMember artifactGroupId="ConstitutionServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y" nameIsPattern="Y"
             artifactName="org\.moqui\.admin\.ConstitutionServices\.(get#Constitution|validate#Constitution|edit#ConstitutionDocument|preview#ConstitutionPrompt|store#Constitution|create#ConstitutionCustomization|reset#Constitution)"/>

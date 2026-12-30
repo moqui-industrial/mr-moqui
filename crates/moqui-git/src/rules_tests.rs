@@ -63,7 +63,11 @@ fn a_protected_branch_takes_changes_by_its_rule() {
     // a push group's members merge; others once a rule asks for an approval; anyone where there is no group
     let main = "refs/heads/main";
     assert!(check_merger(&pushers, main, &releaser).is_ok());
-    assert!(check_merger(&pushers, main, &none).unwrap_err().contains("RELEASERS"));
+    let refused = check_merger(&pushers, main, &none).unwrap_err();
+    assert!(
+        refused.contains("only members of the group the branch rule names may merge into main"),
+        "{refused}"
+    );
     let reviewed = vec![BranchRule {
         required_approvals: 1,
         ..pushers[0].clone()
@@ -114,16 +118,21 @@ fn a_protected_path_needs_a_group_approval_of_the_current_head() {
                 head: "c2",
                 approvals,
                 in_group: &owner,
+                // who maintains the repository does not approve where the rule names a group
+                maintainers: &["writer".to_string()],
             },
         )
     };
-    // no approval, and one of a user outside the group: refused, naming the path and the group
+    // no approval, and one of a user outside the group: refused, naming the path and that a group approves it
     let refused = check(&[]).unwrap_err();
     assert!(
         refused.starts_with("GitProtectedPath: test/journeys/Sales/Lead.desktop.transcript.txt"),
         "{refused}"
     );
-    assert!(refused.contains("RELEASE_OWNERS"), "{refused}");
+    assert!(
+        refused.ends_with("needs an approval of the head from a member of the group the branch rule names"),
+        "{refused}"
+    );
     assert!(!refused.contains("src/a.rs"), "{refused}");
     assert!(check(&[("writer".into(), "c2".into())]).is_err());
     // the owner's approval of an older head does not count, though the rule keeps stale approvals
@@ -136,7 +145,7 @@ fn a_protected_path_needs_a_group_approval_of_the_current_head() {
 }
 
 #[test]
-fn an_unprotected_change_or_a_rule_without_a_group_is_as_before() {
+fn an_unprotected_change_merges_and_with_no_group_a_maintainer_approves() {
     let rules = locked_rule();
     let changed = vec!["src/a.rs".to_string(), "test/client/A.spec.js".to_string()];
     let paths = PathReview {
@@ -144,25 +153,38 @@ fn an_unprotected_change_or_a_rule_without_a_group_is_as_before() {
         head: "c2",
         approvals: &[],
         in_group: &owner,
+        maintainers: &[],
     };
     assert!(check_merge(&rules, "GmmMerge", 0, &[], &paths).is_ok());
     assert_eq!(protected_changes(&rules[0], &["ci.xml".to_string()]), vec!["ci.xml"]);
-    // protected paths with no approver group: a change of one does not merge, whoever approved
+    // protected paths with no approver group: who maintains the repository approves the head, and nobody else
     let ungrouped = vec![BranchRule {
         path_group: None,
         ..rules[0].clone()
     }];
     let ci = vec!["ci.xml".to_string()];
-    let approvals = [("owner".to_string(), "c2".to_string())];
-    let paths = PathReview {
-        changed_paths: &ci,
-        head: "c2",
-        approvals: &approvals,
-        in_group: &owner,
+    let check = |user: &str, commit: &str| {
+        check_merge(
+            &ungrouped,
+            "GmmMerge",
+            1,
+            &[],
+            &PathReview {
+                changed_paths: &ci,
+                head: "c2",
+                approvals: &[(user.to_string(), commit.to_string())],
+                in_group: &owner,
+                maintainers: &["maintainer".to_string()],
+            },
+        )
     };
-    assert!(check_merge(&ungrouped, "GmmMerge", 1, &[], &paths)
-        .unwrap_err()
-        .contains("names none"));
+    for (user, commit) in [("owner", "c2"), ("maintainer", "c1")] {
+        let refused = check(user, commit).unwrap_err();
+        assert!(refused.contains("from a maintainer of the repository"), "{refused}");
+    }
+    assert_eq!(check("maintainer", "c2"), Ok(()));
+    assert!(maintainers_approve(&ungrouped));
+    assert!(!maintainers_approve(&rules));
 }
 
 #[test]

@@ -105,7 +105,8 @@ pub(crate) use login::{note_tool_opened, tool_opened, OPENED_SHELL, OPENED_SQL};
 pub use login::{now_effective_millis, value_millis};
 pub use login::{now_effective_value, now_millis};
 pub use models::{
-    agents_kept_from, is_guarded_user, models_refused, no_models_around, outside_embedding_refused, KeptFrom, ModelUse,
+    account_policy, account_policy_and_row, agents_kept_from, is_guarded_user, models_refused, no_models_around,
+    outside_answer_allowed, outside_embedding_refused, AccountPolicy, KeptFrom, ModelUse, ACCOUNT_POLICY, ASK_OUTSIDE,
     GUARDED_ACCOUNT,
 };
 pub use moqui_entity::period::period_range;
@@ -114,8 +115,9 @@ pub use policy::{log_sign_in_settings, password_acceptable};
 pub(crate) use pre_authc::{keep_password_proof, open_enrolment, pre_authenticated, Step, AUTHC_FACTOR_REQUIRED};
 pub use pre_authc::{PreAuthenticated, Proof};
 pub use preference::{
-    assert_own_preference, current_user_external, get_preference, get_preference_for, get_preferences, has_permission,
-    is_external_user, is_in_group, set_preference, user_group_ids, user_has_permission, AGENT_PERMISSIONS,
+    assert_own_preference, current_user_external, current_user_outside, get_own_preference, get_preference,
+    get_preference_cached, get_preference_for, get_preferences, has_permission, is_external_user, is_in_group,
+    is_outside_account, outside_account, set_preference, user_group_ids, user_has_permission, AGENT_PERMISSIONS,
     EXTERNAL_USER,
 };
 pub use screen::password_refused;
@@ -131,7 +133,7 @@ pub use session::{
     HttpLogIdentity, SessionCookies, SessionGuard, SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME,
     VISITOR_COOKIE_NAME,
 };
-pub use session::{derived_cookie_key, purpose_keys};
+pub use session::{derived_cookie_key, keyed_name, purpose_keys};
 pub use standing::PasswordStanding;
 pub use visit::record_visit;
 

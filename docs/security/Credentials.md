@@ -99,9 +99,9 @@ of it before it reaches a network. Without the seal the encrypted fields do not 
 | **Vault keys** ([Vaults](Vaults.md)): a personal key, a membership, a recovery share | In the person's client. The server gets public halves and wraps it cannot open; the recovery code is shown once, there | Ciphertext | No end date | Personal key: its owner makes a new one. Membership: a manager removes the member, which makes a new vault key. Recovery key: a new one, after each use | Replaced personal keys, to check older signatures |
 | **Vault device memory, delivery, recovery session** | By the person's app; by a sender for one recipient; by a holder of a recovery share | The memory's half in an encrypted field, the other half on the device; the others sealed to one key | Memory 8 hours, at most 24. Recovery session one day. A delivery has no end date | Memory: Lock, sign-out, a new personal key. Session: its holder or any member | A filed delivery, still sealed |
 
-What a browser keeps by itself is the pages' settings, sealed drafts, unsent messages and the chat's keys: no password,
-login key or session id beside the cookie. Signing out clears the drafts and unsent messages, and asks first when there
-are some.
+What a browser keeps by itself is the pages' settings, sealed drafts, unsent messages, the chat's keys and the queue of the
+[player](../ui/Qvt-Client.md#the-player) (ids, titles and paths, sealed as drafts are; the current id and place beside it in the clear): no password, login key or session id beside the cookie.
+Signing out clears the queue, the drafts and the unsent messages, and asks first when there are some of the last two.
 
 ## Links and codes given to someone
 
@@ -152,7 +152,7 @@ it or in a mail. A link opens its one thing and signs nobody in, and what it ope
 | **Runner token**: a runner | At its registration; 32 random bytes | Digest | 90 days (`git-ci@runner-token-days`, 0 for no end); replaced at half that time | The pool's administrator, which stops its job too; the deletion of the pool | With the pool |
 | **Job token; deployment fetch token** | By the server for one job, or for one deployment's target | Digest | While the job runs, or the deployment (at most 600 seconds). Reads one commit or branch | The end of the job or deployment | A digest that opens nothing |
 | **LFS transfer token**: a Git client | By the server for one repository, reading or writing | Signed, not stored | An hour. The account and its right are asked at each request | By time; `rotate lfs-token --emergency` for all of them | Nothing |
-| **Ingest key**: a program that sends to Monitor | By a user with `MONITOR_INGEST`, or for a managed instance; 32 random bytes, once | Digest | 90 days, at most 3650; an instance's 365. Refused when its account is closed or loses the permission | Its owner; the removal of the instance | The ended row |
+| **Ingest key**: a program that sends to Monitor | By a user with `MONITOR_INGEST`, or for a managed instance; 32 random bytes, once; one for an app is marked for client events only | Digest | 90 days, at most 3650; an instance's 365. Refused when its account is closed or loses the permission | Its owner; the removal of the instance | The ended row |
 | **Recovery action's callback token** | By the server for one action, to its adapter | Digest | While the action runs; good only together with an ingest key | The end of the action | With the action |
 | **SQL run token** | By the server for one statement that writes, to the person who asked | Digest | 10 minutes, once, for the same text, database and person | Any use of it | With the database audit |
 | **Agent's approval** | By an agent's run, for one tool and its arguments; no secret. Only the run's own user decides, in their own session | A plain row | To its end date; runs once | A decision; the end of the run | With the run |

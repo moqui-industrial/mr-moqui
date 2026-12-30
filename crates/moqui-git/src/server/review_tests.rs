@@ -21,7 +21,7 @@
 use moqui_lib::object::Value;
 
 use crate::server::hosting_tests::{
-    call, framework_rules, framework_rules_with, get, grant_entities, list, ok, s, text_of, Work,
+    call, framework_rules, framework_rules_with, get, grant_entities, list, ok, refusals, s, text_of, Work,
 };
 use crate::server::tests::{
     define, fixture_with, git_available, git_in, git_ok, head_of, http_server, settled, url_with, Fixture, READER,
@@ -1049,6 +1049,7 @@ fn a_hidden_merge_request_is_its_authors_and_the_refs_alone_decide_after_it() {
     // left by its branch: read by id by who works in the repository, not by a reader
     assert!(reads_commit(&fixture, WRITER, "solo", &left));
     assert!(!reads_commit(&fixture, READER, "solo", &left));
+    assert_eq!(refusals(&fixture, "solo", READER), 0);
 
     // another node made the repository's first fork: its row says so, the repository this node has open does not
     let set_network = |network: Value| {
