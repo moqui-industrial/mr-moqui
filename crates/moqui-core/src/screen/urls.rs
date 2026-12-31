@@ -25,6 +25,7 @@ use indexmap::IndexMap;
 use moqui_lib::object::{is_empty, to_plain_string, Value};
 
 use super::definition::{ParameterDef, ResponseKind, ScreenDef, TransitionDef};
+use super::page_values;
 use super::render::parameter_value;
 use super::sri::{self, active_screen_path, NodeLit};
 use super::url::{encode_path, parse_last_standalone, resolve_screen_path, ScreenUrlInfo};
@@ -66,6 +67,9 @@ pub struct UrlInstance {
     pub is_transition: bool,
     /// The HTTP method of the transition, lower case, empty for a screen.
     pub transition_method: String,
+    /// The parameters the screens of the path declare that have a value of a row, or that a link in a row names
+    /// ([`page_values`]).
+    pub(super) row_parameters: Vec<String>,
     /// The resolved path, shared with the URL cache: its screens and the transition it ends on, for `getDisableLink`.
     pub info: Option<Arc<ScreenUrlInfo>>,
 }
@@ -170,6 +174,70 @@ impl UrlInstance {
             out.push_str(&moqui_lib::string::url_encode(value));
         }
         out
+    }
+
+    /// What a link posts to this URL: its parameters, and in a row what the page itself was opened with where a declared
+    /// parameter has the row's value ([`page_values`]).
+    pub fn post_parameters(&self) -> IndexMap<String, String> {
+        let mut out = self.parameters.clone();
+        if let Some(said) = self.page_values() {
+            out.insert(page_values::PARAMETER.to_string(), said);
+        }
+        out
+    }
+
+    fn page_values(&self) -> Option<String> {
+        if self.row_parameters.is_empty() && !script::context_in_row() {
+            return None;
+        }
+        self.on_page(|state, info| page_values::of_link(state, info, &self.row_parameters, &self.parameters))
+    }
+
+    /// What a form in a row that posts to this URL says of the page ([`page_values`]), as the value of `moquiPageValues`:
+    /// `names` are the form's own fields and hidden parameters. A form that is in no row says nothing, but for the row form of
+    /// a list (`of_list`), which a renderer writes the common part of before the rows.
+    pub fn form_page_values(&self, names: &[String], of_list: bool) -> Option<String> {
+        if !of_list && !script::context_in_row() {
+            return None;
+        }
+        self.on_page(|state, info| {
+            let declared = info
+                .parameter_items
+                .keys()
+                .filter(|name| !info.has_page_parameter(name));
+            page_values::of_form(state, info, declared, names)
+        })
+    }
+
+    /// `body` for a post to a transition of the page, or of a screen it is in. A transition of another screen answers with
+    /// that screen, which is opened for what is posted.
+    fn on_page(&self, body: impl FnOnce(&RenderState, &ScreenUrlInfo) -> Option<String>) -> Option<String> {
+        if !self.is_transition || self.transition_method == "get" {
+            return None;
+        }
+        let info = self.info.as_deref()?;
+        super::with_current_render(|state| {
+            let here = state
+                .url_info
+                .pre_transition_path
+                .starts_with(&info.pre_transition_path);
+            here.then(|| body(state, info)).flatten()
+        })
+        .flatten()
+    }
+
+    /// [`Self::url_with_params`] of [`Self::post_parameters`], for a client that posts what the query says.
+    pub fn post_url_with_params(&self) -> String {
+        let url = self.url_with_params("");
+        let Some(said) = self.page_values() else {
+            return url;
+        };
+        let joined = if url.contains('?') { '&' } else { '?' };
+        format!(
+            "{url}{joined}{}={}",
+            page_values::PARAMETER,
+            moqui_lib::string::url_encode(&said)
+        )
     }
 
     pub fn path_with_params(&self) -> String {
@@ -328,8 +396,30 @@ impl UrlInstance {
         self.parameters.insert(name.to_string(), l10n::sent_text(value));
     }
 
+    /// A link in a row names `name`: for the transition, as an implicit one is, so the page keeps its own ([`page_values`]).
+    fn named_in_row(&mut self, name: &str) {
+        let declared = self
+            .info
+            .as_deref()
+            .is_some_and(|info| info.parameter_items.contains_key(name) && !info.has_page_parameter(name));
+        if declared && script::context_in_row() && !self.row_parameters.iter().any(|given| given == name) {
+            self.row_parameters.push(name.to_string());
+        }
+    }
+
     pub fn remove_parameter(&mut self, name: &str) {
         self.parameters.shift_remove(name);
+    }
+
+    /// An entry of a link's `parameter-map`: a null takes off what the parameter would have from the context, so that a link
+    /// leaves a record or a filter behind. (Java's `addParameter` ignores a null, and the link keeps it.) What the page is of
+    /// ([`Self::page_parameters`]) stays, as the browser puts it in a URL that names none.
+    fn set_mapped(&mut self, name: &str, value: &Value) {
+        if !value.is_null() {
+            self.add_parameter(name, value);
+        } else if !self.info.as_deref().is_some_and(|info| info.has_page_parameter(name)) {
+            self.remove_parameter(name);
+        }
     }
 
     /// Leave out the page, page size and sort of a list ([`LIST_STATE_PARAMETERS`]), which belong to the screen being shown.
@@ -605,7 +695,11 @@ pub(super) fn resolve_names_at(
             } else {
                 info.minimal_path.clone()
             };
+            let in_record = script::context_in_record();
             for item in info.parameter_items.values() {
+                if in_record && is_rows(item) && !info.has_page_parameter(&item.name) {
+                    url.row_parameters.push(item.name.clone());
+                }
                 if let Some(value) = parameter_value(item)? {
                     let text = l10n::sent_text(&value);
                     if !text.is_empty() {
@@ -658,6 +752,16 @@ pub(super) fn resolve_names_at(
         Err(err) => return Err(err),
     }
     Ok(url)
+}
+
+/// Whether a link in a row gets the value of a declared parameter from the row: its name is the row's, or its `from` is
+/// evaluated there.
+fn is_rows(item: &ParameterDef) -> bool {
+    match (&item.from, &item.value) {
+        (Some(_), _) => true,
+        (None, Some(_)) => false,
+        (None, None) => script::context_from_row(&item.name),
+    }
 }
 
 /// The in-parameter names of a service, or the primary key fields of the entity of an implicit entity-auto service.
@@ -940,12 +1044,15 @@ pub fn make_url_by_type(
             if let Some(mut alias) = alias_url(state, &info)? {
                 // The url's own query (`list?enumTypeId=X`) goes to the screen the alias names, as it went to the
                 // transition; it was lost with the transition's url.
-                for (name, value) in inline {
+                for (name, value) in inline.drain(..) {
                     alias.parameters.insert(name, value);
                 }
                 url = alias;
             }
         }
+    }
+    for (name, _) in &inline {
+        url.named_in_row(name);
     }
     if let Some(parent) = parameter_parent {
         let map_expr = parent.attr("parameter-map");
@@ -953,7 +1060,10 @@ pub fn make_url_by_type(
             if let Some(map) = script::value_map(&script::eval_value(map_expr)?) {
                 for (key, value) in map {
                     if key != "context" {
-                        url.add_parameter(&key, &value);
+                        url.set_mapped(&key, &value);
+                        if !value.is_null() {
+                            url.named_in_row(&key);
+                        }
                     }
                 }
             }
@@ -969,6 +1079,7 @@ pub fn make_url_by_type(
             if !is_empty(&value) || !value.is_null() {
                 url.add_parameter(name, &value);
             }
+            url.named_in_row(name);
         }
     }
     Ok(url)
@@ -1026,10 +1137,15 @@ fn alias_url(state: &RenderState, info: &ScreenUrlInfo) -> Result<Option<UrlInst
             }
         }
     }
+    // the names the map has null take the parameter off, as in the answer the transition would send
+    let mut nulls = Vec::new();
     if let Some(expression) = &response.parameter_map {
         for (name, value) in script::eval_map(expression)? {
             let text = l10n::sent_text(&value);
-            if !text.is_empty() {
+            if value.is_null() {
+                parameters.shift_remove(&name);
+                nulls.push(name);
+            } else if !text.is_empty() {
                 parameters.insert(name, text);
             }
         }
@@ -1056,6 +1172,9 @@ fn alias_url(state: &RenderState, info: &ScreenUrlInfo) -> Result<Option<UrlInst
         if !value.is_empty() {
             url.parameters.entry(name).or_insert(value);
         }
+    }
+    for name in nulls {
+        url.set_mapped(&name, &Value::Null);
     }
     for (name, value) in parameters {
         url.parameters.insert(name, value);

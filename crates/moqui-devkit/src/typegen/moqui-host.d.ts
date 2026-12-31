@@ -2151,6 +2151,12 @@ interface MoquiScreenUrl {
     getPassThroughParameterMap(): MoquiMap;
     /** The parameters that are page parameters of the URL's app root, with a value (docs/ui/Qvt-Client.md, "Page parameters"). */
     getPageParameterMap(): MoquiMap;
+    /** What a link posts: its parameters, and in a row what the page itself was opened with (`moquiPageValues`), where a parameter the page declares has the row's value or the link names it. */
+    getPostParameterMap(): MoquiMap;
+    /** getUrlWithParams with getPostParameterMap's parameters, for a client that posts what the query says. */
+    getPostUrlWithParams(): string;
+    /** What a form in a row that posts to this URL has as `moquiPageValues`: what the page itself was opened with, for the parameters the page declares that are in names (the form's fields and hidden parameters) and the others the page has. null when there is nothing to say, also for a form in no row, but for the row form of a list (ofList), which may ask before its rows. */
+    getFormPageValues(names: string[], ofList?: boolean): string | null;
 }
 
 interface MoquiScreenDefInfo {
@@ -2700,7 +2706,7 @@ interface MoquiMlStateDict {
     readonly dtype: string;
     readonly device: string;
     /** The quantization the load makes of its linear weights (`q8_0` on candle's CPU); `null` elsewhere. */
-    readonly quantize: "q8_0" | null;
+    readonly quantize: "q8_0" | "q4_k" | null;
     get(name: string): MoquiTensor;
     has(name: string): boolean;
     is_quantized(name: string): boolean;
@@ -2793,6 +2799,75 @@ interface MoquiMlNemoChonkContext {
     dispose(): void;
 }
 
+/** A word TinyASR heard: its times in seconds, and `join` when it goes on from the one before with no space. */
+interface MoquiMlHeardWord {
+    text: string;
+    start: number;
+    end: number;
+    join: boolean;
+}
+
+interface MoquiMlHearOptions {
+    language: string;
+    beam?: number;
+    /** Words and names it should prefer. */
+    phrases?: string[];
+}
+
+/** What a live transcription heard since the last push: the pieces that no longer change, and the open one (null: unchanged). */
+interface MoquiMlHeard {
+    committed: MoquiMlHeardWord[][];
+    open: MoquiMlHeardWord[] | null;
+}
+
+interface MoquiMlTinyAsrStream {
+    push(pcm: Float32Array | Int16Array): MoquiMlHeard;
+    finish(): MoquiMlHeard;
+    dispose(): void;
+}
+
+/** TinyASR, speech to text on the CPU (a build with small-speech). Audio is mono at 16 kHz. */
+interface MoquiMlTinyAsr {
+    readonly languages: string[];
+    detect(pcm: Float32Array | Int16Array): { language: string; probability: number } | null;
+    transcribe(
+        pcm: Float32Array | Int16Array,
+        options: MoquiMlHearOptions,
+        onPiece: (words: MoquiMlHeardWord[]) => boolean | void,
+    ): void;
+    open(options: MoquiMlHearOptions & { low_cpu?: boolean }): MoquiMlTinyAsrStream;
+}
+
+/** Silero's voice activity detector (a build with small-speech). Audio is mono at 16 kHz. */
+interface MoquiMlVoiceDetector {
+    /** A sound of its own. `push` gives how likely a voice is, the most of the 32 ms windows that end in `pcm`, or null when none does. */
+    open(): { push(pcm: Float32Array | Int16Array): number | null };
+}
+
+/** Phonon, English text to speech on the CPU (a build with small-speech). */
+interface MoquiMlPhonon {
+    readonly sample_rate: number;
+    add_voice(name: string, file: string): void;
+    /** Whether the speech came to its end; false when `onAudio` answered false. */
+    speak(
+        text: string,
+        options: { voice: string; temperature?: number; seed?: number; max_tokens?: number },
+        onAudio: (pcm: Float32Array) => boolean | void,
+    ): boolean;
+}
+
+/** Pocket TTS, one language's text to speech on the CPU (a build with small-speech). */
+interface MoquiMlPocketTts {
+    readonly sample_rate: number;
+    add_voice(name: string, file: string): void;
+    count_tokens(text: string): number;
+    speak(
+        text: string,
+        options: { voice: string; temperature?: number; seed?: number; frames_after_end?: number },
+        onAudio: (pcm: Float32Array) => boolean | void,
+    ): "end" | "max_frames" | "stopped";
+}
+
 /** Muse Glimmer 1.5. Contexts share immutable weights and keep separate attention caches. */
 interface MoquiMlGlimmer {
     readonly pipeline: boolean;
@@ -2825,7 +2900,7 @@ interface MoquiMlGlimmerContext {
     dispose(): void;
 }
 
-/** Qwen4, whole in Rust (`ml/qwen4.js`): placed by its own plan over the GPUs and the RAM. */
+/** Qwen4, or a Qwen3.5 MoE, whole in Rust (`ml/qwen4.js`): placed by its own plan over the GPUs and the RAM. */
 interface MoquiMlQwen4 {
     /** What its plan put where. */
     readonly plan: string;
@@ -2856,9 +2931,18 @@ interface MoquiMlQwen4 {
     readonly image_token: number | null;
     /**
      * An image from its embeddings `(rows * cols, width)`, one row for each of its tokens, and its identity: `hash`, 64
-     * hexadecimal digits that no other image has.
+     * hexadecimal digits that no other image has. With `null` the embeddings come later (`fill`).
      */
-    image(embeds: MoquiTensor, options: { rows: number; cols: number; hash: string }): MoquiMlQwen4Image;
+    image(embeds: MoquiTensor | null, options: { rows: number; cols: number; hash: string }): MoquiMlQwen4Image;
+    /**
+     * Tokens laid out another way, a picture with its marks or a sound: `positions`, the time, row and column of each from
+     * the position the first would have as text; `advance`, the positions they take (one a token by default); and
+     * `embedded`, which of them are image tokens with an embedding, as pairs from and to (all by default).
+     */
+    image(
+        embeds: MoquiTensor | null,
+        options: { positions: ArrayLike<number>; advance?: number; embedded?: ArrayLike<number>; hash: string },
+    ): MoquiMlQwen4Image;
     /**
      * An image of a PNG, JPEG, GIF or WebP file, named and sized now and encoded by the vision tower (the option
      * `vision`, its file) when a prompt that has it is run or queued. Throws `image refused: ...` for one it does not read.
@@ -2888,10 +2972,13 @@ interface MoquiMlQwen4 {
 interface MoquiMlQwen4Image {
     /** Its identity: two images of a size have the same tokens, so nothing is found by the tokens alone. */
     readonly hash: string;
-    readonly rows: number;
-    readonly cols: number;
-    /** The image tokens it takes in a prompt: `rows * cols`. */
+    /** Null where its tokens' positions were given. */
+    readonly rows: number | null;
+    readonly cols: number | null;
+    /** The tokens it takes in a prompt: `rows * cols`, or one for each position given. */
     readonly tokens: number;
+    /** Gives one made with none its embeddings, before a prompt that has it is run or queued. */
+    fill(embeds: MoquiTensor): void;
     /** A turn of about `ms` at encoding it (all of it with none given): whether it is encoded. */
     run(ms?: number): boolean;
 }
@@ -2900,7 +2987,7 @@ interface MoquiMlQwen4Image {
 type MoquiMlQwen4ImageSpans = { start: number; image: MoquiMlQwen4Image }[];
 
 /** An image a context holds: its place in the context's tokens, its size in tokens and its identity. */
-type MoquiMlQwen4HeldImage = { start: number; rows: number; cols: number; hash: string };
+type MoquiMlQwen4HeldImage = { start: number; tokens: number; rows: number | null; cols: number | null; hash: string };
 
 /** A sequence of a Qwen4 model: the tokens run, and the one decided after them. */
 interface MoquiMlQwen4Context {
@@ -2942,6 +3029,8 @@ interface MoquiMlQwen4Context {
     step(options?: MoquiMlSampleOptions & { drafts?: number }): number[];
     /** The next token's logits `(vocab,)`, for a caller choosing it. */
     logits(): MoquiTensor;
+    /** The state of the last token run `(1, width)`, as the output head reads it. */
+    hidden(): MoquiTensor;
     /** The caller's choice of the next token, after `logits()`. */
     accept(id: number): void;
     drop_pending(): void;
@@ -3021,8 +3110,35 @@ type MoquiMlDecoderLayerOptions = {
     head_dim?: number;
     eps?: number;
     act?: "silu" | "gelu" | "gelu_tanh";
+    /** The query projection gives a gate beside each head's query (Qwen3.5's). */
+    gated?: boolean;
+    /** What the norms' weights are held less (1 for Qwen3.5's). */
+    norm_offset?: number;
     /** Other names for the parts under the prefix, by the Hugging Face names (`q_proj`, `input_layernorm` ...). */
     names?: Record<string, string>;
+};
+
+/** A pre-norm layer with linear attention (Qwen3.5's Gated DeltaNet) in one call, for one sequence. */
+interface MoquiMlDeltaLayer {
+    readonly weight: null;
+    readonly bias: null;
+    /** `h (1, seq, hidden)` to the next hidden state, moving `state` on past the new positions. */
+    forward(h: MoquiTensor, options?: { state?: MoquiMlDeltaState | null }): MoquiTensor;
+}
+
+/** What a `DeltaLayer` carries between calls: a fixed size, nothing until the first. It cannot be shortened. */
+interface MoquiMlDeltaState {
+    readonly bytes: number;
+    reset(): void;
+}
+
+type MoquiMlDeltaLayerOptions = {
+    k_heads: number;
+    v_heads: number;
+    head_dim: number;
+    eps?: number;
+    /** What the norms' weights are held less (1 for Qwen3.5's). */
+    norm_offset?: number;
 };
 
 type MoquiMlConvOptions = {
@@ -3051,6 +3167,7 @@ interface MoquiMlNN {
     BatchNorm1d: MoquiMlModuleClass<{ eps?: number }>;
     LSTM: MoquiMlModuleClass<{ num_layers?: number; batch_first?: boolean }, MoquiMlLSTM>;
     DecoderLayer: MoquiMlModuleClass<MoquiMlDecoderLayerOptions, MoquiMlDecoderLayer>;
+    DeltaLayer: MoquiMlModuleClass<MoquiMlDeltaLayerOptions, MoquiMlDeltaLayer>;
 }
 
 /** `torch.nn.functional`'s names; keyword arguments in PyTorch's positional order or a trailing options object. */
@@ -3167,7 +3284,7 @@ interface MoquiMl {
     devices(): { name: string; kind: string; engine: string; default: boolean; [key: string]: unknown }[];
     // weights
     /** Safetensors (one, several, or `model.safetensors.index.json`) or one GGUF, under the model's directory; loaded once per process. */
-    load(files: string | string[], options?: MoquiMlPlace & { verify?: boolean; quantize?: "q8_0"; only?: string }): MoquiMlStateDict;
+    load(files: string | string[], options?: MoquiMlPlace & { verify?: boolean; quantize?: "q8_0" | "q4_k"; quantize_gpu?: "q8_0" | "q4_k"; only?: string }): MoquiMlStateDict;
     /** A state dict of tensors (tests, derived weights). */
     state_dict(tensors: Record<string, MoquiTensor>): MoquiMlStateDict;
     /** A shared library of the model scripts (`lib/transformer.js`): its value, run once per runtime. */
@@ -3177,6 +3294,7 @@ interface MoquiMl {
         new (options?: { dim?: number; max_len?: number }): MoquiMlKVCache;
         new (dim?: number, max_len?: number): MoquiMlKVCache;
     };
+    DeltaState: { new (): MoquiMlDeltaState };
     Sampler: { new (seed?: number): MoquiMlSampler };
     Grammar: {
         new (
@@ -3187,6 +3305,19 @@ interface MoquiMl {
         ): MoquiMlGrammar;
     };
     sample(logits: MoquiTensor, options?: MoquiMlSampleOptions): number | number[];
+    TinyAsr: { new (files: { recognizer: string; vad: string; detector?: string }): MoquiMlTinyAsr };
+    VoiceDetector: { new (options: { file: string }): MoquiMlVoiceDetector };
+    Phonon: {
+        new (files: { config: string; weights: string; tokenizer: string; language?: string; quantize?: string }): MoquiMlPhonon;
+    };
+    PocketTts: {
+        new (files: {
+            weights: string;
+            tokenizer: string;
+            config: Record<string, unknown>;
+            quantize?: string;
+        }): MoquiMlPocketTts;
+    };
     NemoChonk: {
         new (
             first: string,
@@ -3223,12 +3354,13 @@ interface MoquiMl {
     Qwen4: {
         new (
             body: string,
-            engram: string,
+            engram: string | null,
             options?: {
                 device?: string;
                 second_device?: string;
                 context?: number;
                 contexts?: number;
+                contexts_least?: number;
                 kv_cache?: "auto" | "f32" | "f16" | "fp8";
                 mtp?: boolean;
                 prefill_chunk?: number;
@@ -3237,6 +3369,10 @@ interface MoquiMl {
                 reserve_mb?: number;
                 reserve_others_mb?: number;
                 decode_threads?: number;
+                /** The vision tower's GGUF. */
+                vision?: string;
+                /** The text of the token that stands for an embedding, for a body whose file names none. */
+                image_token?: string;
             },
         ): MoquiMlQwen4;
     };
@@ -3253,6 +3389,12 @@ interface MoquiMl {
      * `max_area` pixels, never enlarged for it, and cut at its middle to sides that are whole multiples of `multiple`.
      */
     read_image(bytes: Uint8Array, options?: MoquiMlPlace & { max_area?: number; multiple?: number }): MoquiTensor;
+    /** The same resampled to just this size, whatever its shape. */
+    read_image(bytes: Uint8Array, options: MoquiMlPlace & { width: number; height: number }): MoquiTensor;
+    /** Such an image's upright size in pixels, from its headers alone. */
+    image_size(bytes: Uint8Array): { width: number; height: number };
+    /** The SHA-256 of the parts, 64 hexadecimal digits: no two lists of parts have the same. */
+    sha256(...parts: (string | Uint8Array)[]): string;
     // memory
     /** Runs `fn`; every tensor made meanwhile is freed when it returns, except those in its result (in arrays and plain objects). */
     scope<T>(fn: () => T): T;

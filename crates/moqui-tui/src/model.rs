@@ -236,10 +236,11 @@ pub struct ScreenMeta {
     /// The screen's `render-modes`; `all` when it names none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub render_modes: Vec<String>,
-    /// The screen's `update-in-place`: a save answered with this screen again keeps what is typed elsewhere in it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// A save answered with this screen again keeps what is typed elsewhere in it: true unless the document says otherwise, for a
+    /// screen with `update-in-place="false"` or a server-static one.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub update_in_place: bool,
-    /// The paths above this one that open it by their default subscreens, of a screen with `update-in-place`: a save answered with
+    /// The paths above this one that open it by their default subscreens, of a screen updated in place: a save answered with
     /// one of them is answered with this screen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened_from: Vec<OpenedFrom>,
@@ -914,6 +915,17 @@ pub struct ListRow {
     pub total: bool,
 }
 
+impl ListRow {
+    /// What the row is known by among those selected.
+    pub fn mark(&self) -> &String {
+        if self.select_id.is_empty() {
+            &self.id
+        } else {
+            &self.select_id
+        }
+    }
+}
+
 /// A list cell: plain text, one node (a link, or a field of a row form), or the parts of a column that stacks several
 /// fields, one under the other.
 ///
@@ -1414,6 +1426,18 @@ pub enum Widget {
 )]
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 impl Widget {

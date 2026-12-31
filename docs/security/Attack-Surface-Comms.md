@@ -190,7 +190,9 @@ Recordings screens' `transcriptOptions`, `saveTranscript`), for the call's hosts
 owner), during the call or after it (`get#Call`'s `transcriptSavable`, History's Transcript); a recording's
 (`transcribe#Recording`, a job of the transcripts' drain run as its requester; `claim#`, `run#RecordingTranscript`
 internal, `drain#RecordingTranscripts` only with authorization disabled) for whoever may play it; a file's
-(`transcribe#File`) for whoever may view it (`get#DriveAccess`), as a job of the files' transcripts' drain run as its
+(`transcribe#File`) for whoever may view it (`get#DriveAccess`), or a video of HOME's Media (`mediaItemId`) for who may
+give it to a model (mr-mantle's `get#VideoForAssist`: their own library or their household's, never through a share; asked
+at the request and again as the job runs), as a job of the files' transcripts' drain run as its
 requester (`claim#`, `run#FileTranscript` and `note#FileTranscriptProgress` internal, `drain#FileTranscripts` only with
 authorization disabled), one waiting or running for a user (`transcribeRunning`, counted under a lock on their
 account row); anyone else gets `notFound`, and a file job (`get#`, `discard#FileTranscript`, a save from it) is its
@@ -232,6 +234,14 @@ external member the answer is said but not posted, and the run's conversation st
 and questions in their Assist drawer). A leg's speech recognized as a director's (the captions attribute it by leg, not
 by voice) is taken as theirs: someone speaking on a director's device is heard as that director. Assist's own leg is
 never transcribed.
+
+**Assist that talks in a call** ([Assist](../ai/Assist.md#talking-in-a-call)), which a host picks, hears one director's leg
+after they said their assistant's name, and no other leg. What it asks for comes to the internal `hear#CallAssist` with
+`askKind` and no name; the leg must still be a director's, as for a request by name, and the run is theirs with their approvals.
+Only the built-in worker, in the media node's process, may hold it. The live model reads what one person says and the
+answers of that person's runs. It has one tool, which starts such a run, and a call of it with no voice since the last one is
+refused. An edge node may name a request for a leg it holds without the name, as it could already with the name. The media node
+keeps the last 20 seconds of each leg's voice in memory while Assist talks in the call.
 
 ## Call media
 

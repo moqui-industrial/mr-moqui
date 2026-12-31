@@ -26,7 +26,8 @@
 //! - What candle lacks is native, in [`crate::ops`] (rule 2); nothing loops over elements in the script.
 //!
 //! The modules: `tensor` (the Tensor class and its methods), `create` (making tensors), `functional` (`ec.ml.F`), `nn`
-//! (`ec.ml.nn`), `decoder` (`nn.DecoderLayer`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `qwen4` (`Qwen4`, a whole model in Rust), `audio`,
+//! (`ec.ml.nn`), `decoder` (`nn.DecoderLayer`), `delta` (`nn.DeltaLayer`, `DeltaState`), `weights` (`load`, state dicts), `generate` (`KVCache`, `sample`, `chat_template`), `qwen4` (`Qwen4`, a whole model in Rust), `speech` (`TinyAsr`, `Phonon` and `PocketTts`, small models for a weak CPU),
+//! `audio`,
 //! `tokens` (`tokenizer`), `files` (`read_text`, `read_json`), `memory` (`scope`, `dispose`, `memory`), `library`
 //! (`require`), `convert` (arguments and typed arrays).
 //! docs/dev/JS-ML.md is the reference.
@@ -43,6 +44,7 @@ mod audio;
 mod convert;
 mod create;
 mod decoder;
+mod delta;
 mod files;
 mod functional;
 mod generate;
@@ -52,6 +54,8 @@ mod memory;
 mod nemochonk;
 mod nn;
 mod qwen4;
+#[cfg(feature = "small-speech")]
+mod speech;
 mod template;
 mod template_kept;
 mod tensor;
@@ -195,6 +199,7 @@ pub(crate) struct Protos {
     pub state_dict: ObjectRef,
     pub tokenizer: ObjectRef,
     pub kv_cache: ObjectRef,
+    pub delta_state: ObjectRef,
     pub sampler: ObjectRef,
     pub grammar: ObjectRef,
     pub glimmer: ObjectRef,
@@ -455,6 +460,7 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
         state_dict: new_proto(context)?,
         tokenizer: new_proto(context)?,
         kv_cache: new_proto(context)?,
+        delta_state: new_proto(context)?,
         sampler: new_proto(context)?,
         grammar: new_proto(context)?,
         glimmer: new_proto(context)?,
@@ -501,9 +507,12 @@ fn install_on(context: &mut Context, env: MlEnv) -> JsResult<()> {
     define(context, &ml_obj, "nn", Value::Object(nn_obj))?;
     weights::install(context, &ml, &ml_obj)?;
     generate::install(context, &ml, &ml_obj)?;
+    delta::install(context, &ml, &ml_obj)?;
     glimmer::install(context, &ml, &ml_obj)?;
     nemochonk::install(context, &ml, &ml_obj)?;
     qwen4::install(context, &ml, &ml_obj)?;
+    #[cfg(feature = "small-speech")]
+    speech::install(context, &ml, &ml_obj)?;
     tokens::install(context, &ml, &ml_obj)?;
     files::install(context, &ml, &ml_obj)?;
     let audio_obj = context.new_object()?;

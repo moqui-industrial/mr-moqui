@@ -251,7 +251,7 @@ enum Http {
     /// A page's save, with what it sent, and then whether it was saved.
     Save(Row, Option<bool>),
     /// A page reads its screen.
-    Read(Option<(Row, As)>),
+    Read(Option<Box<(Row, As)>>),
     Terminal(Box<Request>, Option<Box<(Reply, As)>>),
 }
 
@@ -971,7 +971,7 @@ impl<'a> World<'a> {
                 *answer = Some(!refuse);
                 posted = Some(row.clone());
             }
-            Http::Read(answer) => *answer = Some((link.row(), read)),
+            Http::Read(answer) => *answer = Some(Box::new((link.row(), read))),
             Http::Terminal(request, answer) => {
                 *lock(&link.refuse) = refuse;
                 let reply = match &request.tab {
@@ -1053,10 +1053,11 @@ impl<'a> World<'a> {
             }),
             ..SharedChange::default()
         };
-        self.server.facade.watches().receive(&Shared {
+        let shared = Shared {
             changes: vec![change],
-            all: false,
-        });
+            ..Shared::default()
+        };
+        self.server.facade.watches().receive(&self.server.facade, &shared);
         for (other, person) in self.people.iter_mut().enumerate() {
             person.behind = person.behind || Some(other) != at;
         }
@@ -1199,7 +1200,8 @@ impl<'a> World<'a> {
                     }
                 }
             }
-            Some(Http::Read(Some((row, read)))) => {
+            Some(Http::Read(Some(answer))) => {
+                let (row, read) = *answer;
                 self.say(at, "reads the screen");
                 self.page(at, "read", &json!(row));
                 let load = self.people[at].part.1 + 1;

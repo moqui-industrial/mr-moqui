@@ -35,7 +35,8 @@
     // it off; note(key, text) puts a screen's few words after its label, kept until note(key, null) or clear(); clear()
     // takes every one off, which a sign-out does (beforeLogoutHooks). Reactive; the label, note and title are plain text, cut
     // short and shown as text. The indicators the server's shell-indicator providers answer (the apps' and those a
-    // component's conf registers for every user) are the shell's own (loadShellIndicators).
+    // component's conf registers for every user) are the shell's own (loadShellIndicators). One with place: "screen" is no
+    // status but something to do with the page as it is shown: a button of its icon alone, right after the screen's path.
     const INDICATOR_TONES = ["primary", "positive", "warning", "negative", "info"];
     const indicatorText = (value, max) => (value === null || value === undefined || typeof value === "object" ? "" : String(value))
         .replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
@@ -55,7 +56,7 @@
             const url = onClick ? null : indicatorPath(typeof action === "string" ? action : action && action.url);
             indicatorState.items[id] = { key: id, label, icon: /^[a-z0-9_]{1,60}$/.test(String(value.icon || "")) ? value.icon : "sym_o_info",
                 tone: INDICATOR_TONES.indexOf(value.tone) >= 0 ? value.tone : "primary", title: indicatorText(value.title, 200), url, onClick,
-                sequence: Number(value.sequence) || 0, source: indicatorText(value.source, 60) };
+                place: value.place === "screen" ? "screen" : "", sequence: Number(value.sequence) || 0, source: indicatorText(value.source, 60) };
             return true;
         },
         remove(key) { delete indicatorState.items[key]; },
@@ -142,15 +143,24 @@
         });
     };
     const confirmedClicks = new WeakSet(), pendingConfirmations = new WeakSet();
-    // What the form of a button sends, as text, but for its operation key: hidden inputs of a link that posts, or the fields of a form
+    // The user agreed to something, or gave their password for it, and meanwhile the page was drawn with something else there: nothing is sent.
+    const changedSince = () => notify(Object.assign({}, moqui.notifyOptsInfo, { type: "warning", message: moqui.t("This page was changed after you opened the dialog. Look at it before you send again.") }));
+    // the question that a button or a link asks before it does something (data-confirm on it, around it or in it): what the user agreed to
+    const askedBy = (control) => {
+        const asks = control && (control.closest("[data-confirm]") || control.querySelector("[data-confirm]"));
+        return asks ? asks.getAttribute("data-confirm") : null;
+    };
+    // What the form of a button sends, as text: hidden inputs of a link that posts, or the fields of a form; of a plain link where it goes. Not
+    // its operation key (moqui.isOneTime), the session's token, nor what the page was opened with (moquiPageValues), which say nothing of the record.
     const postedBy = (control) => {
         // in a list the button may be outside the form it sends
         const el = control.form || (control.closest && control.closest("form"));
-        if (!el) return "";
+        const href = String(control.getAttribute("href") || "").replace(/([?&])[^=&#]*(?:operationKey|moquiPageValues)=[^&#]*/gi, "$1");
+        if (!el) return href;
         const form = (moqui.screenForms || []).find((one) => one.$refs && one.$refs.qForm && one.$refs.qForm.$el === el);
         const inputs = Array.from(el.querySelectorAll('input[type="hidden"][name]'), (input) => [input.name, input.value]);
         const fields = Object.entries((form && form.fields) || {}).map(([name, value]) => [name, moqui.isPlainObject(value) || Array.isArray(value) ? JSON.stringify(value) : String(value)]);
-        return JSON.stringify([form ? form.action : el.getAttribute("action")].concat(inputs, fields).filter((one) => !Array.isArray(one) || !/operationKey/i.test(one[0])));
+        return JSON.stringify([form ? form.action : el.getAttribute("action"), href].concat(inputs, fields).filter((one) => !Array.isArray(one) || !(moqui.isOneTime(one[0]) || /^moquiPageValues|^moquiSessionToken$/i.test(one[0]))));
     };
     // Pause the original click before a form, link or screen handler sees it. Approval resumes that same action once,
     // including its modifiers and submitter; it never skips validation or calls a submit/network method directly.
@@ -169,7 +179,7 @@
             if (!confirmed || (control.isConnected && control.matches(":disabled, [aria-disabled='true']"))) return;
             // the page was drawn meanwhile: the button is of another record or version, or gone, and that is not what the user agreed to
             if (!control.isConnected || (stillCurrent && !stillCurrent()) || postedBy(control) !== posted) {
-                notify(Object.assign({}, moqui.notifyOptsInfo, { type: "warning", message: moqui.t("This page was changed after you opened the dialog. Look at it before you send again.") }));
+                changedSince();
                 return;
             }
             const replay = new root.MouseEvent("click", clickOptions);
@@ -188,7 +198,8 @@
         qvt.confirmClick(event, control, message, () => control.getAttribute("data-confirm") === message);
     };
     // A plain link to a transition that needs a recent sign-in (link @recent-auth: a download): the user confirms it is them, then
-    // the browser follows it. The server checks too, and answers a click in the middle or without this script with its refusal.
+    // the browser follows it, unless by then the link leads elsewhere, asks another question or is gone. The server checks too, and answers a click in the middle or
+    // without this script with its refusal.
     let linkAsking = false;
     qvt.onRecentAuthClick = (event) => {
         const link = event.target.closest && event.target.closest("a[data-recent-auth]");
@@ -196,8 +207,8 @@
         event.preventDefault();
         if (linkAsking) return;
         linkAsking = true;
-        const href = link.href;
-        moqui.reauth.ensure().finally(() => { linkAsking = false; }).then(() => root.location.assign(href), (err) => {
+        const href = link.href, asked = askedBy(link);
+        moqui.reauth.ensure().finally(() => { linkAsking = false; }).then(() => { if (link.isConnected && link.href === href && askedBy(link) === asked) root.location.assign(href); else changedSince(); }, (err) => {
             if (!err || err.reasonCode !== "cancelled") notify(Object.assign({}, moqui.notifyOptsError, { message: String((err && (err.errors || err.message)) || err) }));
         });
     };
@@ -1374,7 +1385,43 @@
             .replace(/<link\b([^>]*?)\/?>/g, "<m-stylesheet$1></m-stylesheet>");
         return "<div" + (divId && divId.length > 0 ? ' id="' + divId + '"' : "") + ">" + templateText + "</div>";
     };
-    moqui.mergedFragmentComponent = (text, divId) => markRaw({ template: mergedTemplate(text, divId) });
+    let compiles = 0;
+    // The render function of a template, as Vue.compile gives it, but not kept: Vue keeps each one it made under the whole text of its template for
+    // as long as the page is open, some 0.9 MB for a page of 160 KB, and a page that is drawn again and again has another text each time. So Vue is
+    // given the text in an element, which it keeps under its short name, and the code it writes is taken from the compiler (onContextCreated) with
+    // an empty function left for it to keep. A Vue that does it in another way compiles, and keeps, as ever.
+    qvt.compile = (template) => {
+        const doc = root.document;
+        const holder = doc && doc.createElement("script");
+        if (!holder) return root.Vue.compile(template);
+        // as the templates of a page are written that Vue finds by an id: the text as it is, which is not run
+        holder.type = "text/x-template";
+        holder.id = "m-compile-" + (++compiles);
+        holder.textContent = template;
+        doc.head.appendChild(holder);
+        const code = [];
+        try {
+            root.Vue.compile("#" + holder.id, { onContextCreated(context) {
+                context.code = "return () => null";
+                context.push = (text) => { code.push(text); };
+            } });
+        } finally { holder.remove(); }
+        const render = code.length ? new Function(code.join(""))() : null;
+        if (typeof render !== "function") return root.Vue.compile(template);
+        // its names are looked up as they are used
+        render._rc = true;
+        return render;
+    };
+    // the template is compiled as it is drawn first, and stays for who reads it
+    moqui.mergedFragmentComponent = (text, divId) => {
+        const template = mergedTemplate(text, divId);
+        // the build of Vue without the compiler draws none of these
+        if (!root.Vue || !root.Vue.compile) return markRaw({ template });
+        let made = null;
+        const render = function (...args) { made = made || qvt.compile(template); return made.apply(this, args); };
+        render._rc = true;
+        return markRaw({ template, render });
+    };
 
     // Other parameters in the address of the page that is shown: one that the answer of a save adds, the view of a list, the row in its pane.
     // It is the same page still. Quasar closes each dialog, menu and full screen when $route.fullPath changes, and what is typed there goes
@@ -1399,7 +1446,16 @@
         if (rootVm_.rememberHistory) rootVm_.rememberHistory();
     };
 
-    // A page updated in place (docs/ui/Qvt-Client.md, Pages updated in place): the answer of a screen with update-in-place
+    // The components that inPlace.component made, each with what gives the template it is drawn from now, and the slots that inPlace.loose put
+    // others around: for who must tell what a page may do (WebrootAssistAct.js). Known by the object, as a screen's own script may give a
+    // component any name and any key.
+    const madeInPlace = new WeakMap();
+    const slotsWrapped = new WeakMap();
+    // one that was made anew for what vm shows in place (inPlace.put), to the first of them
+    const madeAgain = new WeakMap();
+    // The scripts in a screen's text (m-script when it says so itself), with what they are loaded from. They run once, as they are put in the page.
+    const scriptsIn = (text) => (String(text || "").match(/<(?:m-)?script\b[^>]*\/>|<(?:m-)?script\b[\s\S]*?<\/(?:m-)?script>/g) || []).join("\n");
+    // A page updated in place (docs/ui/Qvt-Client.md, Pages updated in place): the answer of a screen that does not say update-in-place="false"
     // (X-Moqui-In-Place) is a component that takes another answer of the same screen (take). Vue then compares the two, so only what
     // differs is drawn, and the components that are in both stay, with what was typed in them. After a save that is answered with the
     // page again (answer) the page is asked for once more, and not made anew.
@@ -1408,6 +1464,115 @@
         saves: 0,
         // how long an answer waits for a card or an event that is dragged, or whose move is not answered
         WAIT: 15000,
+        // How long it waits for a press to end, and then for its click, which comes after the pointer is up. The browser gives the click to the
+        // element that was pressed, or to the one that is there by then, and either may be another record's once the page is drawn.
+        PRESS: 2000,
+        CLICK: 350,
+        // the same for what the browser drags
+        DRAG: 60000,
+        // Drawn without the user's asking (WebrootWatch.js), the rows move where they do not look for it: that waits while the mouse goes over a row,
+        // and what is pressed so soon after it was aimed at what was there before.
+        POINTED: 1000,
+        AIMED: 500,
+        // what stands for a record among others
+        ROWS: ".tbody .tr, .m-board-card, .m-cal-event, .m-cal-chip, .q-item",
+        // The one press that is on, by pointer or by Space and Enter on a button (byKey): at, ended (0 while it is down), target, left when the window
+        // lost the focus since, drawn when its click is to do nothing, as what it is on was drawn meanwhile, drags when the browser drags it, and
+        // clicked once a key that is still held gave its click.
+        press: null,
+        // the row the mouse goes over: when it moved last, since when it does, and where it is
+        over: null,
+        // the rows that were there before the last draw that nobody asked for (aimed), for a moment
+        before: null,
+        pressing() {
+            const { press } = inPlace;
+            const since = press ? Date.now() - press.at : 0;
+            if (press && press.drags) return since < inPlace.DRAG;
+            return !!press && !press.left && !press.clicked && (press.ended ? Date.now() - press.ended < inPlace.CLICK : since < inPlace.PRESS);
+        },
+        pointed() { const { over } = inPlace; return !!over && Date.now() - over.at < inPlace.POINTED && Date.now() - over.since < inPlace.WAIT; },
+        // Whether what nobody asked for is to wait: the user presses or drags something, is about to, or what they moved is on its way.
+        isBusy: () => inPlace.pressing() || inPlace.pointed() || inPlace.underWay(),
+        // The page is about to be drawn without the user's asking: which record is where, for the presses of the next moment.
+        aimed() {
+            if (!moqui.watch) return;
+            const is = moqui.watch.recordsOf();
+            const rows = Array.from(root.document.querySelectorAll(inPlace.ROWS), (el) => ({ el, box: el.getBoundingClientRect() })).filter(({ box }) => box.height > 0 && box.bottom > 0 && box.top < root.innerHeight);
+            const now = Date.now();
+            // of two draws in a moment the first one's, as that is what the user saw
+            if (!inPlace.before || now > inPlace.before.until) {
+                const layers = new Map();
+                inPlace.before = { rows: rows.map(({ el, box }) => ({ box, is: is(el), layer: inPlace.layerOf(el, layers) })), portals: inPlace.portals() };
+            }
+            inPlace.before.until = now + inPlace.AIMED;
+        },
+        // what is open over the page, each in an element of its own
+        portals: () => new Set(root.document.querySelectorAll('[id^="q-portal"]')),
+        // What an element lies in that is over the page and does not move with it (a dialog, a menu, the chip, a header that stays), or null for the
+        // page itself. known: those found so far.
+        layerOf(el, known = new Map()) {
+            if (!el || el === root.document.body) return null;
+            if (!known.has(el)) known.set(el, /fixed|sticky/.test(root.getComputedStyle(el).position) ? el : inPlace.layerOf(el.parentElement, known));
+            return known.get(el);
+        },
+        // Whether another record is now where the user presses than was there before such a draw, or none where one was. A row beneath something
+        // else is not what they pressed, and what they opened since is as they saw it.
+        isMissed({ target, clientX, clientY }) {
+            const { before } = inPlace;
+            if (!before || Date.now() > before.until || !target.closest) return false;
+            const portal = target.closest('[id^="q-portal"]');
+            if (portal && !before.portals.has(portal)) return false;
+            const at = target.closest(inPlace.ROWS);
+            const layer = inPlace.layerOf(at || target);
+            // the innermost, as a row's own list has rows too
+            const was = before.rows.filter(({ box, layer: its }) => its === layer && clientX >= box.left && clientX < box.right && clientY >= box.top && clientY < box.bottom).pop();
+            return at || was ? !at || !was || moqui.watch.recordsOf()(at) !== was.is : false;
+        },
+        // Follows the presses in a document. A click does nothing, as with a page loaded again, when its page was drawn in place since the press
+        // began, when it is of a key that is held and gave one already, and when the press was aimed at another record (isMissed).
+        followPresses(win) {
+            const on = (name, handler) => win.addEventListener(name, handler, { capture: true, passive: name !== "click" });
+            const begins = (event, more) => { inPlace.press = Object.assign({ at: Date.now(), ended: 0, target: event.target, byKey: false, left: false, drawn: false, drags: false, clicked: false }, more); };
+            const ends = (byKey) => { const { press } = inPlace; if (press && press.byKey === byKey) press.ended = Date.now(); };
+            const isKey = (event) => event.key === " " || event.key === "Enter";
+            on("pointerdown", (event) => begins(event, { drawn: inPlace.isMissed(event) }));
+            on("pointerup", () => ends(false));
+            on("pointermove", (event) => {
+                // the browser tells of none while it drags, so the end of that was missed
+                if (inPlace.press && inPlace.press.drags) inPlace.press = null;
+                const { over } = inPlace;
+                // the page moved under a mouse that lies still
+                if (event.pointerType === "touch" || (over && over.x === event.screenX && over.y === event.screenY)) return;
+                const now = Date.now();
+                inPlace.over = event.target.closest && event.target.closest(inPlace.ROWS)
+                    ? { at: now, since: over && now - over.at < inPlace.POINTED ? over.since : now, x: event.screenX, y: event.screenY } : null;
+            });
+            // the focus stays on the button when its row is gone, and the key's click comes as it goes up
+            on("keydown", (event) => { if (isKey(event) && !event.repeat && event.target.closest && event.target.closest('button, a, [role="button"]')) begins(event, { byKey: true }); });
+            on("keyup", (event) => {
+                if (!isKey(event)) return;
+                ends(true);
+                // its button makes a click of its own as the key comes up (Quasar), which is one more
+                const { press } = inPlace;
+                if (press && press.byKey && press.clicked) setTimeout(() => { if (inPlace.press === press) inPlace.press = null; }, 0);
+            });
+            // the browser gives the pointer up when it drags for the page
+            on("dragstart", (event) => begins(event, { drags: true }));
+            ["dragend", "drop"].forEach((name) => on(name, () => { if (inPlace.press && inPlace.press.drags) inPlace.press = null; }));
+            // it is a scroll now
+            on("pointercancel", () => { if (inPlace.press && !inPlace.press.drags) inPlace.press = null; });
+            // its end may not be told of, but it can still give a click
+            on("blur", (event) => { if (event.target === win && inPlace.press) inPlace.press.left = true; });
+            on("click", (event) => {
+                const { press } = inPlace;
+                // not one of a script: that has no detail, as a key's, which the browser or Quasar's button (qKeyEvent) makes
+                if (!press || !(press.byKey ? event.isTrusted || event.qKeyEvent : event.detail)) return;
+                if (press.clicked || (press.drawn && (!press.ended || Date.now() - press.ended < inPlace.CLICK))) { event.preventDefault(); event.stopImmediatePropagation(); }
+                // Enter gives a click for each time it repeats
+                if (press.byKey && !press.ended) { press.clicked = true; return; }
+                setTimeout(() => { if (inPlace.press === press) inPlace.press = null; }, 0);
+            });
+        },
         // The vnodes of two templates have not the same shape, so what the compiler says of one is no guide to the other: each is
         // compared whole. An element or component with an id is the one that had it before, wherever it is among its siblings now, and
         // so is a part of the record layout (m-record-body), as an alert may come before it.
@@ -1437,6 +1602,7 @@
                     if (typeof slot !== "function" || slot.mLoose) return;
                     // as Vue's withCtx made it
                     children[name] = Object.assign((...args) => inPlace.loose(slot(...args)), { _n: slot._n, _c: slot._c, _d: slot._d, _ctx: slot._ctx, mLoose: true });
+                    slotsWrapped.set(children[name], slot);
                 });
                 // STABLE to DYNAMIC
                 if (children._ === 1) children._ = 2;
@@ -1448,18 +1614,29 @@
             let shown = text;
             let compiled = null;
             const render = function (ctx, cache) {
-                compiled = compiled || { count: drawn.count, render: root.Vue.compile(mergedTemplate(shown, divId)) };
+                if (!compiled) {
+                    const template = mergedTemplate(shown, divId);
+                    compiled = { template, render: qvt.compile(template) };
+                }
                 // what the render kept is of the text before
                 if (this.$.mInPlaceOf !== compiled) { cache.length = 0; this.$.mInPlaceOf = compiled; }
                 return drawn.count >= 0 ? inPlace.loose(compiled.render(ctx, cache)) : null;
             };
             // it is called as a compiled template with its names looked up as they are used
             render._rc = true;
-            return markRaw({ name: "mInPlace", render,
+            // it stays as it is made here, so that what is known of it stays true
+            const comp = Object.freeze(markRaw({ name: "mInPlace", render,
                 // count: a component that copies a property as it is made takes it again when this changes (m-editable)
                 provide() { return { mInPlace: drawn }; },
-                mqInPlace: { text: () => shown, take(now) { shown = now; compiled = null; drawn.count++; } } });
+                mqInPlace: Object.freeze({ text: () => shown, take(now) { shown = now; compiled = null; drawn.count++; } }) }));
+            // "" from an answer on until it is drawn, when the page is still that of the text before
+            madeInPlace.set(comp, () => (compiled ? compiled.template : ""));
+            return comp;
         },
+        // the template that a component of component() is drawn from now, "" while another is about to be, and null for any other component
+        templateOf(type) { const template = type && typeof type === "object" ? madeInPlace.get(type) : null; return template ? template() : null; },
+        // the slot that loose put another around, as the template's own function, else the slot itself
+        slotOf(slot) { return slotsWrapped.get(slot) || slot; },
         // what shows a screen in place in vm (a level of the page, a container), or null
         of(vm) { const comp = vm && (vm.activeComponent || vm.curComponent); return (comp && comp.mqInPlace) || null; },
         // whether a level of the page is only the place of those below it (a panel of tabs), so no save changes it
@@ -1494,6 +1671,19 @@
             if (!(inPlace.of(levels[at]) || inPlace.own(levels[at])) || !moqui.isEmptyObject(body || {})) return null;
             return inPlace.above(rootVm_, levels[at]) ? levels[at] : null;
         },
+        // a parameter with nothing in it is one that is not there
+        empty: (value) => value === undefined || value === null || String(value) === "",
+        // What vm shows is asked for with other parameters than it was (now and asked, by name): the values that came or went, for put, until an
+        // answer to them is drawn.
+        moves(vm, now, asked) {
+            const of = inPlace.first(vm.activeComponent || vm.curComponent);
+            const values = vm.moved_ && vm.moved_.of === of ? vm.moved_.values : new Set();
+            Object.keys(Object.assign({}, now, asked)).filter((name) => name !== "_openDialog").forEach((name) => {
+                const both = [now[name], asked[name]].map((value) => (inPlace.empty(value) ? "" : String(value)));
+                if (both[0] !== both[1]) both.filter((value) => value).forEach((value) => values.add(value));
+            });
+            vm.moved_ = values.size ? markRaw({ of, values }) : null;
+        },
         // The parameters for the screen again when url is the one shown at (a URL): what the address has and those of url, with which it
         // shows the same record. null when it is another page: another path, or a parameter with another value.
         same(rootVm_, at, url) {
@@ -1502,7 +1692,7 @@
             if (here.path !== to.path) return null;
             const { _openDialog, ...now } = moqui.searchToObj(here.search);
             const asked = moqui.searchToObj(to.search);
-            const empty = (value) => value === undefined || value === null || String(value) === "";
+            const { empty } = inPlace;
             if (Object.keys(asked).some((name) => name !== "_openDialog" && !empty(asked[name]) && !empty(now[name]) && String(asked[name]) !== String(now[name]))) return null;
             // one that is named with nothing in it is taken away (asked)
             Object.keys(asked).forEach((name) => { if (empty(asked[name])) delete now[name]; });
@@ -1544,21 +1734,60 @@
         }),
         // Another answer of its screen in vm. What was typed in its forms is put back in them, by their records (WebrootWatch.js). unasked:
         // the user did not ask for it, so what it takes away that is shown only once is offered to be copied.
-        put(vm, text, unasked) {
-            const { take } = inPlace.of(vm);
+        // One with other scripts than the text before it is made anew: a script does not run again in place, and what it did stays with the
+        // elements (a chart with the numbers of before, a listener that no script of the page is there for). By the text, as one in a closed
+        // dialog counts too. So is a container whose address has a record more, as a form of it is of another then; what was typed in such a form is
+        // offered to be copied, in a page too (moves). kept: what was typed is kept already (WebrootWatch.js, apply). True when it is drawn in place.
+        put(vm, text, unasked, kept) {
+            const { take, text: shown } = inPlace.of(vm);
+            const { press } = inPlace;
+            // a dialog or a menu of the page is not in its element
+            if (press && !(vm.$el && vm.$el.nodeType === 1 && !vm.$el.contains(press.target) && !press.target.closest('[id^="q-portal"]'))) press.drawn = true;
             const once = unasked && moqui.watch ? inPlace.shownOnce() : [];
+            const moved = vm.moved_ && vm.moved_.of === inPlace.first(vm.activeComponent || vm.curComponent) ? vm.moved_.values : null;
+            const others = moved && moqui.watch ? moqui.watch.formsOfOthers(shown(), text, moved) : [];
+            if (others.length) moqui.watch.letGo(vm, others);
+            const stays = scriptsIn(text) === scriptsIn(shown()) && (!!vm.activeComponent || !others.length);
             // a form that comes with it does not take the cursor
             formFocus.reload();
-            if (moqui.watch) moqui.watch.redraws(vm, () => take(text)); else take(text);
+            if (!stays) inPlace.anew(vm, text, kept);
+            else if (moqui.watch) moqui.watch.redraws(vm, () => take(text));
+            else take(text);
+            // its elements stay and may be of another record now, so what an agent was told of them does not hold (WebrootAssistPage.js)
+            const told = () => { if (moqui.assist && moqui.assist.page && moqui.assist.page.redrawn) moqui.assist.page.redrawn(vm.$el); };
+            told();
+            vm.$nextTick(told);
             if (once.length) vm.$nextTick(() => { const now = inPlace.shownOnce(); moqui.watch.offer(once.filter((one) => one && !now.includes(one))); });
+            return stays;
         },
-        // The screen that vm shows is asked for again with params, and drawn in place. done(drawn) once it is, or is not to be. again: run
-        // when a save was answered meanwhile and the screen is asked for once more. unasked: not for a save of the user's in a form or a
-        // field (put).
-        refresh(vm, params, done, again, unasked) {
+        // What vm shows made anew of an answer that is here, with what was typed in it, also in the levels and containers that load again in it.
+        anew(vm, text, kept) {
+            const before = vm.activeComponent || vm.curComponent;
+            const comp = inPlace.component(text, vm.activeComponent ? undefined : vm.id);
+            madeAgain.set(comp, inPlace.first(before));
+            if (moqui.watch && !kept) {
+                const [here, since] = [moqui.stillHere(), Date.now()];
+                moqui.watch.keepWhile(() => here() && Date.now() - since < formFocus.MS, here);
+                moqui.watch.draws(vm);
+            }
+            if (!vm.activeComponent) { vm.curComponent = comp; return; }
+            vm.$root.activeSubscreens.splice(vm.pathIndex + 1);
+            vm.activeComponent = comp;
+            vm.useKey++;
+        },
+        // whether a card, an event or a row is being moved, or the save of that is not answered yet
+        underWay: () => Array.from(listViewsShown).some((list) => list.underWay()) || Array.from(laneQueues.values()).some((queue) => queue.sending()),
+        // what stays the same of a component that vm shows when it is made anew
+        first: (comp) => madeAgain.get(comp) || comp,
+        // The screen that vm shows is asked for again with params, and drawn in place. done(drawn) once it is ("anew" when it was made anew,
+        // and what is in it loads by itself), or is not to be. again: run when a save was answered meanwhile and the screen is asked for once
+        // more. unasked: not for a save of the user's in a form or a
+        // field (put). load: the act of Assist's this is for, with which what comes up of it goes as in a screen made anew (drawFor).
+        refresh(vm, params, done, again, unasked, load = moqui.loadFor(vm)) {
             const rootVm_ = vm.$root;
             const comp = vm.activeComponent || vm.curComponent;
             const mine = vm.inPlaceAsked_ = { unasked };
+            if (!unasked && moqui.watch) moqui.watch.afresh(vm);
             const { saves } = inPlace;
             const isPage = !!vm.activeComponent;
             const page = isPage ? rootVm_.basePath + "/" + rootVm_.currentPathList.join("/") : "";
@@ -1569,11 +1798,12 @@
                 rootVm_.loading = Math.max(0, rootVm_.loading - 1);
                 if (vm.inPlaceAsked_ === mine) vm.inPlaceAsked_ = null;
                 if (goesOn) return;
-                if (done) done(drawn);
+                if (done) moqui.askFor(load, () => done(drawn));
                 // the changes of a list that waited for the page (laneQueueOf)
                 Array.from(laneQueues.values()).forEach((queue) => queue.run());
             };
-            const there = () => (vm.activeComponent || vm.curComponent) === comp && !vm.$.isUnmounted;
+            // a container that was sent to another screen meanwhile is not asked for that one here
+            const there = () => inPlace.first(vm.activeComponent || vm.curComponent) === inPlace.first(comp) && !vm.$.isUnmounted && (isPage || moqui.parseHref(vm.curUrl).path === at);
             rootVm_.loading++;
             let since = 0;
             const take = (now) => {
@@ -1583,38 +1813,45 @@
                 // asked for again since
                 const late = vm.inPlaceAsked_ !== mine;
                 if (!there() || (late && !once)) { over(false); return; }
+                if (next && inPlace.pressing()) { setTimeout(() => take(now), 20); return; }
                 // a card or an event is being dragged, or its save is not answered yet: the page asked for may be from before that
-                if (next && (Array.from(listViewsShown).some((list) => list.underWay()) || Array.from(laneQueues.values()).some((queue) => queue.sending()))) {
+                if (next && inPlace.underWay()) {
                     since = since || Date.now();
                     if (Date.now() - since < inPlace.WAIT) { setTimeout(() => take(now), 50); return; }
                     // a drag whose end was missed holds up no other
                     listViewsShown.forEach((list) => list.waitedFor());
                 }
                 const behind = late || inPlace.saves !== saves;
-                if (behind && !once) { over(false, true); inPlace.refresh(vm, params, done, again, mine.unasked); if (again) again(); return; }
+                if (behind && !once) { over(false, true); inPlace.refresh(vm, params, done, again, mine.unasked, load); if (again) again(); return; }
                 if (next) {
                     vm.inPlaceBehind_ = late || behind;
-                    inPlace.put(vm, next.text(), mine.unasked || late);
+                    vm.load_ = load;
+                    let stays = true;
+                    moqui.drawFor(load, vm, () => { stays = inPlace.put(vm, next.text(), mine.unasked || late); });
+                    if (!late) vm.moved_ = null;
                     vm.$nextTick(() => {
                         const dialog = params._openDialog && rootVm_.activeContainers[params._openDialog];
                         if (dialog && "isShown" in dialog) dialog.isShown = true;
-                        over(true);
+                        over(stays ? true : "anew");
                     });
                     // the page of now is on its way already, or is asked for
                     if (late && vm.inPlaceAsked_) vm.inPlaceAsked_.unasked = true;
                     else if (behind) {
                         const { _openDialog, ...shown } = params;
-                        inPlace.refresh(vm, shown, null, again, true);
+                        inPlace.refresh(vm, shown, null, again, true, load);
                         if (again) again();
                     }
                     return;
                 }
                 // the user may not see it any more, or it is another page now
-                if (isPage) { rootVm_.activeSubscreens.splice(vm.pathIndex + 1); vm.activeComponent = now || moqui.NotFound; vm.useKey++; } else vm.curComponent = now || moqui.NotFound;
+                vm.load_ = load;
+                moqui.drawFor(load, vm, () => {
+                    if (isPage) { rootVm_.activeSubscreens.splice(vm.pathIndex + 1); vm.activeComponent = now || moqui.NotFound; vm.useKey++; } else vm.curComponent = now || moqui.NotFound;
+                });
                 over(false);
             };
             moqui.loadComponent({ path: at, search: moqui.objToSearch(params), extraPath: isPage && !above ? (rootVm_.extraPathList || []).join("/") : "", pagePath: above ? page : undefined, renderModes: null, failed: () => over(false) }, take,
-                isPage ? undefined : vm.id, moqui.actLoad, vm);
+                isPage ? undefined : vm.id, load, vm);
         },
         // the nearest that shows a screen in place around a component
         around(vm) {
@@ -1644,6 +1881,8 @@
             const shown = Object.assign({}, params);
             delete shown._openDialog;
             if (root.history && root.history.replaceState && moqui.objToSearch(shown) !== rootVm_.currentSearch) {
+                const before = rootVm_.currentParameters;
+                inPlace.above(rootVm_, vm).concat(vm).forEach((level) => inPlace.moves(level, before, shown));
                 writeParameters(rootVm_, shown);
                 vm.searchUsed = rootVm_.currentSearch;
                 // the menu data is not asked for again: what a condition chose was for the parameters before
@@ -1662,6 +1901,7 @@
         // The same for a page that reads its data again itself (own): that, once, and the levels above it in place, whose dialog opens.
         ownAgain(vm, above, params, shown, done, alone, unasked) {
             const rootVm_ = vm.$root;
+            if (!unasked && moqui.watch) moqui.watch.afresh(vm);
             try { inPlace.own(vm).shellRefresh(); } catch (err) { console.error("shellRefresh of " + rootVm_.currentPath + " failed", err); }
             Promise.all(above.map((level) => new Promise((ended) => inPlace.refresh(level, shown, ended, null, unasked)))).then((drawn) => vm.$nextTick(() => {
                 const dialog = params._openDialog && rootVm_.activeContainers[params._openDialog];
@@ -1697,6 +1937,7 @@
         }
     };
     moqui.inPlace = inPlace;
+    if (root.document && root.addEventListener) inPlace.followPresses(root);
 
     // How a qvt response is turned into a component, by the X-Moqui-Qvt response header. A merged fragment is a server-merged template
     // (the compiler build of Vue compiles it). A static template is a script that registers a render function, and its handler is
@@ -1804,6 +2045,12 @@
         load.mounting++;
         set();
         vm.$nextTick(() => { load.mounting--; });
+    };
+    // run(), which asks for what such a load has more of (the panels of a container drawn in place), as the act's own event does
+    moqui.askFor = (load, run) => {
+        const was = moqui.actLoad;
+        if (load) moqui.actLoad = load;
+        try { run(); } finally { moqui.actLoad = was; }
     };
     moqui.mobileUi = () => root.innerWidth <= 600 || !!(root.Quasar && root.Quasar.Platform.is.mobile);
     // load: the act of Assist's that this is loaded for (moqui.actLoad), with which all its requests go. part: the component that
@@ -2371,12 +2618,15 @@
         return qvt.hostEc;
     };
 
-    // The text of a refused actions package: the errors it answered ({errorCode, errors}), else the status.
+    // The text of a refused actions package: the errors it answered ({errorCode, errors}), else the status. Of a screen the user may not open
+    // the server names the artifact, which is said as for any other page.
     qvt.packageFailure = (err) => {
         const errors = err && err.json && err.json.errors;
         const text = Array.isArray(errors) ? errors.join("\n") : errors ? String(errors) : "";
-        return text || (err && err.status ? "Error " + err.status + (err.statusText ? ": " + err.statusText : "") : "Could not load the screen");
+        return (qvt.mayNotOpen(err) && moqui.refusalWords(err)) || text || (err && err.status ? "Error " + err.status + (err.statusText ? ": " + err.statusText : "") : "Could not load the screen");
     };
+
+    qvt.mayNotOpen = (err) => !!err && err.status === 403 && /\bAT_XML_SCREEN\b/.test([].concat((err.json && err.json.errors) || []).join(" "));
 
     // The component of one use of a static template. Its data is fetched when it is made, so a cached template never shows another request's values.
     qvt.staticComponent = (key, factory, use) => {
@@ -2399,7 +2649,7 @@
                         // a refused package (the screen's guard: its errors, plans/archive/MR-Upgrade-Framework.md, Always-actions errors) shows
                         // the errors in place, as the merged render writes them, not a spinner that never ends
                         this.failure = qvt.packageFailure(err);
-                        moqui.handleLoadError(err);
+                        if (!qvt.mayNotOpen(err)) moqui.handleLoadError(err);
                     });
                 },
                 // the data again in place, for a list of the screen that posts what is in it (the lanes); true once it is there
@@ -3106,14 +3356,34 @@
             keepOpen.names(keepValues).forEach((name) => { if (fields && fields[name] !== undefined) out[name] = fields[name]; });
             return out;
         },
-        put(id, values, url, now) { if (id) keepOpen.entries[id] = { values: values || {}, url: String(url || ""), at: now === undefined ? Date.now() : now }; },
-        // the entry left for a dialog of this id on this screen, taken once; none after MS
-        take(id, url, now) {
+        // is: what tells its record (tells), of a dialog that is one of several with a number
+        put(id, values, url, now, is) { if (id) keepOpen.entries[id] = { values: values || {}, url: String(url || ""), at: now === undefined ? Date.now() : now, is: is || null }; },
+        // the entry left for a dialog of this id on this screen, taken once; none after MS. vm: the dialog, which has to be of the same record: another
+        // row or entry may have the number by then, and in a section-iterate within another each group has the same ones.
+        take(id, url, now, vm) {
             const entry = id ? keepOpen.entries[id] : null;
-            if (!entry) return null;
+            if (!entry || (vm && entry.is && !keepOpen.isOf(vm, entry.is))) return null;
             delete keepOpen.entries[id];
             const at = now === undefined ? Date.now() : now;
             return at - entry.at <= keepOpen.MS && entry.url === String(url || "") ? entry : null;
+        },
+        // What a form in such a dialog sends that the user does not type, {name: value}, or null.
+        tells(vm, form) {
+            if (!moqui.watch || !/_[tc]?\d+$/.test(vm.id || "")) return null;
+            const is = Object.fromEntries(moqui.watch.sends([form], []).filter(({ name, value }) => !name.startsWith(" ") && value).map(({ name, value }) => [name, value]));
+            return Object.keys(is).length ? is : null;
+        },
+        // Whether a dialog that is not open yet is of that record: by the address it loads, else by the first values of the forms in its content.
+        isOf(vm, is) {
+            const has = (values) => Object.keys(is).every((name) => values && String(values[name] === null || values[name] === undefined ? "" : values[name]) === is[name]);
+            if (vm.url) return has(Object.assign({}, is, Object.fromEntries(Object.entries(moqui.searchToObj(String(vm.url).split("?")[1] || "")).filter(([name]) => name in is))));
+            const look = (node) => {
+                if (Array.isArray(node)) return node.some(look);
+                if (!node || !node.__v_isVNode) return false;
+                const first = node.props && (node.props["fields-initial"] || node.props.fieldsInitial);
+                return first ? has(first) : Array.isArray(node.children) && look(node.children);
+            };
+            return !!vm.$slots.default && look(vm.$slots.default());
         },
         // Whether a form takes part: not a link's hidden form (m-link-form) nor a row form of a list in the dialog.
         applies(form) {
@@ -3137,7 +3407,7 @@
                 if (dialog && dialog.focusFirst) dialog.focusFirst();
             });
             if (!reloadPage) return;
-            keepOpen.put(vm.id, values, rootVm_.currentLinkUrl);
+            keepOpen.put(vm.id, values, rootVm_.currentLinkUrl, undefined, keepOpen.tells(vm, form));
             vm.keptForm = form;
             // a page drawn in place keeps the dialog as it is, unless the save gave it another place on the page
             if (inPlace.page(rootVm_) && inPlace.again(rootVm_, () => {
@@ -3172,7 +3442,7 @@
         },
         // a dialog made: open it again when one of its id was kept open on this screen
         reopen(vm) {
-            const entry = keepOpen.take(vm.id, vm.$root && vm.$root.currentLinkUrl);
+            const entry = keepOpen.take(vm.id, vm.$root && vm.$root.currentLinkUrl, undefined, vm);
             if (!entry) return false;
             vm.keptValues = entry.values;
             vm.keptTyped = entry.typed || null;
@@ -3236,7 +3506,7 @@
             '</span>',
         methods: { show() { this.isShown = true; }, hide() { this.isShown = false; }, reload() {}, load() {} },
         watch: { isShown(shown) { if (!shown) keepOpen.close(this); } },
-        created() { this.keptValues = null; this.keptTyped = null; this.keptForm = null; },
+        created() { this.keptValues = null; this.keptTyped = null; this.keptForm = null; if (moqui.watch) moqui.watch.dialogs.add(this); },
         mounted() {
             if (this.id) this.$root.addContainer(this.id, this);
             if (this.keepOpen && keepOpen.reopen(this)) return;
@@ -3249,9 +3519,12 @@
             // taken away open by the screen loading again (not closed by the user): the dialog made anew opens again
             if (this.isShown) moqui.openedDialogs.forget(this);
             if (this.id) this.$root.removeContainer(this.id, this);
-        }
+        },
+        unmounted() { if (moqui.watch) moqui.watch.dialogs.delete(this); }
     });
 
+    // the address of a container's screen without the container's own id in it
+    const bareUrl = (text) => String(text || "").replace(/[?&]_dynamic_container_id=[^&]*/, "");
     component("m-dynamic-container", {
         name: "mDynamicContainer",
         inject: { mAnswer: { default: null }, mInPlace: { default: null } },
@@ -3280,33 +3553,49 @@
             // (a cached one) is made again by a moment without it. unasked: not by what the user did in it (inPlace.refresh)
             reload(unasked) {
                 const url = this.curUrl;
-                if (!url) return;
-                if (inPlace.of(this)) { inPlace.refresh(this, moqui.searchToObj(moqui.parseHref(url).search), (drawn) => { if (drawn) inPlace.panels(this); }, null, unasked === true); return; }
+                if (!url || this.goesOn(url, unasked)) return;
                 const load = moqui.actLoad;
                 this.again_ = moqui.loadComponent(url, (comp) => {
                     if (this.curUrl !== url) return;
                     this.load_ = load;
                     if (moqui.watch) moqui.watch.draws(this);
-                    if (comp !== this.curComponent) { moqui.drawFor(load, this, () => { this.curComponent = comp; }); return; }
+                    if (comp !== this.curComponent) { moqui.drawFor(load, this, () => { this.curComponent = comp; this.shownUrl = url; }); return; }
                     this.curComponent = moqui.EmptyComponent;
                     this.$nextTick(() => moqui.drawFor(load, this, () => { this.curComponent = comp; }));
                 }, this.id, load, this);
             },
+            // The screen shown is asked for again and drawn in place, at url, which is its address or that with more in it, and nothing changed or
+            // taken away (named with nothing in it is that too); it is the container's address from now on. False when it is not that, also while another screen or record is on its
+            // way (curUrl): its answer is not for the forms of the one shown.
+            goesOn(url, unasked) {
+                if (!inPlace.of(this) || (this.curUrl !== this.shownUrl && this.curUrl !== this.placed_)) return false;
+                if (url !== this.curUrl) {
+                    const [now, asked] = [this.curUrl, url].map((text) => moqui.searchToObj(moqui.parseHref(bareUrl(text)).search));
+                    if (!inPlace.same(this.$root, this.curUrl, url) || Object.keys(now).some((name) => !inPlace.empty(now[name]) && inPlace.empty(asked[name]))) return false;
+                    inPlace.moves(this, now, asked);
+                    this.placed_ = url;
+                    this.curUrl = url;
+                }
+                inPlace.refresh(this, moqui.searchToObj(moqui.parseHref(url).search), (drawn) => {
+                    if (!drawn) return;
+                    if (this.curUrl === url) this.shownUrl = url;
+                    if (drawn === true) inPlace.panels(this);
+                }, null, unasked === true);
+                return true;
+            },
             // changes made elsewhere (WebrootWatch.js)
             watchTake(answer) {
-                if (inPlace.of(this)) inPlace.put(this, answer.text, true); else this.curComponent = moqui.mergedFragmentComponent(answer.text, this.id);
+                if (inPlace.of(this)) inPlace.put(this, answer.text, true, true); else this.curComponent = moqui.mergedFragmentComponent(answer.text, this.id);
             },
-            watchReload() { this.reload(); },
+            watchReload(refused) { if (refused) moqui.componentCache.remove(bareUrl(this.curUrl).split("?")[0]); this.reload(); },
             // method "post": url names a transition that changes data, sent as a POST with the session token and its query as the body
             // (a GET of it is refused); then its messages are shown and the container's own screen loads again. method "again": the same
             // screen with other values in its address, as the present version, so what is typed in its forms stays
             load(url, method) {
-                const again = method !== "post" && inPlace.of(this) ? inPlace.same(this.$root, this.curUrl, url) : null;
-                if (again) { inPlace.refresh(this, again, (drawn) => { if (drawn) inPlace.panels(this); }); return; }
                 if (method !== "post") {
                     // not at the address the page gives it: the page made again has it back there (WebrootWatch.js, carry)
-                    const bare = (text) => String(text || "").replace(/[?&]_dynamic_container_id=[^&]*/, "");
-                    this.sent_ = method !== "again" && bare(url) !== bare(this.url);
+                    this.sent_ = method !== "again" && bareUrl(url) !== bareUrl(this.url);
+                    if (this.goesOn(url)) return;
                     this.keeps_ = method === "again";
                     if (this.curUrl === url) this.reload(); else this.curUrl = url;
                     return;
@@ -3325,6 +3614,9 @@
             // the page drawn in place gives it another address: gone to, unless it shows a screen of the user's choice
             url(now, before) { if (this.mInPlace && now && now !== this.curUrl && (before || "") === (this.curUrl || "")) this.load(now); },
             curUrl(newUrl) {
+                // asked for already, to be drawn in place (goesOn)
+                if (newUrl && newUrl === this.placed_) return;
+                this.placed_ = null;
                 if (!newUrl || newUrl.length === 0) {
                     this.curComponent = moqui.EmptyComponent;
                     this.shownUrl = "";
@@ -3336,6 +3628,8 @@
                 this.keeps_ = false;
                 // another screen or record: what was typed in the one before is not put in its forms (moqui.watch.draws)
                 moqui.loadComponent(newUrl, (comp) => {
+                    // sent on to another meanwhile
+                    if (this.curUrl !== newUrl) return;
                     this.load_ = load;
                     if (keeps && moqui.watch) moqui.watch.draws(this);
                     moqui.drawFor(load, this, () => { this.curComponent = comp; this.shownUrl = newUrl; });
@@ -3386,7 +3680,7 @@
             hide() { this.isShown = false; },
             // changes made elsewhere (WebrootWatch.js): in place, the dialog stays open
             watchTake(answer) { this.curComponent = moqui.mergedFragmentComponent(answer.text, this.id); },
-            watchReload() { this.reload(); }
+            watchReload(refused) { if (refused) moqui.componentCache.remove(bareUrl(this.curUrl).split("?")[0]); this.reload(); }
         },
         watch: {
             curUrl(newUrl) {
@@ -3728,7 +4022,7 @@
     //   form (also their _op, _not, _ic, _from, _thru and period companions).
     // - selection: {form, ids} or null, the values of the selected rows of the selection-form list (its m-checkbox-set,
     //   or the rows of an m-form-list with selection, as rows).
-    const META_FIELDS = ["moquiFormName", "moquiSessionToken", "_isMulti", "pageIndex", "orderByField", "lastStandalone", "formListFindId"];
+    const META_FIELDS = ["moquiFormName", "moquiPageValues", "moquiSessionToken", "_isMulti", "pageIndex", "orderByField", "lastStandalone", "formListFindId"];
     const FIND_SUFFIXES = ["_op", "_not", "_ic", "_from", "_thru", "_period", "_poffset", "_pdate"];
     moqui.screenFormsContext = (vms, dom, parameters, selectionForm) => {
         const page = dom || { hasTable: () => false, holds: () => false };
@@ -3927,12 +4221,15 @@
         button.disabled = true;
         if (dialog) dialog.focus({ preventScroll: true });
         button.mRest = rest;
+        button.mEntry = moqui.watch ? moqui.watch.entryOf(button) : null;
         setTimeout(() => enableButton(button), 3000);
     };
     const enableButton = (button) => {
         const rest = button.mRest;
         button.disabled = false;
         button.mRest = null;
+        // of another entry by now
+        if (button.mEntry && !moqui.watch.isEntry(button, button.mEntry)) return;
         if (rest && button.isConnected && rest.includes(root.document.activeElement)) button.focus({ preventScroll: true });
     };
 
@@ -4185,13 +4482,19 @@
                 boxes.push({ id: box.id, at: all.indexOf(control), nth: all.filter((el) => focusBack.label(el) === label).indexOf(control) });
             }
             const form = (control.form && control.form.id) || "";
-            return { label, boxes, form, last: !focusBack.row(form, 1) };
+            const entry = moqui.watch ? moqui.watch.entryOf(control) : null;
+            // typed on, a row would take the keys as its own
+            const row = control.matches("input, textarea, select") ? null : control.closest(".tbody .tr");
+            const its = entry ? focusBack.controls(focusBack.within(control, entry), control).filter((el) => focusBack.label(el) === label) : [];
+            return { label, boxes, form, last: !focusBack.row(form, 1), entry, nth: its.indexOf(control), many: its.length, list: row && row.parentElement, at: row ? Array.from(row.parentElement.children).indexOf(row) : -1 };
         },
         // The form of the row n after the one whose form is form (<list>_<n>), or null.
         row(form, n) {
             const at = /^(.+_)(\d+)$/.exec(form);
             return at && root.document.getElementById(at[1] + (Number(at[2]) + n));
         },
+        // the row of a list a control is in, or the form of an entry
+        within(el, entry) { return (!entry.inner && el.closest(".tbody .tr")) || el.closest("form"); },
         // The first field of a list's add row that is a row like the others, whose button (label) saved a line: the line has the
         // row's place and its form's id (<list>_<n>), and the add row is the next and the last. The next line is typed at once. A
         // row that was not the last (last) is a record's: the next one is another record, not typed into unasked.
@@ -4199,8 +4502,18 @@
             const next = last && !focusBack.row(form, 2) ? focusBack.row(form, 1) : null;
             return next && next.tagName === "FORM" && focusBack.controls(next).some((el) => focusBack.label(el) === label) ? formFocus.firstControl(next) : null;
         },
-        find({ label, boxes, form, last }, late) {
+        find({ label, boxes, form, last, entry, nth, many, list, at }, late) {
             const doc = root.document;
+            // in an entry of a section-iterate or a row of a list: where its record is now, and in no other
+            if (entry) {
+                const its = moqui.watch.inEntry(focusBack.controls(doc.body).filter((el) => focusBack.label(el) === label), entry);
+                const one = its.length === many && its.every((el) => focusBack.within(el, entry) === focusBack.within(its[0], entry)) ? its[nth] : null;
+                // of an add row that is a row like the others, which has no record: the next one is that by then
+                const add = one && focusBack.added(form, label, last);
+                if (one) return add && add.form === one.form ? add : one;
+                // the record is gone: the row that is there now, which the keyboard goes on from, and not its button
+                return late && list && list.isConnected && list.children.length ? moqui.listKeys.rowOf(list.children[Math.min(at, list.children.length - 1)]) : null;
+            }
             const there = boxes.find(({ id }) => !id || doc.getElementById(id));
             const all = there ? focusBack.controls(there.id ? doc.getElementById(there.id) : doc.body) : [];
             const same = all.filter((el) => focusBack.label(el) === label);
@@ -4227,7 +4540,7 @@
                 const free = !at || at === doc.body;
                 const elsewhere = !free && !control.contains(at) && !at.closest(".q-dialog, .q-menu");
                 if (elsewhere || Date.now() > until) { focusBack.now = null; return; }
-                if (free && !control.isConnected) {
+                if (free && (!control.isConnected || (place.entry && !moqui.watch.isEntry(control, place.entry)))) {
                     gone = gone || Date.now();
                     const found = focusBack.find(place, Date.now() - gone > focusBack.LATE);
                     // the page scrolls to an add row only, which is a line further down than it was
@@ -4331,11 +4644,13 @@
             '</fieldset></q-form>',
         computed: { hasFieldsChanged() { return moqui.fieldValuesDiff(this.fields, this.fieldsOriginal); } },
         methods: {
-            submitForm() {
+            submitForm(event) {
                 if (this.disable) return;
-                if (this.noValidate) this.submitGo();
+                // in a list the button may be outside the form
+                const by = event && event.submitter;
+                if (this.noValidate) this.submitGo(by);
                 else this.$refs.qForm.validate().then((success) => {
-                    if (success) this.submitGo();
+                    if (success) this.submitGo(by);
                     else if (this.mWizard) this.mWizard.stepRefused(this);
                 });
             },
@@ -4355,36 +4670,63 @@
                 this.fieldErrors = errors;
                 this.fieldErrorValues = values;
             },
-            // reauthed: sent again once the user confirmed who they are (a refusal for want of a recent sign-in)
-            submitGo(reauthed, asked) {
-                if (this.disable) return;
-                if (this.coEdit && moqui.together && moqui.together.held(this)) {
-                    notify(Object.assign({}, moqui.notifyOptsInfo, { message: moqui.t("Someone you edit this with is saving it now. Try again in a moment.") }));
-                    if (this.mWizard) this.mWizard.stepRefused(this);
-                    return;
-                }
+            // What is sent is what the form had as its button was pressed (takes), also where the user is first asked who they are: the page
+            // may be drawn meanwhile with what another person saved, and the row the form is in be another record's.
+            submitGo(by) {
+                if (this.disable || this.asking || this.heldBack()) return;
+                const going = this.takes(by);
+                if (!going) return;
                 // recent-auth: the transition needs a recent sign-in, so the user is asked before the form, and a file in it, is
                 // sent; the server checks too, and its refusal asks as any form's does
-                if (this.recentAuth && !reauthed && !asked && moqui.reauth) {
-                    if (this.asking) return;
-                    this.asking = true;
-                    moqui.reauth.ensure().finally(() => { this.asking = false; }).then(() => this.submitGo(false, true), (err) => {
-                        if (this.mWizard) this.mWizard.stepRefused(this);
-                        if (!err || err.reasonCode !== "cancelled") notify(Object.assign({}, moqui.notifyOptsError, { message: String((err && (err.errors || err.message)) || err) }));
-                    });
-                    return;
-                }
-                this.fieldErrors = {};
-                this.answerTold = false;
+                if (!this.recentAuth || !moqui.reauth) { this.send(going); return; }
+                this.sendOnce(moqui.reauth.ensure(), going, false, (err) => {
+                    if (this.mWizard) this.mWizard.stepRefused(this);
+                    if (!err || err.reasonCode !== "cancelled") notify(Object.assign({}, moqui.notifyOptsError, { message: String((err && (err.errors || err.message)) || err) }));
+                });
+            },
+            // someone else who has the form open is saving it: the user is told so
+            heldBack() {
+                if (!this.coEdit || !moqui.together || !moqui.together.held(this)) return false;
+                notify(Object.assign({}, moqui.notifyOptsInfo, { message: moqui.t("Someone you edit this with is saving it now. Try again in a moment.") }));
+                if (this.mWizard) this.mWizard.stepRefused(this);
+                return true;
+            },
+            // What the form is sent for, as text: its address, and the record and version it is of (all that the user cannot change in it), the
+            // rows ticked for it, the question its button (by) asked, and of a form that is filled in together what it says, as that may be another's
+            // word. Null: it is gone.
+            sentFor(by) {
+                const el = this.$refs.qForm && this.$refs.qForm.$el;
+                if (this.disable || !el || !el.isConnected) return null;
+                const is = moqui.watch ? moqui.watch.sends([this], [], true).map(({ of, name, value }) => [of + name, value]) : [];
+                const ticked = [];
+                const set = this.parentCheckboxSet;
+                if (set && set.addCheckboxParameters) set.addCheckboxParameters({ set: (name, value) => { ticked.push(...String(value).split(",")); } });
+                return JSON.stringify([this.$root.appRootPath + this.action, this.method, is.sort(([a], [b]) => (a < b ? -1 : 1)), ticked.sort(), askedBy(by), this.coEdit ? this.fields : null]);
+            },
+            // Once the user has confirmed who they are (question), what was taken as the button was pressed is sent. Nothing is where the form
+            // is by then of another record or version, or gone: the user is told, and what was typed is where it was, or is offered (WebrootWatch.js).
+            sendOnce(question, going, reauthed, refused) {
+                this.asking = true;
+                question.finally(() => { this.asking = false; }).then(() => {
+                    const changed = this.sentFor(going.by) !== going.is || (going.by && !going.by.isConnected);
+                    if (!changed && !this.heldBack()) { this.send(going, reauthed); return; }
+                    if (reauthed) moqui.formAnswered(this, { ok: false, json: null, status: 0 });
+                    if (!changed) return;
+                    changedSince();
+                    if (this.mWizard) this.mWizard.stepRefused(this);
+                }, refused);
+            },
+            // The form as it is sent, taken as its button is pressed, or null when it is not to be sent.
+            takes(submitter) {
                 const formEl = this.$refs.qForm.$el;
                 const button = submitButton(formEl, this.buttonClicked);
+                const by = (submitter && submitter.closest && submitter) || button;
                 let btnName = null;
                 let btnValue = null;
                 if (button) {
                     if (button.hasAttribute("name")) { btnName = button.getAttribute("name"); btnValue = button.value; }
                 }
                 this.pressed = button || root.document.activeElement;
-                if (button) disableButton(button);
                 const formData = Object.keys(this.fields).length ? new root.FormData() : new root.FormData(formEl);
                 Object.keys(this.fields).forEach((key) => appendFormValue(formData, key, this.fields[key], true));
                 const sent = Object.assign({}, this.fields);
@@ -4396,23 +4738,31 @@
                 });
                 remove.forEach((name) => formData.delete(name));
                 moqui.sendNumbers(formEl, formData);
-                formData.set("moquiSessionToken", this.$root.moquiSessionToken);
                 if (btnName) formData.set(btnName, btnValue);
                 // A row action posts the selected rows. With none selected it does not post (Java's posted without them).
                 if (this.parentCheckboxSet && this.parentCheckboxSet.addCheckboxParameters && !this.parentCheckboxSet.addCheckboxParameters(formData) && !this.checkboxOptional) {
-                    if (button) enableButton(button);
                     notify(Object.assign({}, moqui.notifyOptsInfo, { type: "warning", message: moqui.l10n ? moqui.l10n.localize("Select one or more rows first") : "Select one or more rows first" }));
-                    return;
+                    return null;
                 }
-
+                return { button, by, formData, sent, method: this.method.toUpperCase(), target: this.$root.appRootPath + this.action, is: this.sentFor(by),
+                    // A wizard draft acknowledges exactly the submitted values even if its step unmounts before the answer.
+                    acknowledgeDraft: this.mWizard && this.mWizard.captureDraftSubmit ? this.mWizard.captureDraftSubmit(this) : null };
+            },
+            // going: what takes gave. reauthed: sent again once the user confirmed who they are (a refusal for want of a recent sign-in)
+            send(going, reauthed) {
+                const { button, formData, sent, method, acknowledgeDraft } = going;
+                this.fieldErrors = {};
+                this.answerTold = false;
+                if (button) disableButton(button);
+                // the token of now: a confirmed sign-in may have another
+                formData.set("moquiSessionToken", this.$root.moquiSessionToken);
                 // those who fill the form in too are told of the save, and what it saved
                 const shared = this.coEdit && moqui.together ? moqui.together.saving(this) : null;
                 const root_ = this.$root;
                 root_.loading++;
                 if (this.mWizard && this.mWizard.isStepForm(this)) this.mWizard.stepSubmitting(this);
                 let arrived = false;
-                const method = this.method.toUpperCase();
-                let target = this.$root.appRootPath + this.action;
+                let target = going.target;
                 const init = { method, credentials: "same-origin", headers: Object.assign({ Accept: "application/json", "X-CSRF-Token": this.$root.moquiSessionToken }, moqui.tabHeaders()) };
                 if (method === "GET") {
                     // the session's token goes in the header alone: an address is kept in logs and the history
@@ -4420,8 +4770,6 @@
                     const search = new root.URLSearchParams(formData).toString();
                     target += (target.indexOf("?") > 0 ? "&" : "?") + search;
                 } else init.body = formData;
-                // A wizard draft acknowledges exactly the submitted values even if its step unmounts before the answer.
-                const acknowledgeDraft = this.mWizard && this.mWizard.captureDraftSubmit ? this.mWizard.captureDraftSubmit(this) : null;
                 formSending(this, true);
                 root.fetch(target, init).then((response) => {
                     arrived = true;
@@ -4460,9 +4808,13 @@
                     // a refused save: the user fixes it and saves again at once (a good one keeps its button off for 3 s)
                     if (button) enableButton(button);
                     // refused for want of a recent sign-in (check#RecentAuth, docs/security/Recent-Auth.md): the user confirms
-                    // who they are and the form is sent once more; a cancel shows the refusal
+                    // who they are and the same is sent once more; a cancel shows the refusal
                     if (err && err.reauth && !reauthed && moqui.reauth) {
-                        moqui.reauth.confirm().then(() => this.submitGo(true), () => this.submitRefused(err));
+                        this.sendOnce(moqui.reauth.confirm(), going, true, (no) => {
+                            // the page was left at the question: there is nobody to show the refusal to
+                            if (no && no.left) moqui.formAnswered(this, { ok: false, json: null, status: 0 });
+                            else this.submitRefused(err);
+                        });
                         return;
                     }
                     this.submitRefused(err);
@@ -4872,17 +5224,18 @@
             action: String, multi: Boolean, skipForm: Boolean, skipHeader: Boolean, headerForm: Boolean, headerDialog: Boolean,
             savedFinds: Boolean, selectColumns: Boolean, allButton: Boolean, csvButton: Boolean, textButton: Boolean, pdfButton: Boolean,
             selection: Boolean, selectionField: String, columns: [String, Number] },
-        data() { return { rowList: [], paginate: null, searchObj: {}, selected: [], loading: false }; },
+        // rowKeys: what each row is drawn by, which goes with its record when the rows are taken again (takeAgain)
+        data() { return { rowList: [], rowKeys: [], paginate: null, searchObj: {}, selected: [], loading: false }; },
         // the directive here, so a page that registers only this component fits its columns too
         directives: { "m-columns": qvt.columnsDirective },
         template:
             '<div>' +
                 '<template v-if="!multi && !skipForm">' +
-                    '<m-form v-for="(fields, rowIndex) in rowList" :key="rowIndex" :name="idVal+\'_\'+rowIndex" :id="idVal+\'_\'+rowIndex" :action="action" :fields-initial="fields">' +
+                    '<m-form v-for="(fields, rowIndex) in rowList" :key="rowKeys[rowIndex]" :name="idVal+\'_\'+rowIndex" :id="idVal+\'_\'+rowIndex" :action="action" :fields-initial="fields">' +
                         '<slot name="rowForm" :fields="fields" :row-index="rowIndex"></slot></m-form></template>' +
                 '<m-form v-if="multi && !skipForm" :name="idVal" :id="idVal" :action="action" :fields-initial="multiFields">' +
                     '<input type="hidden" name="moquiFormName" :value="name"><input type="hidden" name="_isMulti" value="true">' +
-                    '<template v-for="(fields, rowIndex) in rowList" :key="rowIndex"><slot name="rowForm" :fields="fields" :row-index="rowIndex"></slot></template></m-form>' +
+                    '<template v-for="(fields, rowIndex) in rowList" :key="rowKeys[rowIndex]"><slot name="rowForm" :fields="fields" :row-index="rowIndex"></slot></template></m-form>' +
                 '<div class="q-my-sm q-table__container q-table__card q-table--horizontal-separator q-table--dense q-table--flat" :class="{\'q-table--dark\':$q.dark.isActive}">' +
                     '<div class="form-list-nav-row row items-center">' +
                         '<slot name="navStart"></slot>' +
@@ -4907,7 +5260,7 @@
                             '</div>' +
                         '</div>' +
                         '<div role="rowgroup" class="tbody">' +
-                            '<template v-for="(fields, rowIndex) in rowList" :key="rowIndex">' +
+                            '<template v-for="(fields, rowIndex) in rowList" :key="rowKeys[rowIndex]">' +
                                 '<div role="row" class="tr" :class="{selected:selected[rowIndex]}" :tabindex="rowIndex === 0 ? 0 : -1"' +
                                         ' :aria-selected="(selection ? !!selected[rowIndex] : rowIndex === 0) ? \'true\' : \'false\'" :aria-current="selection && rowIndex === 0 ? \'true\' : null">' +
                                     '<div v-if="selection" role="gridcell" class="td m-sel"><q-checkbox dense size="sm" :model-value="!!selected[rowIndex]" @update:model-value="selected[rowIndex] = $event"></q-checkbox></div>' +
@@ -4957,14 +5310,24 @@
                     }
                 }
                 this.rowList = Array.isArray(list) ? list : [];
+                this.rowKeys = this.rowList.map((row, at) => at);
                 this.selected = this.rowList.map(() => false);
                 this.paginate = paginate;
             },
-            // the rows again after the page was drawn in place: those ticked stay so, and what is typed in the rows' forms
+            // The rows again after the page was drawn in place: those ticked stay so, and what is typed in the rows' forms, as the elements of a row go
+            // with its record. One that is not found again is what was changed at its place, or a new one.
             takeAgain(data) {
                 const keyOf = (row) => JSON.stringify(this.selectionField ? row[this.selectionField] : row);
                 const ticked = new Set(this.selectedRows().map(keyOf));
-                const take = () => { this.takeRows(data); this.selected = this.rowList.map((row) => ticked.has(keyOf(row))); };
+                const before = this.rowList.map((row, at) => ({ is: keyOf(row), key: this.rowKeys[at] }));
+                const take = () => {
+                    this.takeRows(data);
+                    this.selected = this.rowList.map((row) => ticked.has(keyOf(row)));
+                    const left = before.slice();
+                    const keys = this.rowList.map((row) => { const at = left.findIndex((one) => one && one.is === keyOf(row)); const found = at < 0 ? null : left[at].key; if (at >= 0) left[at] = null; return found; });
+                    let next = Math.max(-1, ...before.map((one) => one.key));
+                    this.rowKeys = keys.map((key, at) => { if (key !== null) return key; const its = left[at]; left[at] = null; return its ? its.key : ++next; });
+                };
                 if (moqui.watch) moqui.watch.redraws(this, take); else take();
             },
             fetchRows(again) {
@@ -5449,6 +5812,7 @@
     // from a transition when the fields it depends on change.
     component("m-display", {
         name: "mDisplay",
+        inject: { mInPlace: { default: null } },
         props: { modelValue: [String, Number], display: String, valueUrl: String, valueParameters: Object, dependsOn: Object, dependsOptional: Boolean, valueLoadInit: Boolean,
             fields: Object, tooltip: String, label: String, labelWrapper: Boolean, compactText: Boolean, name: String, id: String },
         emits: ["update:modelValue"],
@@ -5473,19 +5837,24 @@
         },
         watch: {
             display(value) { this.curDisplay = value; },
-            modelValue() { if (this.valueLoadInit && storedNow(this.fields)) this.populateFromUrl(); }
+            modelValue() { if (this.valueLoadInit && storedNow(this.fields)) this.populateFromUrl(); },
+            // The page was drawn in place: what the server answered goes by the page's data of before, as the price for a product that is typed.
+            "mInPlace.count": { flush: "post", handler() { if (this.asked_) this.populateFromUrl(); } }
         },
         methods: {
             populateFromUrl() {
                 if (!this.valueUrl || !this.valueUrl.length) return;
                 const { reqData, hasAllParms } = dependsValues(this, this.dependsOn, this.valueParameters);
-                if (!hasAllParms && !this.dependsOptional) {
+                const asked = this.asked_ = hasAllParms || this.dependsOptional ? {} : null;
+                if (!asked) {
+                    this.loading = false;
                     this.$emit("update:modelValue", null);
                     this.curDisplay = null;
                     return;
                 }
                 this.loading = true;
                 moqui.request(this.valueUrl, { method: "POST", params: reqData, accept: "application/json,text/plain", load: moqui.loadFor(this) }).then((result) => {
+                    if (this.asked_ !== asked) return;
                     this.loading = false;
                     let newLabel = "";
                     let newValue = "";
@@ -5501,7 +5870,7 @@
                     this.$emit("update:modelValue", String(newValue));
                     if (this.fields && this.name) this.fields[this.name + "_display"] = newLabel;
                     this.curDisplay = newLabel;
-                }, (err) => { this.loading = false; moqui.handleAjaxError(err); });
+                }, (err) => { if (this.asked_ === asked) this.loading = false; moqui.handleAjaxError(err); });
             }
         },
         mounted() {
@@ -8268,12 +8637,18 @@
             },
             // changes made elsewhere (WebrootWatch.js): the levels below register and load again
             watchTake(answer) {
-                if (inPlace.of(this)) { inPlace.put(this, answer.text, true); return; }
+                if (inPlace.of(this)) { inPlace.put(this, answer.text, true, true); return; }
                 this.$root.activeSubscreens.splice(this.pathIndex + 1);
                 this.activeComponent = moqui.mergedFragmentComponent(answer.text);
                 this.useKey++;
             },
-            watchReload() { this.$root.reloadTarget = true; this.$root.reloadSubscreens(); }
+            // refused: the user may not see it any more, so it and the levels it is in are asked for as for a page opened now, also those kept here
+            watchReload(refused) {
+                const rootVm_ = this.$root;
+                if (refused) for (let at = 0; at <= this.pathIndex; at++) moqui.componentCache.remove(rootVm_.basePath + "/" + rootVm_.currentPathList.slice(0, at + 1).join("/"));
+                rootVm_.reloadTarget = true;
+                rootVm_.reloadSubscreens();
+            }
         },
         created() { this.load_ = null; },
         mounted() { this.$root.addSubscreen(this); }
@@ -9425,7 +9800,11 @@
             const drawn = this.drawn_;
             const asRead = this.read === undefined ? (!drawn ? 0 : drawn.from === this.from ? drawn.read : drawn.read + 1) : this.read;
             clearTimeout(this.later_);
-            if (drawn && drawn.read !== asRead && inUse()) this.later_ = setTimeout(() => this.$forceUpdate(), 500);
+            if (drawn && drawn.read !== asRead && inUse()) this.later_ = setTimeout(() => {
+                // what is typed in them goes on in those made in their place, which nothing else says by then
+                if (moqui.watch && !inUse()) moqui.watch.draws(this, moqui.stillHere());
+                this.$forceUpdate();
+            }, 500);
             else this.drawn_ = { from: this.from, name: this.name, read: asRead };
             const { from, name, read } = this.drawn_;
             const slot = (from && from[name]) || this.$slots.default;
@@ -9503,7 +9882,7 @@
                             '<span v-if="conf.board.sumField" class="m-board-col-sum m-muted">{{sumText(column.sum)}}</span>' +
                         '</div>' +
                         '<div class="m-board-cards col" :data-value="column.value">' +
-                            '<div v-for="item in column.items" :key="item.index" class="m-board-card" :data-index="item.index" @click="openCard($event, item)"' +
+                            '<div v-for="item in column.items" :key="cardKeys[item.index]" class="m-board-card" :data-index="item.index" @click="openCard($event, item)"' +
                                     ' :class="{\'m-board-card--selected\': peekShown && !!peekKey && peekKey === peekKeyOf(item.row)}">' +
                                 '<m-list-view-slot v-if="reads.card" :from="reads.card.slots" :name="\'card_\' + item.index" :with="item"><div class="m-card-title">{{cardTitle(item.row)}}</div></m-list-view-slot>' +
                                 '<slot v-else :name="\'card_\' + item.index" :index="item.index" :row="item.row"><slot name="card" :index="item.index" :row="item.row">' +
@@ -9662,6 +10041,15 @@
             groupLabel() { const found = this.groupOptions.find((option) => option.field === this.boardView.groupField); return found ? found.label : ""; },
             allOn() { return !!(this.conf.board && this.conf.board.allRows && this.conf.board.rowsUrl); },
             boardItems() { return this.allOn && this.all.lists ? moqui.listViews.rangeItems(this.items, this.all.lists, this.conf.board.keyFields) : this.items; },
+            // The keys of the cards by their numbers: a card is its record's, whose number is another once the rows are others, so what is open
+            // over it goes with it. Where the key fields are not known, or two rows have the same, it is the number.
+            cardKeys() {
+                const names = moqui.listViews.list(this.conf.board && this.conf.board.keyFields);
+                const keyOf = ({ row }) => (names.length && names.every((name) => row[name] !== undefined) ? this.rowId(row) : "");
+                const count = {};
+                this.boardItems.forEach((item) => { const key = keyOf(item); count[key] = (count[key] || 0) + 1; });
+                return Object.fromEntries(this.boardItems.map((item) => { const key = keyOf(item); return [item.index, key && count[key] === 1 ? key : item.index]; }));
+            },
             // ---- peek (form-list peek-url): from 1280 px ----
             peekAvailable() { return !!(this.peek && this.peek.url) && !!(this.$q && this.$q.screen && this.$q.screen.width >= 1280); },
             peekShown() { return this.peekAvailable && this.peekOn; },
@@ -9998,8 +10386,6 @@
                 // the queue of the lanes or the tree reads them, with the changes it has
                 const queued = !!this.laneQueue && this.changesShown();
                 if (!keeps || !queued) this.freshen();
-                // what is typed in the cards goes on in those made in their place
-                if (this.ask) this.ask.keeps = true;
                 if (!this.laneQueue) return;
                 const { laneQueue } = this;
                 const page = inPlace.around(this);
@@ -10134,8 +10520,8 @@
                 const { ask, coming } = this;
                 if (!ask || !coming || rows.view !== coming.name) return;
                 const kind = this.kindOf(coming.name);
-                // the rows of the tree again, after a change of it: what is typed in their forms stays
-                if (((kind === "tree" && ask.done) || ask.keeps) && moqui.watch) moqui.watch.draws(this, ask.here);
+                // the rows of the view shown again, after a change or a save: what is typed in their forms stays
+                if (this.kindOf(this.current) === kind && moqui.watch) moqui.watch.draws(this, ask.here);
                 this.reads = Object.assign({}, this.reads, { [kind]: markRaw({ key: coming.key, comp: coming.comp, changes: ask.changes, rows: rows.rows, slots: rows.$slots,
                     board: rows.board, calendar: rows.calendar, tree: rows.tree, lanes: rows.lanes }) });
                 if (ask.done) { ask.done(true); ask.done = null; }
@@ -12322,26 +12708,12 @@
             wanted = null;
             return true;
         };
-        // Whether a dialog of the page itself is open: drawn in place, its form would take the version of now, which may be of a save by another
-        // person that the user has not seen (an approval of what was changed since). Not the one that was refused, nor while a dialog waits for
-        // its address (opened), which this brings.
-        const heldOpen = () => {
-            const again = refused();
-            return !opened.length && moqui.screenForms.some((form) => {
-                if (form === again || !inPage(form)) return false;
-                for (let at = form; at; at = at.$parent) {
-                    if (at.$options.name === "mDynamicDialog") return false;
-                    if (at.$options.name === "mContainerDialog") return !!at.isShown;
-                }
-                return false;
-            });
-        };
         // Whether the page may be made anew: it is not on its way for another list, no form of it is being sent, nothing is open or picked
         // up, no field has the cursor, and what was typed can be put back.
         const free = () => {
             const view = host.changesView();
             if ((view && view.busy) || formsOut() || (rootVm().currentLoadRequest && rootVm().loading > 0)) return false;
-            if (placed()) return !heldOpen() && (!moqui.watch || !(Date.now() - moqui.watch.typedAt < PAUSE));
+            if (placed()) return !moqui.watch || !(Date.now() - moqui.watch.typedAt < PAUSE);
             if (moqui.watch && !moqui.watch.canKeep(host.pageVm(whole()))) return false;
             // a list that loads only with the dialog it is in has that load while it is open
             const own = dialogsOf(host).length && !host.canReadLanes() && !inField(root.document.activeElement);
@@ -15030,8 +15402,11 @@
             if (!ask) { el.click(); return; }
             if (keymap.asking) return;
             keymap.asking = el;
+            const posted = postedBy(el);
             moqui.confirmAction(ask, el).then((confirmed) => {
-                if (confirmed && el.isConnected && !el.disabled && el.getAttribute("data-shortcut-confirm") === ask) el.click();
+                if (!confirmed || (el.isConnected && el.disabled)) return;
+                if (el.isConnected && el.getAttribute("data-shortcut-confirm") === ask && postedBy(el) === posted) el.click();
+                else changedSince();
             }).catch((error) => console.error("Confirmation failed; action cancelled", error)).finally(() => { keymap.asking = null; });
         },
         // The screen's keys on now (see above), as bindings of the scope "screen". With menus false an open menu is not a
@@ -15493,7 +15868,8 @@
             if (key === "ArrowUp" || key === "k") return go(at - 1);
             if (key === "Home") return go(0);
             if (key === "End") return go(rows.length - 1);
-            if (key === "Enter") return listKeys.open(row, here);
+            // held down it opens nothing: the focus comes to a row also from a button that Enter was held on (Remove, its own row gone)
+            if (key === "Enter") return event.repeat ? true : listKeys.open(row, here);
             if (key === "e") return listKeys.edit(row);
             if (key === " " || key === "Spacebar") return listKeys.select(row);
             if (key === "f") return listKeys.find(row);
@@ -16096,6 +16472,9 @@
         "            <span class=\"m-record-walk-text\" aria-live=\"polite\">{{recordWalkText}}</span>\n" +
         "            <q-btn flat dense round size=\"sm\" icon=\"chevron_right\" :aria-label=\"labels.recordNext\" aria-keyshortcuts=\"]\" @click=\"stepRecord(1)\"><q-tooltip>{{labels.recordNext}} ]</q-tooltip></q-btn>\n" +
         "        </span>\n" +
+        // the shell indicators of place "screen": what is to do with the page as it is shown, whose use tells nothing to the page's telemetry
+        "        <q-btn v-for=\"indicator in screenIndicatorList\" :key=\"indicator.key\" :id=\"'m-indicator-' + indicator.key\" flat round dense class=\"m-screen-indicator\"\n" +
+        "                data-no-analytics :icon=\"indicator.icon\" :aria-label=\"indicator.text\" @click=\"indicatorClick(indicator)\"><q-tooltip>{{indicator.title || indicator.text}}</q-tooltip></q-btn>\n" +
         "\n" +
         "        <q-space></q-space>\n" +
         "\n" +
@@ -17831,7 +18210,8 @@
             // that tab the button links to them itself. Below 800 px Today, Alerts and Chat are one tray button (key tray, any: it
             // opens the tray on its last tab, whose tabs switch) with their counts summed, and below 600 px Call is there only while
             // there are missed calls (or where no other button opens the tray), so a phone header does not overflow. The updates count has no button: the Alerts tab shows it.
-            shellIndicatorList() { return moqui.shellIndicators.list(); },
+            shellIndicatorList() { return moqui.shellIndicators.list().filter((item) => !item.place); },
+            screenIndicatorList() { return moqui.shellIndicators.list().filter((item) => item.place === "screen"); },
             headerCounters() {
                 const tab = (key) => this.trayTabs.find((one) => one.key === key);
                 const values = this.shellValues;

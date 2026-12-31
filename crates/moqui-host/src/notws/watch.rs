@@ -17,8 +17,11 @@
 //!
 //! ```text
 //! -> {"watch": "live", "tab", "visible", "editing", "scopes": [[scope, load], ..], "upTo", "heard"}
-//! <- {"watch": "hold", "tab", "member", "expire", "missing": [scope, ..]}     or {"watch": "off"}
+//! <- {"watch": "hold", "tab", "member", "expire", "missing": [scope, ..], "look": {scope: seconds, ..}}     or {"watch": "off"}
 //! ```
+//!
+//! where `look`, left out when there is none, has the parts with a list that nobody can be told of: a tab in use looks at each by
+//! itself, that many seconds after it did last at the most.
 //!
 //! and then told of each part something was changed in, without what:
 //!
@@ -106,14 +109,23 @@ pub(super) fn take_message(
         user: Arc::from(user_id),
         tab: Arc::clone(&tab),
     };
-    let missing = watches.show(key, credential(), id, live);
-    let answer = json!({
+    let missing = watches.show(key.clone(), credential(), id, live);
+    let settings = watches.settings();
+    let mut answer = json!({
         "watch": "hold",
         "tab": &*tab,
         "member": moqui_core::cluster::member_id(&facade).unwrap_or_default(),
-        "expire": watches.settings().expire_minutes,
+        "expire": settings.expire_minutes,
         "missing": missing.iter().map(|scope| &**scope).collect::<Vec<&str>>(),
     });
+    let unheld = watches.unheld(&key);
+    if !unheld.is_empty() {
+        let seconds = Json::from(settings.unheld_look_seconds);
+        answer["look"] = unheld
+            .iter()
+            .map(|scope| (scope.to_string(), seconds.clone()))
+            .collect();
+    }
     push_to_socket(id, answer.to_string());
 }
 
@@ -162,6 +174,7 @@ async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut swept = tokio::time::Instant::now();
+    let mut asking: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -179,6 +192,12 @@ async fn run(
         let sweep = swept.elapsed() >= SWEEP;
         if sweep {
             swept = tokio::time::Instant::now();
+        }
+        // apart from the turn, which waits for no query, and one at a time
+        let waits = factory.entity().is_some_and(|facade| facade.watches().asks_wait());
+        if waits && asking.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let factory = Arc::clone(&factory);
+            asking = Some(tokio::task::spawn_blocking(move || ask(&factory)));
         }
         if let Err(err) = tokio::task::spawn_blocking(move || turn(&factory, sweep)).await {
             tracing::error!("Entity Watch: a turn failed: {err}");
@@ -202,12 +221,21 @@ fn turn(factory: &ExecutionContextFactory, sweep: bool) {
             watches.put_back(news);
         }
     }
+    watch::cluster::tell_away(factory);
     for news in watch::cluster::people(factory) {
         if !push_to_socket(news.socket, people_text(&news)) {
             watches.people_not_told(&news);
         }
     }
     super::form::turn(factory, sweep);
+}
+
+/// Ask the database for the rows that came into a list, where only it can say whether the user may see them. What it finds
+/// goes out with a later turn.
+fn ask(factory: &ExecutionContextFactory) {
+    if let Some(facade) = factory.entity() {
+        facade.watches().answer_asks(&facade);
+    }
 }
 
 fn people_text(news: &PeopleNews) -> String {

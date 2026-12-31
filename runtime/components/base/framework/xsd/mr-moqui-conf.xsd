@@ -2645,6 +2645,11 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:attribute name="browser-dictation" type="boolean-expandable" default="false"/>
                 <xs:attribute name="max-text-action-chars" type="non-neg-int-expandable" default="8000"/>
                 <xs:attribute name="memory-default" type="boolean-expandable" default="true"/>
+                <xs:attribute name="live-limit" type="non-neg-int-expandable" default="2"><xs:annotation><xs:documentation>
+                    How many people may talk with Assist at once on a node, through the model bound to the live feature. Each
+                    conversation takes some GB of a GPU. 0 offers it to nobody.</xs:documentation></xs:annotation></xs:attribute>
+                <xs:attribute name="live-quiet-minutes" type="non-neg-int-expandable" default="5"><xs:annotation><xs:documentation>
+                    A conversation nobody spoke in for this many minutes ends, which frees its memory.</xs:documentation></xs:annotation></xs:attribute>
             </xs:complexType></xs:element>
         </xs:sequence>
         <xs:attribute name="enabled" type="boolean-expandable" default="true"/>
@@ -2691,11 +2696,30 @@ along with this software (see the LICENSE.md file). If not, see
                         ones read longest ago. Empty is 1% of the memory this process may use at 48 bytes each, and
                         from 50,000 to 2,000,000.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="max-user-percent" type="non-neg-int-expandable" default="10"><xs:annotation><xs:documentation>
-                        The most of max-records one user may hold, in percent.</xs:documentation></xs:annotation></xs:attribute>
+                        The most of max-records one user may hold, in percent, and of the memory for the conditions of
+                        lists and of max-entity-lists.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="max-tab-records" type="non-neg-int-expandable" default="2000"/>
                     <xs:attribute name="max-user-tabs" type="non-neg-int-expandable" default="50"/>
                     <xs:attribute name="max-find-rows" type="non-neg-int-expandable" default="250"><xs:annotation><xs:documentation>
                         The rows of one find that are watched; those after them are not.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-tab-lists" type="non-neg-int-expandable" default="100"><xs:annotation><xs:documentation>
+                        The lists of one tab that are watched by their conditions, so that it is told of a row that comes
+                        into one or leaves it. 0 watches none.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-entity-lists" type="non-neg-int-expandable" default="1000"><xs:annotation><xs:documentation>
+                        The different conditions of lists of one entity that a write of it is judged by. Any more are
+                        judged by one equality of theirs alone, so their tabs look again more often than they need to.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-turn-asks" type="non-neg-int-expandable" default="100"><xs:annotation><xs:documentation>
+                        How many times in one turn, each half second at the most, the database is asked whether a user
+                        may see rows that came into a list of theirs, where their entity filter goes by another record.
+                        Users take turns, and what is left waits for the next turn, as many questions for each user.
+                        Past it they are not told of the rows.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="max-tab-asks" type="non-neg-int-expandable" default="10"><xs:annotation><xs:documentation>
+                        The most of them for one tab.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="unheld-look-seconds" type="non-neg-int-expandable" default="120"><xs:annotation><xs:documentation>
+                        How often a page in use looks by itself at a part with a list that is not watched by its condition:
+                        one read without the user's own authorization, of a kind that is not followed, or past a limit.
+                        Each look is a request, at most this many seconds after the one before. 0 for never; any other value
+                        below 30 counts as 30.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="co-edit" type="boolean-expandable" default="true"><xs:annotation><xs:documentation>
                         False turns off editing one form together. Pages, whiteboards and sheets are edited together all the same.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
@@ -3888,6 +3912,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <xs:element minOccurs="0" name="assist"><xs:annotation><xs:documentation>Assist in calls (plans/archive/Machine-Learning.md §2.8): the phone's notice that Assist listens.</xs:documentation></xs:annotation><xs:complexType>
                     <xs:attribute name="prompt-audio" type="xs:string" default=""><xs:annotation><xs:documentation>A WAV file a phone leg hears after the Assist tones, when Assist starts listening in its call or it joins a call where Assist listens.</xs:documentation></xs:annotation></xs:attribute>
                     <xs:attribute name="prompt-text" type="xs:string" default="Assist is listening: the hosts, and the members they choose, can ask it by name"><xs:annotation><xs:documentation>The Assist notice as text, localized in the server's default locale (LocalizedMessage) and spoken by the model bound to speak when prompt-audio is empty; empty, or nothing bound to speak, plays the tones alone.</xs:documentation></xs:annotation></xs:attribute>
+                    <xs:attribute name="follow-seconds" type="xs:string" default="20"><xs:annotation><xs:documentation>Where Assist talks in a call: how long after the last word its live voice goes on listening to who called it by name.</xs:documentation></xs:annotation></xs:attribute>
                 </xs:complexType></xs:element>
             </xs:sequence>
             <xs:attribute name="ring-seconds" type="xs:string" default="45"/>

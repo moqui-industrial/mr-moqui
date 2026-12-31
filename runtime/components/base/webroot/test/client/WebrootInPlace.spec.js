@@ -327,8 +327,9 @@ feature("a save on a record's default tab that is answered with the record's own
 
 // with a read-only form that has no transition, a drop-down whose options depend on another field, and a container at an address of the record
 const DEPENDS = PAGE.replace("'<m-dynamic-container id=\"Panel\"", `'<m-form-link id="Info" action="/apps/Order" :fields-initial="{status:\\''+order.status+'\\',find:\\'\\'}" v-slot="f">'+line('status','Status')+line('find','Find')+'</m-form-link>'+
-            '<m-form id="Place" name="Place" action="/place" :fields-initial="{area:\\''+area+'\\',spot:\\''+spot+'\\',way:null,phone:\\''+phone+'\\'}" v-slot="f">'+line('area','Area')+
+            '<m-form id="Place" name="Place" action="/place" :fields-initial="{area:\\''+area+'\\',spot:\\''+spot+'\\',way:null,kit:'+(area==='A'?'\\'k1\\'':null)+',phone:\\''+phone+'\\'}" v-slot="f">'+line('area','Area')+
                 '<m-text-line name="phone" id="Phone" label="Phone" mask="(###) ###-####" v-model="f.fields.phone"></m-text-line>'+
+                '<m-drop-down name="kit" id="Kit" required-manual-select label="Kit" v-model="f.fields.kit" :fields="f.fields" :options="[{value:\\'k1\\',label:\\'Kit 1\\'},{value:\\'k2\\',label:\\'Kit 2\\'}]"></m-drop-down>'+
                 '<m-drop-down name="way" id="Way" label="Way" v-model="f.fields.way" :fields="f.fields" :options="[{value:\\'air\\',label:\\'By air\\'},{value:\\'sea\\',label:\\'By sea\\'}]"></m-drop-down>'+
                 '<m-drop-down name="spot" id="Spot" allow-empty label="Spot" v-model="f.fields.spot" :fields="f.fields" :options="[{value:\\''+spot+'\\',label:\\'Spot '+spot+'\\'}]" options-url="/spots" :depends-on="{area:\\'area\\'}"></m-drop-down></m-form>'+
             '<m-form id="Yard" name="Yard" action="/yard" :fields-initial="{gate:'+(gate?'\\''+gate+'\\'':null)+',dock:null}" v-slot="f">'+['gate','dock'].map((name)=>'<m-drop-down name="'+name+'" id="'+name+'" allow-empty label="'+name+'" v-model="f.fields.'+name+'" :fields="f.fields" :options="['+(gate?'{value:\\''+gate+'\\',label:\\'Gate '+gate+'\\'}':'')+']" options-url="/gates" server-search></m-drop-down>').join('')+'</m-form>'+
@@ -358,16 +359,18 @@ feature("what is stored comes to a form without a transition too, with what is t
             const place = moqui.watch.forms().find((form) => form.$attrs.id === "Place")
             return { status: document.querySelector('#Info input[name="status"]').value, find: document.querySelector('#Info input[name="find"]').value,
                 place: place.fields.area + place.fields.spot + place.fields.way, phone: [place.fields.phone, document.querySelector("#Phone").value, moqui.watch.typedNames(place).join()].join("|"), shown: document.querySelector("#Place").innerText.includes("Spot b2"),
-                options, asks: asked.filter((one) => one === "spots").length, dock: document.querySelector("#Yard").innerText.includes("Gate g2") }
+                options, asks: asked.filter((one) => one === "spots").length, wrong: [String(place.fields.kit), document.querySelectorAll("#Place .q-field--error").length].join(), dock: document.querySelector("#Yard").innerText.includes("Gate g2") }
         })
     },
-    then({ status, find, place, phone, shown, options, asks, dock }) {
+    then({ status, find, place, phone, shown, options, asks, dock, wrong }) {
         status == "Moved" && find == "what I look for"
         // the first option, which it had before too
         place == "Bb2air" && shown == true
         // a masked text is what is stored, not as it is shown
         phone == "8015551234|(801) 555-1234|"
-        options == { way: "air,sea", spot: "b2", gate: "", dock: "g2" }
+        // one that the page has emptied is not wrong before the user was in it
+        wrong == "null,0"
+        options == { kit: "k1,k2", way: "air,sea", spot: "b2", gate: "", dock: "g2" }
         asks == 0
         dock == true
     }
@@ -533,10 +536,11 @@ const COPIES = PAGE.replace("'<m-dynamic-container id=\"Panel\"", `'<m-tree-top 
             '<m-form-column-config id="Columns" action="/columns" form-location="/T#T" :columns-initial="'+JSON.stringify(columns).replace(/"/g,'&quot;')+'"></m-form-column-config>'+
             '<m-form-link id="Find" action="/apps/Order" :fields-initial="{when_period:\\'7d\\',when_from:'+(from?'\\''+from+'\\'':'null')+',when_thru:null}" v-slot="f"><m-date-period id="When" name="when" label="When" :fields="f.fields"></m-date-period></m-form-link>'+
             '<m-form-list name="Rows" rows="/rows" selection selection-field="id" skip-form><template v-slot:row="r"><div class="td row-name">{{r.fields.name}}</div></template></m-form-list>'+
-            '<m-record-card record-entity="Order" record-id="O1" card-url="/card"></m-record-card>'+'<m-dynamic-container id="Panel"`)
-    .replace("window.asked=[];", `window.asked=[];window.openAt='N2';window.from='';window.columns=[{id:'hidden',label:'Not shown',children:[{id:'b',label:'B'}]},{id:'column_1',label:'Column 1',children:[{id:'a',label:'A'}]}];
+            '<m-record-card record-entity="Order" record-id="O1" card-url="/card"></m-record-card>'+
+            '<m-form id="Add" action="/add" :fields-initial="{product:null,price:null}" v-slot="f"><m-text-line name="product" v-model="f.fields.product"></m-text-line><m-display id="Price" name="price" label="Price" label-wrapper value-url="/price" :depends-on="{product:\\'product\\'}" :fields="f.fields" v-model="f.fields.price" :display="f.fields.price_display"></m-display></m-form>'+'<m-dynamic-container id="Panel"`)
+    .replace("window.asked=[];", `window.asked=[];window.rowIds=['x','y'];window.openAt='N2';window.from='';window.columns=[{id:'hidden',label:'Not shown',children:[{id:'b',label:'B'}]},{id:'column_1',label:'Column 1',children:[{id:'a',label:'A'}]}];
     window.reads={'/nodes':()=>{const id=window.body.get('treeNodeId');window.openedAt=window.body.get('treeOpenPath');return id==='#'?[{id:'N1',text:'Top '+order.name,children:true},{id:'N2',text:'Shut',children:true}]:[{id:id+'a',text:'Under '+id+' '+order.name,children:false}];},
-        '/rows':()=>['x','y'].map((id)=>({id,name:id+' '+order.name})),'/card':()=>({title:'Card '+order.name,id:'O1'})};`)
+        '/rows':()=>rowIds.map((id)=>({id,name:id+' '+order.name})),'/card':()=>({title:'Card '+order.name,id:'O1'}),'/price':()=>{asked.push('price');return {value:'7',label:window.body.get('product')+' for '+order.name};}};`)
     .replace("window.body=init.body instanceof", "if(reads[at.pathname]){window.body=new URLSearchParams(init.body||'');return new Response(JSON.stringify(reads[at.pathname]()),{headers:{'Content-Type':'application/json'}});}window.body=init.body instanceof")
     .replace("const answers={", "const answers={'/columns':()=>{window.sentColumns=Object.fromEntries(window.body.entries());columns=sentColumns.ResetColumns?[columns[0]]:JSON.parse(sentColumns.columnsTree);return '/apps/Order?orderId=O1';},")
     .replace(/\['m-form','m-text-line'.*?\]\.forEach\(/, "Object.keys(moqui.qvt.components).forEach(")
@@ -547,32 +551,43 @@ const copies = () => {
     page.evaluate(() => { window.shownColumns = () => Array.from(document.querySelectorAll("#Columns .q-list"), (el) => Array.from(el.querySelectorAll("[data-column-field]"), (field) => field.dataset.columnField).join("")).join(); return true })
     return page
 }
-feature("what a tree of nodes, a client's list and a record's card have loaded is read again as the page is drawn in place, with the open nodes open and the ticked rows ticked; the node the user picked stays the current one until the page is opened at another", {
+feature("what a tree of nodes, a client's list, a record's card and a price for what is typed have loaded is read again as the page is drawn in place, with the open nodes open and the ticked rows ticked; the node the user picked stays the current one until the page is opened at another", {
     when() {
         const page = copies()
         page.evaluate(() => { document.querySelectorAll("#Nodes li i")[0].click(); document.querySelectorAll("[role=row] .q-checkbox")[2].click(); return true })
         page.waitFor(() => !!document.getElementById("N1a"))
+        const price = () => page.evaluate(() => document.getElementById("Price").value + "|" + asked.filter((one) => one === "price").length)
+        const prices = [price()]
+        page.evaluate(() => { type("Add", "Tea"); return true })
+        page.waitFor(() => !!document.getElementById("Price").value)
+        prices.push(price())
         page.evaluate(() => { document.getElementById("Nodes").mine = true; document.getElementById("N1a").mine = true; type("Edit", "Second"); return true })
         pressed(page, "Save", 3)
         page.waitFor(() => document.getElementById("N1a").innerText.includes("Second") && document.querySelector(".row-name").textContent.includes("Second") && document.querySelector(".m-record-card").innerText.includes("Second"))
         const current = () => page.evaluate(() => document.querySelector("#Nodes .text-success").textContent + "|" + openedAt)
         const at = [current()]
+        page.waitFor(() => document.getElementById("Price").value.includes("Second"))
+        prices.push(price())
         page.evaluate(() => { document.querySelector("#N1 > span").click(); type("Edit", "Third"); return true })
         pressed(page, "Save", 3)
         page.waitFor(() => document.getElementById("N1a").innerText.includes("Third"))
         at.push(current())
-        page.evaluate(() => { openAt = "N1a"; type("Edit", "Second"); return true })
+        // another row comes before them
+        page.evaluate(() => { document.querySelectorAll(".row-name")[1].mine = true; rowIds.unshift("w"); openAt = "N1a"; type("Edit", "Second"); return true })
         pressed(page, "Save", 3)
         page.waitFor(() => document.getElementById("N1a").innerText.includes("Second") && document.querySelector(".row-name").textContent.includes("Second") && document.querySelector(".m-record-card").innerText.includes("Second"))
         at.push(current())
-        return page.evaluate((at) => ({ at, nodes: document.getElementById("Nodes").innerText.split(/\s*\n\s*/).filter((one) => one).join(), same: !!document.getElementById("N1a").mine,
-            rows: Array.from(document.querySelectorAll(".row-name"), (el) => el.textContent + " " + el.closest("[role=row]").getAttribute("aria-selected")).join() }), at)
+        return page.evaluate(({ at, prices }) => ({ at, prices, typed: document.querySelector('#Add input[name="product"]').value, nodes: document.getElementById("Nodes").innerText.split(/\s*\n\s*/).filter((one) => one).join(), same: !!document.getElementById("N1a").mine,
+            rows: Array.from(document.querySelectorAll(".row-name"), (el) => el.textContent + " " + el.closest("[role=row]").getAttribute("aria-selected") + (el.mine ? " its own" : "")).join() }), { at, prices })
     },
-    then({ at, nodes, same, rows }) {
+    then({ at, prices, typed, nodes, same, rows }) {
+        // one with nothing to ask for asks nothing
+        prices == ["|0", "Tea for First|1", "Tea for Second|2"]
+        typed == "Tea"
         at == ["Shut|N2", "Top Third|N1", "Under N1 Second|N1a"]
         nodes == "Top Second,Under N1 Second,Shut"
         same == true
-        rows == "x Second false,y Second true"
+        rows == "w Second false,x Second false,y Second true its own"
     }
 })
 

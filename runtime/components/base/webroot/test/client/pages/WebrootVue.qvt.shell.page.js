@@ -529,7 +529,7 @@ test("the forms of the screen context: forms with their fields, lists with rows 
         form("EditEnum", "mForm", { enumId: "A", description: "One", moquiFormName: "EditEnum" }),
         form("EnumList_header", "mFormLink", { description: "", description_op: "contains", enumTypeId: "", pageIndex: "0" }),
         form("EnumList_0", "mForm", { enumId: "A", sequenceNum: "1" }),
-        form("EnumList_1", "mForm", { enumId: "B", sequenceNum: "2", moquiSessionToken: "t" }),
+        form("EnumList_1", "mForm", { enumId: "B", sequenceNum: "2", moquiSessionToken: "t", moquiPageValues: "statusId=" }),
         form("FindOrders", "mFormLink", { orderId: "", statusId: "" }),
         form("MultiList", "mForm", { enumId_0: "A", enumId_1: "B", sequenceNum_0: "1", _isMulti: "true" }),
         { $options: { name: "mFormList" }, name: "ClientList", rowList: [{ a: 1, b: 2 }, { a: 3 }], selectedRows() { return [this.rowList[1]]; } },
@@ -1163,6 +1163,13 @@ test("shell indicators: set, update, a note, remove, plain text only, and every 
     assert.deepEqual(went, ["/qapps/maps/Browse?panel=live"]);
     assert.equal(clicked, 1);
     assert.deepEqual(vm.shellIndicatorList.map((one) => one.key), ["callback", "spec"]);
+    // one of the screen's own place is a button after its path, and no chip
+    indicators.set("leave", { label: "Leave", place: "screen", action: () => { clicked++; } });
+    indicators.set("elsewhere", { label: "Elsewhere", place: "footer" });
+    assert.deepEqual(vm.screenIndicatorList.map((one) => one.key), ["leave"]);
+    assert.deepEqual(vm.shellIndicatorList.map((one) => one.key), ["callback", "elsewhere", "spec"]);
+    vm.indicatorClick({ key: "leave" });
+    assert.equal(clicked, 2);
     // a sign-out (logoutClick runs moqui.beforeLogoutHooks) clears every one, and their notes
     Array.from(moqui.beforeLogoutHooks).forEach((hook) => hook());
     assert.deepEqual(indicators.list(), []);

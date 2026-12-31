@@ -92,6 +92,7 @@ use moqui_ml_proto::types::{
 
 use moqui_core::context::ExecutionContextFactory;
 
+use super::live::{give_sound, Listed, LiveEvent, LiveNote, LiveOptions, LiveSession, LiveTraits, Pace};
 use super::models::{files_location_for, mount_point, HttpFetch, MlSettings, Sources};
 use super::remote::{Event, HelperConf, OpenBounds, RemoteEngine as Engine, RemoteSession as Session};
 use super::rows::LocalModelRow;
@@ -319,6 +320,15 @@ impl LocalEngine for Dispatch {
         Self::engine(model)?.open_transcribe(model, options, call)
     }
 
+    fn open_live(
+        &self,
+        model: &ModelConf,
+        options: &LiveOptions,
+        call: &Call<'_>,
+    ) -> Result<Box<dyn LiveSession>, LocalError> {
+        Self::engine(model)?.open_live(model, options, call)
+    }
+
     fn voices(&self, model: &ModelConf, call: &Call<'_>) -> Result<Vec<Voice>, LocalError> {
         Self::engine(model)?.voices(model, call)
     }
@@ -395,6 +405,10 @@ impl LocalEngine for Dispatch {
 
     fn resolved(&self, name: &str) -> Option<String> {
         active().ok()?.resolution(name).map(|resolved| resolved.model)
+    }
+
+    fn live(&self, model: &ModelConf) -> Option<LiveTraits> {
+        Self::engine(model).ok()?.live(model)
     }
 
     fn mode(&self, model: &ModelConf) -> Option<String> {
@@ -1099,6 +1113,24 @@ impl BuiltIn {
         }
     }
 
+    /// What a live conversation with the model `name` names has; `None` for one that holds none. One with a vision tower sees
+    /// where it is here and on.
+    pub fn live_of(&self, name: &str) -> Option<LiveTraits> {
+        match self.named(name)? {
+            Named::Catalog(entry, row) => {
+                let mut traits = entry.live()?;
+                if entry.mode == Mode::Chat {
+                    let settings =
+                        row.map_or_else(|| entry.settings.clone(), |row| merged_settings(&entry.settings, &row));
+                    let off = settings.get("vision").and_then(Json::as_bool) == Some(false);
+                    traits.sees &= !off && self.store.has_vision(entry);
+                }
+                Some(traits)
+            }
+            Named::Hand(row) => (row.mode.as_deref() == Some("live")).then(LiveTraits::default),
+        }
+    }
+
     /// What model `name` needs in memory here: a catalog model's files as they are in the store (their catalog sizes
     /// for those not fetched), a model added by hand's files, each at the dtype and on the device its row names.
     pub fn need_of(&self, name: &str) -> Option<Need> {
@@ -1254,7 +1286,7 @@ impl BuiltIn {
             Some(Named::Hand(row)) => return self.cached_hand_spec(model, &row, mode),
             Some(Named::Catalog(entry, row)) => (entry, row),
         };
-        if entry.mode != mode {
+        if !entry.takes(mode) {
             return Err(LocalError::Invalid(format!(
                 "model {} ({}) is a {} model, not {mode}",
                 model.id, entry.id, entry.mode
@@ -2159,6 +2191,39 @@ impl LocalEngine for BuiltIn {
         }
     }
 
+    fn open_live(
+        &self,
+        model: &ModelConf,
+        options: &LiveOptions,
+        call: &Call<'_>,
+    ) -> Result<Box<dyn LiveSession>, LocalError> {
+        // an older helper cannot read a message that names the mode; one not started yet says so once it is
+        let too_old = || {
+            let why = self.engine.hello().as_ref().and_then(holds_no_conversation)?;
+            Some(LocalError::NotBuiltIn(format!("model {}: {why}", model.id)))
+        };
+        if let Some(error) = too_old() {
+            return Err(error);
+        }
+        let own =
+            serde_json::json!({"instructions": options.instructions, "tools": options.tools, "silent": options.silent});
+        let session = match self.session(model, Mode::Live, Json::Null, call) {
+            Ok(session) => session,
+            Err(error) => return Err(too_old().unwrap_or(error)),
+        };
+        let request = Request::OpenStream { options: own };
+        match run(&session, &self.stopping, request, call, &mut |_| true)? {
+            Response::StreamOpened => Ok(Box::new(Conversation {
+                listed: Listed::new(session.model()),
+                session,
+                stopping: Arc::clone(&self.stopping),
+                model: model.id.clone(),
+                pace: Pace::default(),
+            })),
+            other => Err(unexpected(model, &other)),
+        }
+    }
+
     fn voices(&self, model: &ModelConf, call: &Call<'_>) -> Result<Vec<Voice>, LocalError> {
         let session = self.session(model, Mode::Tts, Json::Null, call)?;
         let voices = match run(&session, &self.stopping, Request::Voices, call, &mut |_| true)? {
@@ -2371,6 +2436,10 @@ impl LocalEngine for BuiltIn {
             })),
             Some(other) => Err(unexpected(model, &other)),
         }
+    }
+
+    fn live(&self, model: &ModelConf) -> Option<LiveTraits> {
+        self.live_of(&model.name)
     }
 
     fn mode(&self, model: &ModelConf) -> Option<String> {
@@ -2720,6 +2789,18 @@ fn makes_no_images(hello: &moqui_ml_proto::message::Hello) -> Option<String> {
     })
 }
 
+/// Why the helper that said `hello` holds no live conversation: it is of a build before that mode.
+fn holds_no_conversation(hello: &moqui_ml_proto::message::Hello) -> Option<String> {
+    (!moqui_ml_proto::message::converses(hello.protocol.1)).then(|| {
+        format!(
+            "the ML helper (version {}, revision {}) is of an older build that holds no live conversations: build it again \
+             with this server (./moq build)",
+            hello.version,
+            hello.revision.as_deref().unwrap_or("unknown")
+        )
+    })
+}
+
 /// The directories of the catalog's model scripts (which the helper may read), each once.
 fn script_roots(sources: &Sources, catalog: &Catalog) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2780,6 +2861,54 @@ impl TranscribeStream for Stream {
     }
 }
 
+/// A live conversation: its session, whose thread is its own until it ends.
+struct Conversation {
+    listed: Listed,
+    session: Session,
+    stopping: Arc<AtomicBool>,
+    model: String,
+    pace: Pace,
+}
+
+impl LiveSession for Conversation {
+    fn hear(&mut self, pcm16k: &[f32], notes: &[LiveNote], call: &Call<'_>) -> Result<Vec<LiveEvent>, LocalError> {
+        call.check()?;
+        deadline_on(&mut self.session, call);
+        let failed = |why: String| LocalError::Failed(format!("model {}'s conversation {why}", self.model));
+        let request = Request::Hear {
+            pcm: Pcm::F32(pcm16k.to_vec()),
+            notes: serde_json::to_value(notes).map_err(|error| failed(error.to_string()))?,
+        };
+        let started = Instant::now();
+        let (mut heard, pcm) = match run(&self.session, &self.stopping, request, call, &mut |_| true)? {
+            Response::Heard { said, pcm } => (said, pcm),
+            other => return Err(failed(format!("answered with {}", other.kind()))),
+        };
+        self.pace.count(pcm16k.len(), started.elapsed());
+        let count = |name: &str| heard.get(name).and_then(Json::as_f64).unwrap_or(0.0);
+        self.pace.full = count("used") / count("slots").max(1.0);
+        self.listed.update(self.pace);
+        let events = heard.get_mut("events").map(Json::take).unwrap_or_default();
+        let mut events: Vec<LiveEvent> =
+            serde_json::from_value(events).map_err(|error| failed(format!("gave events that are none: {error}")))?;
+        give_sound(&mut events, &pcm).map_err(|why| failed(format!("gave {why}")))?;
+        Ok(events)
+    }
+
+    fn see(&mut self, picture: &[u8], call: &Call<'_>) -> Result<(), LocalError> {
+        call.check()?;
+        deadline_on(&mut self.session, call);
+        let request = Request::See {
+            picture: picture.to_vec(),
+        };
+        run(&self.session, &self.stopping, request, call, &mut |_| true).map(|_| ())
+    }
+
+    fn pace(&self) -> Pace {
+        self.pace
+    }
+}
+
 /// `base` (a catalog entry's settings) with a row's over it: its `settingsJson`, `contextLength` as `max_tokens` and
 /// `dtype` ([`ml::OwnSettings::merged`]).
 fn merged_settings(base: &Json, row: &LocalModelRow) -> Json {
@@ -2799,11 +2928,13 @@ pub fn need_for(
 ) -> Option<Need> {
     let held_on_row = |row: &LocalModelRow| held_on(device_of(row).unwrap_or_default());
     if let Some(entry) = catalog.get(name) {
-        let mut need = store.need(entry, held_on(None));
+        // one that computes on the CPU alone is held there, whatever its row says
+        let on_cpu = entry.cpu_only().then_some(DeviceKind::Cpu);
+        let mut need = store.need(entry, held_on(on_cpu));
         if let Some(row) = row.filter(|row| !row.is_hand() && (row.dtype.is_some() || row.device.is_some())) {
             let present = weight_files(store, entry, true);
             let dtype = row.dtype.as_deref().or(entry.dtype.as_deref());
-            let on = held_on_row(row);
+            let on = on_cpu.map_or_else(|| held_on_row(row), |cpu| held_on(Some(cpu)));
             let quantize = quantizes(&merged_settings(&entry.settings, row));
             if need.exact && !present.is_empty() {
                 if let Ok(measured) = need_of_files_with(&present, dtype, on, quantize, need.working_bytes) {
@@ -3314,3 +3445,7 @@ mod real_chat;
 #[cfg(test)]
 #[path = "real_gateway_tests.rs"]
 mod real_gateway;
+
+#[cfg(test)]
+#[path = "real_live_tests.rs"]
+mod real_live;

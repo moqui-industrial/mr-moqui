@@ -56,6 +56,8 @@ pub struct ContextStack {
     include_context: bool,
     /// The frames that hold a request's own values ([`Self::push_request`]), the last pushed last.
     requests: Vec<Frame>,
+    /// The frames that hold a row ([`Self::push_row`], true) or a form's record ([`Self::push_record`]), the last pushed last.
+    rows: Vec<(Frame, bool)>,
 }
 
 impl ContextStack {
@@ -71,6 +73,7 @@ impl ContextStack {
             saved: Vec::new(),
             include_context,
             requests: Vec::new(),
+            rows: Vec::new(),
         }
     }
 
@@ -134,6 +137,55 @@ impl ContextStack {
             .collect()
     }
 
+    /// Push `map` as a row's: a list's row, an entry of an iteration. What it and the frames above it hold is the row's and
+    /// not the page's around it ([`Self::from_row`]).
+    pub fn push_row(&mut self, map: crate::object::ValueMap) -> Result<(), Error> {
+        self.push_row_frame(map, true)
+    }
+
+    /// Push `map` as the record of a form, in a row or not: what it holds is not the page's either, but the form is in no row
+    /// for it ([`Self::in_row`]).
+    pub fn push_record(&mut self, map: crate::object::ValueMap) -> Result<(), Error> {
+        self.push_row_frame(map, false)
+    }
+
+    fn push_row_frame(&mut self, map: crate::object::ValueMap, row: bool) -> Result<(), Error> {
+        let frame = Rc::new(RefCell::new(map));
+        self.push_map(Rc::clone(&frame))?;
+        self.rows.push((frame, row));
+        Ok(())
+    }
+
+    /// Whether the current context has a frame of [`Self::push_row`].
+    pub fn in_row(&self) -> bool {
+        self.rows.iter().any(|(_, row)| *row)
+            && self
+                .top_down()
+                .any(|frame| self.rows.iter().any(|(row, is_row)| *is_row && Rc::ptr_eq(row, frame)))
+    }
+
+    /// Whether the current context has a frame of [`Self::push_row`] or of [`Self::push_record`].
+    pub fn in_record(&self) -> bool {
+        !self.rows.is_empty() && self.top_down().any(|frame| self.is_row(frame))
+    }
+
+    /// Whether `key` is a row's or a form's record's: the nearest frame that holds it is one of [`Self::push_row`] or
+    /// [`Self::push_record`], or above one.
+    pub fn from_row(&self, key: &str) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let mut frames = self.top_down();
+        frames
+            .by_ref()
+            .find(|frame| frame.borrow().contains_key(key))
+            .is_some_and(|frame| self.is_row(frame) || frames.any(|below| self.is_row(below)))
+    }
+
+    fn is_row(&self, frame: &Frame) -> bool {
+        self.rows.iter().any(|(row, _)| Rc::ptr_eq(row, frame))
+    }
+
     fn is_request(&self, frame: &Frame) -> bool {
         self.requests.iter().any(|request| Rc::ptr_eq(request, frame))
     }
@@ -147,6 +199,11 @@ impl ContextStack {
         if let (Some(frame), Some(request)) = (&popped, self.requests.last()) {
             if Rc::ptr_eq(frame, request) {
                 self.requests.pop();
+            }
+        }
+        if let (Some(frame), Some((row, _))) = (&popped, self.rows.last()) {
+            if Rc::ptr_eq(frame, row) {
+                self.rows.pop();
             }
         }
         Ok(popped)
@@ -370,6 +427,7 @@ impl ContextStack {
             saved: self.saved.clone(),
             include_context: self.include_context,
             requests: self.requests.clone(),
+            rows: self.rows.clone(),
         }
     }
 
@@ -457,6 +515,47 @@ mod tests {
         stack.pop().unwrap();
         assert_eq!(stack.get("orderId"), Lookup::Missing);
         assert!(!stack.from_request("orderId"));
+    }
+
+    #[test]
+    fn a_name_is_the_rows_when_the_row_or_a_frame_above_it_holds_it() {
+        let mut row = IndexMap::default();
+        row.insert("statusId".to_string(), Value::string("Open"));
+        let mut stack = ContextStack::new();
+        stack.put("statusId", Value::string("Closed")).unwrap();
+        stack.put("text", Value::string("a")).unwrap();
+        assert!(!stack.in_row() && !stack.from_row("statusId"));
+        stack.push_row(row).unwrap();
+        assert!(stack.in_row() && stack.from_row("statusId"));
+        assert!(!stack.from_row("text") && !stack.from_row("missing"));
+        // a frame in the row: what it sets is the row's too
+        stack.push();
+        stack.put("text", Value::string("b")).unwrap();
+        assert!(stack.from_row("statusId") && stack.from_row("text"));
+        // a context of its own is in no row
+        stack.push_context();
+        assert!(!stack.in_row() && !stack.from_row("statusId"));
+        stack.pop_context().unwrap();
+        stack.pop().unwrap();
+        assert!(!stack.from_row("text"));
+        stack.pop().unwrap();
+        assert!(!stack.in_row() && !stack.from_row("statusId"));
+    }
+
+    #[test]
+    fn a_forms_record_is_not_the_pages_and_no_row() {
+        let record = || IndexMap::from_iter([("statusId".to_string(), Value::string("Open"))]);
+        let mut stack = ContextStack::new();
+        stack.push_record(record()).unwrap();
+        assert!(!stack.in_row() && stack.in_record() && stack.from_row("statusId"));
+        // a list in the form, and a form in its row
+        stack.push_row(IndexMap::default()).unwrap();
+        stack.push_record(record()).unwrap();
+        assert!(stack.in_row() && stack.from_row("statusId"));
+        stack.pop().unwrap();
+        assert!(stack.in_row());
+        stack.pop().unwrap();
+        assert!(!stack.in_row());
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub use moqui_ml_meta::catalog::{CatalogEntry, FileLoad, Mode};
 pub use moqui_ml_meta::device::DeviceKind;
 pub use moqui_ml_meta::hardware::Memory;
 use moqui_ml_meta::store::checked::CheckedFile;
-use moqui_ml_meta::store::need::need_of_files_with;
+use moqui_ml_meta::store::need::{need_of_files_with, Quantized};
 pub use moqui_ml_meta::store::need::{HeldOn, Need};
 use moqui_ml_meta::store::{Store, StoreError};
 
@@ -93,6 +93,17 @@ pub enum Request {
     Push {
         #[serde(skip)]
         pcm: Pcm,
+    },
+    /// From [`crate::LIVE`] on: more of what a live conversation hears, and what happened since.
+    Hear {
+        #[serde(skip)]
+        pcm: Pcm,
+        notes: Value,
+    },
+    /// From [`crate::LIVE`] on: what a live conversation sees from now on, a picture's file (the payload).
+    See {
+        #[serde(skip)]
+        picture: Vec<u8>,
     },
     Finish,
     Voices,
@@ -179,6 +190,13 @@ pub enum Response {
     Transcript(Transcript),
     StreamOpened,
     Speech(Vec<SpeechEvent>),
+    /// From [`crate::LIVE`] on: a live conversation's events, as its script gives them, and what it said itself, 24 kHz
+    /// speech (the payload).
+    Heard {
+        said: Value,
+        #[serde(skip)]
+        pcm: Vec<f32>,
+    },
     Voices(Vec<Value>),
     Spoken {
         frames: usize,
@@ -218,6 +236,7 @@ impl Response {
             Response::Transcript(_) => "a transcript",
             Response::StreamOpened => "a stream",
             Response::Speech(_) => "speech events",
+            Response::Heard { .. } => "what it heard",
             Response::Voices(_) => "voices",
             Response::Spoken { .. } => "speech",
             Response::Info(_) => "its info",
@@ -512,6 +531,9 @@ impl ModelSpec {
         // its vision tower with them where it was downloaded too
         let vision = entry.vision.iter().filter(|_| store.has_vision(entry));
         let files: Vec<_> = entry.files.iter().chain(vision).collect();
+        // one that computes on the CPU alone is placed and counted there, whatever the engine's device
+        let device = entry.cpu_only().then_some(DeviceKind::Cpu);
+        let on = if device.is_some() { HeldOn::Cpu } else { on };
         Ok(ModelSpec {
             id: entry.id.clone(),
             mode: entry.mode,
@@ -528,7 +550,7 @@ impl ModelSpec {
                 .collect(),
             need: store.need(entry, on),
             dtype: entry.dtype.clone(),
-            device: None,
+            device,
             lib_roots: Vec::new(),
         })
     }
@@ -557,7 +579,10 @@ impl ModelSpec {
             return Ok(spec);
         };
         spec.settings = own.merged(&spec.settings);
-        spec.device = own.device()?;
+        let device = own.device()?;
+        if !entry.cpu_only() {
+            spec.device = device;
+        }
         if own.dtype.is_some() {
             spec.dtype.clone_from(&own.dtype);
         }
@@ -625,9 +650,9 @@ impl OwnSettings {
     }
 }
 
-/// Whether a model's settings ask its script to quantize (`quantize: "q8_0"`), as the store's need reads them.
-pub fn quantizes(settings: &Value) -> bool {
-    settings.get("quantize").is_some_and(Value::is_string)
+/// How a model's settings ask its script to quantize (`quantize`, `quantize_gpu`), as the store's need reads them.
+pub fn quantizes(settings: &Value) -> Quantized {
+    Quantized::of(settings)
 }
 
 /// A catalog model's weight files in `store` (only those there when `present`), each with how its script loads it.
@@ -932,3 +957,7 @@ impl Transcript {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "types_tests.rs"]
+mod tests;

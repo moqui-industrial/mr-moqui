@@ -43,6 +43,7 @@ pub mod info;
 pub(crate) mod list_rows;
 pub(crate) mod menu;
 pub mod overlay;
+pub(crate) mod page_values;
 pub(crate) mod pdf;
 mod public_site;
 mod qvue_bundle;
@@ -298,6 +299,7 @@ pub fn serve_at_to(
     let mut parameters = parsed.parameters;
     // Files fill names the query and the form body left empty. `multiPartParameters` stays the file map.
     web::overlay_multipart(&mut parameters, &parsed.multipart);
+    let page_values = page_values::take(&mut parameters, &request.query);
     // The raw body, for a web script's request (a proxy sends it on), without a copy.
     let body = bytes::Bytes::from(std::mem::take(&mut request.body));
     let request = Arc::new(request);
@@ -309,6 +311,7 @@ pub fn serve_at_to(
         &parameters,
         &parsed.multipart,
         parsed.json_list.as_deref(),
+        page_values,
         sink,
     ) {
         Ok(response) => response,
@@ -349,6 +352,7 @@ fn handle(
     parameters: &BTreeMap<String, Value>,
     multipart: &BTreeMap<String, Value>,
     json_list: Option<&[Value]>,
+    page_values: Vec<(String, String)>,
     sink: Option<Box<dyn web::stream::OutputSink>>,
 ) -> Result<WebResponse, Error> {
     // a page looking for changes leaves nothing behind (watch/check.rs), in its session either
@@ -378,6 +382,7 @@ fn handle(
     let just_content =
         ScreenUrlInfo::parse(factory, root, &request.path, 0).is_ok_and(|info| info.file_resource.is_some());
     let _no_visit = user::session::NoVisitGuard::set(just_content);
+    let _watched = crate::watch::begin_request(request, factory.entity().as_ref());
     // what the request decides about its session (a screen may decline one), from before the bind
     let _request_session = user::session::RequestSessionScope::begin();
     let Some(guard) = user::session::bind_request(
@@ -444,9 +449,17 @@ fn handle(
         }
     };
     // What the last response saved for this request sits under the request's own parameters.
-    let saved = user::session::take_saved_parameters();
-    let error_parameters = user::session::take_error_parameters();
-    let once = !saved.is_empty() || !error_parameters.is_empty();
+    // A look of a page is not the request they are for: it is to answer what the page was answered.
+    let (saved, error_parameters) = if crate::watch::check::checking() {
+        Default::default()
+    } else {
+        (
+            user::session::take_saved_parameters(),
+            user::session::take_error_parameters(),
+        )
+    };
+    // the inputs of a refused form make an answer another one only where it asks for them (`web::saved_for_page`)
+    let once = !saved.is_empty();
     let own = parameters;
     let mut saved_names: std::collections::BTreeSet<String> =
         saved.keys().filter(|name| !own.contains_key(*name)).cloned().collect();
@@ -473,6 +486,7 @@ fn handle(
         web::stream::offer(sink);
     }
     web::set_multipart(multipart.clone());
+    web::set_page_values(page_values);
     web::set_once(once);
     web::set_saved_names(saved_names);
     web::set_error_parameters(error_parameters);

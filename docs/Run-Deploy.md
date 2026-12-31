@@ -899,6 +899,7 @@ The settings most deployments set or should know. Their defaults are in `MoquiDe
 | `calls/recording@retention-days` | `90` | Recordings are deleted this long after they start; `0` keeps them |
 | `calls/transcript@ack-required`, `calls/transcript@prompt-audio`, `calls/transcript@prompt-text` | `false`, empty, empty | A transcript the hosts keep of a call ([Call recording, Transcripts](interfaces/Call-Recording.md#transcripts)): whether each leg must acknowledge its notice (nothing is kept until every current leg has; a phone presses 1), and what a phone hears after the transcript tone |
 | `calls/assist@prompt-audio`, `calls/assist@prompt-text` | empty, "Assist is listening: the hosts, and the members they choose, can ask it by name" | What a phone leg hears after the Assist tones when Assist starts listening in its call, or when it joins while Assist listens ([Call recording, The notice and consent](interfaces/Call-Recording.md#the-notice-and-consent)); empty both: the tones alone |
+| `calls/assist@follow-seconds` | 20 | Where a host lets Assist talk in a call: how long after the last word it goes on listening to who called it by name ([Assist](ai/Assist.md#talking-in-a-call)) |
 | `calls/transcript@max-file-mb`, `calls/transcript@workers`, `calls/transcript@file-job-days` | `256`, `1`, `7` | The most of a file or recording segment speech to text reads into memory at once (a larger WAV or Ogg Opus goes through the media helper, cut to fit, else is refused); the recordings transcribed at once, and as many files; and how long a file's transcript, made and not saved, is kept for its requester |
 | `llm-facade/constitution@compact-below-tokens` | `49152` | A model whose context window is under this gets the Constitution's rule titles in its prompt and reads a rule with the `rule` tool ([Constitution](ai/Constitution.md#agent-runs)); `0` always writes the whole text |
 | `llm-facade/limits@max-steps`, `llm-facade/limits@user-max-steps`, `llm-facade/limits@max-run-seconds`, `llm-facade/limits@user-daily-tokens`, `llm-facade/limits@user-daily-cost` | `100`, `400`, `1800`, `10000000`, `20` | An agent run's turns (its steps, and a standard model's tool calls) when its agent sets none; the most a user's Turns allowed may give their drawer and terminal runs (0 none); a run's working seconds; a user's tokens a day and their calls' cost a day at the models' prices, when no `LlmQuota` row applies (0 none). A drawer or terminal run at a limit asks whether to go on ([Assist, Turns and the window](ai/Assist.md#turns-and-the-window)) |
@@ -3695,7 +3696,8 @@ cluster certificate), Postgres `LISTEN`/`NOTIFY` (`notify`, for members that can
 server (`ssh`). On the cluster port `cluster-member@protocol` picks gRPC on HTTP/2 (the default) or HTTP/1.1 only (`rest`).
 Members on different settings, or of different builds, still reach each other: the HTTP/1.1 POST is always there. The
 values are in the conf's comments. With `notify` a form is filled in together only by users on one member, as what they type
-is not sent through the database ([Entity-Watch](logic/Entity-Watch.md#in-a-cluster)).
+is not sent through the database, and an open page is not told of a new row on another member where only the database can say whether its user may see it
+([Entity-Watch](logic/Entity-Watch.md#in-a-cluster)).
 
 ### What is shared and what is not
 
@@ -4564,7 +4566,7 @@ with no names) and `default-repository` on its root.
 |---|---|
 | `./moq component-get <name...>` | Get components and the components they depend on (`depends-on` in `component.xml`); a `component-set` name gets the components of the set (`apps`: mr-marble, mr-boss, mr-pass, mr-home and mr-three) |
 | `./moq component-depends` | Get missing dependencies of what is in `runtime/components/addon` |
-| `./moq component-create <name>` | Make a component from the component template, `runtime/components/dev/template`: an entity, services, a REST API, screens, data and specs; `--rest` or `--screens` for one part |
+| `./moq component-create <name>` | Make a component from the component template, `runtime/components/dev/template`: an entity, services, a REST API, screens, data and specs; `--rest` or `--screens` for one part, `--kind` for another kind, `--depends` for what it uses |
 | `./moq component-zip [name...]` | Zip components |
 | `./moq git <args>`, `git-status`, `git-pull` | Run git in the root repository and every component repository |
 
@@ -4580,8 +4582,8 @@ served file's repository of the same name; one with a `git` location of its own 
 
 The get tasks take `-t git|current|release|binary` and `-r <repository>`. `--dev` puts the named components in
 `runtime/components/dev`. A component with a `Cargo.toml` is linked into the binary on the next build
-([Native-Components](dev/Native-Components.md)). A new component loads at the next start. System › Components can also
-load it on a running server, with its data, when it has no Rust code
+([Native-Components](dev/Native-Components.md)). A new component loads at the next start, or on a running server with
+Load on System › Components or Dev AIDE › Repositories, with its data and what it depends on, when it has no Rust code
 ([Component-Deploy](tools/Component-Deploy.md#loading-a-component)). A component or a git mirror that a production server
 fetches over ssh needs a host that the server itself can look up: not an alias of `~/.ssh/config`, nor a name that only a
 jump host knows ([Component-Deploy](tools/Component-Deploy.md#deploying-from-git)). A component deployed that way is updated, moved aside and removed

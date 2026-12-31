@@ -148,7 +148,7 @@ pub fn seed_status_flows(facade: &EntityFacade) {
 
 thread_local! {
     static CHECKED_DEFERRED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static FAILING_TABLES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FAILING_TABLES: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// While it lives, every statement this thread sends to an in-memory database that names the table fails, as a
@@ -158,8 +158,13 @@ pub struct FailTable(String);
 impl FailTable {
     /// `table` is the table's name as the SQL writes it (`agent_tool_policy`), matched without regard to case.
     pub fn new(table: &str) -> Self {
+        Self::after(0, table)
+    }
+
+    /// The first `statements` that name the table go through.
+    pub fn after(statements: usize, table: &str) -> Self {
         let table = table.to_ascii_lowercase();
-        FAILING_TABLES.with(|tables| tables.borrow_mut().push(table.clone()));
+        FAILING_TABLES.with(|tables| tables.borrow_mut().push((table.clone(), statements)));
         FailTable(table)
     }
 }
@@ -168,7 +173,7 @@ impl Drop for FailTable {
     fn drop(&mut self) {
         FAILING_TABLES.with(|tables| {
             let mut tables = tables.borrow_mut();
-            if let Some(at) = tables.iter().position(|table| *table == self.0) {
+            if let Some(at) = tables.iter().position(|(table, _)| *table == self.0) {
                 tables.remove(at);
             }
         });
@@ -177,12 +182,17 @@ impl Drop for FailTable {
 
 fn failing_table(sql: &str) -> Option<String> {
     FAILING_TABLES.with(|tables| {
-        let tables = tables.borrow();
+        let mut tables = tables.borrow_mut();
         if tables.is_empty() {
             return None;
         }
         let sql = sql.to_ascii_lowercase();
-        tables.iter().find(|table| sql.contains(table.as_str())).cloned()
+        let (table, before) = tables.iter_mut().find(|(table, _)| sql.contains(table.as_str()))?;
+        if *before > 0 {
+            *before -= 1;
+            return None;
+        }
+        Some(table.clone())
     })
 }
 
@@ -328,10 +338,24 @@ pub fn open_groups(second: &str) -> EntityFacade {
 
 /// [`open_groups`] with the entities of the component `entity` directories `dirs` after the framework's.
 pub fn open_groups_with_components(second: &str, dirs: &[PathBuf]) -> EntityFacade {
-    let manager = || {
+    let [facade] = open_members(second, dirs);
+    facade
+}
+
+/// The tables of one database in memory, and the lock of its whole.
+type Database = (Arc<Mutex<Tables>>, Arc<Mutex<()>>);
+
+/// So the facades of several members of a cluster, all on the same databases.
+pub fn open_members<const COUNT: usize>(second: &str, dirs: &[PathBuf]) -> [EntityFacade; COUNT] {
+    let databases: [Database; 2] = std::array::from_fn(|_| (Arc::new(Mutex::new(BTreeMap::new())), Arc::default()));
+    std::array::from_fn(|_| open_member(second, dirs, &databases))
+}
+
+fn open_member(second: &str, dirs: &[PathBuf], databases: &[Database; 2]) -> EntityFacade {
+    let manager = |(store, whole): &Database| {
         let driver: Arc<dyn DbDriver> = Arc::new(MemDriver {
-            store: Arc::new(Mutex::new(BTreeMap::new())),
-            whole: Arc::default(),
+            store: Arc::clone(store),
+            whole: Arc::clone(whole),
             tape: None,
             locks: None,
         });
@@ -352,8 +376,8 @@ pub fn open_groups_with_components(second: &str, dirs: &[PathBuf]) -> EntityFaca
         dirs,
         "transactional",
         vec![
-            EntityGroup::new("transactional", "postgres", manager()),
-            EntityGroup::new(second, "postgres", manager()),
+            EntityGroup::new("transactional", "postgres", manager(&databases[0])),
+            EntityGroup::new(second, "postgres", manager(&databases[1])),
         ],
     )
     .expect("entity facade");
@@ -466,6 +490,11 @@ impl DbDriver for MemDriver {
 }
 
 impl DbConnection for MemConn {
+    /// Nothing to set: it is not held to it.
+    fn set_transaction_read_only(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
         self.wait()?;
         Ok(self.apply(sql, params)?.0)
@@ -1389,7 +1418,10 @@ fn told(pred: &Pred, row: &Row, params: &[Value], idx: &mut usize) -> Result<Opt
             });
             let mut both: Row = named.collect();
             let mut any = false;
+            let own = format!("{}.", related.alias);
             for candidate in &related.rows {
+                // a row has no name of a column it has no value of: that of the one before is not its
+                both.retain(|name, _| !name.starts_with(&own));
                 for (column, value) in candidate {
                     both.insert(format!("{}.{column}", related.alias), value.clone());
                 }

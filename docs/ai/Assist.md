@@ -560,6 +560,69 @@ hyphens, the variants of Japanese names, a byte order mark. One at the very begi
 edit of that file. Auto-approve never approves such a write by itself, and its classifier
 reads the same marks where the facts or an earlier call have some.
 
+## Talking
+
+With a model bound to the feature `live`, and one to `speak` where it has no voice of its own, the composer has a button to talk
+(`webroot/js/WebrootAssistLive.js`, `crates/moqui-llm/src/assist/live.rs`). The microphone goes to the server all the time. A
+[live model](Built-In-Models.md#live-conversation) there hears it, also while it speaks, and is the assistant's voice: it
+answers small talk itself and hands everything else to the agent. Talk over it and it stops.
+
+- **A request** is what the voice understood you to ask. The page sends it as a turn of the conversation in the drawer, so the
+  agent, its mode, its approvals and what it may see are those of a typed message. It is marked `heard`: Auto-approve does not
+  take it for words you wrote. A voice cannot approve anything; the card waits on the screen, and the voice says so.
+- **To correct or stop**, say so: a correction stops the run and sends the new request, and "stop" stops it (with a question
+  after it, that is asked). Anything else asked while it works is queued, as a typed message is.
+- **The answer** is on the screen whole. The voice is told its first 1,200 characters or so as plain text, and tells it shortly.
+- **Showing it something.** With a model that sees ([MiniCPM-o 5.5](Built-In-Models.md#live-conversation)) the line over the
+  composer has two more buttons, for your camera and for your screen, one at a time. While one is on, the page sends a picture
+  about each second, at most 672 pixels on its longer side. The model sees the newest until you turn it off. The pictures go to
+  no other model and are kept nowhere, so the agent does not see them: ask the voice about them. What stands in a picture is
+  no request: a call with no voice since the last one is refused, as below.
+- **What is kept.** Requests are messages. What else was said, by you and by the voice, stands between them in small text
+  (`AgentSpokenLine`), goes to the agent with your next message, is in the exported conversation, and is deleted with it. The
+  sound is not kept. Your own words besides the requests are there only with a local model bound to `transcribe-live` or
+  `transcribe`.
+- **A [private conversation](#private-conversations)** can be talked in when the model that speaks is on this server (one with its
+  own voice is), or at the
+  endpoint you were told of; made private while you talk, it ends otherwise. The live model is always on this server.
+- **On a screen [opted out of AI](#ai-opt-out)** the microphone's sound is not sent, and no pictures.
+- **It ends** when you stop it, open another conversation or talk in another window (one a person), after
+  `llm-facade/assist@live-quiet-minutes` (5) with nobody speaking, when the model's own length is reached (about 20 minutes
+  for the 4B) or when the server cannot keep up. `assist@live-limit` (2) people may talk at once on a node; 0 turns it off.
+  Each conversation holds a session of the built-in engine (`ml@max-concurrent`) and some GB of a GPU.
+- **Its use** is on record as calls of the client `assist:live`, and counts against the user's quota.
+
+The voice's instructions are `framework/prompt/live-voice.md`, with `live-sees.md` for a model that sees. Its one tool has the
+name and the kinds the AmphionLive models were trained with. A small model now and then asks for something nobody said, so a
+call with no voice since the last one is refused.
+
+### `GET /assist/live`
+
+The socket of a conversation (`crates/moqui-host/src/llm/live.rs`), checked as [the event stream](#the-event-stream) is. JSON
+in text frames, sound in binary ones.
+
+| From the page | |
+|---|---|
+| `{type: "start", conversationId}` | first; for a conversation to come, `private` and `privateTold` as [`POST turn`](#post-turn) has them |
+| binary | the microphone: 16 kHz mono, 16-bit little-endian, all the time (silence while muted), no faster than time passes |
+| `{type: "picture"}` | the next binary frame is a picture's file (JPEG, PNG, GIF or WebP, up to 512 KiB): what the user shows from now on. Past 90 a minute they are left out |
+| `{type: "unseen"}` | the user shows nothing any more |
+| `{type: "heard", reply}` | the reply was played to its end |
+| `{type: "asked", call, runId}` | the request was sent as this run, whose answer the voice is told when it is the user's |
+| `{type: "done", call, text}`, `{type: "refused", call, text}` | the request was done by the page (a stop), or could not be sent |
+
+| To the page | |
+|---|---|
+| `loading`, `ready` | the model loads; sound is heard from now |
+| `{type: "reply", reply}`, `{type: "text", reply, delta}`, `{type: "written", reply}` | a reply begins, its words, its last word |
+| binary | the reply's number (u32, little-endian), then its speech: 24 kHz mono, 16-bit |
+| `{type: "spoken", reply}` | all of its speech was sent |
+| `{type: "stop", reply}` | the user talks over it: play no more of it |
+| `{type: "ask", call, kind, text, with}` | a request: `task`, `interrupt` or `cancel`; `with` is the reply that answered to it already |
+| `{type: "said", text}` | the user's words besides requests |
+| `{type: "mute", text}` | the voice could not be made; its words still come |
+| `{type: "end", reason, text}` | last, with why |
+
 ## Private conversations
 
 An administrator can have a model review the system from its conversations ([Self audit](Self-Audit.md)); a private one is never read by it.
@@ -931,7 +994,19 @@ The agent can discover three read tools through `describe_tools` and invoke them
 
 Use `nextCursor` as `cursor` with the other arguments unchanged. Read the warnings before drawing conclusions.
 A partial search cannot establish that an item is absent. Read tools never start transcription. For a recording
-without text, use the existing Transcribe action first. See [the service reference](../dev/JS-Framework-Services.md#documentservices)
+without text, use the existing Transcribe action first.
+
+A video in Files is read as pictures of it, each with its time, and what is said in it: from the user's own
+transcript, from a subtitle file of its name beside it, or from its text subtitles. A first read takes 8 pictures over
+the whole film, and the agent looks closer at a part with `{"timeMs":[60000,90000]}` and `limit` (at most 16). They
+count as pictures of the conversation, so a model that sees none reads only the words, and with an outside model they
+leave the server. The composer says so before a video is sent, with how many. A video of HOME's Media comes the same
+way, by **Ask Assist** on its page, from a library of the user's own or of their household, and never through a share.
+**Write down what is said**, on the same page, makes the transcript for one that has no subtitles. In both places Assist
+reads a transcript as long as its job is kept: until the user saves or discards it, or
+`calls/transcript@file-job-days` have passed.
+
+See [the service reference](../dev/JS-Framework-Services.md#documentservices)
 for selectors, formats and limits. A saved workbook and a live sheet preview can differ. Identify which provided a price.
 
 In the conversation, open the document or a location on its tool step to check the evidence. These controls
@@ -1040,7 +1115,7 @@ What the drawer needs before anything else.
   "defaultAgentId": "assist",
   "tiers": ["fast", "balanced", "thorough"],
   "features": {"enabled": true, "screenFollow": true, "preview": true, "canvas": true, "canvasExternal": false,
-               "attachments": true, "transcribe": false, "browserDictation": false, "speak": false, "textActions": true,
+               "attachments": true, "transcribe": false, "browserDictation": false, "speak": false, "live": false, "textActions": true,
                "saveSkill": true, "memory": true, "admin": true, "audit": false},
   "limits": {"maxMessageChars": 64000, "maxForms": 20, "maxFormValues": 100, "maxValueChars": 4000,
              "approvalTtlMinutes": 30, "planTtlMinutes": 240, "maxSteps": 100, "maxRunSeconds": 1800, "maxAttachmentBytes": 10485760,
@@ -1064,8 +1139,10 @@ What the drawer needs before anything else.
   preference `ASSIST_CANVAS_EXTERNAL` (a Vue SFC canvas may open other sites and show their images). The `name` of
   `assist` is the user's own name for it when they have one ([The assistant's name](#the-assistants-name)). `modes`
   are those the user may choose ([Modes](#modes)), in the order a key goes through them; empty is Manual only.
-  `sees` says whether the agent's model is sent images, and `seesByTier` the same for each tier the user may pick. `judge` and
-  `judgeByTier`, for an agent with the mode `auto`, are who judges there ([Auto-approve](#auto-approve)), else null and empty.
+  `sees` says whether the agent's model is sent images, and `seesByTier` the same for each tier the user may pick;
+  `outside` and `outsideByTier` say whether that model is outside this server, for what the composer says of a video.
+  `judge` and `judgeByTier`, for an agent with the mode `auto`, are who judges there ([Auto-approve](#auto-approve)),
+  else null and empty.
   `private` is what a [private conversation](#private-conversations) with it would be: `{days, goesTo}`.
 - `features.screenFollow` is false on a server without the screen sessions (no follow events will come);
   `features.preview` says whether approvals can be previewed (the sim overlay); `admin` and `audit` are the user's
@@ -1077,6 +1154,7 @@ What the drawer needs before anything else.
   (`llm-facade assist browser-dictation="true"`: it sends the audio to the browser's vendor, so it is off by default);
   `speak` when a model is bound to the `speak` feature (an answer's Read aloud posts `speak`, where the page has no
   speech of its own: the desktop shell's model or gateway);
+  `live` when the user can [talk](#talking) with the voice, and `liveSees` when they can show it their camera or screen;
   `languages` (`[{code, name}]`, the languages a Translate may target, the user's first);
   `textActions` when a model can take the `text-action` feature (its binding, else the fast tier); `saveSkill` is the
   user's `AgentSkillAuthor`. The attachment, audio and text action limits are the conf's `assist` element.
@@ -1857,8 +1935,9 @@ An agent that works with others on one document, or follows a record, need not r
   of a record watched by itself the names of its fields. Never a value or the text, which it reads with its other tools. The note
   is untrusted content (`<untrusted from="watch">`), as headings and names are written by others.
 - **What it may watch**:
-  - **A record on a screen**: `path`, or `path` with `entity` and `id`. The screen is rendered as the user, so its authorization, its
-    organization and its filters decide what is there. The one record is to be one the screen is about or names by its id: one it only
+  - **A screen, or a record on it**: `path`, or `path` with `entity` and `id`. The screen is rendered as the user, so its authorization, its
+    organization and its filters decide what is there. It is told of the records that the screen reads and of rows that come into its lists or
+    leave them, as a [tab is](../logic/Entity-Watch.md#lists). The one record is to be one the screen is about or names by its id: one it only
     reads is answered as one that is not there. A change is told only when what the screen shows is another, and with no field names.
   - **A record by itself**: `entity` with `id`, for a user with the permission `AgentWatchAll` (administrators have it), who may so
     watch all data. Not the entities that the generic data tools keep back; a field that is encrypted, `ai-opt-out` or named as a secret is
@@ -1883,7 +1962,8 @@ An agent that works with others on one document, or follows a record, need not r
 - **In a chat room** what a run writes after it waited is posted only when nobody from outside the organization has joined meanwhile.
 - **Settings**: `llm-facade/agent-watch` ([Run-Deploy](../Run-Deploy.md)). A watch is a row of `moqui.agent.AgentWatch`, which has the ids of who made a change and
   hashes of what the target was, and no text of it. Every server holds them all, and finds what no server told of by comparing the
-  hashes every five minutes. Another server learns of a new watch within half a minute, so what is changed there in the first
+  hashes every five minutes; of a screen that is not told, as it is another by the time alone too. A list that others write all the time is looked at
+  after three and then twelve times the quiet seconds, once a minute at least, for as long as the screen shows nothing new. Another server learns of a new watch within half a minute, so what is changed there in the first
   moments may be told up to two minutes late. A server holds the 20,000 oldest in force: past that the newest are told of nothing, and the log
   says so.
 - **An agent of another program** (Claude Code, Codex) watches over MCP or with `moqui watch`: [MCP, Watching for changes](MCP.md#watching-for-changes).
@@ -1969,7 +2049,7 @@ title: List
   the large parts are cut evenly, what is in the window first, each with how to read the rest. Of a list of more than 300
   the first 150 and those in the window are looked at and the others counted. What follows is still read. A page of over
   20,000 elements says where the reading stopped.
-- **A ref** stays with its element while that is in the page. When the page draws it again the old ref answers `gone`.
+- **A ref** stays with its element while that is in the page. When the page draws it again the old ref answers `gone`, also when a page drawn in place keeps the element.
   Numbers go on after a reload, so an old ref never names another element.
 
 **Never read**, and only named as left out: Assist itself and terminals (`data-assist-self`), what is
@@ -2127,9 +2207,18 @@ There are no key acts, no double click and no drag. A `.qvue` screen says of a c
 `data-ai-act="view"` on the element around it. That is taken when the screen's template has only known parts; `data-ai-act="view
 opens"` says the same of all that the control may open. Put either only where it is so.
 
+**A page drawn in place** ([Qvt-Client](../ui/Qvt-Client.md), Pages updated in place) is judged as the same page made anew, and what
+is refused there is refused here. The shell says which component it made for such a page (`moqui.inPlace.templateOf`, by the object: a name or
+a key that a screen's own script gives a component says nothing), from which template it is drawn now, and which slot of the template is
+inside the one it draws (`slotOf`). From an answer on until it is drawn nothing is told by the text, of before or to come. Its elements stay
+while what they show may be another record's, so all that is held by an element or a form goes, as on a page made anew (`page.redrawn`): each
+gets another number, and an act or a pointer on an old one answers `gone`; the pointer, its rings and the marks on fields and on Save are taken
+away; what Assist filled in counts as the user's own text; and a picture that was being taken is taken again.
+
 **The fence.** While an act's own event runs, its handlers and the microtasks after them, the act is the page's load (`moqui.actLoad`).
 The shell hands it on with what loads then: `setUrl` to the menu data and the screens, a dialog to its screen, and each screen to the
-lists, options and values it fills itself with (`loadFor` and `drawFor` in `WebrootVue.qvt.js`), until the page is quiet. All
+lists, options and values it fills itself with (`loadFor` and `drawFor` in `WebrootVue.qvt.js`), until the page is quiet. A container
+that is drawn in place hands it on too, to what comes up in it and to what it has that loads again (`askFor`). All
 those requests carry the header `X-Moqui-Assist-Act`, and the server runs them in a read fence that nothing they call lifts: a
 write fails, and so do a notification, mail, a remote call and a sign-out. The model reads that this happened and that
 a part may be missing. The screen is loaded again without the mark only by the user. No timer and no promise is watched, and what
@@ -3595,6 +3684,37 @@ acceptance test `rtc::agent::tests::acceptance_assist_in_a_call` (the real speec
   (`hear` `barge`), so the captions alone run speech to text, and Assist's own words are never transcribed: each say is
   its leg's caption, when it plays. Its speech counts against the host who turned Assist on.
 - **Not yet.** The terminal's call screen has no Assist button (it has the captions and the Transcript menu).
+
+#### Talking in a call
+
+A host may let Assist talk instead (`start#CallAssist` with `live`; "Talk with who calls it" at the Assist button). It is
+offered with a model on this server bound to `live` ([Live conversation](Built-In-Models.md#live-conversation)),
+`llm-facade/assist@live-limit` over 0, and the built-in speech worker (`calls/agent@url` `local:`); else it is refused
+(`noLive`). The code: `crates/moqui-llm/src/call_live.rs` (the requests and their answers) and `assist/live.rs` (the
+conversation, as in the drawer), and on the media node `rtc/worker/talking.rs` and `rtc/leads.rs`. Tests: `call_live_tests.rs`,
+`rtc/worker/talking_tests.rs`, `rtc/agent_tests.rs`, `CallCaptions.spec.js`, `WebrootCall.spec.js`.
+
+- **The name opens it.** A director is heard through the captions as above. Their assistant's name does not start a run but a
+  live conversation with their leg. It begins with the sound of what they said, of which the media node keeps the last
+  20 seconds of each leg in memory. The model hears that leg's voice alone, never another's and never a shared sound, so
+  whose request it is does not depend on what the model makes of it.
+- **Then no name is needed**, until nothing was said for `calls/assist@follow-seconds` (20) by them or by Assist. A request at
+  work keeps it open, at most two minutes. The name opens it again. Another director's name takes the conversation over.
+- **Everyone sees with whom it talks**, in the captions' box, and the captions' notice says that it goes on listening.
+- **A request** is the director's own run as above, with what they may do, checked again for each: one who directs no more is
+  refused. A correction stops the runs asked for before by that leg, and "stop" only stops them.
+  So does a plain "stop" or "never mind" in the captions, as a small model does not always ask for it.
+- **The answer** is posted in the chat as above. The voice is told it, shortened, and says it in its own words. If the
+  conversation is over by then, it is said as it is. That a card waits on the director's screen is told too, and that Assist
+  looks at a shared screen is always said.
+- **Talking over it** stops it when the one it talks with does. Others are not heard, so they do not. Between conversations
+  anyone's voice stops what it says, as above.
+- **Whose voice.** The call's, whatever model talks: one with a voice of its own writes its words here, which are said and
+  captioned as all of Assist's are. It is shown no pictures.
+- **When it cannot begin** (no place under `live-limit`, the quota used up, the model does not load) the request heard with
+  the name is asked for as without it, and answered aloud.
+- **What is kept** is what the captions keep. Its use is on record under `call-agent:<call>` and counts against the host who
+  turned Assist on. Its speech runs on the media node: an edge node needs its own models bound.
 
 #### A shared screen
 

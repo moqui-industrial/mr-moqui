@@ -106,10 +106,12 @@ pub enum Mode {
     Chat,
     Image,
     Video,
+    /// A conversation that hears while it speaks or writes.
+    Live,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 8] = [
+    pub const ALL: [Mode; 9] = [
         Mode::Embed,
         Mode::Classify,
         Mode::Stt,
@@ -118,6 +120,7 @@ impl Mode {
         Mode::Chat,
         Mode::Image,
         Mode::Video,
+        Mode::Live,
     ];
 
     pub fn name(self) -> &'static str {
@@ -130,6 +133,7 @@ impl Mode {
             Mode::Chat => "chat",
             Mode::Image => "image",
             Mode::Video => "video",
+            Mode::Live => "live",
         }
     }
 
@@ -148,6 +152,21 @@ impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// What a live conversation with a model has beside its ears and its words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTraits {
+    /// Its replies are said in its own voice; those of a model without are to be spoken by another.
+    pub speaks: bool,
+    /// It takes pictures of what it is to see.
+    pub sees: bool,
+}
+
+/// Whether a chat model's `settings` say that it holds live conversations too: `"live": {"speaks": true, "sees": true}`.
+pub fn live_beside(settings: &serde_json::Value) -> bool {
+    settings.get("live").is_some_and(serde_json::Value::is_object)
 }
 
 /// A file of a model, at its pinned revision.
@@ -204,6 +223,10 @@ impl Default for FileLoad {
 /// The device classes a file's `dtype_on` and an entry's `keeps_up_on` name: `cpu`, `cuda`, `metal`, `vulkan` (a
 /// discrete GPU) and `vulkan-integrated` (an integrated one, or any not discrete).
 pub const DEVICE_CLASSES: [&str; 5] = ["cpu", "cuda", "metal", "vulkan", "vulkan-integrated"];
+
+/// What an entry's `requires` may name: the engine's small speech models, whole in Rust (moqui-ml's feature of the name),
+/// which the ML helper has and the desktop and phone apps' own engine does not.
+pub const SMALL_SPEECH: &str = "small-speech";
 
 /// A dtype as the catalog writes it (`f32`, `f16`, `bf16`), from any of the names scripts take (`float16`, `half`).
 pub fn dtype_name(dtype: &str) -> Option<&'static str> {
@@ -374,6 +397,8 @@ pub struct CatalogEntry {
     pub devices: Vec<DeviceHint>,
     /// The device classes ([`DEVICE_CLASSES`]) it keeps up on, for its family; empty is every one.
     pub keeps_up_on: Vec<String>,
+    /// The parts of the engine it needs that not every build has ([`SMALL_SPEECH`]).
+    pub requires: Vec<String>,
     /// The settings an administrator may set ([`offered`]).
     pub settings_offered: Vec<OfferedSetting>,
     /// How an `LlmModel` for agents is made from it (a chat model's).
@@ -402,6 +427,21 @@ impl CatalogEntry {
         })
     }
 
+    /// What a live conversation with it has; `None` for a model that holds none.
+    pub fn live(&self) -> Option<LiveTraits> {
+        let said = self.settings.get("live");
+        match self.mode {
+            Mode::Live => Some(LiveTraits::default()),
+            Mode::Chat if live_beside(&self.settings) => said.and_then(|t| serde_json::from_value(t.clone()).ok()),
+            _ => None,
+        }
+    }
+
+    /// Whether it takes calls of `mode`: its own, and a chat model that holds live conversations takes those too.
+    pub fn takes(&self, mode: Mode) -> bool {
+        self.mode == mode || (mode == Mode::Live && self.live().is_some())
+    }
+
     /// The bytes of all its files, its vision tower not among them.
     pub fn download_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
@@ -415,6 +455,12 @@ impl CatalogEntry {
     /// Whether it is meant for a CPU.
     pub fn for_cpu(&self) -> bool {
         self.devices.is_empty() || self.devices.contains(&DeviceHint::Cpu)
+    }
+
+    /// Whether it computes on the CPU alone, whatever the engine's device: it is then loaded there and takes nothing of a
+    /// GPU.
+    pub fn cpu_only(&self) -> bool {
+        self.devices == [DeviceHint::Cpu]
     }
 
     /// Whether it is meant for a GPU alone (a family's GPU variant, preferred there).
@@ -641,6 +687,8 @@ struct RawEntry {
     #[serde(default)]
     keeps_up_on: Vec<String>,
     #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
     settings_offered: Vec<OfferedSetting>,
     #[serde(default)]
     agent: Option<AgentDefaults>,
@@ -799,6 +847,9 @@ fn parse_entry(raw: &serde_json::Value, source: &str) -> Result<CatalogEntry, St
     }
     keeps_up_on.sort();
     keeps_up_on.dedup();
+    if let Some(part) = raw.requires.iter().find(|part| *part != SMALL_SPEECH) {
+        return Err(format!("requires '{part}': only {SMALL_SPEECH}"));
+    }
     offered::check_offered(&raw.settings_offered, &settings)?;
     if let Some(agent) = &raw.agent {
         if mode != Mode::Chat {
@@ -832,6 +883,7 @@ fn parse_entry(raw: &serde_json::Value, source: &str) -> Result<CatalogEntry, St
         comparison_group: raw.comparison_group,
         devices,
         keeps_up_on,
+        requires: raw.requires,
         settings_offered: raw.settings_offered,
         agent: raw.agent,
         source: source.to_string(),
@@ -911,11 +963,20 @@ pub fn check_relative_path(path: &str) -> Result<(), String> {
 /// The largest JSON or text file a model may bring (a tokenizer.json is about 11 MB).
 pub const MAX_TEXT_FILE: u64 = 64 * 1024 * 1024;
 
-/// Only safetensors and GGUF, and small JSON and text files; a pickle is refused, as is anything else.
+/// TinyASR's files, gzipped as they are published: its recognizers (`.tzf.gz`), Silero's voice activity detector and
+/// TinyLID, which has no kind of its own. Its own reader takes them (moqui-ml's src/speech), and it runs nothing of theirs.
+fn is_tiny_asr(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".tzf.gz") || name.ends_with(".onnx.gz") || name == "tinylid.bin.gz"
+}
+
+/// Only safetensors and GGUF, TinyASR's gzipped files, and small JSON and text files; a pickle is refused, as is anything
+/// else.
 pub fn check_file_kind(path: &str, size: u64) -> Result<(), String> {
     let ext = extension(path);
     match ext.as_str() {
         "safetensors" | "gguf" => Ok(()),
+        "gz" if is_tiny_asr(path) => Ok(()),
         "json" | "txt" | "jinja" | "md" | "model" | "tiktoken" if size <= MAX_TEXT_FILE => Ok(()),
         "json" | "txt" | "jinja" | "md" | "model" | "tiktoken" => {
             Err(format!("a .{ext} file over {} MiB", MAX_TEXT_FILE >> 20))

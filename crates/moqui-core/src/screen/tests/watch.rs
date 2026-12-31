@@ -27,6 +27,8 @@ use crate::watch::{form_text, record_key, Credential, Form, Live, TabKey, TabNew
 use crate::web::{WebRequest, WebResponse};
 
 const JOB: &str = "moqui.basic.print.PrintJob";
+/// Who may use an account, from a date and until one.
+const MEMBER: &str = "moqui.basic.email.EmailAccountUser";
 
 /// A screen about a print job, the same server-static, and transitions that read and write it.
 fn fixture(name: &str) -> PathBuf {
@@ -77,11 +79,37 @@ fn fixture(name: &str) -> PathBuf {
          <widgets><context record-entity=\"{JOB}\" record-id=\"${{printJobId}}\"/></widgets></screen>"
     );
     std::fs::write(dir.join("Root/Named.xml"), named).unwrap();
+    // the jobs of one name, and a page that fails after it read them
+    let jobs = format!(
+        "<screen {anyone}><actions><script>context.jobs = ec.entity.find(\"{JOB}\")\
+         .condition(\"jobName\", ec.web.parameters.name).list();\
+         if (ec.web.parameters.fail) ec.web.sendError(500, \"no\", null);</script></actions><widgets><label text=\"x\"/></widgets></screen>"
+    );
+    std::fs::write(dir.join("Root/Jobs.xml"), jobs).unwrap();
     let notes = format!(
         "<screen {anyone}><widgets><render-mode><text type=\"qvt\">${{ec.web.savedMessages.map((one) =&gt; one.message).join()}}</text></render-mode>\
          </widgets></screen>"
     );
     std::fs::write(dir.join("Root/Notes.xml"), notes).unwrap();
+    // a form that is refused, a page that shows what was typed into it, and one whose service fills the user's context
+    let form = format!(
+        "<screen {anyone}><transition name=\"save\"><actions><script>ec.message.addError(\"no\");</script></actions>\
+         <default-response type=\"none\"/><error-response type=\"none\"/></transition>\
+         <widgets><render-mode><text type=\"qvt\">typed ${{ec.web.errorParameters.jobName}}</text></render-mode></widgets></screen>"
+    );
+    std::fs::write(dir.join("Root/Form.xml"), form).unwrap();
+    let scoped = format!(
+        "<screen {anyone}><always-actions><service-call name=\"setup#Scope\"/></always-actions><actions><script>\
+         context.jobs = ec.entity.find(\"{JOB}\").condition(\"jobName\", \"late\").list();</script></actions>\
+         <widgets><label text=\"x\"/></widgets></screen>"
+    );
+    std::fs::write(dir.join("Root/Scoped.xml"), scoped).unwrap();
+    let services = format!(
+        "<services><service verb=\"setup\" noun=\"Scope\" authenticate=\"false\" read-only=\"true\"><actions><script>\
+         ec.user.context.jobOwners = Array.from(ec.entity.find(\"{JOB}\").selectField(\"printJobId,username\").disableAuthz().list(),\
+         (row) => row.username);</script></actions></service></services>"
+    );
+    std::fs::write(dir.join("scope.xml"), services).unwrap();
     dir
 }
 
@@ -234,6 +262,44 @@ fn a_request_registers_what_it_read_for_its_tab() {
     assert!(watchers.is_empty(), "the last part shown names no record: {watchers:?}");
 }
 
+/// A list on a page is watched by its condition: the tab is told of a row that comes into it, though the page did not read it,
+/// and of no other. What is no page of a tab, or fails, leaves no list behind.
+#[test]
+fn a_list_on_a_page_is_told_of_a_row_that_comes_into_it() {
+    let page = Page::open("jobs");
+    let facade = &page.world.facade;
+    let lists = || facade.watches().stats().lists;
+    let get = |tab: &str, name: &str, fail: &str| {
+        let mut asked = request("GET", "/Jobs.qvt");
+        asked.query = vec![
+            ("name".to_string(), name.to_string()),
+            ("fail".to_string(), fail.to_string()),
+        ];
+        page.send(asked, tab).status
+    };
+    let make = |id: &str, name: &str| {
+        let mut job = facade.make_value(JOB).unwrap();
+        job.set("printJobId", Value::string(id));
+        job.set("jobName", Value::string(name));
+        job.create(facade).unwrap();
+    };
+    assert_eq!((get("", "late", ""), get("tab1", "late", ""), lists()), (200, 200, 0));
+    assert_ne!(get("tab1;;page;1", "late", "Y"), 200);
+    assert_eq!(lists(), 0, "a failed page");
+    assert_eq!((get("tab1;;page;2", "late", ""), lists()), (200, 1));
+    assert!(page.news("tab1", "page", 2).is_empty());
+    make("P3", "early");
+    assert!(page.news("tab1", "page", 2).is_empty());
+    make("P4", "late");
+    let news = page.news("tab1", "page", 2);
+    assert_eq!(news.len(), 1, "{news:?}");
+    let part = &news[0].scopes[0];
+    assert!(
+        part.changed && part.focus.is_empty(),
+        "nothing of the row is said: {part:?}"
+    );
+}
+
 /// A page had the record that its context names when a find with its user's own authorization gave it: not when no find did, and
 /// not when code read it with authorization disabled, as a check that then refuses does.
 #[test]
@@ -266,6 +332,13 @@ fn a_page_that_only_names_a_record_did_not_read_it() {
 fn a_request_that_shows_no_records_registers_nothing() {
     let page = Page::open("none");
     let sets = || page.world.facade.watches().stats().sets;
+    // without it a server-static screen is sent as any other, with its data
+    let compiler = webroot().with_file_name("webroot/libs/vue/compiler-dom.cjs.js");
+    assert!(
+        compiler.exists(),
+        "{} is missing; run ./moq build-js",
+        compiler.display()
+    );
     for (path, tab) in [
         ("/PointStatic.qvt", "tab1;;page;1"),
         ("/Point.qvt", ""),
@@ -329,6 +402,196 @@ fn a_page_looking_for_changes_leaves_nothing_behind() {
     assert_eq!(watched(&after).as_deref(), Some("1"));
 }
 
+/// What was typed into a form that was refused goes to the session's next request, whichever that is. Only the answer of one that
+/// asks for it is shown once: that of another is what it always is, and is looked at as that. A look takes nothing of it.
+#[test]
+fn a_refused_form_makes_only_the_page_that_shows_it_one_shown_once() {
+    let page = Page::open("refused");
+    let watched = |answer: &WebResponse| header_value(answer, WATCHED_HEADER);
+    let refuse = || {
+        let mut form = request("POST", "/Form/save");
+        form.set_header("content-type", "application/x-www-form-urlencoded");
+        form.body = b"moquiFormName=Edit&jobName=half".to_vec();
+        page.send(form, "tab1");
+    };
+    refuse();
+    let checked = page.check("/Form.qvt", "tab1;;form;1");
+    assert_eq!(watched(&checked).as_deref(), Some("1"));
+    assert!(!checked.body_text().contains("half"), "{}", checked.body_text());
+    let shown = page.get("/Form.qvt", "tab1;;form;2");
+    assert!(shown.body_text().contains("typed half"), "{}", shown.body_text());
+    assert_eq!(watched(&shown).as_deref(), Some("once"));
+
+    refuse();
+    let other = page.get("/PointStatic/actions", "tab1;;static;3");
+    assert_eq!((other.status, watched(&other).as_deref()), (200, Some("1")));
+    let after = page.get("/Form.qvt", "tab1;;form;4");
+    assert!(!after.body_text().contains("half"), "taken by the request before it");
+}
+
+/// What a service reads to fill the user's context, with authorization disabled, is no record of the page: it is told nothing of
+/// what that did not read, and is to be read again when that would find otherwise.
+#[test]
+fn a_page_rests_on_what_a_setup_service_reads() {
+    let page = Page::open("scoped");
+    let facade = &page.world.facade;
+    let ctx = page.world.factory.new_context();
+    {
+        let _entered = ctx.enter();
+        let _authz = ctx.disable_authz();
+        let services = std::path::Path::new(&page.root).with_file_name("scope.xml");
+        let failures = crate::service::lint(&[services]).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    let shown = page.get("/Scoped.qvt", "tab1;;page;1");
+    assert_eq!(shown.status, 200, "{}", shown.body_text());
+    assert!(page.news("tab1", "page", 1).is_empty());
+    let watches = facade.watches();
+    let later = || {
+        watches.answer_asks(facade);
+        let mut news = watches.take_news();
+        news.extend(watches.take_news_after(60_001));
+        news.iter()
+            .map(|news| (news.scopes[0].changed, news.scopes[0].lapsed))
+            .collect::<Vec<_>>()
+    };
+    page.save("P2", "tab2");
+    assert_eq!(later(), [], "another name");
+    let mut job = facade
+        .find(JOB)
+        .unwrap()
+        .eq("printJobId", Value::string("P2"))
+        .one()
+        .unwrap()
+        .unwrap();
+    job.set("username", Value::string("bob"));
+    job.update(facade).unwrap();
+    assert_eq!(later(), [(false, true)], "another owner");
+}
+
+/// The rows of a cached find are sorted out by their dates after it, so it answers the same when one comes: the page is told nothing
+/// more by the old rights then, as a user whose employment ended with no write.
+#[test]
+fn a_page_ends_when_a_date_of_its_setup_comes() {
+    let page = Page::open("dated");
+    let facade = &page.world.facade;
+    let root = std::path::Path::new(&page.root).with_file_name("Root");
+    let anyone = "require-authentication=\"false\"";
+    let screen = format!(
+        "<screen {anyone}><always-actions><service-call name=\"setup#Dated\"/></always-actions><actions><script>\
+         ec.entity.find(\"{JOB}\").condition(\"printJobId\", \"P1\").disableAuthz().one();</script></actions>\
+         <widgets><label text=\"x\"/></widgets></screen>"
+    );
+    std::fs::write(root.join("Dated.xml"), screen).unwrap();
+    let services = root.with_file_name("dated.xml");
+    let service = format!(
+        "<services><service verb=\"setup\" noun=\"Dated\" authenticate=\"false\" read-only=\"true\"><actions>\
+         <entity-find entity-name=\"{MEMBER}\" list=\"members\" cache=\"true\"><date-filter/>\
+         <econdition field-name=\"userId\" value=\"ada\"/></entity-find>\
+         </actions></service></services>"
+    );
+    std::fs::write(&services, service).unwrap();
+    let ctx = page.world.factory.new_context();
+    {
+        let _entered = ctx.enter();
+        let _authz = ctx.disable_authz();
+        let failures = crate::service::lint(&[services]).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    let ends = |id: &str, after: i64| {
+        let ends = jiff::Timestamp::now() + jiff::SignedDuration::from_millis(after);
+        let mut member = facade.make_value(MEMBER).unwrap();
+        member.set("emailAccountUserId", Value::string(id));
+        member.set("emailAccountId", Value::string(id));
+        member.set("userId", Value::string("ada"));
+        member.set("thruDate", Value::Timestamp(ends));
+        member.create(facade).unwrap();
+    };
+    let told = |load: u64| {
+        let mut news = page.news("tab1", "page", load);
+        facade.watches().answer_asks(facade);
+        news.extend(facade.watches().take_news());
+        news.extend(facade.watches().take_news_after(60_001));
+        news.iter()
+            .map(|news| (news.scopes[0].changed, news.scopes[0].lapsed))
+            .collect::<Vec<_>>()
+    };
+    for (load, (after, expected)) in [(60_000, (true, false)), (1_000, (false, true))]
+        .into_iter()
+        .enumerate()
+    {
+        let load = load as u64 + 1;
+        ends(&format!("M{load}"), after);
+        assert_eq!(page.get("/Dated.qvt", &format!("tab1;;page;{load}")).status, 200);
+        assert_eq!(told(load), []);
+        std::thread::sleep(std::time::Duration::from_millis(1_010));
+        page.save("P1", "tab2");
+        assert_eq!(told(load), [expected], "it ends after {after} ms");
+    }
+}
+
+/// The app is asked whether the record of a form is shown, by a service that fills the user's context first: the page is still told
+/// of all that it read before that.
+#[test]
+fn a_setup_that_the_app_calls_for_a_form_leaves_the_records_of_the_page() {
+    let page = Page::open("seen");
+    let root = std::path::Path::new(&page.root).with_file_name("Root");
+    let screen = format!(
+        "<screen require-authentication=\"false\"><transition name=\"save\"><default-response type=\"none\"/></transition>\
+         <actions><script>context.made = {{ printJobId: \"P1\" }};\
+         [\"P1\", \"P2\"].forEach((id) =&gt; ec.entity.find(\"{JOB}\").condition(\"printJobId\", id).disableAuthz().one())</script></actions>\
+         <widgets><context record-entity=\"{JOB}\" record-id=\"P1\"/>\
+         <form-single name=\"Made\" transition=\"save\" map=\"made\" co-edit=\"{JOB}\">\
+         <field name=\"jobName\"><default-field><text-line/></default-field></field></form-single></widgets></screen>"
+    );
+    std::fs::write(root.join("Seen.xml"), screen).unwrap();
+    let services = root.with_file_name("service").join("test/Seen.xml");
+    std::fs::create_dir_all(services.parent().unwrap()).unwrap();
+    let service = format!(
+        "<services><service verb=\"setup\" noun=\"Scope\" authenticate=\"anonymous-all\" read-only=\"true\"><actions><script>\
+         ec.user.context.jobOwners = Array.from(ec.entity.find(\"{JOB}\").selectField(\"printJobId,username\").disableAuthz().list(),\
+         (row) =&gt; row.username);</script></actions></service>\
+         <service verb=\"check\" noun=\"Seen\" authenticate=\"anonymous-all\"><in-parameters>\
+         <parameter name=\"recordEntityName\"/><parameter name=\"recordId\"/><parameter name=\"checkOnly\"/></in-parameters>\
+         <out-parameters><parameter name=\"recordVisible\" type=\"Boolean\"/></out-parameters><actions><script>\
+         ec.service.sync().name(\"test.Seen.setup#Scope\").call(); recordVisible = true</script></actions></service></services>"
+    );
+    std::fs::write(&services, service).unwrap();
+    let chat = crate::context::framework_dir().join("service/org/moqui/chat/ChatServices.xml");
+    let ctx = page.world.factory.new_context();
+    {
+        let _entered = ctx.enter();
+        let failures = crate::service::lint(&[chat, services]).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    let mut hook = page
+        .world
+        .facade
+        .make_value("moqui.screen.ScreenThemeResource")
+        .unwrap();
+    for (name, value) in [
+        ("screenThemeId", Value::string("DEFAULT_QUASAR")),
+        ("sequenceNum", Value::I64(990)),
+        ("resourceTypeEnumId", Value::string("STRT_RECORD_VISIBLE_SERVICE")),
+        ("resourceValue", Value::string("test.Seen.check#Seen")),
+    ] {
+        hook.set(name, value);
+    }
+    hook.create(&page.world.facade).unwrap();
+    let shown = page.get("/Seen.qvt", "tab1;;page;1");
+    assert_eq!(shown.status, 200, "{}", shown.body_text());
+    assert!(
+        shown.body_text().contains("co-edit="),
+        "the app was asked: {}",
+        shown.body_text()
+    );
+    assert!(page.news("tab1", "page", 1).is_empty());
+    for id in ["P1", "P2"] {
+        page.save(id, "tab2");
+        assert_eq!(page.news("tab1", "page", 1).len(), 1, "{id}");
+    }
+}
+
 /// A terminal client in this process has neither a session nor a login key: its link stands for them, for its own renders
 /// alone. A look of it writes nothing, what a screen renders within itself is not what the terminal shows, and what it
 /// watched ends with the link.
@@ -349,7 +612,7 @@ fn a_terminal_in_this_process_watches_by_its_link() {
         let context = page.world.factory.new_context();
         let _entered = context.enter();
         crate::user::internal_login_user("ada").unwrap();
-        let asked = crate::watch::of_link(&link, checks);
+        let asked = crate::watch::of_link(page.world.factory.entity().as_ref(), &link, checks);
         let output = crate::screen::make_render(&page.world.factory)
             .root_screen(page.root.as_str())
             .screen_path(path)
