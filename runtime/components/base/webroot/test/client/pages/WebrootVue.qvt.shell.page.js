@@ -858,6 +858,28 @@ test("a tab keeps the suite it was opened in, and the shell data is asked for wh
     }
 });
 
+test("the header names the suite of the app beside its title for who has apps of several, and no other app's", () => {
+    const app = (name, suite) => ({ name, title: name === "HomeCommons" ? "Commons" : name, suite, path: "/qapps/" + name, menu: [], providers: {} });
+    const vm = makeRoot({}, { currentPathList: ["HomeCommons"] });
+    vm.navMenuList = [{ name: "apps", title: "Applications" }, { name: "HomeCommons", title: "Commons", group: "Home" }];
+    assert.equal(vm.headerSuite, "", "no shell data yet");
+    const both = { apps: [app("HomeCommons", "home"), app("Commons", "business"), app("Maps", null)], shell: {}, counts: null };
+    vm.shellData = both;
+    assert.deepEqual([vm.headerTitle, vm.headerSuite], ["Commons", "Home"]);
+    vm.currentPathList = ["Commons"];
+    assert.equal(vm.headerSuite, "", "the menu data is still of the app left");
+    vm.navMenuList = [vm.navMenuList[0], { name: "Commons", title: "Commons", group: "Business" }];
+    assert.equal(vm.headerSuite, "Business");
+    vm.shellData = Object.assign({}, both, { apps: both.apps.slice(1) });
+    assert.equal(vm.headerSuite, "", "apps of one suite, and of none");
+    vm.shellData = both;
+    vm.currentPathList = ["Maps"];
+    vm.navMenuList = [vm.navMenuList[0], { name: "Maps", title: "Maps", group: "Server" }];
+    assert.equal(vm.headerSuite, "", "an app of no suite");
+    vm.currentPathList = ["AppList"];
+    assert.equal(vm.headerSuite, "");
+});
+
 test("the root's shell: the current app and its title, the + menu, the account menu, the tray tabs and the header counters", () => {
     const vm = makeRoot({ shell: { title: "Theme title" } }, { currentPathList: ["gallery", "Detail"] });
     assert.equal(vm.headerTitle, "Theme title", "no shell data yet");
@@ -1199,6 +1221,45 @@ test("the browser's tabs share a user's session token, and a tab of another user
         for (const data of ["T3", null, { token: "T3" }]) again.receiveBcCsrfToken({ data });
         assert.deepEqual([again.moquiSessionToken, again.reloads], ["T2", 0], "a token that does not say whose it is");
     } finally { moqui.sessionToken = saved; }
+});
+
+test("what waits for a sign-in goes once another tab says that the same user has a session: not by a new token in the 401 itself, nor in a page of the user before", async () => {
+    const saved = { fetch: window.fetch, token: moqui.sessionToken, on: moqui.onSessionToken, error: moqui.handleAjaxError }, tokens = [];
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const until = async (check, what) => { for (let n = 0; n < 400; n++) { if (check()) return; await pause(5); } assert.fail("waited for " + what); };
+    const queue = await moqui.pageQueue.ready();
+    const says = () => queue.waiting("Chore:1").map((one) => one.state).join();
+    let isSignedIn = false;
+    try {
+        moqui.claimUnsent("U1");
+        const vm = makeRoot({ sessionToken: "T1" }, { userId: "U1", ofUserBefore: false, sessionTokenBc: { postMessage() {} } });
+        moqui.onSessionToken = (token) => { if (token !== vm.moquiSessionToken) vm.setSessionToken(token, true); };
+        moqui.handleAjaxError = () => {};
+        window.fetch = async (url, init) => {
+            tokens.push(new Headers(init.headers).get("X-CSRF-Token"));
+            return new Response(isSignedIn ? "{}" : '{"errors":"Not signed in"}', { status: isSignedIn ? 200 : 401, headers: { "Content-Type": "application/json", "X-CSRF-Token": "T" + (tokens.length + 1) } });
+        };
+        queue.TIMES.retryMs = [30];
+        await queue.send({ record: "Chore:1", key: "done", path: "/apps/Chores/done" });
+        await until(() => says() === "held", "it to be held");
+        await pause(150);
+        assert.deepEqual([says(), tokens.length, vm.moquiSessionToken], ["held", 1, "T2"]);
+        vm.ofUserBefore = true;
+        vm.receiveBcCsrfToken({ data: { token: "T2", userId: "U1" } });
+        await pause(150);
+        assert.deepEqual([says(), tokens.length], ["held", 1]);
+        vm.ofUserBefore = false;
+        isSignedIn = true;
+        vm.receiveBcCsrfToken({ data: { token: "T5", userId: "U1" } });
+        await until(() => !says(), "it to go");
+        assert.deepEqual(tokens.slice(1), ["T5"]);
+    } finally {
+        window.fetch = saved.fetch;
+        moqui.sessionToken = saved.token;
+        moqui.onSessionToken = saved.on;
+        moqui.handleAjaxError = saved.error;
+        await moqui.forgetUnsent();
+    }
 });
 
 test("a page tells the other tabs whose session it has as it loads, the one after a login as another user too", () => {
@@ -1704,6 +1765,22 @@ test("the drawer keeps the app heading in view unless the current row is deep in
     assert.equal(container.scrollTop, 700);
 });
 
+test("the drawer keeps the caption of the open app's suite in view as it keeps the app's heading", () => {
+    const container = { scrollTop: 0, clientHeight: 400, getBoundingClientRect: () => ({ top: 50 }) };
+    const row = (top, names, before) => ({ previousElementSibling: before || null, classList: { contains: (name) => names.includes(name) },
+        getBoundingClientRect: () => ({ top: 50 + top - container.scrollTop }) });
+    const show = (app, current) => {
+        const list = { closest: () => container, querySelector: (selector) => selector === ".m-drawer-current" ? row(current, []) : app };
+        qvt.components["m-menu-drawer"].watch.currentKey.handler.call({ $el: list, $nextTick: (fn) => fn() });
+        return container.scrollTop;
+    };
+    const caption = row(200, ["m-drawer-suite"]);
+    const open = row(300, ["m-drawer-inset"], row(240, ["m-drawer-inset"], caption));
+    assert.equal(show(open, 390), 200);
+    assert.equal(show(open, 900), 700, "far below its caption");
+    assert.equal(show(row(300, [], row(240, ["m-drawer-inset"], caption)), 390), 300, "an app of no suite");
+});
+
 test("the drawer lists the apps without the apps root, and nothing is open or current on the app list", () => {
     assert.deepEqual(brief(moqui.drawerRows([appsRoot("")])), [["app", 0, "Hub", false, false, false], ["app", 0, "Orders", false, false, false]]);
     assert.deepEqual(moqui.drawerRows([]), []);
@@ -1749,6 +1826,26 @@ test("a menu group is the caption of the first row of each run of siblings that 
         [1, "Threads", ""]]);
     // a menu with no group has no caption
     assert.ok(moqui.drawerRows([appsRoot("Hub"), hubApp("")]).every((row) => !row.caption));
+});
+
+test("the apps of a suite are set in under its caption with all below them, and an app of no suite is not", () => {
+    const app = (name, group, active) => ({ name, title: name, path: "/apps/" + name, pathWithParams: "/apps/" + name, group, active });
+    const root = { name: "apps", title: "Applications", path: "/apps", subscreens: [app("Today", "Home"), app("Hub", "Business", true),
+        app("Sales", "Business"), app("Gallery")] };
+    const open = Object.assign(hubApp(""), { group: "Business" });
+    open.subscreens[1].group = "Work";
+    const rows = moqui.drawerRows([root, open]);
+    const { rowStyle, captionStyle, captionClass } = qvt.components["m-menu-drawer"].methods;
+    const at = (mini) => rows.map((row) => (rowStyle.call({ mini }, row) || {}).paddingLeft || "");
+    assert.deepEqual(rows.map((row) => [row.title, row.caption || "", !!row.inset]), [["Today", "Home", true], ["Hub", "Business", true],
+        ["Home", "", true], ["Tasks", "Work", true], ["Admin", "", true], ["Sales", "", true], ["Gallery", "", false]]);
+    assert.deepEqual(at(false), ["20px", "20px", "32px", "32px", "32px", "20px", "8px"]);
+    // the rail has no captions, and so nothing is set in there
+    assert.deepEqual(at(true), ["", "", "8px", "8px", "8px", "", ""]);
+    // a suite's caption is at the edge and no part of the open app; one in the app is as its rows
+    const captions = rows.filter((row) => row.caption).map((row) => [captionStyle.call({ mini: false, rowStyle }, row).paddingLeft, captionClass(row)]);
+    assert.deepEqual(captions, [["8px", "m-drawer-suite"], ["8px", "m-drawer-suite"], ["32px", { "m-drawer-in-app": true }]]);
+    assert.ok(moqui.drawerRows([appsRoot("Hub"), hubApp("")]).every((row) => !row.inset));
 });
 
 test("a screen whose active child is its own list (same title) shows the list in its place, one level up", () => {
@@ -1964,6 +2061,81 @@ test("a confirm match waits with the focus in the field; Enter on its text confi
     vm.onFormAnswer({ ok: true, form: vm.mForm });
     assert.equal(vm.mForm.fields.scanId, "");
     assert.equal(vm.mForm.fields.assetId, "");
+});
+
+test("after a save whose page is drawn in place the scans start again: the same text is a new scan, the first field is next; not while the next one is under way", () => {
+    const form = { fields: {} };
+    const taken = (text, id) => scanVm({ mForm: form, last: { text, id, time: Date.now(), repeat: false }, done: id, text });
+    const scans = [taken("A1", "S1"), taken("B2", "S2")];
+    const other = scanVm({ last: { text: "C3", id: "S3", time: Date.now(), repeat: false }, done: "S3" });
+    [...scans, other].forEach((vm) => qvt.scanInputs.add(vm));
+    try {
+        assert.equal(qvt.scansTaken(form), true);
+        assert.deepEqual(scans.map((vm) => [vm.text, vm.last, vm.done, vm.message]), [["", null, null, ""], ["", null, null, ""]]);
+        assert.equal(other.done, "S3", "another form's scan is as it was");
+        assert.equal(qvt.scansTaken(form), false, "nothing was scanned");
+        // the next one is scanned before the page came
+        Object.assign(scans[0], { last: { text: "A4", id: "S4", time: Date.now(), repeat: false }, done: null, text: "A4" });
+        Object.assign(scans[1], { last: { text: "B2", id: "S5", time: Date.now(), repeat: false }, done: "S5", text: "" });
+        assert.equal(qvt.scansTaken(form), false);
+        assert.equal(scans[0].last.id, "S4");
+        assert.equal(scans[1].last, null);
+    } finally {
+        [...scans, other].forEach((vm) => qvt.scanInputs.delete(vm));
+    }
+});
+
+test("once an option is chosen what was typed is searched for no more: the list does not open again, a waiting Tab goes on, one Escape is the field's", async () => {
+    const { methods } = qvt.components["m-drop-down"];
+    const makeDropDown = (extra) => {
+        const vm = Object.assign({ name: "reason", serverSearch: true, serverDelay: 300, serverMinLength: 0, optionsUrl: "/reasons", optionsParameters: {}, fields: {}, lastSearch: null,
+            curOptions: [], allOptions: [], modelValue: "", loading: false, valueField: "value", labelField: "label", emitted: [], $emit(name, value) { this.emitted.push([name, value]); } }, extra);
+        Object.keys(methods).forEach((key) => { vm[key] = methods[key].bind(vm); });
+        return vm;
+    };
+    const holder = document.createElement("div");
+    const input = document.createElement("input");
+    holder.appendChild(input);
+    document.body.appendChild(holder);
+    const vm = makeDropDown();
+    vm.quick_ = qvt.quickEntry(holder, input, () => vm.loading);
+    const asked = [];
+    const savedRequest = moqui.request;
+    moqui.request = () => new Promise((resolve) => asked.push(resolve));
+    const search = (text) => { const out = []; vm.filterFn(text, () => out.push("open"), () => out.push("closed")); return out; };
+    const press = (key) => { const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }); input.dispatchEvent(event); return event.defaultPrevented; };
+    const tab = () => press("Tab");
+    // the Escapes that the window hears, which close a dialog
+    let escapes = 0;
+    const onWindowKey = (event) => { if (event.key === "Escape") escapes += 1; };
+    window.addEventListener("keydown", onWindowKey);
+    try {
+        input.focus();
+        input.dispatchEvent(new Event("input"));
+        const answered = search("rob");
+        assert.equal(asked.length, 1);
+        vm.handleInput("ROBOT_FAULT");
+        // the q-select's own search, sent a moment after the last key
+        assert.deepEqual(search(""), ["closed"]);
+        assert.equal(asked.length, 1, "nothing is asked for");
+        asked[0]({ json: [{ value: "OTHER", label: "Other" }] });
+        await new Promise((done) => setTimeout(done, 0));
+        assert.deepEqual(answered, ["closed"], "the answer of what was typed comes too late");
+        assert.deepEqual(vm.emitted, [["update:modelValue", "ROBOT_FAULT"]], "the option chosen stays");
+        press("Escape");
+        assert.equal(escapes, 0, "an Escape after the choice does not close the dialog of the field");
+        press("Escape");
+        assert.equal(escapes, 1, "the next one does");
+        vm.handleInput("ROBOT_FAULT");
+        assert.equal(tab(), false, "a Tab is the browser's own at once");
+        // typed again, it waits for the options as before
+        input.dispatchEvent(new Event("input"));
+        assert.equal(tab(), true);
+    } finally {
+        window.removeEventListener("keydown", onWindowKey);
+        moqui.request = savedRequest;
+        holder.remove();
+    }
 });
 
 test("a Tab ends a scan only after a burst of keys", () => {

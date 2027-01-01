@@ -5058,12 +5058,13 @@
                     : _createCommentVNode("", true)
             }
         } },
-        "m-assist-talk": { hash: "59d8d656", make: function (Vue) {
-            const { resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, normalizeClass: _normalizeClass, createElementBlock: _createElementBlock } = Vue
+        "m-assist-talk": { hash: "263f6281", make: function (Vue) {
+            const { resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, toDisplayString: _toDisplayString, createElementVNode: _createElementVNode, renderList: _renderList, Fragment: _Fragment, createElementBlock: _createElementBlock, createTextVNode: _createTextVNode, withCtx: _withCtx, createVNode: _createVNode, normalizeClass: _normalizeClass } = Vue
 
             return function render(_ctx, _cache) {
               const _component_q_spinner = _resolveComponent("q-spinner")
               const _component_q_icon = _resolveComponent("q-icon")
+              const _component_q_tooltip = _resolveComponent("q-tooltip")
               const _component_q_btn = _resolveComponent("q-btn")
 
               return (_openBlock(), _createElementBlock("div", {
@@ -5086,6 +5087,31 @@
                   class: "col",
                   role: "status"
                 }, _toDisplayString(_ctx.said), 1),
+                (_openBlock(true), _createElementBlock(_Fragment, null, _renderList((_ctx.state.state === 'loading' ? [] : _ctx.shows), (one) => {
+                  return (_openBlock(), _createBlock(_component_q_btn, {
+                    key: one.what,
+                    flat: "",
+                    round: "",
+                    dense: "",
+                    size: "sm",
+                    icon: one.icon,
+                    color: one.on ? 'negative' : undefined,
+                    "aria-label": one.label,
+                    "aria-pressed": one.on ? 'true' : 'false',
+                    "data-assist-action": 'talk-' + one.what,
+                    onClick: $event => (_ctx.show(one.what))
+                  }, {
+                    default: _withCtx(() => [
+                      _createVNode(_component_q_tooltip, null, {
+                        default: _withCtx(() => [
+                          _createTextVNode(_toDisplayString(one.label), 1)
+                        ]),
+                        _: 2
+                      }, 1024)
+                    ]),
+                    _: 2
+                  }, 1032, ["icon", "color", "aria-label", "aria-pressed", "data-assist-action", "onClick"]))
+                }), 128)),
                 (_ctx.state.state !== 'loading')
                   ? (_openBlock(), _createBlock(_component_q_btn, {
                       key: 2,
@@ -13762,7 +13788,7 @@
               ], 10, ["id", "onClick"]))
             }
         } },
-        "m-menu-drawer": { hash: "202c9050", make: function (Vue) {
+        "m-menu-drawer": { hash: "d22d0aa2", make: function (Vue) {
             const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, resolveComponent: _resolveComponent, normalizeClass: _normalizeClass, normalizeStyle: _normalizeStyle, withCtx: _withCtx, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementVNode: _createElementVNode, withModifiers: _withModifiers, withKeys: _withKeys, createVNode: _createVNode } = Vue
 
             return function render(_ctx, _cache) {
@@ -13787,8 +13813,8 @@
                         ? (_openBlock(), _createBlock(_component_q_item_label, {
                             key: 0,
                             header: "",
-                            class: _normalizeClass(["m-drawer-group", {'m-drawer-in-app': row.inApp}]),
-                            style: _normalizeStyle(_ctx.rowStyle(row))
+                            class: _normalizeClass(["m-drawer-group", _ctx.captionClass(row)]),
+                            style: _normalizeStyle(_ctx.captionStyle(row))
                           }, {
                             default: _withCtx(() => [
                               _createTextVNode(_toDisplayString(row.caption), 1)
@@ -14138,7 +14164,7 @@
                 : _createCommentVNode("", true)
             }
         } },
-        "m-qapps-root": { hash: "5041b057", make: function (Vue) {
+        "m-qapps-root": { hash: "8e19996d", make: function (Vue) {
             const { resolveComponent: _resolveComponent, openBlock: _openBlock, createBlock: _createBlock, createCommentVNode: _createCommentVNode, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString, createTextVNode: _createTextVNode, withCtx: _withCtx, createVNode: _createVNode, renderList: _renderList, Fragment: _Fragment, withModifiers: _withModifiers, withKeys: _withKeys, resolveDirective: _resolveDirective, withDirectives: _withDirectives, normalizeClass: _normalizeClass, createElementVNode: _createElementVNode, resolveDynamicComponent: _resolveDynamicComponent, vShow: _vShow } = Vue
 
             return function render(_ctx, _cache) {
@@ -14260,6 +14286,12 @@
                                 }, {
                                   default: _withCtx(() => [
                                     _createTextVNode(_toDisplayString(_ctx.headerTitle), 1),
+                                    (_ctx.headerSuite && !_ctx.handheld)
+                                      ? (_openBlock(), _createElementBlock("span", {
+                                          key: 0,
+                                          class: "m-app-suite"
+                                        }, _toDisplayString(_ctx.headerSuite), 1))
+                                      : _createCommentVNode("", true),
                                     _createVNode(_component_q_icon, {
                                       name: "arrow_drop_down",
                                       size: "xs"
@@ -14367,7 +14399,13 @@
                                     class: _normalizeClass(["text-subtitle1 text-weight-medium q-pr-sm", _ctx.handheld ? '' : 'gt-xs'])
                                   }, {
                                     default: _withCtx(() => [
-                                      _createTextVNode(_toDisplayString(_ctx.headerTitle), 1)
+                                      _createTextVNode(_toDisplayString(_ctx.headerTitle), 1),
+                                      (_ctx.headerSuite && !_ctx.handheld)
+                                        ? (_openBlock(), _createElementBlock("span", {
+                                            key: 0,
+                                            class: "m-app-suite"
+                                          }, _toDisplayString(_ctx.headerSuite), 1))
+                                        : _createCommentVNode("", true)
                                     ]),
                                     _: 1
                                   }, 8, ["class"]))
